@@ -4,17 +4,17 @@
 //! - `doctor`: validates ABI version, module graph resolution, and service count.
 //! - `packages`: prints resolved topological module order and registered providers.
 //! - `test-scenario`: runs a deterministic TOML scenario and outputs a structured JSON report.
-//! - `list-official`: lists all official packages available from `fhorray/zengy`.
+//! - `list-official`: lists official native plugin packages; integrated SDK features are aliases.
 //! - `new <name>`: scaffolds a game.toml + starter Python script + IDE typings project.
 //! - `typings`: writes Python `.pyi` stubs (`typings/`) and `pyrightconfig.json` in CWD.
-//! - `add <pkg>`: downloads an official package from GitHub into `./packages/<pkg>/`
-//!   (and any required `third_party/` dependency such as `sdl3`).
+//! - `add <plugin>`: installs an official or community native plugin; integrated SDK names are
+//!   accepted as migration aliases and never copied into the project.
 //!
 //! Usage:
 //!   zig build run-cli
 //!   zig build run-cli -Dcli-cmd=packages
 //!   zig build run-cli -Dcli-cmd=list-official
-//!   engine-cli add scripting-python
+//!   zengy add physics-jolt
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -67,9 +67,13 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, cmd, "list-official")) {
-        std.debug.print("Official zengy packages (install with: zengy add <name>):\n", .{});
+        std.debug.print("Official optional plugin packages (install with: zengy add <name>):\n", .{});
         for (catalog.OFFICIAL_PACKAGES) |pkg| {
             std.debug.print("  - {s:<18} {s}\n", .{ pkg.name, pkg.summary });
+        }
+        std.debug.print("\nIntegrated SDK features (no zengy add required):\n", .{});
+        for (catalog.INTEGRATED_FEATURES) |feature| {
+            std.debug.print("  - {s:<18} {s}\n", .{ feature.name, feature.namespace });
         }
         return;
     }
@@ -192,6 +196,9 @@ pub fn main(init: std.process.Init) !void {
             });
         }
     } else {
-        std.debug.print("Unknown command '{s}'. Available: doctor, packages, test-scenario, list-official, add <pkg>\n", .{cmd});
+        std.debug.print(
+            "Unknown command '{s}'. Available: new <name>, run, install, add <plugin>, doctor, packages, test-scenario, list-official, typings. Planned: build, test, editor, export.\n",
+            .{cmd},
+        );
     }
 }

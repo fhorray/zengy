@@ -8,7 +8,7 @@ Welcome to the `zengy` documentation. This engine is built around a **minimal he
   - [Getting Started](getting-started.md) — setup, first app, and running headless/visual examples
   - [Headless GPU Testing](headless-gpu-testing.md) — offscreen/lavapipe verification and GPU smoke checks
   - [Benchmarks Baseline](benchmarks-baseline.md) — ECS, Scene Graph, and parallel scheduler baselines
-  - [Releasing, CI/CD & Distribution](releasing.md) — merging to `main`, tagging releases, and `engine-cli` scope
+  - [Releasing, CI/CD & Distribution](releasing.md) — CLI scope, release archives, and platform requirements
   - [Package Catalog](../packages/README.md) — all optional packages, including [PocketPy Python](../packages/scripting/python/README.md), [wgpu](../packages/graphics/wgpu/README.md), [2D](../packages/render/2d/README.md), and [3D](../packages/render/3d/README.md)
 - **API Reference**
   - [Core App, ECS, Scheduler, Commands, Events & Diagnostics](api/core-app-and-ecs.md)

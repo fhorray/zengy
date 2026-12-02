@@ -209,6 +209,15 @@ fn loadDynamicPlugins(allocator: std.mem.Allocator, io: std.Io, app: *engine.App
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
+    for (manifest_plugins) |spec| {
+        if (!plugin_paths.isSharedLibName(spec)) {
+            std.debug.print(
+                "[zengy-runtime] ignoring game.toml plugin entry '{s}': plugins must be shared-library paths; SDK features are selected through the application profile.\n",
+                .{spec},
+            );
+        }
+    }
+
     // Auto-discovered libraries in .zengy/plugins/ (directory order is filesystem-dependent, so
     // planLoadOrder sorts them and removes duplicates of explicitly listed libraries).
     var discovered: std.ArrayList([]const u8) = .empty;
@@ -286,14 +295,11 @@ pub fn main(init: std.process.Init) !void {
     var app = engine.App.init(allocator, .{ .fixed_dt = 1.0 / 60.0, .enable_parallel = parallel });
     defer app.deinit();
 
-    if (!headless) {
-        try zengy.bootstrap.registerModules(&app, .{
-            .profile = .desktop,
-            .renderer = .{ .ui = ui_path != null },
-        });
-    }
+    try zengy.bootstrap.registerModules(&app, .{
+        .profile = if (headless) .headless else .desktop,
+        .renderer = .{ .ui = ui_path != null },
+    });
     if (entry_script) |sp| {
-        try app.registerModule(scripting_host.module());
         if (std.mem.eql(u8, scriptLanguageForPath(sp), "lua")) {
             try app.registerModule(scripting_lua.module());
         } else {

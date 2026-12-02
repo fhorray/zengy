@@ -6,6 +6,7 @@ const toml_format = @import("toml_format");
 const pkg_manifest = @import("pkg_manifest.zig");
 const OfficialPackageInfo = @import("catalog.zig").OfficialPackageInfo;
 const findOfficialPackage = @import("catalog.zig").findOfficialPackage;
+const findIntegratedFeature = @import("catalog.zig").findIntegratedFeature;
 const packageDir = @import("catalog.zig").packageDir;
 const runShell = @import("process.zig").runShell;
 const hasCommand = @import("process.zig").hasCommand;
@@ -78,7 +79,6 @@ fn downloadOfficialPackage(allocator: std.mem.Allocator, io: std.Io, pkg: Offici
         else => return error.PackageDownloadFailed,
     }
 }
-
 
 /// Installs `packages/<dir>` (and `third_party/<name>`) from a local zengy checkout.
 fn installFromCheckout(allocator: std.mem.Allocator, io: std.Io, fork: []const u8, dir: []const u8, third_party: ?[]const u8) !void {
@@ -335,7 +335,16 @@ pub fn installPluginSpec(allocator: std.mem.Allocator, io: std.Io, spec: []const
         return;
     }
 
-    // 3. Official package catalog fallback
+    // 3. Integrated SDK aliases remain accepted for old manifests, but never copy engine sources.
+    if (findIntegratedFeature(spec)) |feature| {
+        std.debug.print(
+            "[zengy] '{s}' is available in the integrated SDK as '{s}'. No package copy was made. Zig projects can use zengy.bootstrap.registerModules(...) or a custom module composition; game.toml 'plugins' only accepts shared-library paths, so remove this name there.\n",
+            .{ spec, feature.namespace },
+        );
+        return;
+    }
+
+    // 4. Official optional package catalog fallback
     const pkg = findOfficialPackage(spec) orelse {
         std.debug.print("Unknown package or plugin '{s}'. Use an official name, owner/repo[@tag], GitHub URL, or ./local-path.\n", .{spec});
         return error.UnknownPackage;

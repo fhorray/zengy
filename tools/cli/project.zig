@@ -101,14 +101,32 @@ pub fn scaffoldProject(allocator: std.mem.Allocator, io: std.Io, name: []const u
 
 pub fn runProject(allocator: std.mem.Allocator, io: std.Io, args_it: anytype) !void {
     const runtime_bin = if (builtin.os.tag == .windows) "zengy-runtime.exe" else "zengy-runtime";
+    const executable_dir = std.process.executableDirPathAlloc(io, allocator) catch null;
+    defer if (executable_dir) |path| allocator.free(path);
+    const sibling_runtime = if (executable_dir) |dir|
+        try std.fs.path.join(allocator, &.{ dir, runtime_bin })
+    else
+        null;
+    defer if (sibling_runtime) |path| allocator.free(path);
+    const runtime_path = if (sibling_runtime) |path| blk: {
+        if (std.Io.Dir.cwd().access(io, path, .{})) |_| break :blk path else |_| {}
+        break :blk runtime_bin;
+    } else runtime_bin;
+
     var argv_list: std.ArrayList([]const u8) = .empty;
     defer argv_list.deinit(allocator);
-    try argv_list.append(allocator, runtime_bin);
+    try argv_list.append(allocator, runtime_path);
     while (args_it.next()) |arg| {
         try argv_list.append(allocator, arg);
     }
 
-    var child = try std.process.spawn(io, .{ .argv = argv_list.items });
+    var child = std.process.spawn(io, .{ .argv = argv_list.items }) catch |err| {
+        std.debug.print(
+            "[zengy] Could not start '{s}': {}. Install zengy-runtime beside the CLI or make it available on PATH.\n",
+            .{ runtime_bin, err },
+        );
+        return err;
+    };
     const term = try child.wait(io);
     switch (term) {
         .exited => |code| if (code != 0) return error.RuntimeExitedWithError,

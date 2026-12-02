@@ -1,13 +1,16 @@
 # Releasing, CI/CD & Distribution (`zengy`)
 
-## 1. Current `engine-cli` Scope
+## 1. CLI scope
 
-`engine-cli` (`tools/cli/main.zig`) is a **developer diagnostic & scenario runner CLI**:
-- `engine-cli doctor` — verifies ABI version, module graph resolution, and service registry health.
-- `engine-cli packages` — prints topological module resolution order and registered providers.
-- `engine-cli test-scenario` — runs a deterministic headless TOML UI scenario and outputs JSON telemetry.
+The `zengy` CLI (`tools/cli/main.zig`) manages script projects and native plugins:
+- `zengy new <name>` scaffolds a `game.toml` project with a Python starter script and typings.
+- `zengy run` launches the sibling `zengy-runtime` executable, falling back to `PATH`.
+- `zengy install` installs native plugins declared by the project.
+- `zengy add <plugin>` accepts official native plugins, GitHub repositories, URLs, and local paths.
+- `zengy doctor`, `packages`, and `test-scenario` diagnose the SDK and run a deterministic UI scenario.
+- `zengy list-official` lists native plugin packages and legacy aliases for integrated SDK features.
 
-> Note: `engine-cli` does **not** upload or publish builds to users. Distribution is handled via **GitHub Actions + GitHub Releases** (`.github/workflows/release.yml`).
+The CLI does not yet implement `build`, `test`, `editor`, or `export`; its unknown-command help identifies these as planned. Distribution is handled via GitHub Actions and GitHub Releases (`.github/workflows/release.yml`).
 
 ## 2. CI Workflows (`.github/workflows/ci.yml` & `fuzz.yml`)
 
@@ -53,7 +56,10 @@ git push origin v0.1.0
 Or trigger manually from GitHub Actions (`Run workflow`) / `gh workflow run release.yml -f tag=v0.1.0`.
 
 The release workflow builds `ReleaseSafe` archives for:
-- `zengy-<tag>-x86_64-windows.zip` (all visual `.exe`s, `playground.exe`, `engine-cli.exe`, `include/engine_extension.h`)
-- `zengy-<tag>-x86_64-linux.tar.gz` (`headless-ecs`, `playground`, `engine-cli`, `c_plugin`, `include/engine_extension.h`)
+- `zengy-<tag>-x86_64-windows.zip` (`zengy`, `zengy-runtime`, SDL3 and wgpu-native runtime libraries, C ABI header, README, and engine/SDL3/wgpu-native license notices).
+- `zengy-<tag>-x86_64-linux.tar.gz` (`zengy`, `zengy-runtime`, SDL3 and wgpu-native runtime libraries, C ABI header, README, and engine/SDL3/wgpu-native license notices).
+- `zengy-<tag>-arm64-macos.tar.gz` (`zengy`, `zengy-runtime`, SDL3 and wgpu-native runtime libraries, C ABI header, README, and engine/SDL3/wgpu-native license notices).
+
+Each native runtime archive is extracted into a temporary directory and smoke-tested with `zengy doctor` and a headless `game.toml` project before release publication. The Linux bundle still relies on common platform libraries (X11/Wayland, audio, and graphics drivers) supplied by the host operating system.
 
 and publishes them to **GitHub Releases**, where end users can download and extract the archive directly.

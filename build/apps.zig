@@ -23,10 +23,18 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     runtime_mod.addImport("scripting_python", mods.scripting_python_mod);
     runtime_mod.addImport("scripting_lua", mods.scripting_lua_mod);
     runtime_mod.addImport("toml_format", mods.toml_format_mod);
+    if (target.result.os.tag == .linux) runtime_mod.addRPathSpecial("$ORIGIN");
 
     const runtime_exe = b.addExecutable(.{
         .name = "zengy-runtime",
         .root_module = runtime_mod,
     });
-    if (mods.wgpu_missing) |fail| runtime_exe.step.dependOn(&fail.step) else b.installArtifact(runtime_exe);
+    const install_runtime = b.addInstallArtifact(runtime_exe, .{});
+    const runtime_step = b.step("runtime", "Build and install only zengy-runtime");
+    runtime_step.dependOn(&install_runtime.step);
+    if (mods.wgpu_missing) |fail| {
+        runtime_exe.step.dependOn(&fail.step);
+    } else {
+        b.getInstallStep().dependOn(&install_runtime.step);
+    }
 }

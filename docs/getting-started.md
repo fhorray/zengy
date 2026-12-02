@@ -1,6 +1,6 @@
 # Getting Started with `zengy`
 
-This guide walks you through setting up `zengy`, running the built-in examples, composing your own headless or visual application, and using `engine-cli`.
+This guide walks you through setting up `zengy`, running the built-in examples, composing your own headless or visual application, and using the `zengy` CLI.
 
 ## 1. Prerequisites
 

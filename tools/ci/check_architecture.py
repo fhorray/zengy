@@ -9,7 +9,7 @@ Checks, without modifying any file:
   * no production module dependency cycles, and no package/core module can reach a forbidden layer indirectly;
   * apps do not import other apps (`apps/<a>` never imports `apps/<b>`);
   * every shipped module root lives in a directory listed in build.zig.zon `.paths`;
-  * every public `b.addModule` module is classified in packages/README.md and installable ones match the CLI catalog;
+  * every public `b.addModule` module is classified in packages/README.md and installable packages resolve in the CLI catalog;
   * every `b.path("....zig")` root and every `addModuleTest("....zig")` root in build.zig and build/*.zig exists;
   * every CLI catalog entry (OFFICIAL_PACKAGES / packageDir) resolves to an existing file.
 
@@ -200,7 +200,8 @@ def check_catalog(root, errors):
     if not os.path.isfile(p):
         return
     text = open(p, encoding="utf-8").read()
-    dirs = dict(re.findall(r'\.\{ "([\w-]+)", "([\w/]+)" \},', text))
+    dirs = dict(re.findall(r'if \(std\.mem\.eql\(u8, name, "([\w-]+)"\)\) return "([\w/]+)";', text))
+    dirs.update(dict(re.findall(r'\.\{ "([\w-]+)", "([\w/]+)" \},', text)))
     for name, entry in re.findall(r'\.name = "([\w-]+)", \.entry = "([^"]+)"', text):
         f = f"packages/{dirs.get(name, name)}/{entry}"
         if not os.path.isfile(os.path.join(root, f)):
@@ -305,6 +306,7 @@ def self_test():
         ("module roots all in .paths", dict(base, **{"build.zig": build(), "build.zig.zon": zon(["src", "packages", "apps"])}), False, ""),
         ("public module without classification row", dict(base, **{"build.zig": build().replace("createModule", "addModule", 0) + 'const m_mod = b.addModule("m", .{\n        .root_source_file = b.path("src/engine.zig"),\n    });\n', "packages/README.md": readme([row("engine", "sdk")]), "tools/cli/catalog.zig": ""}), True, "no row"),
         ("installable module without catalog entry", dict(base, **{"build.zig": build(), "packages/README.md": readme([row("engine", "sdk"), row("pkg", "installable", "pkg")]), "tools/cli/catalog.zig": ""}), True, "no CLI catalog entry"),
+        ("SDK namespace needs no package catalog entry", dict(base, **{"build.zig": build(), "packages/README.md": readme([row("engine", "sdk"), row("pkg", "sdk")]), "tools/cli/catalog.zig": ""}), False, ""),
         ("classified module matching catalog", dict(base, **{"build.zig": build(), "packages/README.md": readme([row("engine", "sdk"), row("pkg", "installable", "pkg")]), "tools/cli/catalog.zig": catalog}), False, ""),
     ]
     failed = 0

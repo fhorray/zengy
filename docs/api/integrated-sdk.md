@@ -2,6 +2,8 @@
 
 The public `zengy` module is a facade over the existing SDK modules. It re-exports their namespaces and keeps `engine.App`, `engine.World`, and other core types as the canonical definitions. Existing `@import("engine")` projects remain supported. The headless profile omits native SDL3/wgpu provider namespaces so its SDK build stays independent of those system SDKs; the desktop profile exposes them.
 
+Use the SDK dependency and supported bootstrap profiles instead of installing core namespaces one at a time. `zengy add camera`, `zengy add input`, `zengy add scene`, and other legacy core names now print their `zengy.*` namespace and do not copy duplicate package sources. The official CLI package list is reserved for independent native plugins such as `physics-jolt` and `physics-rapier`.
+
 ## Profiles
 
 Build with `-Dzengy-profile=headless` (the default) or `-Dzengy-profile=desktop`. A headless build rejects a desktop startup request with `error.DesktopProfileNotEnabled` before registering modules. A desktop build can run either profile.

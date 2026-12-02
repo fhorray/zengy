@@ -1,8 +1,8 @@
 # Optional Engine Packages (`packages/`)
 
-`packages/` contains all **optional, modular capabilities** built on top of the minimal headless core (`@import("engine")`). The integrated facade (`@import("zengy")`) re-exports the same core types and selected package namespaces for applications that want one SDK import.
+`packages/` contains modular capabilities built on the minimal headless core (`@import("engine")`). The integrated facade (`@import("zengy")`) re-exports these namespaces for applications that want one SDK import; they do not need to be installed one by one.
 
-**Architectural Rule:** `src/core/` **never** imports anything from `packages/`. Applications and games opt into only the capabilities they need via `app.registerModule(...)`, and any community package can replace an official provider by implementing the same capability contract.
+**Architectural Rule:** `src/core/` **never** imports anything from `packages/`. Applications choose a supported profile with `zengy.bootstrap.registerModules(...)`; custom compositions can still register individual modules. Community packages can replace providers by implementing the same capability contract. The CLI catalog is reserved for independent native plugin packages, not SDK namespaces.
 
 ## Layout
 
@@ -59,15 +59,15 @@ Related packages are grouped by category; the public package name used by `zengy
 
 ## Not packages
 
-- SDL3 SDK files (headers, import library, `zengy.toml` runtime fetch) live in [`third_party/sdl3/`](../third_party/sdl3/README.md), not here. `zengy add` of an SDL3 provider installs them into `./third_party/sdl3/`.
+- SDL3 SDK files (headers, import library, `zengy.toml` runtime fetch) live in [`third_party/sdl3/`](../third_party/sdl3/README.md), not here. Legacy names such as `zengy add window-sdl3` are SDK aliases; a custom native project can pass the local `third_party/sdl3` manifest to `zengy add` when it needs the standalone provisioning hook.
 - The editor shell is not shipped or available as an installable package while editor work is paused.
 
 ## Module classification
 
-Every Zig module declared with `b.addModule(...)` in `build/` has exactly one class. `tools/ci/check_architecture.py` fails when a module is missing here or an `installable` module has no matching CLI catalog entry.
+Every public Zig module declared with `b.addModule(...)` in `build/` has exactly one class. `tools/ci/check_architecture.py` verifies classification and checks that installable packages resolve, while SDK namespaces need no separate CLI catalog entry.
 
-- `sdk`: the headless `engine` core module or integrated `zengy` facade.
-- `installable`: a package users add with `zengy add <catalog name>`.
+- `sdk`: a module shipped and re-exported by the integrated `zengy` facade (including `engine`).
+- `installable`: a genuinely independent package users add with `zengy add <catalog name>`; current official entries are optional Jolt and Rapier physics backends.
 - `source`: a public Zig module that needs a third-party Zig/C dependency declared in `build.zig.zon`, so it is used from the repository (or the Zig package) and is not offered by `zengy add`.
 - `internal`: an implementation detail of another package or SDK bootstrapping; not a supported import.
 
@@ -78,45 +78,45 @@ The manifest-driven runtime is an application, not an SDK module. Third-party de
 | `engine` | sdk | |
 | `zengy` | sdk | |
 | `bootstrap_runtime` | internal | |
-| `window` | installable | `window` |
-| `window_sdl3` | installable | `window-sdl3` |
-| `graphics` | installable | `graphics` |
-| `graphics_wgpu` | installable | `graphics-wgpu` |
+| `window` | sdk | |
+| `window_sdl3` | sdk | |
+| `graphics` | sdk | |
+| `graphics_wgpu` | sdk | |
 | `wgpu_gpu` | internal | |
 | `draw_2d` | internal | |
 | `gpu_3d` | internal | |
-| `ui_core` | installable | `ui-core` |
-| `ui_markup` | installable | `ui-markup` |
-| `ui_widgets` | installable | `ui-widgets` |
-| `ui_plume` | installable | `ui-plume` |
-| `scripting_host` | installable | `scripting-host` |
-| `scripting_lua` | installable | `scripting-lua` |
-| `scripting_python` | installable | `scripting-python` |
-| `assets` | installable | `assets` |
-| `scene` | installable | `scene` |
-| `prefab` | installable | `prefab` |
-| `physics` | installable | `physics` |
+| `ui_core` | sdk | |
+| `ui_markup` | sdk | |
+| `ui_widgets` | sdk | |
+| `ui_plume` | sdk | |
+| `scripting_host` | sdk | |
+| `scripting_lua` | sdk | |
+| `scripting_python` | sdk | |
+| `assets` | sdk | |
+| `scene` | sdk | |
+| `prefab` | sdk | |
+| `physics` | sdk | |
 | `toml_format` | source | |
 | `json_format` | source | |
 | `file_watcher` | source | |
-| `testing_sdk` | installable | `testing` |
-| `default_plugins` | installable | `default-plugins` |
-| `input` | installable | `input` |
-| `input_haptics` | installable | `input-haptics` |
-| `input_sdl3` | installable | `input-sdl3` |
-| `camera` | installable | `camera` |
-| `state` | installable | `state` |
-| `audio` | installable | `audio` |
-| `audio_sdl3` | installable | `audio-sdl3` |
+| `testing_sdk` | sdk | |
+| `default_plugins` | sdk | |
+| `input` | sdk | |
+| `input_haptics` | sdk | |
+| `input_sdl3` | sdk | |
+| `camera` | sdk | |
+| `state` | sdk | |
+| `audio` | sdk | |
+| `audio_sdl3` | sdk | |
 | `audio_zaudio` | source | |
-| `render_2d` | installable | `render-2d` |
-| `render_3d` | installable | `render-3d` |
-| `prism` | installable | `render-prism` |
-| `helios` | installable | `render-helios` |
-| `text` | installable | `text` |
-| `gizmos` | installable | `gizmos` |
-| `shapes` | installable | `shapes` |
-| `dev_tools` | installable | `dev-tools` |
-| `picking` | installable | `picking` |
-| `remote` | installable | `remote` |
-| `log` | installable | `log` |
+| `render_2d` | sdk | |
+| `render_3d` | sdk | |
+| `prism` | sdk | |
+| `helios` | sdk | |
+| `text` | sdk | |
+| `gizmos` | sdk | |
+| `shapes` | sdk | |
+| `dev_tools` | sdk | |
+| `picking` | sdk | |
+| `remote` | sdk | |
+| `log` | sdk | |

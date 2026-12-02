@@ -78,6 +78,8 @@ test "planLoadOrder is deterministic, sorted, and de-duplicates by library name"
     const discovered = [_][]const u8{ "zeta.so", "beta.so", "alpha.dll", "readme.txt" };
     const plan = try planLoadOrder(arena, &explicit, ".zengy/plugins", &discovered);
 
+    try std.testing.expect(!isSharedLibName("scene"));
+    try std.testing.expect(!isSharedLibName("physics-jolt"));
     try std.testing.expectEqual(@as(usize, 3), plan.len);
     try std.testing.expectEqualStrings("libs/zeta.so", plan[0]);
     try std.testing.expectEqualStrings("libs/Alpha.dll", plan[1]);

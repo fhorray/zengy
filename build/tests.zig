@@ -89,6 +89,15 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
     test_step.dependOn(&b.addRunArtifact(pkg_manifest_tests).step);
 
+    const cli_catalog_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/cli/catalog.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(cli_catalog_tests).step);
+
     const plugin_path_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("apps/runtime/src/plugin_paths.zig"),
