@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const graphics = @import("graphics");
+const prism = @import("prism");
 const render_3d = @import("render_3d");
 const layout = @import("layout.zig");
 const util = @import("util.zig");
@@ -73,6 +74,8 @@ pub const PbrRenderer = struct {
     ring: ?frame_res.Ring = null,
     groups: ?frame_res.GroupCache = null,
     device: ?gpu.GpuDevice = null,
+    prism_service: ?*prism.PrismService = null,
+    prism_view: ?prism.RenderViewId = null,
 
     // Fullscreen pass uniform bind groups over the ring.
     g_sky: gpu.BindGroupHandle = undefined,
@@ -231,6 +234,56 @@ pub const PbrRenderer = struct {
         self.mask_scratch.deinit(a);
         a.destroy(self.cluster_lights);
         a.destroy(self.local_shadow);
+    }
+
+    /// Attaches Prism's owner-aware extension registry to the production PBR recorder.
+    pub fn setPrismService(self: *PbrRenderer, service: *prism.PrismService) void {
+        self.prism_service = service;
+        self.prism_view = null;
+    }
+
+    /// Detaches Prism and destroys the renderer-owned view while its service is still alive.
+    pub fn clearPrismService(self: *PbrRenderer, service: *prism.PrismService) void {
+        if (self.prism_service != service) return;
+        if (self.prism_view) |view| _ = service.views.destroyView(view);
+        self.prism_view = null;
+        self.prism_service = null;
+    }
+
+    const PrismFrame = struct { view_id: prism.RenderViewId, epoch: u64 };
+
+    fn beginPrismFrame(self: *PbrRenderer, input: *frame.FrameInput) !?PrismFrame {
+        const service = self.prism_service orelse return null;
+        var view_id = self.prism_view orelse prism.RenderViewId.invalid;
+        if (!view_id.isValid() or service.views.getView(view_id) == null) {
+            view_id = try service.views.createView(input.target.width, input.target.height, .{});
+            self.prism_view = view_id;
+        }
+        return .{
+            .view_id = view_id,
+            .epoch = try service.beginExtensionFrame(view_id, input.target.width, input.target.height),
+        };
+    }
+
+    fn executePrismPoint(
+        self: *PbrRenderer,
+        input: *frame.FrameInput,
+        prism_frame: ?PrismFrame,
+        point: prism.RenderHookPoint,
+        scene_color: ?gpu.TextureViewHandle,
+        depth: ?gpu.TextureViewHandle,
+    ) !void {
+        const service = self.prism_service orelse return;
+        const current = prism_frame orelse return;
+        var context = prism.RenderExtensionContext{
+            .point = point,
+            .view_id = current.view_id,
+            .frame_epoch = current.epoch,
+            .frame = input,
+            .scene_color = scene_color,
+            .depth = depth,
+        };
+        _ = try service.executeExtensions(&context);
     }
 
     pub fn frameRenderer(self: *PbrRenderer) frame.FrameRenderer {
@@ -820,6 +873,7 @@ pub const PbrRenderer = struct {
         const device = input.device;
         const g = try self.ensureGpu(device);
         const rec = input.recorder;
+        const prism_frame = try self.beginPrismFrame(input);
 
         // Timestamp spans are injected into the passes recorded below, then resolved for async readback.
         if (!self.timing_probed and self.timing_sink != null) {
@@ -1365,6 +1419,8 @@ pub const PbrRenderer = struct {
             try rec.endRenderPass();
         }
 
+        try self.executePrismPoint(input, prism_frame, .before_opaque, hdr.view, null);
+
         // 3. PBR lit meshes into the HDR target.
         try self.litPass(input, g, hdr, depth_view, probe_view, reuse_depth, .{
             .light_vps = light_vps,
@@ -1406,6 +1462,8 @@ pub const PbrRenderer = struct {
         } else {
             self.vol_history_valid = false;
         }
+
+        try self.executePrismPoint(input, prism_frame, .after_opaque, scene.view, depth_view);
 
         // 4. Automatic exposure: luminance histogram, then adaptation into the 1x1 exposure texture.
         try self.autoExposure(input, g, scene, pre_log2);
@@ -1450,6 +1508,8 @@ pub const PbrRenderer = struct {
             break :blk self.bloom[0].?.view;
         } else g.black.view;
 
+        try self.executePrismPoint(input, prism_frame, .before_tonemap, scene.view, depth_view);
+
         input.offerCapture(.hdr, .{ .texture = scene.texture, .format = hdr_format, .width = scene.width, .height = scene.height });
         if (prepass_ran) input.offerCapture(.ssao, .{ .texture = blur_t.texture, .format = ao_format, .width = blur_t.width, .height = blur_t.height });
 
@@ -1490,15 +1550,20 @@ pub const PbrRenderer = struct {
             try rec.endRenderPass();
         }
 
+        try self.executePrismPoint(input, prism_frame, .after_tonemap, null, null);
+
         // Upload everything written this frame, now that recording is complete.
         try ring.flush();
         // Recorded passes already reference these buffers, so exceeding the reservation is an error, never a regrow.
         if (self.shadow_scratch.items.len > self.shadow_vs.capacity or self.mask_scratch.items.len > self.mask_params.capacity) return error.ShadowDrawBudgetExceeded;
         try self.flushScratch(g, &self.shadow_vs, &self.shadow_scratch, g.l_vs_shadow, 64, "shadow vs uniforms");
         try self.flushScratch(g, &self.mask_params, &self.mask_scratch, g.l_mask_params, @sizeOf(layout.ShadowMaskParams), "shadow mask uniforms");
+        if (prism_frame) |active| try self.prism_service.?.completeExtensionFrame(active.view_id);
         self.rendered_this_frame = true;
         self.base.pbr_rendered = true;
-        if (self.timing) |*t| t.endFrame(rec, first_command) catch { t.abortRecorded(); };
+        if (self.timing) |*t| t.endFrame(rec, first_command) catch {
+            t.abortRecorded();
+        };
     }
 
     /// Light importance table and sky constants for the GI compute pass.

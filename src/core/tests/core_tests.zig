@@ -404,7 +404,60 @@ test "static plugin dependencies are composed and ordered through ModuleRegistry
     try app.initialize();
     try testing.expectEqual(engine.module_registry.ModuleLifecycleState.started, app.pluginState(Dependency.id).?);
     try testing.expectEqual(engine.module_registry.ModuleLifecycleState.started, app.pluginState(Framework.id).?);
+}
 
+test "static plugin dependencies report a missing required provider" {
+    const Dependency = struct {
+        pub const id = "tests.plugin_missing_dependency";
+        pub fn build(_: *engine.App) !void {}
+    };
+    const Consumer = struct {
+        pub const id = "tests.plugin_missing_dependency_consumer";
+        pub const dependencies = .{Dependency};
+        pub fn build(_: *engine.App) !void {}
+    };
+
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addPlugin(Consumer);
+    try testing.expect(app.hasPlugin(Dependency));
+
+    // Simulate a corrupted/preflight-edited composition to assert the typed edge is required.
+    try testing.expect(app.modules.unregisterDiscovered(Dependency.id));
+    try testing.expectError(error.MissingRequiredCapability, app.initialize());
+}
+
+test "static plugin dependency cycles are rejected by ModuleRegistry" {
+    const PluginB = struct {
+        pub const id = "tests.plugin_cycle_b";
+        pub fn build(_: *engine.App) !void {}
+    };
+    const PluginA = struct {
+        pub const id = "tests.plugin_cycle_a";
+        pub const dependencies = .{PluginB};
+        pub fn build(_: *engine.App) !void {}
+    };
+
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addPlugin(PluginA);
+    try testing.expect(app.hasPlugin(PluginB));
+
+    // Replace the auto-composed provider with a module that depends back on PluginA,
+    // creating a cycle through PluginA's typed dependency capability.
+    try testing.expect(app.modules.unregisterDiscovered(PluginB.id));
+    try app.registerModule(.{
+        .descriptor = .{
+            .id = "tests.plugin_cycle_bridge",
+            .version = "0.1.0",
+            .provides_capabilities = &.{"zengy.plugin/" ++ PluginB.id},
+            .required_capabilities = &.{"zengy.plugin/" ++ PluginA.id},
+        },
+        .build = struct {
+            fn run(_: *anyopaque) anyerror!void {}
+        }.run,
+    });
+    try testing.expectError(error.DependencyCycle, app.initialize());
 }
 
 test "plugin frameworks share configured dependencies without overwriting configuration" {
@@ -496,10 +549,15 @@ test "plugin owner cleanup revokes event subscriptions and reflection schemas" {
     const OwnedRegistrationPlugin = struct {
         pub const id = "tests.owned_registration_plugin";
         fn onEvent(_: ?*anyopaque, _: engine.EventEnvelope) void {}
+        fn upgrade(allocator: std.mem.Allocator, old_bytes: []const u8) ![]u8 {
+            return allocator.dupe(u8, old_bytes);
+        }
         pub fn build(app: *engine.App) !void {
             const owner_id = app.currentPluginOwnerId().?;
             _ = try app.events.subscribe(owner_id, "tests.event", onEvent, null);
-            _ = try app.types.registerSchemaWithOwner(owner_id, "tests.plugin", "Owned", 1, .blittable, &.{});
+            _ = try app.registerPluginSchema("tests.owned_registration_plugin", "Owned", 1, .blittable, &.{});
+            _ = try app.registerPluginSchema("tests.owned_registration_plugin", "Owned", 2, .blittable, &.{});
+            try app.registerPluginMigration("tests.owned_registration_plugin", "Owned", 1, upgrade);
         }
     };
 
@@ -508,10 +566,25 @@ test "plugin owner cleanup revokes event subscriptions and reflection schemas" {
     try app.addPlugin(OwnedRegistrationPlugin);
     try app.initialize();
     try testing.expectEqual(@as(usize, 1), app.events.subscriptionCount());
-    try testing.expectEqual(@as(usize, 1), app.types.schemas.count());
+    try testing.expectEqual(@as(usize, 2), app.types.schemas.count());
+    try testing.expectEqual(@as(usize, 1), app.types.migrations.count());
+
+    const old_schema = app.types.getVersion(
+        engine.reflection.TypeRegistry.computeStableId("tests.owned_registration_plugin", "Owned"),
+        1,
+    ).?;
+    var blob: std.ArrayList(u8) = .empty;
+    defer blob.deinit(testing.allocator);
+    try engine.reflection.TypeRegistry.encodeComponent(testing.allocator, old_schema, &.{}, &blob);
+    const upgraded = try app.types.decodeComponent(testing.allocator, blob.items);
+    defer testing.allocator.free(upgraded.bytes);
+    try testing.expectEqual(@as(u32, 2), upgraded.schema.version);
+
     app.shutdown();
     try testing.expectEqual(@as(usize, 0), app.events.subscriptionCount());
     try testing.expectEqual(@as(usize, 0), app.types.schemas.count());
+    try testing.expectEqual(@as(usize, 0), app.types.migrations.count());
+    try testing.expectError(error.UnknownSchema, app.types.decodeComponent(testing.allocator, blob.items));
 }
 
 test "Phase 2: typed Zig plugins use the module lifecycle adapter" {
@@ -583,6 +656,51 @@ test "Phase 2: typed Zig plugins use the module lifecycle adapter" {
         try testing.expectEqualStrings("fDr", Trace.view());
         try testing.expect(!app.resources.contains(FailingPlugin.Partial));
     }
+}
+
+test "static plugin start failure stops plugin and revokes owned registrations" {
+    const FailingStartPlugin = struct {
+        pub const id = "tests.failing_start_cleanup_plugin";
+        const OwnedComponent = struct { value: u32 = 1 };
+        const OwnedResource = struct { value: u32 = 2 };
+        var stop_calls: usize = 0;
+
+        fn onEvent(_: ?*anyopaque, _: engine.EventEnvelope) void {}
+        fn system(_: *engine.SystemContext) !void {}
+
+        pub fn build(app: *engine.App) !void {
+            try app.addSystem(.{ .name = "tests.failing_start_owned_system", .run = system });
+            const owner = app.currentPluginOwnerId().?;
+            _ = try app.events.subscribe(owner, "tests.failing_start_event", onEvent, null);
+            _ = try app.registerPluginSchema("tests.failing_start", "OwnedComponent", 1, .blittable, &.{});
+            try app.resources.insert(OwnedResource, .{});
+        }
+
+        pub fn start(_: *engine.App) !void {
+            return error.PluginStartFailed;
+        }
+
+        pub fn stop(app: *engine.App) void {
+            stop_calls += 1;
+            _ = app.resources.remove(OwnedResource);
+        }
+    };
+
+    FailingStartPlugin.stop_calls = 0;
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addPlugin(FailingStartPlugin);
+    try testing.expectError(error.PluginStartFailed, app.initialize());
+
+    try testing.expectEqual(@as(usize, 1), FailingStartPlugin.stop_calls);
+    try testing.expect(!app.scheduler.hasSystem("tests.failing_start_owned_system"));
+    try testing.expectEqual(@as(usize, 0), app.events.subscriptionCount());
+    try testing.expectEqual(@as(usize, 0), app.types.schemas.count());
+    try testing.expect(!app.resources.contains(FailingStartPlugin.OwnedResource));
+    try testing.expectEqual(
+        engine.module_registry.ModuleLifecycleState.failed,
+        app.pluginState(FailingStartPlugin.id).?,
+    );
 }
 
 test "Phase 4: TypeRegistry dynamic ComponentSchema and field reflection" {

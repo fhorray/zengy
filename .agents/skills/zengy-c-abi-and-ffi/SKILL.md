@@ -3,7 +3,7 @@ name: zengy-c-abi-and-ffi
 description: >-
   Rules and verification steps for the versioned C ABI (include/engine_extension.h)
   and dynamic native plugins (.dll/.so/.dylib). Use when editing include/engine_extension.h,
-  PluginHost, examples/c-plugin/, or native plugin boundaries.
+  PluginHost, examples/plugins/native-c/, or native plugin boundaries.
 ---
 
 # C ABI & Native Plugin Boundaries (`include/engine_extension.h`)
@@ -20,6 +20,6 @@ description: >-
 
 ## Verification
 
-- `examples/c-plugin/plugin.c` is built as a C11 shared library with `-std=c11 -Wall -Wextra -Werror` in `build.zig` (`c_plugin`).
+- `examples/plugins/native-c/plugin.c` is built as a C11 shared library with `-std=c11 -Wall -Wextra -Werror` in `build.zig` (`c_plugin`).
 - After editing `include/engine_extension.h` or `PluginHost`, run `zig build test --summary all` (which exercises the C ABI and dynamic plugin tests) and confirm zero warnings/errors on `c_plugin`.
 - Remember that `release.yml` bundles `include/engine_extension.h` into every platform release archive; keep the header self-contained with only `<stddef.h>` and `<stdint.h>`.

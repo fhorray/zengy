@@ -40,6 +40,7 @@ const gizmos = @import("gizmos");
 const shapes = @import("shapes");
 const dev_tools = @import("dev_tools");
 const prism = @import("prism");
+const fog_of_war = @import("fog_of_war");
 const helios = @import("helios");
 const testing_sdk = @import("testing_sdk");
 const capture_mod = testing_sdk.render_regression;
@@ -1470,6 +1471,8 @@ pub fn main(init: std.process.Init) !void {
             .max_distance = 75.0,
         },
     });
+    try app.resources.insert(fog_of_war.FogOfWarState, .{});
+    try app.addPlugin(fog_of_war.FogOfWarPlugin);
 
     try app.addSystem(.{ .name = "prism_showcase.update", .stage = .update, .run = updatePrismShowcase });
     try app.addSystem(.{ .name = "prism_showcase.overlay", .stage = .render_extract, .run = renderOverlay });

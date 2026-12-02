@@ -24,6 +24,27 @@ fn elapsedNs(io: std.Io, start: std.Io.Timestamp) i96 {
     return start.durationTo(end).nanoseconds;
 }
 
+fn noOpSystem(_: *engine.SystemContext) !void {}
+
+fn PluginBenchmark(comptime index: usize) type {
+    return struct {
+        pub const id = "bench.plugin." ++ std.fmt.comptimePrint("{d}", .{index});
+
+        pub fn build(app: *engine.App) !void {
+            try app.addSystem(.{
+                .name = "bench.plugin_system." ++ std.fmt.comptimePrint("{d}", .{index}),
+                .run = noOpSystem,
+            });
+        }
+    };
+}
+
+const PluginBenchTimes = struct {
+    registration_ns: i96,
+    startup_ns: i96,
+    hundred_frames_ns: i96,
+};
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
@@ -328,4 +349,90 @@ pub fn main(init: std.process.Init) !void {
             },
         );
     }
+
+    try runPluginCompositionBenchmarks(allocator, io);
+}
+
+fn runPluginCompositionBenchmarks(allocator: std.mem.Allocator, io: std.Io) !void {
+    const system_counts = [_]usize{ 10, 50, 100 };
+    const entity_counts = [_]usize{ 0, 1_000 };
+    std.debug.print("12. Plugin composition and scheduler benchmarks (single local run; values are measurements, not guarantees)\n", .{});
+
+    for (entity_counts) |entity_count| {
+        for (system_counts) |system_count| {
+            const direct = try benchmarkDirectSystems(allocator, io, system_count, entity_count);
+            const plugins = try benchmarkPluginSystems(allocator, io, system_count, entity_count);
+            std.debug.print(
+                "   systems={d}, entities={d}: direct register/start={d:.3}/{d:.3} ms, plugin compose/build-start={d:.3}/{d:.3} ms, 100 frames direct/plugin={d:.3}/{d:.3} ms\n",
+                .{
+                    system_count,
+                    entity_count,
+                    nsToMs(direct.registration_ns),
+                    nsToMs(direct.startup_ns),
+                    nsToMs(plugins.registration_ns),
+                    nsToMs(plugins.startup_ns),
+                    nsToMs(direct.hundred_frames_ns),
+                    nsToMs(plugins.hundred_frames_ns),
+                },
+            );
+        }
+    }
+}
+
+fn nsToMs(ns: i96) f64 {
+    return @as(f64, @floatFromInt(ns)) / 1_000_000.0;
+}
+
+fn benchmarkDirectSystems(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    system_count: usize,
+    entity_count: usize,
+) !PluginBenchTimes {
+    var app = engine.App.init(allocator, .{});
+    defer app.deinit();
+    for (0..entity_count) |_| _ = try app.world.spawn();
+
+    const registration_start = std.Io.Clock.now(.awake, io);
+    for (0..system_count) |index| {
+        var name_buf: [48]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "bench.direct.{d}", .{index});
+        try app.addSystem(.{ .name = name, .run = noOpSystem });
+    }
+    const registration_ns = elapsedNs(io, registration_start);
+
+    const startup_start = std.Io.Clock.now(.awake, io);
+    try app.initialize();
+    const startup_ns = elapsedNs(io, startup_start);
+
+    const frames_start = std.Io.Clock.now(.awake, io);
+    for (0..100) |_| try app.tick(1.0 / 60.0);
+    const hundred_frames_ns = elapsedNs(io, frames_start);
+    return .{ .registration_ns = registration_ns, .startup_ns = startup_ns, .hundred_frames_ns = hundred_frames_ns };
+}
+
+fn benchmarkPluginSystems(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    system_count: usize,
+    entity_count: usize,
+) !PluginBenchTimes {
+    var app = engine.App.init(allocator, .{});
+    defer app.deinit();
+    for (0..entity_count) |_| _ = try app.world.spawn();
+
+    const registration_start = std.Io.Clock.now(.awake, io);
+    inline for (0..100) |index| {
+        if (index < system_count) try app.addPlugin(PluginBenchmark(index));
+    }
+    const registration_ns = elapsedNs(io, registration_start);
+
+    const startup_start = std.Io.Clock.now(.awake, io);
+    try app.initialize();
+    const startup_ns = elapsedNs(io, startup_start);
+
+    const frames_start = std.Io.Clock.now(.awake, io);
+    for (0..100) |_| try app.tick(1.0 / 60.0);
+    const hundred_frames_ns = elapsedNs(io, frames_start);
+    return .{ .registration_ns = registration_ns, .startup_ns = startup_ns, .hundred_frames_ns = hundred_frames_ns };
 }

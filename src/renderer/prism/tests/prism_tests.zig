@@ -3,6 +3,7 @@
 const std = @import("std");
 const testing = std.testing;
 const engine = @import("engine");
+const graphics = @import("graphics");
 const prism = @import("prism");
 
 test "ViewRegistry generational handles, resize invalidation, and capability fallback" {
@@ -170,9 +171,9 @@ test "RenderWorld dense upsert, prev_model tracking, culling, opaque batching, a
 
     // Wide box frustum containing all 4 instances
     const wide_planes = [6][4]f32{
-        .{ 1, 0, 0, 100 },  .{ -1, 0, 0, 100 },
-        .{ 0, 1, 0, 100 },  .{ 0, -1, 0, 100 },
-        .{ 0, 0, 1, 100 },  .{ 0, 0, -1, 100 },
+        .{ 1, 0, 0, 100 }, .{ -1, 0, 0, 100 },
+        .{ 0, 1, 0, 100 }, .{ 0, -1, 0, 100 },
+        .{ 0, 0, 1, 100 }, .{ 0, 0, -1, 100 },
     };
     var opq = std.ArrayList(prism.QueueEntry).empty;
     defer opq.deinit(testing.allocator);
@@ -365,16 +366,25 @@ test "Stage 06 reflections, Stage 07 atmosphere/froxels, and Stage 08 baked GI/S
     try testing.expectApproxEqAbs(@as(f32, 1.0), lm[3][0], 1e-5);
 }
 
-const HookLog = struct { order: [2]u8 = .{ 0, 0 }, len: usize = 0 };
-fn hookFirst(ctx: ?*anyopaque, _: prism.RenderViewId, _: u64) !void {
+const HookLog = struct { order: [2]u8 = .{ 0, 0 }, len: usize = 0, epoch: u64 = 0 };
+fn hookFirst(ctx: ?*anyopaque, frame_ctx: *prism.RenderExtensionContext) !void {
     const l: *HookLog = @ptrCast(@alignCast(ctx.?));
     l.order[l.len] = 1;
     l.len += 1;
+    l.epoch = frame_ctx.frame_epoch;
+    const view = frame_ctx.scene_color orelse return error.MissingExtensionResource;
+    const attachments = [_]graphics.gpu.ColorAttachment{.{ .target = .{ .view = view }, .load = .load }};
+    try frame_ctx.frame.recorder.beginRenderPass(.{ .label = "plugin hook first", .color_attachments = &attachments });
+    try frame_ctx.frame.recorder.endRenderPass();
 }
-fn hookSecond(ctx: ?*anyopaque, _: prism.RenderViewId, _: u64) !void {
+fn hookSecond(ctx: ?*anyopaque, frame_ctx: *prism.RenderExtensionContext) !void {
     const l: *HookLog = @ptrCast(@alignCast(ctx.?));
     l.order[l.len] = 2;
     l.len += 1;
+    const view = frame_ctx.scene_color orelse return error.MissingExtensionResource;
+    const attachments = [_]graphics.gpu.ColorAttachment{.{ .target = .{ .view = view }, .load = .load }};
+    try frame_ctx.frame.recorder.beginRenderPass(.{ .label = "plugin hook second", .color_attachments = &attachments });
+    try frame_ctx.frame.recorder.endRenderPass();
 }
 
 test "Stage 10 ExtensionRegistry ordering, owner revocation, and QualityPreset matrix" {
@@ -382,14 +392,51 @@ test "Stage 10 ExtensionRegistry ordering, owner revocation, and QualityPreset m
     defer svc.deinit();
 
     var log_state = HookLog{};
-    try svc.extensions.registerHook(.{ .id = "ext.b", .owner_id = 42, .point = .before_tonemap, .priority = 20, .ctx = &log_state, .execute = hookSecond });
-    try svc.extensions.registerHook(.{ .id = "ext.a", .owner_id = 42, .point = .before_tonemap, .priority = 10, .ctx = &log_state, .execute = hookFirst });
+    const accesses = [_]prism.ExtensionResourceAccess{
+        .{ .resource = .scene_color, .mode = .read_write },
+        .{ .resource = .depth, .mode = .read },
+    };
+    try svc.extensions.registerHook(.{ .id = "ext.b", .owner_id = 42, .point = .before_tonemap, .priority = 20, .accesses = &accesses, .ctx = &log_state, .execute = hookSecond });
+    try svc.extensions.registerHook(.{ .id = "ext.a", .owner_id = 42, .point = .before_tonemap, .priority = 10, .accesses = &accesses, .ctx = &log_state, .execute = hookFirst });
     try testing.expectError(error.DuplicateRenderHook, svc.extensions.registerHook(.{ .id = "ext.a", .owner_id = 99, .point = .before_tonemap, .execute = hookFirst }));
 
-    const ran = try svc.extensions.executePoint(.before_tonemap, .{ .index = 0, .generation = 1 }, 1);
+    var recorder = graphics.gpu.CommandRecorder.init(testing.allocator);
+    defer recorder.deinit();
+    var texture_store = graphics.textures.TextureStore.init(testing.allocator);
+    defer texture_store.deinit(null);
+    var frame_input = graphics.frame.FrameInput{
+        .device = undefined,
+        .recorder = &recorder,
+        .textures = &texture_store,
+        .target = .{ .width = 640, .height = 360, .dpi_scale = 1.0, .color_format = .rgba8_unorm },
+        .clear = .{},
+        .draw_commands = &.{},
+    };
+    const view_id = prism.RenderViewId{ .index = 0, .generation = 1 };
+    const view = try svc.views.createView(640, 360, .{});
+    try testing.expectEqual(view_id, view);
+    var execution = prism.RenderExtensionContext{
+        .point = .before_tonemap,
+        .view_id = view,
+        .frame_epoch = 1,
+        .frame = &frame_input,
+        .scene_color = .{ .index = 3, .generation = 1 },
+        .depth = .{ .index = 4, .generation = 1 },
+    };
+    const ran = try svc.executeExtensions(&execution);
     try testing.expectEqual(@as(usize, 2), ran);
     try testing.expectEqual(@as(u8, 1), log_state.order[0]);
     try testing.expectEqual(@as(u8, 2), log_state.order[1]);
+    try testing.expectEqual(@as(u64, 1), log_state.epoch);
+    try testing.expectEqual(@as(usize, 4), recorder.slice().len);
+
+    try testing.expectError(error.InvalidExtensionResourceAccess, svc.extensions.registerHook(.{
+        .id = "ext.invalid",
+        .owner_id = 9,
+        .point = .after_tonemap,
+        .accesses = &.{.{ .resource = .scene_color, .mode = .read }},
+        .execute = hookFirst,
+    }));
 
     try testing.expectEqual(@as(usize, 2), svc.extensions.unregisterByOwner(42));
     try testing.expectEqual(@as(usize, 0), svc.extensions.count());
@@ -400,6 +447,45 @@ test "Stage 10 ExtensionRegistry ordering, owner revocation, and QualityPreset m
     try testing.expect(!low.pcss_enabled);
     try testing.expectEqual(@as(u32, 4), high.shadow_cascades);
     try testing.expect(high.pcss_enabled);
+}
+
+var plugin_hook_cleanup_verified = false;
+
+fn lifecycleHook(_: ?*anyopaque, _: *prism.RenderExtensionContext) !void {}
+
+fn verifyPluginHookCleanup(context: *anyopaque, _: u64) void {
+    const app: *engine.App = @ptrCast(@alignCast(context));
+    const service = app.resources.get(prism.PrismService) orelse return;
+    plugin_hook_cleanup_verified = service.extensions.count() == 0;
+}
+
+test "plugin-owned Prism hooks register through App and revoke on shutdown" {
+    const PrismPlugin = struct {
+        pub const id = "tests.prism_owned_hook";
+        pub const required_capabilities = &.{"engine.render.prism/1"};
+
+        pub fn build(app: *engine.App) !void {
+            try prism.registerPluginHook(app, .{
+                .id = "tests.prism_overlay",
+                .owner_id = 0,
+                .point = .after_tonemap,
+                .accesses = &.{.{ .resource = .frame_color, .mode = .write }},
+                .execute = lifecycleHook,
+            });
+            try app.registerPluginCleanup(@ptrCast(app), verifyPluginHookCleanup);
+        }
+    };
+
+    plugin_hook_cleanup_verified = false;
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(prism.module());
+    try app.addPlugin(PrismPlugin);
+    try app.initialize();
+    const service = app.resources.get(prism.PrismService).?;
+    try testing.expectEqual(@as(usize, 1), service.extensions.count());
+    app.shutdown();
+    try testing.expect(plugin_hook_cleanup_verified);
 }
 
 test "ShaderCatalog validation, FrameSnapshot immutability, IncrementalExtractor, and MultiViewSet" {
@@ -464,9 +550,9 @@ test "Phase C PCSS blocker search, shadow caster culling, area lights, IES, and 
 
     // Shadow caster frustum culling (box [-10, 10]^3)
     const planes = [6][4]f32{
-        .{ 1, 0, 0, 10 },  .{ -1, 0, 0, 10 },
-        .{ 0, 1, 0, 10 },  .{ 0, -1, 0, 10 },
-        .{ 0, 0, 1, 10 },  .{ 0, 0, -1, 10 },
+        .{ 1, 0, 0, 10 }, .{ -1, 0, 0, 10 },
+        .{ 0, 1, 0, 10 }, .{ 0, -1, 0, 10 },
+        .{ 0, 0, 1, 10 }, .{ 0, 0, -1, 10 },
     };
     const casters = [_]prism.shadows.ShadowCasterSphere{
         .{ .caster_id = 1, .center = .{ 0, 0, 0 }, .radius = 1.0 },
@@ -544,7 +630,9 @@ test "Phase D MaterialShaderRegistry hot-reload transactions, PickingTarget, Sel
 
 test "lighting hardening: probe directional visibility moments" {
     const near = prism.baked_gi.ProbeVisibilityMoments{
-        .mean_distance = 1, .mean_distance_squared = 1, .valid = true,
+        .mean_distance = 1,
+        .mean_distance_squared = 1,
+        .valid = true,
     };
     try testing.expectApproxEqAbs(@as(f32, 1), near.weight(0.5), 1e-5);
     try testing.expect(near.weight(2) < 0.01);

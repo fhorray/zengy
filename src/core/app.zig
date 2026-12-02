@@ -419,6 +419,31 @@ pub const App = struct {
         return if (self.active_plugin_owner_id == 0) null else self.active_plugin_owner_id;
     }
 
+    /// Registers a stable serialized component schema owned by the plugin lifecycle hook in progress.
+    pub fn registerPluginSchema(
+        self: *App,
+        namespace: []const u8,
+        name: []const u8,
+        version: u32,
+        storage: reflection_mod.StoragePolicy,
+        fields: []const reflection_mod.FieldDescriptor,
+    ) !reflection_mod.ComponentSchema {
+        const owner_id = self.currentPluginOwnerId() orelse return error.NotBuildingPlugin;
+        return self.types.registerSchemaWithOwner(owner_id, namespace, name, version, storage, fields);
+    }
+
+    /// Registers a version migration owned by the plugin lifecycle hook in progress.
+    pub fn registerPluginMigration(
+        self: *App,
+        namespace: []const u8,
+        name: []const u8,
+        from_version: u32,
+        migration: reflection_mod.MigrationFn,
+    ) !void {
+        const owner_id = self.currentPluginOwnerId() orelse return error.NotBuildingPlugin;
+        try self.types.registerMigrationWithOwner(owner_id, namespace, name, from_version, migration);
+    }
+
     /// Constructs a `SystemContext` for the current frame delta time.
     pub fn makeSystemContext(self: *App, dt: f32) scheduler_mod.SystemContext {
         return .{

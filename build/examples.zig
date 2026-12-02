@@ -46,6 +46,15 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const wgpu_present = mods.wgpu_present;
     const wgpu_missing = mods.wgpu_missing;
 
+    const fog_of_war_mod = b.createModule(.{
+        .root_source_file = b.path("examples/plugins/fog-of-war/plugin.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    fog_of_war_mod.addImport("engine", engine_mod);
+    fog_of_war_mod.addImport("graphics", graphics_mod);
+    fog_of_war_mod.addImport("prism", prism_mod);
+
     // Headless ECS example (Phase 1 gate)
     const headless_mod = b.createModule(.{
         .root_source_file = b.path("examples/headless-ecs/main.zig"),
@@ -71,6 +80,13 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .optimize = optimize,
     });
     gameplay_plugins_mod.addImport("engine", engine_mod);
+    const gameplay_plugin_api_mod = b.createModule(.{
+        .root_source_file = b.path("examples/gameplay-plugins/plugins.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    gameplay_plugin_api_mod.addImport("engine", engine_mod);
+    gameplay_plugins_mod.addImport("gameplay_plugins", gameplay_plugin_api_mod);
     const gameplay_plugins_exe = b.addExecutable(.{
         .name = "gameplay-plugins",
         .root_module = gameplay_plugins_mod,
@@ -86,10 +102,63 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .optimize = optimize,
     });
     gameplay_plugins_test_mod.addImport("engine", engine_mod);
+    gameplay_plugins_test_mod.addImport("gameplay_plugins", gameplay_plugin_api_mod);
     const gameplay_plugins_tests = b.addTest(.{ .root_module = gameplay_plugins_test_mod });
     const run_gameplay_plugins_tests = b.addRunArtifact(gameplay_plugins_tests);
     const test_gameplay_plugins_step = b.step("test-gameplay-plugins", "Run headless gameplay plugin tests");
     test_gameplay_plugins_step.dependOn(&run_gameplay_plugins_tests.step);
+
+    // Top-down consumer reuses the gameplay plugins independently of the RTS framework.
+    const topdown_mod = b.createModule(.{
+        .root_source_file = b.path("examples/plugins/top-down-game/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    topdown_mod.addImport("engine", engine_mod);
+    topdown_mod.addImport("gameplay_plugins", gameplay_plugin_api_mod);
+    const topdown_exe = b.addExecutable(.{ .name = "top-down-game", .root_module = topdown_mod });
+    b.installArtifact(topdown_exe);
+    const run_topdown = b.addRunArtifact(topdown_exe);
+    const run_topdown_step = b.step("run-top-down-game", "Run the top-down gameplay plugin reuse example");
+    run_topdown_step.dependOn(&run_topdown.step);
+
+    const topdown_test_mod = b.createModule(.{
+        .root_source_file = b.path("examples/plugins/top-down-game/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    topdown_test_mod.addImport("engine", engine_mod);
+    topdown_test_mod.addImport("gameplay_plugins", gameplay_plugin_api_mod);
+    const topdown_tests = b.addTest(.{ .root_module = topdown_test_mod });
+    const run_topdown_tests = b.addRunArtifact(topdown_tests);
+    const test_topdown_step = b.step("test-top-down-game", "Test independent top-down gameplay plugin composition");
+    test_topdown_step.dependOn(&run_topdown_tests.step);
+
+    // RTS composition proof replaces an orders system and reuses the gameplay plugins.
+    const rts_mod = b.createModule(.{
+        .root_source_file = b.path("examples/plugins/rts-foundation/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    rts_mod.addImport("engine", engine_mod);
+    rts_mod.addImport("gameplay_plugins", gameplay_plugin_api_mod);
+    const rts_exe = b.addExecutable(.{ .name = "rts-foundation", .root_module = rts_mod });
+    b.installArtifact(rts_exe);
+    const run_rts = b.addRunArtifact(rts_exe);
+    const run_rts_step = b.step("run-rts-foundation", "Run the headless RTS plugin composition example");
+    run_rts_step.dependOn(&run_rts.step);
+
+    const rts_test_mod = b.createModule(.{
+        .root_source_file = b.path("examples/plugins/rts-foundation/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    rts_test_mod.addImport("engine", engine_mod);
+    rts_test_mod.addImport("gameplay_plugins", gameplay_plugin_api_mod);
+    const rts_tests = b.addTest(.{ .root_module = rts_test_mod });
+    const run_rts_tests = b.addRunArtifact(rts_tests);
+    const test_rts_step = b.step("test-rts-foundation", "Test RTS framework composition and system replacement");
+    test_rts_step.dependOn(&run_rts_tests.step);
 
     // Pure C ABI example plugin (Phase 3 gate)
     const c_plugin_mod = b.createModule(.{
@@ -99,7 +168,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
     c_plugin_mod.addIncludePath(b.path("include"));
     c_plugin_mod.addCSourceFile(.{
-        .file = b.path("examples/c-plugin/plugin.c"),
+        .file = b.path("examples/plugins/native-c/plugin.c"),
         .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
     });
 
@@ -180,6 +249,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .link_libc = true,
     });
     gpu_test_mod.addImport("graphics", graphics_mod);
+    gpu_test_mod.addImport("prism", prism_mod);
     gpu_test_mod.addImport("wgpu_gpu", wgpu_gpu_mod);
     gpu_test_mod.addImport("draw_2d", draw_2d_mod);
     gpu_test_mod.addImport("gpu_3d", gpu_3d_mod);
@@ -208,6 +278,38 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     } else {
         gpu_test_step.dependOn(&b.addRunArtifact(gpu_tests).step);
     }
+
+    // Example-rooted GPU integration test for the Fog of War plugin and public extension contract.
+    const fog_gpu_test_mod = b.createModule(.{
+        .root_source_file = b.path("examples/plugins/fog-of-war/gpu_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    fog_gpu_test_mod.addImport("engine", engine_mod);
+    fog_gpu_test_mod.addImport("graphics", graphics_mod);
+    fog_gpu_test_mod.addImport("prism", prism_mod);
+    fog_gpu_test_mod.addImport("wgpu_gpu", wgpu_gpu_mod);
+    fog_gpu_test_mod.addImport("gpu_3d", gpu_3d_mod);
+    fog_gpu_test_mod.addImport("render_3d", render_3d_mod);
+    fog_gpu_test_mod.addImport("fog_of_war", fog_of_war_mod);
+    const fog_gpu_tests = b.addTest(.{ .root_module = fog_gpu_test_mod });
+    const fog_gpu_test_step = b.step("test-fog-of-war-gpu", "Run the Fog of War Prism integration test on a real adapter");
+    if (target.result.os.tag == .windows) {
+        const install_fog_gpu_tests = b.addInstallArtifact(fog_gpu_tests, .{ .dest_sub_path = "fog-of-war-gpu-tests.exe" });
+        const run_fog_gpu_tests = b.addSystemCommand(&.{"zig-out/bin/fog-of-war-gpu-tests.exe"});
+        run_fog_gpu_tests.setCwd(b.path("."));
+        run_fog_gpu_tests.step.dependOn(&install_fog_gpu_tests.step);
+        run_fog_gpu_tests.step.dependOn(&wgpu_dll.step);
+        if (b.lazyDependency("sdl3_win64", .{})) |sdl3_win64| {
+            const install_sdl = b.addInstallBinFile(sdl3_win64.path("SDL3.dll"), "SDL3.dll");
+            run_fog_gpu_tests.step.dependOn(&install_sdl.step);
+        }
+        fog_gpu_test_step.dependOn(&run_fog_gpu_tests.step);
+    } else {
+        fog_gpu_test_step.dependOn(&b.addRunArtifact(fog_gpu_tests).step);
+    }
+    gpu_test_step.dependOn(fog_gpu_test_step);
 
     const visual_wgpu_mod = b.createModule(.{
         .root_source_file = b.path("examples/visual-wgpu/main.zig"),
@@ -394,7 +496,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
 
     // Plugin tools example: plugin-owned runtime controls and deterministic ECS item spawning.
     const plugin_tools_mod = b.createModule(.{
-        .root_source_file = b.path("examples/plugin-tools/main.zig"),
+        .root_source_file = b.path("examples/plugins/runtime-ui/main.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -407,7 +509,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     plugin_tools_mod.addImport("ui_core", ui_core_mod);
     plugin_tools_mod.addImport("ui_markup", ui_markup_mod);
     const plugin_tools_plugin_mod = b.createModule(.{
-        .root_source_file = b.path("examples/plugin-tools/plugin.zig"),
+        .root_source_file = b.path("examples/plugins/runtime-ui/plugin.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -701,6 +803,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     visual_prism_mod.addImport("shapes", shapes_mod);
     visual_prism_mod.addImport("dev_tools", dev_tools_mod);
     visual_prism_mod.addImport("prism", prism_mod);
+    visual_prism_mod.addImport("fog_of_war", fog_of_war_mod);
     visual_prism_mod.addImport("helios", helios_mod);
 
     const visual_prism_exe = b.addExecutable(.{

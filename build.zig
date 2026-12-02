@@ -4,7 +4,7 @@
 // - `engine`: Minimal headless core SDK module (`src/engine.zig`)
 // - `zengy`: Integrated SDK facade with validated headless/desktop bootstrap profiles
 // - `headless-ecs`: Phase 1 standalone 1000-entity simulation (`zig build run-headless`)
-// - `c_plugin`: Phase 3 pure C11 shared library plugin (`examples/c-plugin/plugin.c`)
+// - `c_plugin`: Phase 3 pure C11 shared library plugin (`examples/plugins/native-c/plugin.c`)
 // - Optional packages: `window`, `graphics`, `ui_core`, `ui_markup`,
 //   `scripting_host`, `assets`, `scene`, `render_3d`
 // - Application: `zengy-runtime` (`apps/runtime/src/main.zig`)

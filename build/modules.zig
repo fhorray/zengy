@@ -420,6 +420,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .optimize = optimize,
     });
     prism_mod.addImport("engine", engine_mod);
+    prism_mod.addImport("graphics", graphics_mod);
 
     const helios_mod = b.createModule(.{
         .root_source_file = b.path("src/renderer/helios/helios.zig"),

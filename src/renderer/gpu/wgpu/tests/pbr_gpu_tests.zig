@@ -11,11 +11,28 @@ const graphics = @import("graphics");
 const wgpu_gpu = @import("wgpu_gpu");
 const gpu_3d = @import("gpu_3d");
 const render_3d = @import("render_3d");
+const prism = @import("prism");
 
 const gpu = graphics.gpu;
 const frame = graphics.frame;
 const pbr = render_3d.pbr;
 const math3d = render_3d.math3d;
+
+const ExtensionFrameStats = struct { calls: usize = 0, epoch: u64 = 0 };
+
+fn recordPrismExtension(context: ?*anyopaque, frame_context: *prism.RenderExtensionContext) !void {
+    const stats: *ExtensionFrameStats = @ptrCast(@alignCast(context.?));
+    stats.calls += 1;
+    stats.epoch = frame_context.frame_epoch;
+    const target = frame_context.scene_color orelse return error.MissingExtensionResource;
+    const attachments = [_]gpu.ColorAttachment{.{
+        .target = .{ .view = target },
+        .load = .clear,
+        .clear_value = .{ .r = 0.05, .g = 0.35, .b = 0.65, .a = 1 },
+    }};
+    try frame_context.frame.recorder.beginRenderPass(.{ .label = "test Prism extension clear", .color_attachments = &attachments });
+    try frame_context.frame.recorder.endRenderPass();
+}
 
 const Fixture = struct {
     allocator: std.mem.Allocator,
@@ -174,6 +191,46 @@ test "pbr frame with no meshes still produces a sky and does not leak state acro
         try std.testing.expect(luma(p) > 5);
         try std.testing.expectEqual(@as(u8, 255), p[3]);
     }
+}
+
+test "PBR executes plugin Prism extensions in its real recorder and resizes the view" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+
+    var prism_service = prism.PrismService.init(std.testing.allocator);
+    defer prism_service.deinit();
+    var stats = ExtensionFrameStats{};
+    try prism_service.extensions.registerHook(.{
+        .id = "tests.pbr_extension",
+        .owner_id = 781,
+        .point = .after_opaque,
+        .accesses = &.{.{ .resource = .scene_color, .mode = .write }},
+        .ctx = &stats,
+        .execute = recordPrismExtension,
+    });
+    f.renderer.setPrismService(&prism_service);
+
+    var data = sceneFrame(.{ 0, 1, 5 }, 1.0);
+    data.post_process.bloom.enabled = false;
+    const backend = f.renderer.vtable();
+    try backend.beginPbrFrame(backend.ctx, &data);
+    const first_pixels = try f.renderFrame(64, 64, .rgba8_unorm);
+    defer std.testing.allocator.free(first_pixels);
+    try std.testing.expectEqual(@as(usize, 1), stats.calls);
+    try std.testing.expectEqual(@as(u64, 1), stats.epoch);
+    try std.testing.expectEqual(@as(usize, 1), prism_service.views.activeCount());
+
+    try backend.beginPbrFrame(backend.ctx, &data);
+    const second_pixels = try f.renderFrame(80, 48, .rgba8_unorm);
+    defer std.testing.allocator.free(second_pixels);
+    try std.testing.expectEqual(@as(usize, 2), stats.calls);
+    try std.testing.expectEqual(@as(u64, 2), stats.epoch);
+    const view = prism_service.views.getView(f.renderer.prism_view.?).?;
+    try std.testing.expectEqual(@as(u32, 80), view.width);
+    try std.testing.expectEqual(@as(u32, 48), view.height);
+
+    f.renderer.clearPrismService(&prism_service);
+    try std.testing.expectEqual(@as(usize, 0), prism_service.views.activeCount());
 }
 
 fn readExposure(f: *Fixture) !f32 {

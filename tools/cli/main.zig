@@ -5,7 +5,7 @@
 //! - `packages`: prints resolved topological module order and registered providers.
 //! - `test-scenario`: runs a deterministic TOML scenario and outputs a structured JSON report.
 //! - `list-official`: lists official native plugin packages; integrated SDK features are aliases.
-//! - `plugin new|list|info|validate`: scaffolds, discovers, and inspects descriptive plugin metadata.
+//! - `plugin new|list|info|validate|build|test|add-engine|install|remove`: plugin author and dependency workflows.
 //! - `new <name>`: scaffolds a game.toml + starter Python script + IDE typings project.
 //! - `typings`: writes Python `.pyi` stubs (`typings/`) and `pyrightconfig.json` in CWD.
 //! - `add <plugin>`: installs an official or community native plugin; integrated SDK names are
@@ -79,9 +79,45 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, cmd, "plugin")) {
         const action = args_it.next() orelse {
-            std.debug.print("Usage: zengy plugin <new|list|info|validate> [arguments]\n", .{});
+            std.debug.print("Usage: zengy plugin <new|list|info|validate|build|test|add-engine|install|remove> [arguments]\n", .{});
             return;
         };
+        if (std.mem.eql(u8, action, "build") or std.mem.eql(u8, action, "test")) {
+            const root = args_it.next() orelse ".";
+            try plugin_commands.buildOrTest(allocator, init.io, if (std.mem.eql(u8, action, "build")) .build else .test_suite, root);
+            return;
+        }
+        if (std.mem.eql(u8, action, "install")) {
+            const name = args_it.next() orelse {
+                std.debug.print("Usage: zengy plugin install <zig-dependency-name> <local-plugin-directory|git+https-url> [project-directory]\n", .{});
+                return;
+            };
+            const source = args_it.next() orelse {
+                std.debug.print("Usage: zengy plugin install <zig-dependency-name> <local-plugin-directory|git+https-url> [project-directory]\n", .{});
+                return;
+            };
+            const project_root = args_it.next() orelse ".";
+            try plugin_commands.installDependency(allocator, init.io, name, source, project_root);
+            return;
+        }
+        if (std.mem.eql(u8, action, "add-engine")) {
+            const source = args_it.next() orelse {
+                std.debug.print("Usage: zengy plugin add-engine <engine-checkout|git+https-url> [plugin-directory]\n", .{});
+                return;
+            };
+            const plugin_root = args_it.next() orelse ".";
+            try plugin_commands.installEngineDependency(allocator, init.io, source, plugin_root);
+            return;
+        }
+        if (std.mem.eql(u8, action, "remove")) {
+            const name = args_it.next() orelse {
+                std.debug.print("Usage: zengy plugin remove <zig-dependency-name> [project-directory]\n", .{});
+                return;
+            };
+            const project_root = args_it.next() orelse ".";
+            try plugin_commands.removeDependency(allocator, init.io, name, project_root);
+            return;
+        }
         if (std.mem.eql(u8, action, "new")) {
             const id = args_it.next() orelse {
                 std.debug.print("Usage: zengy plugin new <plugin-id> <new-directory>\n", .{});
@@ -135,7 +171,7 @@ pub fn main(init: std.process.Init) !void {
             if (metadata.license.len > 0) std.debug.print("License: {s}\n", .{metadata.license});
             return;
         }
-        std.debug.print("Unknown plugin action '{s}'. Usage: zengy plugin <new|list|info|validate> [arguments]\n", .{action});
+        std.debug.print("Unknown plugin action '{s}'. Usage: zengy plugin <new|list|info|validate|build|test|add-engine|install|remove> [arguments]\n", .{action});
         return;
     }
 

@@ -71,7 +71,9 @@ fn profilerEnd(ctx: *anyopaque, frame_ns: u64) void {
 }
 
 fn prismBeginFrame(_: ?*anyopaque, _: u64) !void {}
-fn prismExecutePass(_: ?*anyopaque, _: prism.RenderViewId, _: prism.PassDesc) !void {}
+fn prismExecutePass(_: ?*anyopaque, _: prism.RenderViewId, _: prism.PassDesc) !void {
+    return error.PrismPassGraphNotConnectedToPbr;
+}
 fn prismEndFrame(_: ?*anyopaque, _: u64) !void {}
 
 /// Hooks optional producers once every module is built.
@@ -90,10 +92,12 @@ fn startModule(raw_app: *anyopaque) !void {
             pbr.setTimingSink(.{ .ctx = prof, .begin_frame = profilerBegin, .record = profilerRecord, .end_frame = profilerEnd });
         }
     }
-    // Prism orchestrates passes; this provider's PBR renderer executes them itself, so the pass hooks are no-ops.
+    // PBR inserts Prism extension callbacks into its actual shared recorder. The generic metadata pass graph is
+    // still not wired to the PBR sequence, so backend execution fails explicitly instead of silently doing nothing.
     // Capabilities describe what the renderer really does: hybrid lighting runs through GPU GI, compute is always
     // available on wgpu, and no hardware ray tracing or TAA is exposed.
     if (app.resources.get(prism.PrismService)) |psvc| {
+        if (app.resources.get(PbrRenderer)) |pbr| pbr.setPrismService(psvc);
         psvc.setBackend(.{
             .id = PROVIDER_ID,
             .capabilities = .{
@@ -116,7 +120,10 @@ fn stopModule(raw_app: *anyopaque) void {
     if (app.resources.get(gizmos.GizmoService)) |giz| giz.setBackend(null);
     if (app.resources.get(render_3d.Render3DService)) |frontend| frontend.setPbrBackend(null);
     if (app.resources.get(PbrRenderer)) |pbr| pbr.setTimingSink(null);
-    if (app.resources.get(prism.PrismService)) |psvc| psvc.setBackend(null);
+    if (app.resources.get(prism.PrismService)) |psvc| {
+        if (app.resources.get(PbrRenderer)) |pbr| pbr.clearPrismService(psvc);
+        psvc.setBackend(null);
+    }
     if (graphicsService(app)) |service| {
         _ = service.unregisterRenderer("official.render.3d.gpu.pbr");
         _ = service.unregisterRenderer("official.render.3d.gpu.world");

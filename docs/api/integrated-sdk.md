@@ -68,9 +68,12 @@ different configurations return `error.PluginConfigurationConflict`. Plugins wit
 `Config` can use `app.addPlugin(GamePlugin)`. Declare typed dependencies with
 `pub const dependencies = .{ OtherPlugin };`; they join the module capability graph.
 Systems registered from `build` inherit the plugin owner ID and are removed on rollback or
-shutdown. Use `app.currentPluginOwnerId()` with owner-aware event and schema APIs;
+shutdown. Use `app.currentPluginOwnerId()` with owner-aware event APIs. `app.registerPluginSchema`
+and `app.registerPluginMigration` assign reflection schemas/migrations to the building plugin;
 `assets.registerPluginImporter` also registers importer cleanup automatically. Other optional
-subsystems can attach teardown work with `app.registerPluginCleanup(context, callback)`.
+subsystems can attach teardown work with `app.registerPluginCleanup(context, callback)`;
+Prism plugins can use `zengy.renderer.prism.registerPluginHook(app, descriptor)` for owner-aware
+PBR command-recording hooks with declared resource access.
 `app.disableSystem` and `app.replaceSystem` work before
 initialization. C ABI extensions continue to use the versioned plugin host independently.
 See [ADR-011](../adr/ADR-011-static-plugin-composition.md) and the

@@ -268,6 +268,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
 
     addModuleTest(b, test_step, "src/renderer/prism/tests/prism_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "graphics", .mod = graphics_mod },
         .{ .name = "prism", .mod = prism_mod },
     }, null);
 

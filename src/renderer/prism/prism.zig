@@ -49,6 +49,18 @@ pub const TemporalHistoryManager = temporal.TemporalHistoryManager;
 pub const ViewTemporalState = temporal.ViewTemporalState;
 pub const PipelineCacheKey = manifest.PipelineCacheKey;
 pub const RetirementQueue = manifest.RetirementQueue;
+/// PBR hook attachment resources available to plugins.
+pub const ExtensionResource = extensions.ExtensionResource;
+/// Declared read/write use of a PBR hook attachment.
+pub const ExtensionResourceAccess = extensions.ExtensionResourceAccess;
+/// Access mode declared for a plugin render hook.
+pub const ResourceAccessMode = extensions.ResourceAccessMode;
+/// Ordered insertion point within the production PBR frame.
+pub const RenderHookPoint = extensions.RenderHookPoint;
+/// Frame recorder and renderer attachments available during a PBR hook.
+pub const RenderExtensionContext = extensions.RenderExtensionContext;
+/// Owner-scoped callback registered by a render plugin.
+pub const RenderExtensionHook = extensions.RenderExtensionHook;
 pub const PrismBackendVTable = recording_backend.PrismBackendVTable;
 pub const RecordingBackend = recording_backend.RecordingBackend;
 
@@ -113,6 +125,27 @@ pub const PrismService = struct {
         return types.resolveViewConfig(v.settings, self.capabilities());
     }
 
+    /// Starts a renderer-owned extension frame and returns its shared epoch.
+    pub fn beginExtensionFrame(self: *PrismService, view_id: RenderViewId, width: u32, height: u32) !u64 {
+        if (!self.views.resizeView(view_id, width, height)) return error.InvalidRenderView;
+        self.frame_epoch +%= 1;
+        if (self.frame_epoch == 0) self.frame_epoch = 1;
+        return self.frame_epoch;
+    }
+
+    /// Marks a renderer-owned extension frame complete after PBR recording succeeds.
+    pub fn completeExtensionFrame(self: *PrismService, view_id: RenderViewId) !void {
+        const view = self.views.getView(view_id) orelse return error.InvalidRenderView;
+        view.frame_index += 1;
+        view.history_valid = true;
+    }
+
+    /// Dispatches hooks through this service's extension registry for a real renderer frame.
+    pub fn executeExtensions(self: *PrismService, context: *extensions.RenderExtensionContext) !usize {
+        if (self.views.getView(context.view_id) == null) return error.InvalidRenderView;
+        return self.extensions.executePoint(context);
+    }
+
     /// Compiles `graph` and executes its schedule for `view_id` through the active backend.
     pub fn executeGraphForView(self: *PrismService, view_id: RenderViewId, graph: *const PassGraph) !void {
         const view = self.views.getView(view_id) orelse return error.InvalidRenderView;
@@ -140,6 +173,23 @@ pub const PrismService = struct {
         return self.retirement.reclaim(self.completed_epoch);
     }
 };
+
+/// Registers a render hook under the stable ID of the plugin currently building in `app`.
+/// The owner cleanup is attached to the app lifecycle, so the hook is revoked on rollback or stop.
+pub fn registerPluginHook(app: *engine.App, hook: RenderExtensionHook) !void {
+    const owner_id = app.currentPluginOwnerId() orelse return error.NotBuildingPlugin;
+    const service = app.resources.get(PrismService) orelse return error.PrismNotRegistered;
+    var owned = hook;
+    owned.owner_id = owner_id;
+    try service.extensions.registerHook(owned);
+    errdefer _ = service.extensions.unregisterByOwner(owner_id);
+    try app.registerPluginCleanup(@ptrCast(service), cleanupPluginHooks);
+}
+
+fn cleanupPluginHooks(context: *anyopaque, owner_id: u64) void {
+    const service: *PrismService = @ptrCast(@alignCast(context));
+    _ = service.extensions.unregisterByOwner(owner_id);
+}
 
 /// Static resource-access tables for `buildDefaultForwardPlusGraph`.
 const SHADOW_ACC = [_]pass_graph.PassResourceAccess{.{ .resource = 0, .usage = .write, .load_op = .clear }};

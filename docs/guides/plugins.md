@@ -36,8 +36,10 @@ try app.initialize();
 ```
 
 The public static Zig plugin API is available to an application that imports the engine SDK.
-The executable example at `examples/plugin-tools/` demonstrates settings, plugin systems,
-and runtime UI built with the existing UI APIs.
+The executable example at `examples/plugins/runtime-ui/` demonstrates settings, plugin systems,
+and runtime UI built with the existing UI APIs. The plugin demo index at `examples/plugins/README.md`
+lists the runtime UI, Fog of War, RTS, top-down, and native C ABI examples. Reusable gameplay
+plugins shared by those examples remain under `examples/gameplay-plugins/`.
 
 ## Configuration and composition
 
@@ -73,8 +75,13 @@ plugins; they do not create a second lifecycle manager.
 Optional `start(app) !void`, `rollback(app) void`, and `stop(app) void` hooks follow the
 existing Module lifecycle. A plugin's stable owner ID is active while its `build`, `start`,
 `rollback`, or `stop` hook runs. Systems added through `app.addSystem` inherit that owner and
-are removed automatically when the plugin rolls back or stops. Event subscriptions and
-reflection schemas/migrations can use `app.currentPluginOwnerId()` with their owner-aware APIs.
+are removed automatically when the plugin rolls back or stops. Event subscriptions can use
+`app.currentPluginOwnerId()` with their owner-aware APIs. Use
+`app.registerPluginSchema(namespace, name, version, storage, fields)` and
+`app.registerPluginMigration(namespace, name, from_version, function)` to associate stable
+serialized schema IDs and version upgrades with the current plugin automatically. Reuse the
+same namespace and type name across schema versions; increment the version when the serialized
+layout changes.
 
 An optional subsystem can attach teardown work with
 `app.registerPluginCleanup(context, callback)`. The callback receives its context and owner ID
@@ -94,15 +101,36 @@ for and should define explicit persistence/migration behavior for serialized dat
 
 Plugins can register systems that build or update UI through Zengy's existing retained UI,
 widget, and Plume APIs. The game decides which UI to compose. There is no editor extension host,
-generic docking system, or engine-owned plugin panel registry. See `examples/plugin-tools/` for
+generic docking system, or engine-owned plugin panel registry. See `examples/plugins/runtime-ui/` for
 a game-owned runtime tools screen and deterministic item spawning.
+
+### PBR render hooks
+
+Plugins can register Prism hooks from `build` with
+`zengy.renderer.prism.registerPluginHook(app, descriptor)`. Registration inherits the current
+plugin owner and the hook is revoked on rollback or stop. Hooks run from the production PBR
+renderer while it records the shared `graphics.frame.FrameInput` command stream: `before_opaque`,
+`after_opaque`, and `before_tonemap` expose the current scene color; eligible later points expose
+depth for read-only access; `after_tonemap` exposes the frame color target for overlays. Declare
+every resource and access mode in the descriptor. Hooks are ordered by point, priority, and ID,
+and the registry validates that each declared resource exists at that point before invoking the
+callback.
+
+The generic Prism `PassGraph` is still not routed through PBR's built-in pass sequence. These
+hooks are a renderer-owned insertion contract that records into the same wgpu command stream;
+they do not make generic graph passes executable.
 
 ## Distribution and trust
 
-`zengy.plugin.toml` is descriptive metadata. The CLI currently supports manifest inspection
-and validation; Zig's `build.zig.zon` remains the dependency source of truth. A manifest does
-not install, sandbox, compile, or load Zig source. Zig plugins are linked into the application
-by the project build.
+`zengy.plugin.toml` is descriptive metadata. The CLI provides scaffold, listing, metadata
+inspection/validation, build/test delegation, and Zig dependency install/removal. `plugin new`
+creates a minimal package project; run `plugin add-engine` with an explicit local checkout or
+Git URL before building it. `plugin install` uses `zig fetch --save-exact` to update only the
+project's `build.zig.zon` and prints the module wiring the developer must review/add to
+`build.zig`; `plugin remove` removes the named dependency and leaves source wiring for the
+developer to remove. Dependency resolution stays in Zig. The manifest itself does not sandbox,
+compile, or load source; statically composed Zig plugins are linked into the application by its
+build.
 
 Native C ABI plugins remain a separate extension path and must obey the versioned contract in
 [`engine_extension.h`](../../include/engine_extension.h). Native plugins run with the process
@@ -112,7 +140,6 @@ the lifecycle or safety properties of statically composed Zig plugins.
 ## Current limits
 
 The plugin system does not provide a marketplace, custom dependency solver, arbitrary runtime
-unload, hot reload, or scripting-language plugin host. GPU render-pass extension execution,
-Fog of War, broad gameplay plugin examples, and full install/build workflows are tracked in the
-[roadmap](../roadmap/plugin-system-implementation.md); check its boxes and handoffs before
-assuming those capabilities are complete.
+unload, hot reload, or scripting-language plugin host. The roadmap records remaining deferred
+work for compile-fail testing, optional framework feature matrices, unknown opaque serialized
+payloads, generic Prism graph unification, and same-context GPU device-loss recovery.
