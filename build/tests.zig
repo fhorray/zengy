@@ -89,6 +89,24 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
     test_step.dependOn(&b.addRunArtifact(pkg_manifest_tests).step);
 
+    const plugin_manifest_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/cli/plugin_manifest.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(plugin_manifest_tests).step);
+
+    const plugin_command_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/cli/plugin_commands.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(plugin_command_tests).step);
+
     const cli_catalog_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("tools/cli/catalog.zig"),
@@ -121,6 +139,9 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     test_step.dependOn(&b.addRunArtifact(hook_tracker_tests).step);
 
     addModuleTest(b, test_step, "src/core/tests/core_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+    }, null);
+    addModuleTest(b, test_step, "src/core/tests/scheduler_plugin_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
     }, null);
 

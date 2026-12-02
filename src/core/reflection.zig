@@ -106,13 +106,14 @@ pub const TypeRegistry = struct {
     name_to_schema: std.StringHashMapUnmanaged(SchemaId),
     /// Latest registered version per stable type id.
     latest_version: std.AutoHashMapUnmanaged(StableTypeId, u32) = .empty,
-    /// `(stable id, from version)` -> migration producing `from version + 1`.
-    migrations: std.AutoHashMapUnmanaged(MigrationKey, MigrationFn) = .empty,
+    /// `(stable id, from version)` -> owner and migration producing `from version + 1`.
+    migrations: std.AutoHashMapUnmanaged(MigrationKey, MigrationRecord) = .empty,
     /// Stable id -> `(namespace, name)` strings borrowed from the schema entries, so decoding can
     /// find any registered version of a type.
     stable_names: std.AutoHashMapUnmanaged(StableTypeId, SchemaId) = .empty,
 
     const MigrationKey = struct { stable_id: StableTypeId, from_version: u32 };
+    const MigrationRecord = struct { owner_id: u64, func: MigrationFn };
 
     pub fn init(allocator: std.mem.Allocator) TypeRegistry {
         return .{
@@ -260,40 +261,56 @@ pub const TypeRegistry = struct {
         return schema;
     }
 
-    /// Unregisters all schemas registered under `owner_id` and frees their metadata.
+    /// Unregisters schemas and migrations registered under `owner_id` and frees their metadata.
     /// Returns the number of schemas removed. Passing `owner_id == 0` is a no-op.
     pub fn unregisterByOwner(self: *TypeRegistry, owner_id: u64) usize {
         if (owner_id == 0) return 0;
 
-        var removed_ids: std.ArrayList(SchemaId) = .empty;
-        defer removed_ids.deinit(self.allocator);
-
-        var it = self.schemas.iterator();
-        while (it.next()) |entry| {
-            if (entry.value_ptr.owner_id == owner_id) {
-                removed_ids.append(self.allocator, entry.key_ptr.*) catch break;
+        var removed_count: usize = 0;
+        while (true) {
+            var owned_id: ?SchemaId = null;
+            var schema_it = self.schemas.iterator();
+            while (schema_it.next()) |entry| {
+                if (entry.value_ptr.owner_id == owner_id) {
+                    owned_id = entry.key_ptr.*;
+                    break;
+                }
             }
-        }
-        if (removed_ids.items.len == 0) return 0;
-
-        for (removed_ids.items) |sid| {
+            const sid = owned_id orelse break;
             if (self.schemas.fetchRemove(sid)) |kv| {
                 self.allocator.free(kv.value.namespace);
                 self.allocator.free(kv.value.name);
                 for (kv.value.fields) |f| self.allocator.free(f.name);
                 self.allocator.free(kv.value.fields);
+                removed_count += 1;
             }
         }
 
-        var dead_names: std.ArrayList([]const u8) = .empty;
-        defer dead_names.deinit(self.allocator);
-        var name_it = self.name_to_schema.iterator();
-        while (name_it.next()) |entry| {
-            if (!self.schemas.contains(entry.value_ptr.*)) {
-                dead_names.append(self.allocator, entry.key_ptr.*) catch break;
+        // Remove migrations without allocating a temporary key list. Restarting the iterator
+        // after each removal avoids invalidating a live hash-map iterator during owner cleanup.
+        while (true) {
+            var owned_key: ?MigrationKey = null;
+            var migration_it = self.migrations.iterator();
+            while (migration_it.next()) |entry| {
+                if (entry.value_ptr.owner_id == owner_id) {
+                    owned_key = entry.key_ptr.*;
+                    break;
+                }
             }
+            const key = owned_key orelse break;
+            _ = self.migrations.fetchRemove(key);
         }
-        for (dead_names.items) |key| {
+
+        while (true) {
+            var dead_name: ?[]const u8 = null;
+            var name_it = self.name_to_schema.iterator();
+            while (name_it.next()) |entry| {
+                if (!self.schemas.contains(entry.value_ptr.*)) {
+                    dead_name = entry.key_ptr.*;
+                    break;
+                }
+            }
+            const key = dead_name orelse break;
             _ = self.name_to_schema.remove(key);
             self.allocator.free(key);
         }
@@ -307,12 +324,20 @@ pub const TypeRegistry = struct {
             self.stable_names.putAssumeCapacity(schema.stable_id, schema.schema_id);
         }
 
-        return removed_ids.items.len;
+        return removed_count;
     }
 
     /// Registers the upgrade from `from_version` to `from_version + 1` of `namespace.name`.
     pub fn registerMigration(self: *TypeRegistry, namespace: []const u8, name: []const u8, from_version: u32, func: MigrationFn) !void {
-        try self.migrations.put(self.allocator, .{ .stable_id = computeStableId(namespace, name), .from_version = from_version }, func);
+        try self.registerMigrationWithOwner(0, namespace, name, from_version, func);
+    }
+
+    /// Registers an owner-tracked migration from `from_version` to `from_version + 1`.
+    pub fn registerMigrationWithOwner(self: *TypeRegistry, owner_id: u64, namespace: []const u8, name: []const u8, from_version: u32, func: MigrationFn) !void {
+        try self.migrations.put(self.allocator, .{ .stable_id = computeStableId(namespace, name), .from_version = from_version }, .{
+            .owner_id = owner_id,
+            .func = func,
+        });
     }
 
     /// Looks up the schema of a specific version of the type with `stable_id`.
@@ -433,8 +458,8 @@ pub const TypeRegistry = struct {
 
         var v = version;
         while (v < latest) : (v += 1) {
-            const mig = self.migrations.get(.{ .stable_id = stable_id, .from_version = v }) orelse return error.MissingMigration;
-            const upgraded = try mig(allocator, bytes);
+            const migration = self.migrations.get(.{ .stable_id = stable_id, .from_version = v }) orelse return error.MissingMigration;
+            const upgraded = try migration.func(allocator, bytes);
             allocator.free(bytes);
             bytes = upgraded;
             schema = self.getVersion(stable_id, v + 1) orelse return error.UnknownSchema;
@@ -644,3 +669,34 @@ pub const TypeRegistry = struct {
         return entity_count;
     }
 };
+
+fn identityMigration(allocator: std.mem.Allocator, old_bytes: []const u8) ![]u8 {
+    return allocator.dupe(u8, old_bytes);
+}
+
+test "TypeRegistry owner cleanup removes owned migrations and keeps unowned schemas" {
+    const testing = std.testing;
+    var registry = TypeRegistry.init(testing.allocator);
+    defer registry.deinit();
+
+    const old_schema = try registry.registerSchema("test", "Versioned", 1, .blittable, &.{});
+    _ = try registry.registerSchema("test", "Versioned", 2, .blittable, &.{});
+    _ = try registry.registerSchemaWithOwner(17, "plugin", "Owned", 1, .blittable, &.{});
+    try registry.registerMigrationWithOwner(17, "test", "Versioned", 1, identityMigration);
+
+    var encoded: std.ArrayList(u8) = .empty;
+    defer encoded.deinit(testing.allocator);
+    try TypeRegistry.encodeComponent(testing.allocator, old_schema, &.{}, &encoded);
+    const decoded = try registry.decodeComponent(testing.allocator, encoded.items);
+    testing.allocator.free(decoded.bytes);
+
+    try testing.expectEqual(@as(usize, 1), registry.unregisterByOwner(17));
+    try testing.expectEqual(@as(usize, 2), registry.schemas.count());
+    try testing.expectEqual(@as(usize, 0), registry.migrations.count());
+    try testing.expectError(error.MissingMigration, registry.decodeComponent(testing.allocator, encoded.items));
+
+    try registry.registerMigration("test", "Versioned", 1, identityMigration);
+    try testing.expectEqual(@as(usize, 0), registry.unregisterByOwner(0));
+    const decoded_again = try registry.decodeComponent(testing.allocator, encoded.items);
+    testing.allocator.free(decoded_again.bytes);
+}

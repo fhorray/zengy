@@ -329,6 +329,191 @@ test "Phase 2: ModuleRegistry topological order, rollback, and reverse teardown"
     }
 }
 
+test "static plugins use stable IDs, typed config, idempotent registration, and ModuleRegistry lifecycle" {
+    const ConfiguredPlugin = struct {
+        pub const id = "tests.configured_plugin";
+        pub const Config = struct {
+            value: u32 = 0,
+            pub fn eql(a: @This(), b: @This()) bool {
+                return a.value == b.value;
+            }
+        };
+        var built_value: u32 = 0;
+
+        pub fn build(_: *engine.App, config: Config) !void {
+            built_value = config.value;
+        }
+        pub fn stop(_: *engine.App) void {
+            built_value = 0;
+        }
+    };
+
+    ConfiguredPlugin.built_value = 0;
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addPluginWithConfig(ConfiguredPlugin, ConfiguredPlugin.Config{ .value = 17 });
+    try app.addPluginWithConfig(ConfiguredPlugin, ConfiguredPlugin.Config{ .value = 17 });
+    try testing.expect(app.hasPlugin(ConfiguredPlugin));
+    try testing.expectEqual(engine.module_registry.ModuleLifecycleState.discovered, app.pluginState(ConfiguredPlugin.id).?);
+    try testing.expectError(error.PluginConfigurationConflict, app.addPluginWithConfig(ConfiguredPlugin, ConfiguredPlugin.Config{ .value = 18 }));
+
+    try app.initialize();
+    try testing.expectEqual(@as(u32, 17), ConfiguredPlugin.built_value);
+    try testing.expectEqual(engine.module_registry.ModuleLifecycleState.started, app.pluginState(ConfiguredPlugin.id).?);
+    app.shutdown();
+    try testing.expectEqual(@as(u32, 0), ConfiguredPlugin.built_value);
+    try testing.expect(!app.resources.contains(ConfiguredPlugin.Config));
+}
+
+test "static plugin config is released when build fails without a custom rollback hook" {
+    const FailingConfiguredPlugin = struct {
+        pub const id = "tests.failing_configured_plugin";
+        pub const Config = struct {
+            value: u32 = 1,
+            pub fn eql(a: @This(), b: @This()) bool {
+                return a.value == b.value;
+            }
+        };
+        pub fn build(_: *engine.App, _: Config) !void {
+            return error.PluginBuildFailed;
+        }
+    };
+
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addPluginWithConfig(FailingConfiguredPlugin, .{ .value = 42 });
+    try testing.expectEqual(@as(usize, 1), app.resources.entries.count());
+    try testing.expectError(error.PluginBuildFailed, app.initialize());
+    try testing.expectEqual(@as(usize, 0), app.resources.entries.count());
+}
+
+test "static plugin dependencies are composed and ordered through ModuleRegistry" {
+    const Dependency = struct {
+        pub const id = "tests.plugin_dependency";
+        pub fn build(_: *engine.App) !void {}
+    };
+    const Framework = struct {
+        pub const id = "tests.plugin_framework";
+        pub const dependencies = .{Dependency};
+        pub fn build(_: *engine.App) !void {}
+    };
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addPlugin(Framework);
+    try testing.expect(app.hasPlugin(Dependency));
+    try app.initialize();
+    try testing.expectEqual(engine.module_registry.ModuleLifecycleState.started, app.pluginState(Dependency.id).?);
+    try testing.expectEqual(engine.module_registry.ModuleLifecycleState.started, app.pluginState(Framework.id).?);
+
+}
+
+test "plugin frameworks share configured dependencies without overwriting configuration" {
+    const SharedDependency = struct {
+        pub const id = "tests.shared_configured_dependency";
+        pub const Config = struct {
+            value: u32 = 5,
+            pub fn eql(a: @This(), b: @This()) bool {
+                return a.value == b.value;
+            }
+        };
+        var built_value: u32 = 0;
+        pub fn build(_: *engine.App, config: Config) !void {
+            built_value = config.value;
+        }
+    };
+    const FrameworkA = struct {
+        pub const id = "tests.framework_a";
+        pub const dependencies = .{SharedDependency};
+        pub fn build(_: *engine.App) !void {}
+    };
+    const FrameworkB = struct {
+        pub const id = "tests.framework_b";
+        pub const dependencies = .{SharedDependency};
+        pub fn build(_: *engine.App) !void {}
+    };
+
+    SharedDependency.built_value = 0;
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addPluginWithConfig(SharedDependency, .{ .value = 73 });
+    try app.addPlugin(FrameworkA);
+    try app.addPlugin(FrameworkB);
+    try testing.expectEqual(@as(usize, 3), app.modules.modules.items.len);
+    try app.initialize();
+    try testing.expectEqual(@as(u32, 73), SharedDependency.built_value);
+}
+
+test "failed plugin dependency composition removes the parent registration" {
+    const EarlierDependency = struct {
+        pub const id = "tests.successful_before_dependency_conflict";
+        pub fn build(_: *engine.App) !void {}
+    };
+    const ExpectedDependency = struct {
+        pub const id = "tests.dependency_identity_collision";
+        pub fn build(_: *engine.App) !void {}
+    };
+    const DifferentPlugin = struct {
+        pub const id = "tests.dependency_identity_collision";
+        pub fn build(_: *engine.App) !void {}
+    };
+    const ParentPlugin = struct {
+        pub const id = "tests.parent_registration_rollback";
+        pub const dependencies = .{ EarlierDependency, ExpectedDependency };
+        pub fn build(_: *engine.App) !void {}
+    };
+
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addPlugin(DifferentPlugin);
+    try testing.expectError(error.PluginIdentityConflict, app.addPlugin(ParentPlugin));
+    try testing.expect(!app.hasPlugin(ParentPlugin));
+    try testing.expect(!app.hasPlugin(EarlierDependency));
+    try testing.expect(app.hasPlugin(DifferentPlugin));
+    try testing.expectEqual(@as(usize, 1), app.modules.modules.items.len);
+    try testing.expectEqual(@as(usize, 1), app.resources.entries.count());
+}
+
+test "plugin systems inherit owner ID and are removed during plugin shutdown" {
+    const OwnedSystemPlugin = struct {
+        pub const id = "tests.owned_system_plugin";
+        fn system(_: *engine.SystemContext) !void {}
+        pub fn build(app: *engine.App) !void {
+            try testing.expect(app.currentPluginOwnerId() != null);
+            try app.addSystem(.{ .name = "tests.owned_system", .run = system });
+        }
+    };
+
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addPlugin(OwnedSystemPlugin);
+    try app.initialize();
+    try testing.expect(app.scheduler.hasSystem("tests.owned_system"));
+    app.shutdown();
+    try testing.expect(!app.scheduler.hasSystem("tests.owned_system"));
+}
+
+test "plugin owner cleanup revokes event subscriptions and reflection schemas" {
+    const OwnedRegistrationPlugin = struct {
+        pub const id = "tests.owned_registration_plugin";
+        fn onEvent(_: ?*anyopaque, _: engine.EventEnvelope) void {}
+        pub fn build(app: *engine.App) !void {
+            const owner_id = app.currentPluginOwnerId().?;
+            _ = try app.events.subscribe(owner_id, "tests.event", onEvent, null);
+            _ = try app.types.registerSchemaWithOwner(owner_id, "tests.plugin", "Owned", 1, .blittable, &.{});
+        }
+    };
+
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addPlugin(OwnedRegistrationPlugin);
+    try app.initialize();
+    try testing.expectEqual(@as(usize, 1), app.events.subscriptionCount());
+    try testing.expectEqual(@as(usize, 1), app.types.schemas.count());
+    app.shutdown();
+    try testing.expectEqual(@as(usize, 0), app.events.subscriptionCount());
+    try testing.expectEqual(@as(usize, 0), app.types.schemas.count());
+}
+
 test "Phase 2: typed Zig plugins use the module lifecycle adapter" {
     const Trace = struct {
         var events: [8]u8 = undefined;
@@ -344,6 +529,7 @@ test "Phase 2: typed Zig plugins use the module lifecycle adapter" {
         }
     };
     const GoodPlugin = struct {
+        pub const id = "tests.good_plugin";
         pub fn build(_: *engine.App) !void {
             Trace.push('b');
         }
@@ -357,6 +543,7 @@ test "Phase 2: typed Zig plugins use the module lifecycle adapter" {
         }
     };
     const FailingPlugin = struct {
+        pub const id = "tests.failing_plugin";
         const Partial = struct {
             pub fn deinit(_: *@This()) void {
                 Trace.push('D');
@@ -380,7 +567,7 @@ test "Phase 2: typed Zig plugins use the module lifecycle adapter" {
         var app = engine.App.init(testing.allocator, .{});
         defer app.deinit();
         try app.addPlugin(GoodPlugin);
-        try testing.expectError(error.DuplicateModule, app.addPlugin(GoodPlugin));
+        try app.addPlugin(GoodPlugin);
         try app.initialize();
         try testing.expectEqualStrings("bs", Trace.view());
         app.shutdown();

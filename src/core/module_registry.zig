@@ -89,6 +89,19 @@ pub const ModuleRegistry = struct {
         try self.modules.append(self.allocator, .{ .module = module });
     }
 
+    /// Removes a discovered module during pre-initialization registration rollback.
+    /// Built/resolved modules must use the normal lifecycle shutdown path instead.
+    pub fn unregisterDiscovered(self: *ModuleRegistry, module_id: []const u8) bool {
+        if (self.resolved_order.items.len != 0) return false;
+        for (self.modules.items, 0..) |entry, index| {
+            if (!std.mem.eql(u8, entry.module.descriptor.id, module_id)) continue;
+            if (entry.state != .discovered) return false;
+            _ = self.modules.orderedRemove(index);
+            return true;
+        }
+        return false;
+    }
+
     fn findProviderModule(self: *const ModuleRegistry, capability: []const u8) ModuleError!?usize {
         var matched: ?usize = null;
         for (self.modules.items, 0..) |mod, idx| {

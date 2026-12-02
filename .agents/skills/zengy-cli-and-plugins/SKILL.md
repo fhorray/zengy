@@ -39,7 +39,18 @@ External plugins (e.g., `packages/physics/jolt`, `packages/physics/rapier`) pin 
 - Windows: `project.bat <project> [ticks]` (e.g., `install-test`, `jolt-test`, `rapier-test` under `projects/`)
 - POSIX (macOS/Linux): `sh project.sh <project> [ticks]`
 
-## 4. Cross-Platform CLI Rules (`tools/cli/main.zig`)
+## 4. Plugin Metadata Inspection
+
+Plugin authors can keep descriptive metadata in `zengy.plugin.toml` and inspect it from the plugin directory:
+
+- `zengy plugin new <plugin-id> <new-directory>` creates a fresh directory containing `zengy.plugin.toml` and `src/plugin.zig`. The destination must not already exist. The scaffold does not add or edit `build.zig.zon`; add the engine dependency before building the plugin.
+- `zengy plugin list [directory]` lists a manifest in the directory root and manifests in its immediate child directories. Results sort by plugin ID then path; invalid manifests are shown with an error name. The directory defaults to the current directory.
+- `zengy plugin info [path]` prints the plugin identity, version, engine compatibility, runtime entrypoint, and declared features. The path defaults to `zengy.plugin.toml` in the current directory.
+- `zengy plugin validate [path]` validates the supported metadata format and verifies that the runtime entrypoint exists and can be read relative to the manifest.
+- The current parser accepts `[plugin]`, `[compatibility]`, `[entrypoints]`, `[features]`, and `[provides]`; unknown sections and keys are rejected. This command validates metadata and entrypoint presence; it does not build, install, resolve dependencies, or validate marketplace provenance.
+- Runtime/editor entrypoints must be safe relative paths. Plugin versions use `major.minor.patch`; engine compatibility uses `major.minor.x`.
+
+## 5. Cross-Platform CLI Rules (`tools/cli/main.zig`)
 
 - Prefer `std.process.run` with explicit `argv` (`runArgv` / `runArgvIn`) over shell invocation so paths with spaces or separators work on Windows and POSIX.
 - Whenever shell commands are unavoidable, branch explicitly for Windows (`cmd.exe /C`) vs POSIX (`sh -c`) — never pass `mkdir -p` to `cmd.exe` (it creates a literal `-p` directory).

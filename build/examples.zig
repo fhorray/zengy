@@ -64,6 +64,33 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const run_headless_step = b.step("run-headless", "Run the headless ECS example (1000 entities)");
     run_headless_step.dependOn(&run_headless.step);
 
+    // Composable gameplay plugin proof: attributes, inventory, navigation, and framework.
+    const gameplay_plugins_mod = b.createModule(.{
+        .root_source_file = b.path("examples/gameplay-plugins/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    gameplay_plugins_mod.addImport("engine", engine_mod);
+    const gameplay_plugins_exe = b.addExecutable(.{
+        .name = "gameplay-plugins",
+        .root_module = gameplay_plugins_mod,
+    });
+    b.installArtifact(gameplay_plugins_exe);
+    const run_gameplay_plugins = b.addRunArtifact(gameplay_plugins_exe);
+    const run_gameplay_plugins_step = b.step("run-gameplay-plugins", "Run the headless gameplay plugin composition example");
+    run_gameplay_plugins_step.dependOn(&run_gameplay_plugins.step);
+
+    const gameplay_plugins_test_mod = b.createModule(.{
+        .root_source_file = b.path("examples/gameplay-plugins/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    gameplay_plugins_test_mod.addImport("engine", engine_mod);
+    const gameplay_plugins_tests = b.addTest(.{ .root_module = gameplay_plugins_test_mod });
+    const run_gameplay_plugins_tests = b.addRunArtifact(gameplay_plugins_tests);
+    const test_gameplay_plugins_step = b.step("test-gameplay-plugins", "Run headless gameplay plugin tests");
+    test_gameplay_plugins_step.dependOn(&run_gameplay_plugins_tests.step);
+
     // Pure C ABI example plugin (Phase 3 gate)
     const c_plugin_mod = b.createModule(.{
         .target = target,
@@ -364,6 +391,47 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     if (wgpu_missing) |fail| run_visual_pg.step.dependOn(&fail.step);
     const run_visual_pg_step = b.step("run-visual-playground", "Open the integrated 2D + UI Visual Playground (D5)");
     run_visual_pg_step.dependOn(&run_visual_pg.step);
+
+    // Plugin tools example: plugin-owned runtime controls and deterministic ECS item spawning.
+    const plugin_tools_mod = b.createModule(.{
+        .root_source_file = b.path("examples/plugin-tools/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    plugin_tools_mod.addImport("engine", engine_mod);
+    plugin_tools_mod.addImport("zengy", mods.zengy_mod);
+    plugin_tools_mod.addImport("window", window_mod);
+    plugin_tools_mod.addImport("window_sdl3", window_sdl3_mod);
+    plugin_tools_mod.addImport("graphics", graphics_mod);
+    plugin_tools_mod.addImport("ui_core", ui_core_mod);
+    plugin_tools_mod.addImport("ui_markup", ui_markup_mod);
+    const plugin_tools_plugin_mod = b.createModule(.{
+        .root_source_file = b.path("examples/plugin-tools/plugin.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    plugin_tools_plugin_mod.addImport("engine", engine_mod);
+    plugin_tools_plugin_mod.addImport("ui_core", ui_core_mod);
+    plugin_tools_plugin_mod.addImport("ui_markup", ui_markup_mod);
+    plugin_tools_mod.addImport("plugin", plugin_tools_plugin_mod);
+
+    const plugin_tools_exe = b.addExecutable(.{
+        .name = "plugin-tools",
+        .root_module = plugin_tools_mod,
+    });
+    if (wgpu_missing) |fail| plugin_tools_exe.step.dependOn(&fail.step) else b.installArtifact(plugin_tools_exe);
+    const run_plugin_tools = b.addSystemCommand(&.{"zig-out/bin/plugin-tools.exe"});
+    run_plugin_tools.setCwd(b.path("."));
+    run_plugin_tools.step.dependOn(b.getInstallStep());
+    if (wgpu_missing) |fail| run_plugin_tools.step.dependOn(&fail.step);
+    const run_plugin_tools_step = b.step("run-plugin-tools", "Open the plugin-owned runtime tools example");
+    run_plugin_tools_step.dependOn(&run_plugin_tools.step);
+
+    const plugin_tools_tests = b.addTest(.{ .root_module = plugin_tools_plugin_mod });
+    const run_plugin_tools_tests = b.addRunArtifact(plugin_tools_tests);
+    const test_plugin_tools_step = b.step("test-plugin-tools", "Run headless plugin-tools behavior tests");
+    test_plugin_tools_step.dependOn(&run_plugin_tools_tests.step);
 
     // Visual Python (PocketPy + SDL_GPU): Python script driving `engine.draw_rect`. Run with `zig build run-visual-python`.
     const visual_py_mod = b.createModule(.{

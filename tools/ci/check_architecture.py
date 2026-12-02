@@ -6,6 +6,8 @@ Checks, without modifying any file:
   * the explicit SDK facade/bootstrap boundary (`src/zengy.zig`, `src/bootstrap/`) may compose packages, but not apps/tools/examples;
   * packages do not depend on apps, tools, examples, benchmarks or tests;
   * apps and tools do not import each other's sources;
+  * engine/product layers do not depend on gameplay plugins, and plugins reach the SDK only
+    through the public `engine`/`zengy` modules;
   * no production module dependency cycles, and no package/core module can reach a forbidden layer indirectly;
   * apps do not import other apps (`apps/<a>` never imports `apps/<b>`);
   * every shipped module root lives in a directory listed in build.zig.zon `.paths`;
@@ -27,21 +29,24 @@ import re
 import sys
 import tempfile
 
-LAYERS = ["src", "sdk", "packages", "apps", "tools", "examples", "benchmarks", "tests"]
+LAYERS = ["src", "sdk", "packages", "apps", "tools", "examples", "benchmarks", "tests", "plugins"]
 # layer -> layers it must not depend on in production code
 FORBIDDEN = {
-    "src": {"packages", "apps", "tools", "examples", "benchmarks", "tests"},
-    "sdk": {"apps", "tools", "examples", "benchmarks", "tests"},
-    "packages": {"apps", "tools", "examples", "benchmarks", "tests"},
-    "apps": {"tools", "examples", "benchmarks", "tests"},
-    "tools": {"apps", "examples", "benchmarks", "tests"},
+    "src": {"packages", "apps", "tools", "examples", "benchmarks", "tests", "plugins"},
+    "sdk": {"apps", "tools", "examples", "benchmarks", "tests", "plugins"},
+    "packages": {"apps", "tools", "examples", "benchmarks", "tests", "plugins"},
+    "apps": {"tools", "examples", "benchmarks", "tests", "plugins"},
+    "tools": {"apps", "examples", "benchmarks", "tests", "plugins"},
+    # `src` is omitted here because the public engine/zengy roots live there. Direct plugin
+    # edges into src are checked separately and allow only those public roots.
+    "plugins": {"packages", "apps", "tools", "examples", "benchmarks", "tests"},
 }
 
 
 def app_of(path):
     """`apps/<name>` for application paths, else the top-level directory."""
     parts = path.split("/")
-    return "/".join(parts[:2]) if parts[0] == "apps" and len(parts) > 1 else parts[0]
+    return "/".join(parts[:2]) if parts[0] in {"apps", "plugins"} and len(parts) > 1 else parts[0]
 
 
 def layer_of(path):
@@ -55,6 +60,29 @@ def module_layer(path):
     if path == "src/zengy.zig" or path.startswith("src/bootstrap/"):
         return "sdk"
     return layer_of(path)
+
+
+def check_plugin_edges(mods, edges, errors):
+    """Plugins may use public SDK roots and local modules from their own plugin only."""
+    public_roots = {"src/engine.zig", "src/zengy.zig"}
+    for a, b in edges:
+        plugin_path = mods[a]
+        if module_layer(plugin_path) != "plugins":
+            continue
+        target_path = mods[b]
+        target_layer = module_layer(target_path)
+        if target_layer == "plugins":
+            if app_of(plugin_path) != app_of(target_path):
+                errors.append(
+                    f"build: plugin module '{a}' ({plugin_path}) imports another plugin's module '{b}' ({target_path})"
+                )
+            continue
+        if target_path in public_roots:
+            continue
+        if target_layer:
+            errors.append(
+                f"build: plugin module '{a}' ({plugin_path}) imports non-public {target_layer} module '{b}' ({target_path})"
+            )
 
 
 def read_build(root):
@@ -141,6 +169,8 @@ def check_sources(root, errors):
                         tl = layer_of(target)
                         if target.startswith("..") or (tl and tl != layer and tl in forbidden):
                             errors.append(f"{rel}:{i}: '{layer}' source imports '{target}' (layer '{tl or 'outside repo'}')")
+                        elif layer == "plugins" and tl == "plugins" and app_of(rel) != app_of(target):
+                            errors.append(f"{rel}:{i}: plugin source imports another plugin's source '{target}'")
 
 
 SHIPPED_LAYERS = {"src", "packages", "apps", "third_party"}
@@ -258,6 +288,7 @@ def check(root):
             la, lb = module_layer(mods[a]), module_layer(mods[b])
             if la in FORBIDDEN and lb in FORBIDDEN[la]:
                 errors.append(f"build: {la} module '{a}' ({mods[a]}) imports {lb} module '{b}' ({mods[b]})")
+        check_plugin_edges(mods, edges, errors)
         for u in unclassified:
             errors.append(f"build: unclassified dependency the guard cannot resolve: {u}")
         graph = {}
@@ -313,6 +344,13 @@ def self_test():
             'pkg_mod.addImport("engine", engine_mod);\napp_mod.addImport("pkg", pkg_mod);\n' + extra
         )
 
+    def plugin(extra=""):
+        return (
+            'const engine_mod = b.addModule("engine", .{\n        .root_source_file = b.path("src/engine.zig"),\n    });\n'
+            'const plugin_mod = b.createModule(.{\n        .root_source_file = b.path("plugins/inventory/src/plugin.zig"),\n    });\n'
+            'plugin_mod.addImport("engine", engine_mod);\n' + extra
+        )
+
     base = {"src/engine.zig": "", "packages/pkg/src/pkg.zig": "", "apps/ed/src/app.zig": "",
             "apps/ed/tests/int_tests.zig": '@import("../../../packages/pkg/src/pkg.zig")'}
     pkg2 = 'const pkg2_mod = b.createModule(.{\n        .root_source_file = b.path("packages/pkg2/src/p.zig"),\n    });\n'
@@ -323,6 +361,10 @@ def self_test():
     row = lambda m, c, n="": f"| `{m}` | {c} | {('`' + n + '`') if n else ''} |\n"
     catalog = '.{ .name = "pkg", .entry = "src/pkg.zig", .summary = "x" },\n'
     full = dict(base, **more)
+    plugin_base = dict(base, **{"plugins/inventory/src/plugin.zig": ""})
+    plugin_helper = 'const helper_mod = b.createModule(.{\n        .root_source_file = b.path("plugins/inventory/src/helper.zig"),\n    });\nplugin_mod.addImport("helper", helper_mod);\n'
+    internal_mod = 'const internal_mod = b.createModule(.{\n        .root_source_file = b.path("src/core/scheduler.zig"),\n    });\nplugin_mod.addImport("scheduler", internal_mod);\n'
+    plugin2_mod = 'const plugin2_mod = b.createModule(.{\n        .root_source_file = b.path("plugins/combat/src/plugin.zig"),\n    });\nplugin_mod.addImport("combat", plugin2_mod);\n'
     cases = [
         ("valid graph and legitimate app integration test", dict(base, **{"build.zig": build()}), False, ""),
         ("package imports application", dict(base, **{"build.zig": build('pkg_mod.addImport("app", app_mod);\n')}), True, "imports apps module"),
@@ -344,6 +386,15 @@ def self_test():
         ("installable module without catalog entry", dict(base, **{"build.zig": build(), "packages/README.md": readme([row("engine", "sdk"), row("pkg", "installable", "pkg")]), "tools/cli/catalog.zig": ""}), True, "no CLI catalog entry"),
         ("SDK namespace needs no package catalog entry", dict(base, **{"build.zig": build(), "packages/README.md": readme([row("engine", "sdk"), row("pkg", "sdk")]), "tools/cli/catalog.zig": ""}), False, ""),
         ("classified module matching catalog", dict(base, **{"build.zig": build(), "packages/README.md": readme([row("engine", "sdk"), row("pkg", "installable", "pkg")]), "tools/cli/catalog.zig": catalog}), False, ""),
+        ("plugin imports public engine module", dict(plugin_base, **{"build.zig": plugin()}), False, ""),
+        ("plugin may import a local module", dict(plugin_base, **{"build.zig": plugin(plugin_helper), "plugins/inventory/src/helper.zig": ""}), False, ""),
+        ("plugin cannot import internal engine module", dict(plugin_base, **{"build.zig": plugin(internal_mod), "src/core/scheduler.zig": ""}), True, "non-public src module"),
+        ("plugin cannot import application module", dict(plugin_base, **{"build.zig": plugin('const app_mod = b.createModule(.{\n        .root_source_file = b.path("apps/ed/src/app.zig"),\n    });\nplugin_mod.addImport("app", app_mod);\n')}), True, "plugins module"),
+        ("engine cannot import gameplay plugin", dict(plugin_base, **{"build.zig": plugin('engine_mod.addImport("plugin", plugin_mod);\n')}), True, "src module"),
+        ("plugin cannot import another plugin module", dict(plugin_base, **{"build.zig": plugin(plugin2_mod), "plugins/combat/src/plugin.zig": ""}), True, "another plugin's module"),
+        ("plugin source may import a sibling source in the same plugin", dict(plugin_base, **{"plugins/inventory/src/plugin.zig": '@import("helper.zig")', "plugins/inventory/src/helper.zig": ""}), False, ""),
+        ("plugin source cannot reach internal engine source", dict(plugin_base, **{"plugins/inventory/src/plugin.zig": '@import("../../../../src/core/scheduler.zig")'}), True, "source imports"),
+        ("plugin source cannot import another plugin source", dict(plugin_base, **{"plugins/inventory/src/plugin.zig": '@import("../../combat/src/plugin.zig")', "plugins/combat/src/plugin.zig": ""}), True, "another plugin's source"),
     ]
     failed = 0
     for name, files, expect_fail, needle in cases:

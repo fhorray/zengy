@@ -5,6 +5,7 @@
 //! - `packages`: prints resolved topological module order and registered providers.
 //! - `test-scenario`: runs a deterministic TOML scenario and outputs a structured JSON report.
 //! - `list-official`: lists official native plugin packages; integrated SDK features are aliases.
+//! - `plugin new|list|info|validate`: scaffolds, discovers, and inspects descriptive plugin metadata.
 //! - `new <name>`: scaffolds a game.toml + starter Python script + IDE typings project.
 //! - `typings`: writes Python `.pyi` stubs (`typings/`) and `pyrightconfig.json` in CWD.
 //! - `add <plugin>`: installs an official or community native plugin; integrated SDK names are
@@ -28,6 +29,8 @@ const testing_sdk = @import("testing_sdk");
 const install = @import("install.zig");
 const catalog = @import("catalog.zig");
 const project = @import("project.zig");
+const plugin_manifest = @import("plugin_manifest.zig");
+const plugin_commands = @import("plugin_commands.zig");
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
@@ -71,6 +74,68 @@ pub fn main(init: std.process.Init) !void {
         for (catalog.OFFICIAL_PACKAGES) |pkg| {
             std.debug.print("  - {s:<18} {s}\n", .{ pkg.name, pkg.summary });
         }
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "plugin")) {
+        const action = args_it.next() orelse {
+            std.debug.print("Usage: zengy plugin <new|list|info|validate> [arguments]\n", .{});
+            return;
+        };
+        if (std.mem.eql(u8, action, "new")) {
+            const id = args_it.next() orelse {
+                std.debug.print("Usage: zengy plugin new <plugin-id> <new-directory>\n", .{});
+                return;
+            };
+            const destination = args_it.next() orelse {
+                std.debug.print("Usage: zengy plugin new <plugin-id> <new-directory>\n", .{});
+                return;
+            };
+            try plugin_commands.scaffold(allocator, init.io, id, destination);
+            return;
+        }
+        if (std.mem.eql(u8, action, "list")) {
+            const root = args_it.next() orelse ".";
+            try plugin_commands.listLocal(allocator, init.io, root);
+            return;
+        }
+        const path = args_it.next() orelse "zengy.plugin.toml";
+        const manifest_dir = std.fs.path.dirname(path) orelse ".";
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const source = std.Io.Dir.cwd().readFileAlloc(init.io, path, arena, .limited(512 * 1024)) catch |err| {
+            std.debug.print("Cannot read plugin manifest '{s}': {s}\n", .{ path, @errorName(err) });
+            return err;
+        };
+        const metadata = plugin_manifest.parse(arena, source) catch |err| {
+            std.debug.print("Invalid plugin manifest '{s}': {s}\n", .{ path, @errorName(err) });
+            return err;
+        };
+        if (std.mem.eql(u8, action, "validate")) {
+            const runtime_path = try std.fs.path.join(arena, &.{ manifest_dir, metadata.runtime_entry });
+            _ = std.Io.Dir.cwd().readFileAlloc(init.io, runtime_path, arena, .limited(1024 * 1024)) catch |err| {
+                std.debug.print("Runtime entry '{s}' is not readable: {s}\n", .{ runtime_path, @errorName(err) });
+                return error.InvalidPluginEntry;
+            };
+            std.debug.print("Plugin manifest valid: {s} ({s} {s})\n", .{ metadata.id, metadata.name, metadata.version });
+            return;
+        }
+        if (std.mem.eql(u8, action, "info")) {
+            std.debug.print("Plugin: {s} ({s})\nVersion: {s}\nEngine: {s}\nRuntime: {s}\nHeadless: {}\nRendering: {}\n", .{
+                metadata.name,
+                metadata.id,
+                metadata.version,
+                metadata.engine,
+                metadata.runtime_entry,
+                metadata.headless,
+                metadata.rendering,
+            });
+            if (metadata.description.len > 0) std.debug.print("Description: {s}\n", .{metadata.description});
+            if (metadata.license.len > 0) std.debug.print("License: {s}\n", .{metadata.license});
+            return;
+        }
+        std.debug.print("Unknown plugin action '{s}'. Usage: zengy plugin <new|list|info|validate> [arguments]\n", .{action});
         return;
     }
 
@@ -193,7 +258,7 @@ pub fn main(init: std.process.Init) !void {
         }
     } else {
         std.debug.print(
-            "Unknown command '{s}'. Available: new <name>, run, install, add <plugin>, doctor, packages, test-scenario, list-official, typings. Planned: build, test, editor, export.\n",
+            "Unknown command '{s}'. Available: new <name>, run, install, add <plugin>, plugin <new|list|info|validate>, doctor, packages, test-scenario, list-official, typings. Planned: build, test, editor, export.\n",
             .{cmd},
         );
     }

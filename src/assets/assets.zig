@@ -341,6 +341,23 @@ pub const AssetService = struct {
     }
 };
 
+/// Registers an importer as owned by the plugin currently building in `app`.
+/// The importer is removed automatically if that plugin rolls back or stops.
+pub fn registerPluginImporter(app: *engine.App, desc: ImporterDescriptor) !void {
+    const owner_id = app.currentPluginOwnerId() orelse return error.NotBuildingPlugin;
+    const service = app.resources.get(AssetService) orelse return error.AssetServiceUnavailable;
+    var owned_desc = desc;
+    owned_desc.owner_id = owner_id;
+    try service.registerImporter(owned_desc);
+    errdefer _ = service.unregisterImportersByOwner(owner_id);
+    try app.registerPluginCleanup(@ptrCast(service), unregisterOwnedImporters);
+}
+
+fn unregisterOwnedImporters(context: *anyopaque, owner_id: u64) void {
+    const service: *AssetService = @ptrCast(@alignCast(context));
+    _ = service.unregisterImportersByOwner(owner_id);
+}
+
 fn buildModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
     try app.resources.insert(AssetService, AssetService.init(app.allocator));

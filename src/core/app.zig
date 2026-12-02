@@ -59,6 +59,21 @@ pub const AppConfig = struct {
     parallel_threads: ?usize = null,
 };
 
+const PluginCleanup = struct {
+    owner_id: u64,
+    context: *anyopaque,
+    callback: *const fn (*anyopaque, u64) void,
+
+    fn run(self: PluginCleanup) void {
+        self.callback(self.context, self.owner_id);
+    }
+};
+
+const PluginRegistration = struct {
+    id: []const u8,
+    remove_config: *const fn (*App) void,
+};
+
 /// Root application container composing all core subsystems.
 pub const App = struct {
     allocator: std.mem.Allocator,
@@ -74,6 +89,10 @@ pub const App = struct {
     types: reflection_mod.TypeRegistry,
     diagnostics: diagnostics_mod.Diagnostics,
     plugin_host: ?*abi_mod.PluginHost,
+    active_plugin_owner_id: u64 = 0,
+    plugin_cleanups: std.ArrayList(PluginCleanup) = .empty,
+    plugin_registrations: std.ArrayList(PluginRegistration) = .empty,
+    plugin_registration_depth: u32 = 0,
     parallel_io: ?*std.Io.Threaded = null,
     should_quit: bool,
 
@@ -112,6 +131,8 @@ pub const App = struct {
             self.plugin_host = null;
         }
         self.modules.deinit();
+        self.plugin_cleanups.deinit(self.allocator);
+        self.plugin_registrations.deinit(self.allocator);
         self.services.deinit();
         self.types.deinit();
         self.resources.deinit();
@@ -150,50 +171,221 @@ pub const App = struct {
     }
 
     /// Registers a statically known Zig plugin through the module lifecycle adapter.
-    ///
-    /// `Plugin.build(app)` is required. Optional `start(app) !void`, `stop(app) void`,
-    /// and `rollback(app) void` hooks are forwarded to the module registry. Plugins are
-    /// identified by their Zig type name; registering the same plugin type twice returns
-    /// `DuplicateModule`. Registration is allowed only before initialization.
+    /// Plugins declare a stable `id` and `build(app) !void`; configurable plugins may
+    /// also declare `Config` and accept it as the second `build` argument.
     pub fn addPlugin(self: *App, comptime Plugin: type) !void {
+        if (@hasDecl(Plugin, "Config")) {
+            try self.addPluginWithConfig(Plugin, Plugin.Config{});
+        } else {
+            try self.addPluginWithConfig(Plugin, {});
+        }
+    }
+
+    /// Registers a plugin with its typed configuration. Re-registering the same ID
+    /// with an equivalent configuration is idempotent; a different configuration fails.
+    pub fn addPluginWithConfig(
+        self: *App,
+        comptime Plugin: type,
+        config: if (@hasDecl(Plugin, "Config")) Plugin.Config else void,
+    ) !void {
+        const outermost_registration = self.plugin_registration_depth == 0;
+        const registration_checkpoint = self.plugin_registrations.items.len;
+        self.plugin_registration_depth += 1;
+        defer self.plugin_registration_depth -= 1;
+        errdefer if (outermost_registration) self.rollbackPluginRegistrations(registration_checkpoint);
+
+        if (!@hasDecl(Plugin, "id")) @compileError("Zig plugins must declare pub const id");
+        if (!@hasDecl(Plugin, "build")) @compileError("Zig plugins must declare pub fn build");
+        if (@hasDecl(Plugin, "Config")) {
+            if (!@hasDecl(Plugin.Config, "eql")) @compileError("plugin Config must declare pub fn eql(a: Config, b: Config) bool");
+        } else if (@TypeOf(config) != void) {
+            @compileError("plugin without Config must use addPlugin or pass void");
+        }
+
+        const plugin_id = Plugin.id;
+        if (plugin_id.len == 0) @compileError("plugin id must not be empty");
+        const ConfigRecord = PluginConfig(Plugin);
+        if (self.modules.getState(plugin_id) != null) {
+            const existing = self.resources.get(ConfigRecord) orelse return error.DuplicateModule;
+            if (comptime @hasDecl(Plugin, "Config")) {
+                if (Plugin.Config.eql(existing.value, config)) return;
+            } else {
+                return;
+            }
+            return error.PluginConfigurationConflict;
+        }
+        if (self.state != .created and self.state != .configured) return error.InvalidAppState;
+        try self.resources.insert(ConfigRecord, .{ .value = config });
+        errdefer {
+            _ = self.modules.unregisterDiscovered(plugin_id);
+            _ = self.resources.remove(ConfigRecord);
+        }
         try self.registerModule(PluginModule(Plugin).module());
+        try self.plugin_registrations.append(self.allocator, .{
+            .id = plugin_id,
+            .remove_config = removePluginConfig(Plugin),
+        });
+        if (@hasDecl(Plugin, "dependencies")) {
+            inline for (Plugin.dependencies) |Dependency| try self.ensurePlugin(Dependency);
+        }
+        if (outermost_registration) self.plugin_registrations.items.len = registration_checkpoint;
+    }
+
+    fn removePluginConfig(comptime Plugin: type) *const fn (*App) void {
+        const ConfigRecord = PluginConfig(Plugin);
+        const Callback = struct {
+            fn remove(app: *App) void {
+                _ = app.resources.remove(ConfigRecord);
+            }
+        };
+        return Callback.remove;
+    }
+
+    fn rollbackPluginRegistrations(self: *App, checkpoint: usize) void {
+        while (self.plugin_registrations.items.len > checkpoint) {
+            const registration = self.plugin_registrations.pop().?;
+            _ = self.modules.unregisterDiscovered(registration.id);
+            registration.remove_config(self);
+        }
+    }
+
+    /// Ensures a typed plugin dependency is registered, preserving any configuration
+    /// already selected by the application or another framework.
+    pub fn ensurePlugin(self: *App, comptime Plugin: type) !void {
+        if (!@hasDecl(Plugin, "id")) @compileError("Zig plugins must declare pub const id");
+        if (self.modules.getState(Plugin.id) != null) {
+            if (!self.resources.contains(PluginConfig(Plugin))) return error.PluginIdentityConflict;
+            return;
+        }
+        try self.addPlugin(Plugin);
+    }
+
+    /// Returns whether a plugin with the type's stable ID has been registered.
+    pub fn hasPlugin(self: *const App, comptime Plugin: type) bool {
+        if (!@hasDecl(Plugin, "id")) @compileError("Zig plugins must declare pub const id");
+        return self.modules.getState(Plugin.id) != null;
+    }
+
+    /// Returns the lifecycle state of a registered plugin by its stable ID.
+    pub fn pluginState(self: *const App, id: []const u8) ?module_mod.ModuleLifecycleState {
+        return self.modules.getState(id);
+    }
+
+    fn PluginConfig(comptime Plugin: type) type {
+        return struct { value: if (@hasDecl(Plugin, "Config")) Plugin.Config else void };
     }
 
     fn PluginModule(comptime Plugin: type) type {
         return struct {
             const adapter = @This();
-            const plugin_id = std.fmt.comptimePrint("zig.plugin:{s}", .{@typeName(Plugin)});
+            const plugin_id = Plugin.id;
+            const plugin_capability = "zengy.plugin/" ++ Plugin.id;
+            const provided_capabilities = [_][]const u8{plugin_capability};
+            const required_capabilities = dependencyCapabilities(Plugin);
+            const ConfigRecord = PluginConfig(Plugin);
 
             fn appFrom(raw_app: *anyopaque) *App {
                 return @ptrCast(@alignCast(raw_app));
             }
 
             fn build(raw_app: *anyopaque) anyerror!void {
-                try Plugin.build(appFrom(raw_app));
+                const app = appFrom(raw_app);
+                const config = app.resources.get(ConfigRecord).?.value;
+                const previous_owner = app.active_plugin_owner_id;
+                app.active_plugin_owner_id = pluginOwnerId(Plugin.id);
+                defer app.active_plugin_owner_id = previous_owner;
+                if (comptime @hasDecl(Plugin, "Config")) {
+                    try Plugin.build(app, config);
+                } else {
+                    try Plugin.build(app);
+                }
             }
 
             fn rollback(raw_app: *anyopaque) void {
-                if (@hasDecl(Plugin, "rollback")) Plugin.rollback(appFrom(raw_app));
+                const app = appFrom(raw_app);
+                const previous_owner = app.active_plugin_owner_id;
+                app.active_plugin_owner_id = pluginOwnerId(Plugin.id);
+                defer app.active_plugin_owner_id = previous_owner;
+                if (@hasDecl(Plugin, "rollback")) Plugin.rollback(app);
+                app.cleanupPluginOwnedRegistrations(app.active_plugin_owner_id);
+                _ = app.resources.remove(ConfigRecord);
             }
 
             fn start(raw_app: *anyopaque) anyerror!void {
-                if (@hasDecl(Plugin, "start")) try Plugin.start(appFrom(raw_app));
+                const app = appFrom(raw_app);
+                const previous_owner = app.active_plugin_owner_id;
+                app.active_plugin_owner_id = pluginOwnerId(Plugin.id);
+                defer app.active_plugin_owner_id = previous_owner;
+                if (@hasDecl(Plugin, "start")) try Plugin.start(app);
             }
 
             fn stop(raw_app: *anyopaque) void {
-                if (@hasDecl(Plugin, "stop")) Plugin.stop(appFrom(raw_app));
+                const app = appFrom(raw_app);
+                const previous_owner = app.active_plugin_owner_id;
+                app.active_plugin_owner_id = pluginOwnerId(Plugin.id);
+                defer app.active_plugin_owner_id = previous_owner;
+                if (@hasDecl(Plugin, "stop")) Plugin.stop(app);
+                app.cleanupPluginOwnedRegistrations(app.active_plugin_owner_id);
+                _ = app.resources.remove(ConfigRecord);
             }
 
             fn module() module_mod.Module {
                 return .{
-                    .descriptor = .{ .id = plugin_id, .version = "1" },
+                    .descriptor = .{
+                        .id = plugin_id,
+                        .version = if (@hasDecl(Plugin, "version")) Plugin.version else "0.1.0",
+                        .provides_capabilities = &provided_capabilities,
+                        .required_capabilities = &required_capabilities,
+                    },
                     .build = adapter.build,
-                    .rollback = if (@hasDecl(Plugin, "rollback")) adapter.rollback else null,
+                    .rollback = adapter.rollback,
                     .start = if (@hasDecl(Plugin, "start")) adapter.start else null,
-                    .stop = if (@hasDecl(Plugin, "stop")) adapter.stop else null,
+                    .stop = adapter.stop,
                 };
             }
         };
+    }
+
+    fn dependencyCapabilities(comptime Plugin: type) [if (@hasDecl(Plugin, "dependencies")) Plugin.dependencies.len else 0][]const u8 {
+        const count = if (@hasDecl(Plugin, "dependencies")) Plugin.dependencies.len else 0;
+        var capabilities: [count][]const u8 = undefined;
+        if (@hasDecl(Plugin, "dependencies")) {
+            inline for (Plugin.dependencies, 0..) |Dependency, index| {
+                capabilities[index] = "zengy.plugin/" ++ Dependency.id;
+            }
+        }
+        return capabilities;
+    }
+
+    fn pluginOwnerId(plugin_id: []const u8) u64 {
+        const value = std.hash.Wyhash.hash(0x7a656e6779706c75, plugin_id);
+        return if (value == 0) 1 else value;
+    }
+
+    fn cleanupPluginOwnedRegistrations(self: *App, owner_id: u64) void {
+        _ = self.scheduler.removeSystemsByOwner(owner_id);
+        _ = self.events.unsubscribeByOwner(owner_id);
+        _ = self.types.unregisterByOwner(owner_id);
+        var i: usize = 0;
+        while (i < self.plugin_cleanups.items.len) {
+            const cleanup = self.plugin_cleanups.items[i];
+            if (cleanup.owner_id != owner_id) {
+                i += 1;
+                continue;
+            }
+            _ = self.plugin_cleanups.orderedRemove(i);
+            cleanup.run();
+        }
+    }
+
+    /// Registers a subsystem cleanup to run when the currently building plugin rolls back or stops.
+    pub fn registerPluginCleanup(self: *App, context: *anyopaque, callback: *const fn (*anyopaque, u64) void) !void {
+        if (self.active_plugin_owner_id == 0) return error.NotBuildingPlugin;
+        try self.plugin_cleanups.append(self.allocator, .{
+            .owner_id = self.active_plugin_owner_id,
+            .context = context,
+            .callback = callback,
+        });
     }
 
     /// Pre-registers a Zig component type in the `World`.
@@ -203,7 +395,28 @@ pub const App = struct {
 
     /// Registers a system descriptor in the `Scheduler`.
     pub fn addSystem(self: *App, desc: scheduler_mod.SystemDescriptor) !void {
-        try self.scheduler.addSystem(desc);
+        var owned_desc = desc;
+        if (owned_desc.owner_id == 0) owned_desc.owner_id = self.active_plugin_owner_id;
+        try self.scheduler.addSystem(owned_desc);
+    }
+
+    /// Disables a registered system before initialization; returns false when no ID matches.
+    pub fn disableSystem(self: *App, name: []const u8) !bool {
+        if (self.state != .created and self.state != .configured) return error.InvalidAppState;
+        return self.scheduler.removeSystem(name);
+    }
+
+    /// Replaces a system before initialization while preserving its ID and ordering edges.
+    pub fn replaceSystem(self: *App, desc: scheduler_mod.SystemDescriptor) !void {
+        if (self.state != .created and self.state != .configured) return error.InvalidAppState;
+        var owned_desc = desc;
+        if (owned_desc.owner_id == 0) owned_desc.owner_id = self.active_plugin_owner_id;
+        try self.scheduler.replaceSystem(owned_desc);
+    }
+
+    /// Returns the stable owner ID for registrations made by the currently building plugin.
+    pub fn currentPluginOwnerId(self: *const App) ?u64 {
+        return if (self.active_plugin_owner_id == 0) null else self.active_plugin_owner_id;
     }
 
     /// Constructs a `SystemContext` for the current frame delta time.

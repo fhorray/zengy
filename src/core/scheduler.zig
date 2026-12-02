@@ -77,12 +77,28 @@ pub const SystemContext = struct {
 /// Signature implemented by all ECS system callbacks.
 pub const SystemFn = *const fn (ctx: *SystemContext) anyerror!void;
 
+/// Declares a compile-time named system set. Use its `id` in `SystemDescriptor.sets` and
+/// `before_sets`/`after_sets` to keep set identifiers centralized.
+pub fn SystemSet(comptime id: []const u8) type {
+    return struct {
+        pub const name = id;
+    };
+}
+
 /// Optional predicate gating whether a system executes on a given frame/tick.
 pub const RunConditionFn = *const fn (ctx: *const SystemContext) bool;
 
 /// Registration metadata controlling stage placement, ordering constraints, and access hints.
 pub const SystemDescriptor = struct {
     name: []const u8,
+    /// Named sets this system belongs to. Set IDs are stable within the application.
+    sets: []const []const u8 = &.{},
+    /// Systems in these sets run before this system in the same stage.
+    after_sets: []const []const u8 = &.{},
+    /// Systems in these sets run after this system in the same stage.
+    before_sets: []const []const u8 = &.{},
+    /// Plugin or subsystem that registered this system; zero denotes an unowned system.
+    owner_id: u64 = 0,
     stage: Stage = .update,
     run: SystemFn,
     run_if: ?RunConditionFn = null,
@@ -96,6 +112,10 @@ pub const SystemDescriptor = struct {
 
 const StoredSystem = struct {
     name: []const u8,
+    sets: []const []const u8,
+    after_sets: []const []const u8,
+    before_sets: []const []const u8,
+    owner_id: u64,
     stage: Stage,
     run: SystemFn,
     run_if: ?RunConditionFn,
@@ -116,6 +136,9 @@ pub const SchedulerError = error{
     UnknownSystemDependency,
     InvalidSelfDependency,
     InvalidCrossStageDependency,
+    UnknownSystemSet,
+    UnknownSystem,
+    SystemStageMismatch,
     InvalidDeltaTime,
     InvalidFixedTimestep,
     OutOfMemory,
@@ -185,6 +208,9 @@ pub const Scheduler = struct {
         for (0..Stage.count) |i| {
             for (self.stages[i].items) |sys| {
                 self.allocator.free(sys.name);
+                freeStringSlice(self.allocator, sys.sets);
+                freeStringSlice(self.allocator, sys.after_sets);
+                freeStringSlice(self.allocator, sys.before_sets);
                 freeStringSlice(self.allocator, sys.reads);
                 freeStringSlice(self.allocator, sys.writes);
                 freeStringSlice(self.allocator, sys.before);
@@ -205,6 +231,13 @@ pub const Scheduler = struct {
         const name_copy = try self.allocator.dupe(u8, desc.name);
         errdefer self.allocator.free(name_copy);
 
+        const sets_copy = try dupeStringSlice(self.allocator, desc.sets);
+        errdefer freeStringSlice(self.allocator, sets_copy);
+        const after_sets_copy = try dupeStringSlice(self.allocator, desc.after_sets);
+        errdefer freeStringSlice(self.allocator, after_sets_copy);
+        const before_sets_copy = try dupeStringSlice(self.allocator, desc.before_sets);
+        errdefer freeStringSlice(self.allocator, before_sets_copy);
+
         const reads_copy = try dupeStringSlice(self.allocator, desc.reads);
         errdefer freeStringSlice(self.allocator, reads_copy);
         const writes_copy = try dupeStringSlice(self.allocator, desc.writes);
@@ -216,6 +249,10 @@ pub const Scheduler = struct {
 
         try self.stages[s_idx].append(self.allocator, .{
             .name = name_copy,
+            .sets = sets_copy,
+            .after_sets = after_sets_copy,
+            .before_sets = before_sets_copy,
+            .owner_id = desc.owner_id,
             .stage = desc.stage,
             .run = desc.run,
             .run_if = desc.run_if,
@@ -227,6 +264,118 @@ pub const Scheduler = struct {
             .thread_affinity = desc.thread_affinity,
         });
         self.dirty[s_idx] = true;
+        self.dropBatchPlan(s_idx);
+    }
+
+    /// Replaces a registered system while preserving its stable ID and dependency edges.
+    /// The replacement must stay in the original stage; its change-detection tick is reset.
+    pub fn replaceSystem(self: *Scheduler, desc: SystemDescriptor) !void {
+        const old_stage = desc.stage;
+        const index = self.findSystemIndex(old_stage, desc.name) orelse {
+            if (self.findSystemStage(desc.name) != null) return error.SystemStageMismatch;
+            return error.UnknownSystem;
+        };
+        const replacement = try self.copySystem(desc);
+        const old = self.stages[@intFromEnum(old_stage)].items[index];
+        self.stages[@intFromEnum(old_stage)].items[index] = replacement;
+        self.freeSystem(old);
+        const stage_index = @intFromEnum(old_stage);
+        self.dirty[stage_index] = true;
+        self.dropBatchPlan(stage_index);
+    }
+
+    /// Removes a registered system and invalidates its compiled stage and parallel plan.
+    pub fn removeSystem(self: *Scheduler, name: []const u8) bool {
+        const stage = self.findSystemStage(name) orelse return false;
+        const stage_index = @intFromEnum(stage);
+        const index = self.findSystemIndex(stage, name).?;
+        const removed = self.stages[stage_index].orderedRemove(index);
+        self.freeSystem(removed);
+        self.dirty[stage_index] = true;
+        self.dropBatchPlan(stage_index);
+        return true;
+    }
+
+    /// Removes every system registered by `owner_id`, returning the number removed.
+    pub fn removeSystemsByOwner(self: *Scheduler, owner_id: u64) usize {
+        if (owner_id == 0) return 0;
+        var removed_count: usize = 0;
+        for (0..Stage.count) |stage_index| {
+            var index = self.stages[stage_index].items.len;
+            while (index > 0) {
+                index -= 1;
+                if (self.stages[stage_index].items[index].owner_id != owner_id) continue;
+                const removed = self.stages[stage_index].orderedRemove(index);
+                self.freeSystem(removed);
+                removed_count += 1;
+                self.dirty[stage_index] = true;
+                self.dropBatchPlan(stage_index);
+            }
+        }
+        return removed_count;
+    }
+
+    fn findSystemStage(self: *const Scheduler, name: []const u8) ?Stage {
+        for (self.stages, 0..) |stage, stage_index| {
+            for (stage.items) |system| {
+                if (std.mem.eql(u8, system.name, name)) return @enumFromInt(stage_index);
+            }
+        }
+        return null;
+    }
+
+    fn findSystemIndex(self: *const Scheduler, stage: Stage, name: []const u8) ?usize {
+        for (self.stages[@intFromEnum(stage)].items, 0..) |system, index| {
+            if (std.mem.eql(u8, system.name, name)) return index;
+        }
+        return null;
+    }
+
+    fn copySystem(self: *Scheduler, desc: SystemDescriptor) !StoredSystem {
+        const name_copy = try self.allocator.dupe(u8, desc.name);
+        errdefer self.allocator.free(name_copy);
+        const sets_copy = try dupeStringSlice(self.allocator, desc.sets);
+        errdefer freeStringSlice(self.allocator, sets_copy);
+        const after_sets_copy = try dupeStringSlice(self.allocator, desc.after_sets);
+        errdefer freeStringSlice(self.allocator, after_sets_copy);
+        const before_sets_copy = try dupeStringSlice(self.allocator, desc.before_sets);
+        errdefer freeStringSlice(self.allocator, before_sets_copy);
+        const reads_copy = try dupeStringSlice(self.allocator, desc.reads);
+        errdefer freeStringSlice(self.allocator, reads_copy);
+        const writes_copy = try dupeStringSlice(self.allocator, desc.writes);
+        errdefer freeStringSlice(self.allocator, writes_copy);
+        const before_copy = try dupeStringSlice(self.allocator, desc.before);
+        errdefer freeStringSlice(self.allocator, before_copy);
+        const after_copy = try dupeStringSlice(self.allocator, desc.after);
+        errdefer freeStringSlice(self.allocator, after_copy);
+        return .{
+            .name = name_copy,
+            .sets = sets_copy,
+            .after_sets = after_sets_copy,
+            .before_sets = before_sets_copy,
+            .owner_id = desc.owner_id,
+            .stage = desc.stage,
+            .run = desc.run,
+            .run_if = desc.run_if,
+            .reads = reads_copy,
+            .writes = writes_copy,
+            .before = before_copy,
+            .after = after_copy,
+            .exclusive = desc.exclusive,
+            .thread_affinity = desc.thread_affinity,
+            .last_run_tick = 0,
+        };
+    }
+
+    fn freeSystem(self: *Scheduler, system: StoredSystem) void {
+        self.allocator.free(system.name);
+        freeStringSlice(self.allocator, system.sets);
+        freeStringSlice(self.allocator, system.after_sets);
+        freeStringSlice(self.allocator, system.before_sets);
+        freeStringSlice(self.allocator, system.reads);
+        freeStringSlice(self.allocator, system.writes);
+        freeStringSlice(self.allocator, system.before);
+        freeStringSlice(self.allocator, system.after);
     }
 
     /// Returns whether a system with this identifier is registered in any stage.
@@ -235,6 +384,26 @@ pub const Scheduler = struct {
             for (stage.items) |system| {
                 if (std.mem.eql(u8, system.name, name)) return true;
             }
+        }
+        return false;
+    }
+
+    fn containsName(names: []const []const u8, name: []const u8) bool {
+        for (names) |item| if (std.mem.eql(u8, item, name)) return true;
+        return false;
+    }
+
+    fn addEdge(self: *Scheduler, adj: []std.ArrayList(usize), indegree: []usize, from: usize, to: usize) !void {
+        // Set membership and explicit system constraints can describe the same edge.
+        for (adj[from].items) |existing| if (existing == to) return;
+        try adj[from].append(self.allocator, to);
+        indegree[to] += 1;
+    }
+
+    /// Returns whether a system belongs to a named set in the requested stage.
+    pub fn hasSystemInSet(self: *const Scheduler, stage: Stage, set_id: []const u8, system_name: []const u8) bool {
+        for (self.stages[@intFromEnum(stage)].items) |sys| {
+            if (std.mem.eql(u8, sys.name, system_name)) return containsName(sys.sets, set_id);
         }
         return false;
     }
@@ -251,7 +420,7 @@ pub const Scheduler = struct {
         }
 
         // Adjacency matrix / edges: u -> v means u runs before v
-        var adj = try self.allocator.alloc(std.ArrayList(usize), n);
+        const adj = try self.allocator.alloc(std.ArrayList(usize), n);
         defer {
             for (adj) |*list| list.deinit(self.allocator);
             self.allocator.free(adj);
@@ -268,8 +437,7 @@ pub const Scheduler = struct {
                 var found = false;
                 for (systems, 0..) |other, j| {
                     if (i != j and std.mem.eql(u8, other.name, target_name)) {
-                        try adj[i].append(self.allocator, j);
-                        indegree[j] += 1;
+                        try self.addEdge(adj, indegree, i, j);
                         found = true;
                         break;
                     }
@@ -291,8 +459,7 @@ pub const Scheduler = struct {
                 var found = false;
                 for (systems, 0..) |other, j| {
                     if (i != j and std.mem.eql(u8, other.name, dep_name)) {
-                        try adj[j].append(self.allocator, i);
-                        indegree[i] += 1;
+                        try self.addEdge(adj, indegree, j, i);
                         found = true;
                         break;
                     }
@@ -308,6 +475,26 @@ pub const Scheduler = struct {
                     }
                     return error.UnknownSystemDependency;
                 }
+            }
+            for (sys.after_sets) |set_id| {
+                var found = false;
+                for (systems, 0..) |other, j| {
+                    if (j != i and containsName(other.sets, set_id)) {
+                        try self.addEdge(adj, indegree, j, i);
+                        found = true;
+                    }
+                }
+                if (!found) try self.validateSetStage(set_id, s_idx);
+            }
+            for (sys.before_sets) |set_id| {
+                var found = false;
+                for (systems, 0..) |other, j| {
+                    if (j != i and containsName(other.sets, set_id)) {
+                        try self.addEdge(adj, indegree, i, j);
+                        found = true;
+                    }
+                }
+                if (!found) try self.validateSetStage(set_id, s_idx);
             }
         }
 
@@ -336,6 +523,16 @@ pub const Scheduler = struct {
         }
 
         self.dirty[s_idx] = false;
+    }
+
+    fn validateSetStage(self: *const Scheduler, set_id: []const u8, stage_index: usize) !void {
+        for (self.stages, 0..) |other_stage, other_index| {
+            if (other_index == stage_index) continue;
+            for (other_stage.items) |other| {
+                if (containsName(other.sets, set_id)) return error.InvalidCrossStageDependency;
+            }
+        }
+        return error.UnknownSystemSet;
     }
 
     pub fn buildAll(self: *Scheduler) !void {
@@ -392,6 +589,10 @@ pub const Scheduler = struct {
     fn asDescriptor(sys: StoredSystem) SystemDescriptor {
         return .{
             .name = sys.name,
+            .sets = sys.sets,
+            .after_sets = sys.after_sets,
+            .before_sets = sys.before_sets,
+            .owner_id = sys.owner_id,
             .stage = sys.stage,
             .run = sys.run,
             .reads = sys.reads,
@@ -408,6 +609,10 @@ pub const Scheduler = struct {
         for (b.after) |n| if (std.mem.eql(u8, n, a.name)) return true;
         for (b.before) |n| if (std.mem.eql(u8, n, a.name)) return true;
         for (a.after) |n| if (std.mem.eql(u8, n, b.name)) return true;
+        for (a.before_sets) |set_id| if (containsName(b.sets, set_id)) return true;
+        for (b.after_sets) |set_id| if (containsName(a.sets, set_id)) return true;
+        for (b.before_sets) |set_id| if (containsName(a.sets, set_id)) return true;
+        for (a.after_sets) |set_id| if (containsName(b.sets, set_id)) return true;
         return false;
     }
 
@@ -453,17 +658,16 @@ pub const Scheduler = struct {
 
     /// Removes every system registered after `cp` was taken and marks affected stages for rebuild.
     pub fn rollbackTo(self: *Scheduler, cp: Checkpoint) void {
+        var changed: [Stage.count]bool = @splat(false);
         for (0..Stage.count) |i| {
             while (self.stages[i].items.len > cp[i]) {
                 const sys = self.stages[i].pop().?;
-                self.allocator.free(sys.name);
-                freeStringSlice(self.allocator, sys.reads);
-                freeStringSlice(self.allocator, sys.writes);
-                freeStringSlice(self.allocator, sys.before);
-                freeStringSlice(self.allocator, sys.after);
+                self.freeSystem(sys);
                 self.dirty[i] = true;
+                changed[i] = true;
             }
         }
+        for (changed, 0..) |did_change, i| if (did_change) self.dropBatchPlan(i);
     }
 
     /// Rejects non-finite or non-positive fixed timesteps before they can poison the accumulator.

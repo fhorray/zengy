@@ -75,6 +75,45 @@ test "AssetService unregisters owned importers cleanly on module unload" {
     try testing.expect(svc.resolveImporter("project://a.custom") == null);
 }
 
+test "static plugin importer registration is removed during plugin owner cleanup" {
+    const PluginImp = struct {
+        fn importFn(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {
+            return .{ .kind = try allocator.dupe(u8, "plugin/raw"), .bytes = try allocator.dupe(u8, raw) };
+        }
+    };
+    const ImporterPlugin = struct {
+        pub const id = "tests.asset_importer_plugin";
+        pub const version = "0.1.0";
+        pub const required_capabilities = &.{"engine.assets/1"};
+
+        pub fn build(app: *engine.App) !void {
+            try assets.registerPluginImporter(app, .{
+                .id = "plugin.raw",
+                .extension = ".pluginraw",
+                .import_fn = PluginImp.importFn,
+            });
+            try app.registerPluginCleanup(@ptrCast(app), verifyImporterCleanup);
+        }
+    };
+
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    importer_cleanup_saw_empty = false;
+    try app.registerModule(assets.module());
+    try app.addPlugin(ImporterPlugin);
+    try app.initialize();
+    app.shutdown();
+    try testing.expect(importer_cleanup_saw_empty);
+}
+
+var importer_cleanup_saw_empty = false;
+
+fn verifyImporterCleanup(context: *anyopaque, _: u64) void {
+    const app: *engine.App = @ptrCast(@alignCast(context));
+    const service = app.resources.get(assets.AssetService) orelse return;
+    importer_cleanup_saw_empty = service.importers.items.len == 0;
+}
+
 test "AssetService reuses unloaded slots and keeps reloaded bytes alive until collectGarbage" {
     const RawImp = struct {
         fn importFn(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {

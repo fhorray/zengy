@@ -37,21 +37,42 @@ zig build run-visual-3d -Dzengy-profile=desktop
 
 ## Zig plugins
 
-Use `App.addPlugin` for statically known Zig plugins. Each plugin type has a required
-`build(app) !void` function and may define `start(app) !void`, `stop(app) void`, and
-`rollback(app) void` lifecycle hooks:
+Use `App.addPlugin` for statically known Zig plugins. Each plugin declares a stable `id`
+and a required `build(app) !void` function. A configurable plugin declares `Config`,
+implements `Config.eql(a, b) bool`, and accepts the configuration in `build(app, config)`:
 
 ```zig
 const GamePlugin = struct {
-    pub fn build(app: *zengy.core.App) !void {
+    pub const id = "game.health";
+    pub const Config = struct {
+        starting_health: f32 = 100,
+
+        pub fn eql(a: @This(), b: @This()) bool {
+            return a.starting_health == b.starting_health;
+        }
+    };
+
+    pub fn build(app: *zengy.core.App, config: Config) !void {
         try app.registerComponent(Health);
+        try app.resources.insert(HealthSettings, .{ .starting_health = config.starting_health });
         try app.addSystem(.{ .name = "game.health", .stage = .update, .run = updateHealth });
     }
 };
 
-try app.addPlugin(GamePlugin);
+try app.addPluginWithConfig(GamePlugin, .{ .starting_health = 150 });
 ```
 
-Plugins use the engine's normal module lifecycle order. Register them before `initialize`;
-registering the same type twice returns `error.DuplicateModule`. C ABI extensions continue to
-use the versioned plugin host.
+Plugins use the engine's normal module lifecycle order and must be registered before
+`initialize`. Re-registering the same stable ID and equal configuration is idempotent;
+different configurations return `error.PluginConfigurationConflict`. Plugins without a
+`Config` can use `app.addPlugin(GamePlugin)`. Declare typed dependencies with
+`pub const dependencies = .{ OtherPlugin };`; they join the module capability graph.
+Systems registered from `build` inherit the plugin owner ID and are removed on rollback or
+shutdown. Use `app.currentPluginOwnerId()` with owner-aware event and schema APIs;
+`assets.registerPluginImporter` also registers importer cleanup automatically. Other optional
+subsystems can attach teardown work with `app.registerPluginCleanup(context, callback)`.
+`app.disableSystem` and `app.replaceSystem` work before
+initialization. C ABI extensions continue to use the versioned plugin host independently.
+See [ADR-011](../adr/ADR-011-static-plugin-composition.md) and the
+[plugin guide](../guides/plugins.md) for examples and lifecycle details, and the
+[implementation roadmap](../roadmap/plugin-system-implementation.md) for implementation status.
