@@ -49,6 +49,48 @@ test "ViewRegistry generational handles, resize invalidation, and capability fal
     try testing.expect(v1_reused.generation != v1.generation);
 }
 
+test "ViewRegistry creates default views with configured settings" {
+    var views = prism.ViewRegistry.init(testing.allocator);
+    defer views.deinit();
+    views.default_settings = .{ .anti_aliasing = .taa, .resolution_scale = 0.75, .allow_fallback = false };
+
+    const id = try views.createDefaultView(1920, 1080);
+    const view = views.getView(id).?;
+    try testing.expectEqual(prism.AntiAliasingMode.taa, view.settings.anti_aliasing);
+    try testing.expectEqual(@as(f32, 0.75), view.settings.resolution_scale);
+    try testing.expect(!view.settings.allow_fallback);
+}
+
+test "Forward+ graph orders dynamic GI before opaque lighting when enabled" {
+    var graph = try prism.buildDefaultForwardPlusGraph(testing.allocator, .{
+        .enable_shadows = false,
+        .enable_local_shadows = false,
+        .enable_dynamic_gi = true,
+        .enable_ssao = false,
+        .enable_screen_transport = false,
+        .enable_volumetric = false,
+        .enable_auto_exposure = false,
+        .enable_bloom = false,
+    });
+    defer graph.deinit();
+
+    var schedule = try graph.compile(testing.allocator);
+    defer schedule.deinit();
+
+    var gi_position: ?usize = null;
+    var opaque_position: ?usize = null;
+    for (schedule.order, 0..) |pass_index, order_index| {
+        switch (graph.passes.items[pass_index].kind) {
+            .dynamic_gi => gi_position = order_index,
+            .opaque_lighting => opaque_position = order_index,
+            else => {},
+        }
+    }
+    try testing.expect(gi_position != null);
+    try testing.expect(opaque_position != null);
+    try testing.expect(gi_position.? < opaque_position.?);
+}
+
 test "PassGraph compiles Forward+ schedule via RecordingBackend and rejects invalid graphs" {
     var svc = prism.PrismService.init(testing.allocator);
     defer svc.deinit();
@@ -61,6 +103,8 @@ test "PassGraph compiles Forward+ schedule via RecordingBackend and rejects inva
     var graph = try prism.buildDefaultForwardPlusGraph(testing.allocator, .{
         .enable_shadows = true,
         .enable_ssao = true,
+        .enable_dynamic_gi = true,
+        .enable_screen_transport = true,
         .enable_volumetric = true,
         .enable_bloom = true,
     });
@@ -69,13 +113,27 @@ test "PassGraph compiles Forward+ schedule via RecordingBackend and rejects inva
     try svc.executeGraphForView(view, &graph);
     try testing.expectEqual(@as(u64, 1), rec.frames_begun);
     try testing.expectEqual(@as(u64, 1), rec.frames_ended);
-    try testing.expectEqual(@as(usize, 6), rec.recorded_passes.items.len);
+    try testing.expectEqual(@as(usize, 11), rec.recorded_passes.items.len);
     try testing.expectEqualStrings("Shadow", rec.recorded_passes.items[0].pass_name);
-    try testing.expectEqualStrings("SSAO", rec.recorded_passes.items[1].pass_name);
-    try testing.expectEqualStrings("Forward+", rec.recorded_passes.items[2].pass_name);
-    try testing.expectEqualStrings("Volumetric", rec.recorded_passes.items[3].pass_name);
-    try testing.expectEqualStrings("Bloom", rec.recorded_passes.items[4].pass_name);
-    try testing.expectEqualStrings("PostFX", rec.recorded_passes.items[5].pass_name);
+    try testing.expectEqual(prism.PassKind.shadows, rec.recorded_passes.items[0].pass_kind);
+    try testing.expectEqualStrings("Local Shadows", rec.recorded_passes.items[1].pass_name);
+    try testing.expectEqualStrings("Dynamic GI", rec.recorded_passes.items[2].pass_name);
+    try testing.expectEqual(prism.PassKind.dynamic_gi, rec.recorded_passes.items[2].pass_kind);
+    try testing.expectEqualStrings("SSAO", rec.recorded_passes.items[3].pass_name);
+    try testing.expectEqualStrings("Sky", rec.recorded_passes.items[4].pass_name);
+    try testing.expectEqualStrings("Forward+", rec.recorded_passes.items[5].pass_name);
+    try testing.expectEqualStrings("Screen Transport", rec.recorded_passes.items[6].pass_name);
+    try testing.expectEqualStrings("Volumetric", rec.recorded_passes.items[7].pass_name);
+    try testing.expectEqualStrings("Auto Exposure", rec.recorded_passes.items[8].pass_name);
+    try testing.expectEqualStrings("Bloom", rec.recorded_passes.items[9].pass_name);
+    try testing.expectEqualStrings("PostFX", rec.recorded_passes.items[10].pass_name);
+
+    var ordered = try svc.beginGraphForView(view, &graph);
+    try testing.expectError(error.UnexpectedPassKind, ordered.executePass(.post_process));
+    ordered.deinit();
+    try testing.expectEqual(@as(u64, 2), rec.frames_begun);
+    try testing.expectEqual(@as(u64, 2), rec.frames_ended);
+    try testing.expect(!(svc.views.getView(view).?).history_valid);
 
     // Read-before-write rejection
     var bad_rbw = prism.PassGraph.init(testing.allocator);

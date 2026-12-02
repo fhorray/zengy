@@ -8,6 +8,8 @@ const build_options = @import("build_options");
 
 /// Profile requested by the application.
 pub const Profile = profile_config.Profile;
+/// Rendering defaults accepted for public API parity; unused by headless builds.
+pub const RenderingOptions = profile_config.RenderingOptions;
 
 /// Startup configuration validated before any module is registered.
 pub const Config = struct {
@@ -15,6 +17,8 @@ pub const Config = struct {
     profile: Profile = compiledProfile(),
     /// Retained for source compatibility; headless builds cannot initialize desktop rendering.
     renderer: profile_config.RendererConfig = .{},
+    /// Retained for API parity; headless builds do not create render views.
+    rendering: profile_config.RenderingOptions = .{},
 };
 
 /// Returns the profile selected when this SDK module was built.

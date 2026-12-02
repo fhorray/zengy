@@ -39,6 +39,7 @@ pub const FallbackReason = types.FallbackReason;
 pub const ViewRegistry = types.ViewRegistry;
 pub const PassGraph = pass_graph.PassGraph;
 pub const PassDesc = pass_graph.PassDesc;
+pub const PassKind = pass_graph.PassKind;
 pub const RenderWorld = render_world.RenderWorld;
 pub const RenderInstance = render_world.RenderInstance;
 pub const QueueEntry = render_world.QueueEntry;
@@ -70,8 +71,12 @@ pub const MODULE_OWNER_ID: u64 = 2046;
 /// Feature toggles controlling which passes are active in the default Forward+ graph.
 pub const ForwardPlusGraphOptions = struct {
     enable_shadows: bool = true,
+    enable_local_shadows: bool = true,
+    enable_dynamic_gi: bool = false,
     enable_ssao: bool = true,
+    enable_screen_transport: bool = false,
     enable_volumetric: bool = false,
+    enable_auto_exposure: bool = true,
     enable_bloom: bool = true,
 };
 
@@ -86,6 +91,29 @@ pub const PrismService = struct {
     backend: ?PrismBackendVTable = null,
     frame_epoch: u64 = 0,
     completed_epoch: u64 = 0,
+
+    /// Opens a graph execution whose individual pass calls are issued immediately before recording each pass.
+    pub fn beginGraphForView(self: *PrismService, view_id: RenderViewId, graph: *const PassGraph) !GraphExecution {
+        self.frame_epoch +%= 1;
+        if (self.frame_epoch == 0) self.frame_epoch = 1;
+        return self.beginGraphForViewAtEpoch(view_id, graph, self.frame_epoch);
+    }
+
+    /// Opens graph execution using an epoch already allocated by an extension-owned frame.
+    pub fn beginGraphForViewAtEpoch(self: *PrismService, view_id: RenderViewId, graph: *const PassGraph, epoch: u64) !GraphExecution {
+        if (self.views.getView(view_id) == null) return error.InvalidRenderView;
+        var schedule = try graph.compile(self.allocator);
+        errdefer schedule.deinit();
+        if (epoch > self.frame_epoch) self.frame_epoch = epoch;
+        if (self.backend) |backend| try backend.begin_frame(backend.ctx, epoch);
+        return .{
+            .service = self,
+            .view_id = view_id,
+            .graph = graph,
+            .schedule = schedule,
+            .epoch = epoch,
+        };
+    }
 
     /// Initializes `PrismService`.
     pub fn init(allocator: std.mem.Allocator) PrismService {
@@ -148,21 +176,12 @@ pub const PrismService = struct {
 
     /// Compiles `graph` and executes its schedule for `view_id` through the active backend.
     pub fn executeGraphForView(self: *PrismService, view_id: RenderViewId, graph: *const PassGraph) !void {
-        const view = self.views.getView(view_id) orelse return error.InvalidRenderView;
-        var schedule = try graph.compile(self.allocator);
-        defer schedule.deinit();
-
-        self.frame_epoch += 1;
-        if (self.backend) |b| {
-            try b.begin_frame(b.ctx, self.frame_epoch);
-            for (schedule.order) |pass_idx| {
-                try b.execute_pass(b.ctx, view_id, graph.passes.items[pass_idx]);
-            }
-            try b.end_frame(b.ctx, self.frame_epoch);
+        var execution = try self.beginGraphForView(view_id, graph);
+        defer execution.deinit();
+        for (execution.schedule.order) |pass_idx| {
+            try execution.executePass(graph.passes.items[pass_idx].kind);
         }
-
-        view.frame_index += 1;
-        view.history_valid = true;
+        try execution.finish();
     }
 
     /// Marks `completed_epoch` as finished on the GPU and reclaims eligible retired resources.
@@ -171,6 +190,48 @@ pub const PrismService = struct {
             self.completed_epoch = completed_epoch;
         }
         return self.retirement.reclaim(self.completed_epoch);
+    }
+};
+
+/// A compiled pass schedule consumed in order while a renderer records the corresponding GPU commands.
+pub const GraphExecution = struct {
+    service: *PrismService,
+    view_id: RenderViewId,
+    graph: *const PassGraph,
+    schedule: pass_graph.CompiledSchedule,
+    epoch: u64,
+    next_pass: usize = 0,
+    finished: bool = false,
+
+    /// Dispatches the next scheduled pass to the backend; the caller records that pass's GPU commands afterward.
+    pub fn executePass(self: *GraphExecution, kind: PassKind) !void {
+        if (self.finished) return error.GraphAlreadyFinished;
+        if (self.next_pass >= self.schedule.order.len) return error.GraphScheduleExhausted;
+        const pass = self.graph.passes.items[self.schedule.order[self.next_pass]];
+        if (pass.kind != kind) return error.UnexpectedPassKind;
+        if (self.service.backend) |backend| try backend.execute_pass(backend.ctx, self.view_id, pass);
+        self.next_pass += 1;
+    }
+
+    /// Completes the schedule and commits the view's temporal frame state.
+    pub fn finish(self: *GraphExecution) !void {
+        if (self.finished) return error.GraphAlreadyFinished;
+        if (self.next_pass != self.schedule.order.len) return error.IncompleteGraphSchedule;
+        if (self.service.backend) |backend| try backend.end_frame(backend.ctx, self.epoch);
+        const view = self.service.views.getView(self.view_id) orelse return error.InvalidRenderView;
+        view.frame_index += 1;
+        view.history_valid = true;
+        self.finished = true;
+    }
+
+    /// Releases schedule storage and invalidates view history if execution was abandoned.
+    pub fn deinit(self: *GraphExecution) void {
+        if (!self.finished) {
+            if (self.service.backend) |backend| backend.end_frame(backend.ctx, self.epoch) catch {};
+            if (self.service.views.getView(self.view_id)) |view| view.history_valid = false;
+            self.finished = true;
+        }
+        self.schedule.deinit();
     }
 };
 
@@ -193,20 +254,35 @@ fn cleanupPluginHooks(context: *anyopaque, owner_id: u64) void {
 
 /// Static resource-access tables for `buildDefaultForwardPlusGraph`.
 const SHADOW_ACC = [_]pass_graph.PassResourceAccess{.{ .resource = 0, .usage = .write, .load_op = .clear }};
+const LOCAL_SHADOW_ACC = [_]pass_graph.PassResourceAccess{.{ .resource = 7, .usage = .write, .load_op = .clear }};
 const SSAO_ACC = [_]pass_graph.PassResourceAccess{
     .{ .resource = 1, .usage = .write, .load_op = .clear },
     .{ .resource = 2, .usage = .write, .load_op = .clear },
 };
 const FWD_ACC_WITH_SHADOW_SSAO = [_]pass_graph.PassResourceAccess{
     .{ .resource = 0, .usage = .read },
+    .{ .resource = 7, .usage = .read },
+    .{ .resource = 8, .usage = .read },
     .{ .resource = 2, .usage = .read },
-    .{ .resource = 3, .usage = .write, .load_op = .clear },
+    .{ .resource = 3, .usage = .read_write },
 };
 const FWD_ACC_NO_AUX = [_]pass_graph.PassResourceAccess{
-    .{ .resource = 3, .usage = .write, .load_op = .clear },
+    .{ .resource = 0, .usage = .read },
+    .{ .resource = 7, .usage = .read },
+    .{ .resource = 8, .usage = .read },
+    .{ .resource = 3, .usage = .read_write },
 };
+const DYNAMIC_GI_ACC = [_]pass_graph.PassResourceAccess{.{ .resource = 8, .usage = .write, .load_op = .clear }};
+const SKY_ACC = [_]pass_graph.PassResourceAccess{.{ .resource = 3, .usage = .write, .load_op = .clear }};
 const VOL_ACC = [_]pass_graph.PassResourceAccess{
     .{ .resource = 3, .usage = .read_write },
+};
+const SCREEN_ACC = [_]pass_graph.PassResourceAccess{
+    .{ .resource = 3, .usage = .read_write },
+};
+const EXPOSURE_ACC = [_]pass_graph.PassResourceAccess{
+    .{ .resource = 3, .usage = .read },
+    .{ .resource = 6, .usage = .write, .load_op = .clear },
 };
 const BLOOM_ACC = [_]pass_graph.PassResourceAccess{
     .{ .resource = 3, .usage = .read },
@@ -215,10 +291,12 @@ const BLOOM_ACC = [_]pass_graph.PassResourceAccess{
 const POSTFX_ACC_BLOOM = [_]pass_graph.PassResourceAccess{
     .{ .resource = 3, .usage = .read },
     .{ .resource = 4, .usage = .read },
+    .{ .resource = 6, .usage = .read },
     .{ .resource = 5, .usage = .write, .load_op = .dont_care },
 };
 const POSTFX_ACC_NO_BLOOM = [_]pass_graph.PassResourceAccess{
     .{ .resource = 3, .usage = .read },
+    .{ .resource = 6, .usage = .read },
     .{ .resource = 5, .usage = .write, .load_op = .dont_care },
 };
 
@@ -233,19 +311,41 @@ pub fn buildDefaultForwardPlusGraph(allocator: std.mem.Allocator, opts: ForwardP
     _ = try g.declareResource(.{ .name = "hdr_color" });
     _ = try g.declareResource(.{ .name = "bloom_mip0", .external_initial_state = !opts.enable_bloom });
     _ = try g.declareResource(.{ .name = "swapchain_color" });
+    _ = try g.declareResource(.{ .name = "exposure", .external_initial_state = !opts.enable_auto_exposure });
+    _ = try g.declareResource(.{ .name = "local_shadow_atlas", .external_initial_state = !opts.enable_local_shadows });
+    _ = try g.declareResource(.{ .name = "dynamic_gi", .external_initial_state = !opts.enable_dynamic_gi });
 
-    _ = try g.addPass(.{ .name = "Shadow", .scope = .light, .enabled = opts.enable_shadows, .accesses = &SHADOW_ACC });
-    _ = try g.addPass(.{ .name = "SSAO", .scope = .view, .enabled = opts.enable_ssao, .accesses = &SSAO_ACC });
+    _ = try g.addPass(.{ .name = "Shadow", .kind = .shadows, .scope = .light, .enabled = opts.enable_shadows, .accesses = &SHADOW_ACC });
+    _ = try g.addPass(.{ .name = "Local Shadows", .kind = .local_shadows, .scope = .light, .enabled = opts.enable_local_shadows, .accesses = &LOCAL_SHADOW_ACC });
+    _ = try g.addPass(.{ .name = "Dynamic GI", .kind = .dynamic_gi, .scope = .view, .enabled = opts.enable_dynamic_gi, .accesses = &DYNAMIC_GI_ACC });
+    _ = try g.addPass(.{ .name = "SSAO", .kind = .depth_ssao, .scope = .view, .enabled = opts.enable_ssao, .accesses = &SSAO_ACC });
+    _ = try g.addPass(.{ .name = "Sky", .kind = .sky, .scope = .view, .accesses = &SKY_ACC });
     _ = try g.addPass(.{
         .name = "Forward+",
+        .kind = .opaque_lighting,
         .scope = .view,
         .enabled = true,
         .accesses = if (opts.enable_shadows or opts.enable_ssao) &FWD_ACC_WITH_SHADOW_SSAO else &FWD_ACC_NO_AUX,
     });
-    _ = try g.addPass(.{ .name = "Volumetric", .scope = .view, .enabled = opts.enable_volumetric, .accesses = &VOL_ACC });
-    _ = try g.addPass(.{ .name = "Bloom", .scope = .view, .enabled = opts.enable_bloom, .accesses = &BLOOM_ACC });
+    _ = try g.addPass(.{
+        .name = "Screen Transport",
+        .kind = .screen_transport,
+        .scope = .view,
+        .enabled = opts.enable_screen_transport,
+        .accesses = &SCREEN_ACC,
+    });
+    _ = try g.addPass(.{ .name = "Volumetric", .kind = .volumetric, .scope = .view, .enabled = opts.enable_volumetric, .accesses = &VOL_ACC });
+    _ = try g.addPass(.{
+        .name = "Auto Exposure",
+        .kind = .auto_exposure,
+        .scope = .view,
+        .enabled = opts.enable_auto_exposure,
+        .accesses = &EXPOSURE_ACC,
+    });
+    _ = try g.addPass(.{ .name = "Bloom", .kind = .bloom, .scope = .view, .enabled = opts.enable_bloom, .accesses = &BLOOM_ACC });
     _ = try g.addPass(.{
         .name = "PostFX",
+        .kind = .post_process,
         .scope = .view,
         .enabled = true,
         .accesses = if (opts.enable_bloom) &POSTFX_ACC_BLOOM else &POSTFX_ACC_NO_BLOOM,
@@ -262,6 +362,9 @@ fn buildModule(raw_app: *anyopaque) !void {
     try app.resources.insert(PrismService, service);
     transferred = true;
     const svc = app.resources.get(PrismService).?;
+    if (app.resources.get(RenderViewSettings)) |settings| {
+        svc.views.default_settings = settings.*;
+    }
     try app.services.register(.{
         .capability = "engine.render.prism",
         .major_version = 1,

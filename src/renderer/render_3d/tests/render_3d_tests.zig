@@ -12,6 +12,20 @@ const scene = @import("scene");
 const camera = @import("camera");
 const render_3d = @import("render_3d");
 
+test "correlated GGX white furnace stays within the energy bound" {
+    const sample_count = 16_384;
+    for ([_]f32{ 0.045, 0.1, 0.25, 0.5, 0.8, 1.0 }) |roughness| {
+        for ([_]f32{ 0.1, 0.35, 0.7, 1.0 }) |ndotv| {
+            const reflectance = render_3d.brdf_math.whiteFurnaceReflectance(roughness, ndotv, sample_count);
+            try testing.expect(std.math.isFinite(reflectance));
+            try testing.expect(reflectance > 0.0 and reflectance <= 1.02);
+        }
+    }
+    try testing.expectApproxEqAbs(@as(f32, 1.0), render_3d.brdf_math.whiteFurnaceReflectance(0.045, 1.0, sample_count), 0.015);
+    try testing.expectApproxEqAbs(@as(f32, 0.9158), render_3d.brdf_math.whiteFurnaceReflectance(0.5, 1.0, sample_count), 0.015);
+    try testing.expectApproxEqAbs(@as(f32, 0.3069), render_3d.brdf_math.whiteFurnaceReflectance(1.0, 1.0, sample_count), 0.015);
+}
+
 test "Render3DService extracts meshes during render_extract when camera is active" {
     var app = engine.App.init(testing.allocator, .{ .max_frames = 1 });
     defer app.deinit();

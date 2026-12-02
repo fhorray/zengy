@@ -12,6 +12,7 @@ const engine = @import("engine");
 const camera = @import("camera");
 const scene = @import("scene");
 pub const math3d = @import("math3d.zig");
+pub const brdf_math = @import("brdf_math.zig");
 pub const gltf = @import("gltf.zig");
 pub const pbr = @import("pbr.zig");
 pub const ibl = @import("ibl.zig");

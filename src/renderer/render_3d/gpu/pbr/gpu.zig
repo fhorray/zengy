@@ -13,10 +13,20 @@ const render_3d = @import("render_3d");
 const layout = @import("layout.zig");
 const util = @import("util.zig");
 const screen_transport = @import("screen_transport.zig");
+const shader_source = @import("shader_source.zig");
 
 const gpu = graphics.gpu;
 const cluster = render_3d.cluster;
 const ibl = render_3d.ibl;
+
+test "shared PBR WGSL source is composed before both shader variants" {
+    inline for (.{ sh.pbr_fs, sh.pbr_screen_fs }) |body| {
+        const source = try shader_source.compose(std.testing.allocator, shader_source.common_prefix, body);
+        defer std.testing.allocator.free(source);
+        try std.testing.expect(std.mem.startsWith(u8, source, shader_source.common_prefix));
+        try std.testing.expect(std.mem.endsWith(u8, source, body));
+    }
+}
 
 pub const hdr_format: gpu.TextureFormat = .rgba16_float;
 pub const ao_format: gpu.TextureFormat = .rgba8_unorm;
@@ -384,11 +394,11 @@ pub const Gpu = struct {
         self.l_empty = try self.newLayout(&.{});
         self.empty_group = try self.newBindGroup(.{ .layout = self.l_empty, .entries = &.{} });
         self.l_material = try self.newLayout(&.{
-            tex(0, .float, f),  samp(32, .filtering, f),
-            tex(1, .float, f),  samp(33, .filtering, f),
-            tex(2, .float, f),  samp(34, .filtering, f),
-            tex(8, .float, f),  samp(40, .filtering, f),
-            tex(9, .float, f),  samp(41, .filtering, f),
+            tex(0, .float, f), samp(32, .filtering, f),
+            tex(1, .float, f), samp(33, .filtering, f),
+            tex(2, .float, f), samp(34, .filtering, f),
+            tex(8, .float, f), samp(40, .filtering, f),
+            tex(9, .float, f), samp(41, .filtering, f),
         });
         self.l_vs_pbr = try self.newLayout(&.{ubo(0, @sizeOf(layout.PbrVertUniforms), vert)});
         self.l_frame = try self.newLayout(&.{
@@ -412,7 +422,9 @@ pub const Gpu = struct {
         // --- shader modules
         self.m_fullscreen_vs = try self.newShader("fullscreen", sh.fullscreen_vs);
         const pbr_vs = try self.newShader("pbr vs", sh.pbr_vs);
-        const pbr_fs = try self.newShader("pbr fs", sh.pbr_fs);
+        const pbr_fs_source = try shader_source.compose(self.allocator, shader_source.common_prefix, sh.pbr_fs);
+        defer self.allocator.free(pbr_fs_source);
+        const pbr_fs = try self.newShader("pbr fs", pbr_fs_source);
         self.m_shadow_vs = try self.newShader("shadow vs", sh.shadow_vs);
         const shadow_fs = try self.newShader("shadow fs", sh.shadow_fs);
         const shadow_mask_fs = try self.newShader("shadow mask fs", sh.shadow_mask_fs);
@@ -484,15 +496,18 @@ pub const Gpu = struct {
             .fragment_shader = fs,
             .vertex_entry = "main",
             .fragment_entry = "main",
-            .color_targets = &.{.{ .format = format, .blend = switch (blend) {
-                .none => null,
-                .additive => gpu.BlendState.additive,
-                // dst = dst * src; alpha is left alone so the transmittance pass cannot change HDR alpha.
-                .multiply => .{
-                    .color = .{ .operation = .add, .src_factor = .zero, .dst_factor = .src },
-                    .alpha = .{ .operation = .add, .src_factor = .zero, .dst_factor = .one },
+            .color_targets = &.{.{
+                .format = format,
+                .blend = switch (blend) {
+                    .none => null,
+                    .additive => gpu.BlendState.additive,
+                    // dst = dst * src; alpha is left alone so the transmittance pass cannot change HDR alpha.
+                    .multiply => .{
+                        .color = .{ .operation = .add, .src_factor = .zero, .dst_factor = .src },
+                        .alpha = .{ .operation = .add, .src_factor = .zero, .dst_factor = .one },
+                    },
                 },
-            } }},
+            }},
         });
     }
 
@@ -581,7 +596,9 @@ pub const Gpu = struct {
         const f = frag;
         const c = comp;
         const pbr_vs = try self.newShader("pbr vs (transport)", sh.pbr_vs);
-        const pbr_fs = try self.newShader("pbr fs (transport)", sh.pbr_screen_fs);
+        const pbr_fs_source = try shader_source.compose(self.allocator, shader_source.common_prefix, sh.pbr_screen_fs);
+        defer self.allocator.free(pbr_fs_source);
+        const pbr_fs = try self.newShader("pbr fs (transport)", pbr_fs_source);
         const pbr_pl = try self.newPipelineLayout(&.{ self.l_material, self.l_vs_pbr, self.l_frame, self.l_fs_pbr });
         const l_resolve = try self.newLayout(&.{
             tex(0, .float, f),        samp(32, .filtering, f),

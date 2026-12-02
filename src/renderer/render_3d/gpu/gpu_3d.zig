@@ -70,11 +70,18 @@ fn profilerEnd(ctx: *anyopaque, frame_ns: u64) void {
     prof.endFrame(frame_ns);
 }
 
-fn prismBeginFrame(_: ?*anyopaque, _: u64) !void {}
-fn prismExecutePass(_: ?*anyopaque, _: prism.RenderViewId, _: prism.PassDesc) !void {
-    return error.PrismPassGraphNotConnectedToPbr;
+fn prismBeginFrame(ctx: ?*anyopaque, epoch: u64) !void {
+    const pbr: *PbrRenderer = @ptrCast(@alignCast(ctx.?));
+    try pbr.beginPrismGraph(epoch);
 }
-fn prismEndFrame(_: ?*anyopaque, _: u64) !void {}
+fn prismExecutePass(ctx: ?*anyopaque, view_id: prism.RenderViewId, pass: prism.PassDesc) !void {
+    const pbr: *PbrRenderer = @ptrCast(@alignCast(ctx.?));
+    try pbr.executePrismGraphPass(view_id, pass);
+}
+fn prismEndFrame(ctx: ?*anyopaque, epoch: u64) !void {
+    const pbr: *PbrRenderer = @ptrCast(@alignCast(ctx.?));
+    try pbr.endPrismGraph(epoch);
+}
 
 /// Hooks optional producers once every module is built.
 fn startModule(raw_app: *anyopaque) !void {
@@ -92,26 +99,27 @@ fn startModule(raw_app: *anyopaque) !void {
             pbr.setTimingSink(.{ .ctx = prof, .begin_frame = profilerBegin, .record = profilerRecord, .end_frame = profilerEnd });
         }
     }
-    // PBR inserts Prism extension callbacks into its actual shared recorder. The generic metadata pass graph is
-    // still not wired to the PBR sequence, so backend execution fails explicitly instead of silently doing nothing.
-    // Capabilities describe what the renderer really does: hybrid lighting runs through GPU GI, compute is always
-    // available on wgpu, and no hardware ray tracing or TAA is exposed.
+    // The PBR renderer consumes Prism's compiled schedule at each live recording group. Capabilities describe what
+    // the renderer really does: hybrid lighting runs through GPU GI, compute is always available on wgpu, and no
+    // hardware ray tracing or TAA is exposed.
     if (app.resources.get(prism.PrismService)) |psvc| {
-        if (app.resources.get(PbrRenderer)) |pbr| pbr.setPrismService(psvc);
-        psvc.setBackend(.{
-            .id = PROVIDER_ID,
-            .capabilities = .{
-                .supports_hybrid_lighting = true,
-                .supports_ray_tracing = false,
-                .supports_taa = false,
-                .supports_compute = true,
-                .max_resolution_scale = 2.0,
-            },
-            .ctx = null,
-            .begin_frame = prismBeginFrame,
-            .execute_pass = prismExecutePass,
-            .end_frame = prismEndFrame,
-        });
+        if (app.resources.get(PbrRenderer)) |pbr| {
+            pbr.setPrismService(psvc);
+            psvc.setBackend(.{
+                .id = PROVIDER_ID,
+                .capabilities = .{
+                    .supports_hybrid_lighting = true,
+                    .supports_ray_tracing = false,
+                    .supports_taa = false,
+                    .supports_compute = true,
+                    .max_resolution_scale = 2.0,
+                },
+                .ctx = pbr,
+                .begin_frame = prismBeginFrame,
+                .execute_pass = prismExecutePass,
+                .end_frame = prismEndFrame,
+            });
+        }
     }
 }
 

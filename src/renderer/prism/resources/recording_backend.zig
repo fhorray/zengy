@@ -22,6 +22,7 @@ pub const RecordedPassEvent = struct {
     frame_epoch: u64,
     view_id: types.RenderViewId,
     pass_name: []const u8,
+    pass_kind: pass_graph.PassKind,
     scope: pass_graph.PassScope,
 };
 
@@ -77,6 +78,7 @@ pub const RecordingBackend = struct {
             .frame_epoch = self.current_epoch,
             .view_id = view_id,
             .pass_name = pass.name,
+            .pass_kind = pass.kind,
             .scope = pass.scope,
         });
     }

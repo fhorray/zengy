@@ -119,6 +119,7 @@ pub const ViewRegistry = struct {
     allocator: std.mem.Allocator,
     slots: std.ArrayList(?ViewState),
     generations: std.ArrayList(u32),
+    default_settings: RenderViewSettings = .{},
 
     /// Initializes an empty `ViewRegistry`.
     pub fn init(allocator: std.mem.Allocator) ViewRegistry {
@@ -153,6 +154,11 @@ pub const ViewRegistry = struct {
         errdefer _ = self.generations.pop();
         try self.slots.append(self.allocator, .{ .id = id, .width = width, .height = height, .settings = settings });
         return id;
+    }
+
+    /// Creates a view using the registry's configured default settings.
+    pub fn createDefaultView(self: *ViewRegistry, width: u32, height: u32) !RenderViewId {
+        return self.createView(width, height, self.default_settings);
     }
 
     /// Returns a mutable pointer to a live view, or `null` if stale/destroyed.

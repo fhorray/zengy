@@ -42,6 +42,23 @@ pub const PassFailurePolicy = enum(u8) {
 /// Logical resource handle within a `PassGraph`.
 pub const ResourceId = u32;
 
+/// Stable built-in pass identity used by the renderer backend when executing a compiled schedule.
+/// `custom` remains available for graph-only tools and third-party graph descriptions.
+pub const PassKind = enum(u8) {
+    custom = 0,
+    shadows = 1,
+    local_shadows = 2,
+    dynamic_gi = 3,
+    depth_ssao = 4,
+    sky = 5,
+    opaque_lighting = 6,
+    screen_transport = 7,
+    volumetric = 8,
+    auto_exposure = 9,
+    bloom = 10,
+    post_process = 11,
+};
+
 /// Descriptor for a transient or persistent render graph resource.
 pub const ResourceDesc = struct {
     name: []const u8,
@@ -60,6 +77,7 @@ pub const PassResourceAccess = struct {
 /// Declarative render pass specification.
 pub const PassDesc = struct {
     name: []const u8,
+    kind: PassKind = .custom,
     scope: PassScope = .view,
     enabled: bool = true,
     failure_policy: PassFailurePolicy = .abort_frame,

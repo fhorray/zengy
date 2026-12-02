@@ -45,7 +45,10 @@ fog / SSAO / shadows / bloom / FXAA on and off, a dusk sky, and a materials pose
 double-sided panel and an alpha-blended pane.
 
 `zig build test -Dcapture=true` runs `capture-check` after the unit tests. Every scenario also writes
-`<name>.timing.txt` (mean and maximum CPU frame delta, trend only).
+`<name>.timing.txt` with mean and maximum CPU frame delta (trend only). When the adapter supports timestamp
+queries, the file also reports `gpu_<category>_ms` and `gpu_<category>_samples` for each profiled pass category.
+Pass entries in the same category are summed per frame before averaging, and asynchronous snapshots are counted
+once per rendered frame. GPU categories currently include shadow, SSAO, volumetric, Forward+, bloom and post-FX.
 
 Scenarios may also set `cut` (camera alternates between two poses so the captured frame follows a cut), `nudge` (a caster
 moves mid warm-up), `hdri_swap` (identical HDRI at another address), `vol_half` and `bias_gate`. They may also set `max_delta` (largest per-channel difference allowed, to catch ghosts that touch few pixels),
@@ -71,7 +74,7 @@ Open `<scenario>.diff.png` next to `<scenario>.png`, then the matching `.hdr.png
 - The capture size is the window pixel size (1280x720 by default); a different DPI scale fails the size check
   instead of being silently rescaled.
 - Auto exposure leaves a delta of about 1/255 between identical runs, hence the per-pixel threshold.
-- Frame times are not gated (frame pacing caps them). GPU pass times come from timestamp queries when the adapter supports them and are reported through `dev_tools.FrameProfilerService`.
+- Frame times are not gated (frame pacing caps them). GPU pass times come from timestamp queries when the adapter supports them and are reported through `dev_tools.FrameProfilerService`; they are useful for profiling and budget setting, but are not currently a capture-check gate.
 
 ## Code map
 

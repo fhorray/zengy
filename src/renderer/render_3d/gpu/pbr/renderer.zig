@@ -76,6 +76,9 @@ pub const PbrRenderer = struct {
     device: ?gpu.GpuDevice = null,
     prism_service: ?*prism.PrismService = null,
     prism_view: ?prism.RenderViewId = null,
+    prism_graph_epoch: ?u64 = null,
+    prism_graph_pass_count: usize = 0,
+    prism_graph_last_pass: ?prism.PassKind = null,
 
     // Fullscreen pass uniform bind groups over the ring.
     g_sky: gpu.BindGroupHandle = undefined,
@@ -242,6 +245,28 @@ pub const PbrRenderer = struct {
         self.prism_view = null;
     }
 
+    /// Begins the backend side of a Prism graph while PBR is recording a frame.
+    pub fn beginPrismGraph(self: *PbrRenderer, epoch: u64) !void {
+        if (self.prism_graph_epoch != null) return error.PrismGraphAlreadyActive;
+        self.prism_graph_epoch = epoch;
+        self.prism_graph_pass_count = 0;
+        self.prism_graph_last_pass = null;
+    }
+
+    /// Accepts a scheduled pass immediately before its GPU commands are recorded.
+    pub fn executePrismGraphPass(self: *PbrRenderer, view_id: prism.RenderViewId, pass: prism.PassDesc) !void {
+        if (self.prism_graph_epoch == null) return error.PrismGraphNotActive;
+        if (self.prism_view == null or self.prism_view.? != view_id) return error.InvalidRenderView;
+        self.prism_graph_pass_count += 1;
+        self.prism_graph_last_pass = pass.kind;
+    }
+
+    /// Ends the backend side of a Prism graph after all scheduled pass commands were recorded.
+    pub fn endPrismGraph(self: *PbrRenderer, epoch: u64) !void {
+        if (self.prism_graph_epoch == null or self.prism_graph_epoch.? != epoch) return error.PrismGraphEpochMismatch;
+        self.prism_graph_epoch = null;
+    }
+
     /// Detaches Prism and destroys the renderer-owned view while its service is still alive.
     pub fn clearPrismService(self: *PbrRenderer, service: *prism.PrismService) void {
         if (self.prism_service != service) return;
@@ -256,7 +281,7 @@ pub const PbrRenderer = struct {
         const service = self.prism_service orelse return null;
         var view_id = self.prism_view orelse prism.RenderViewId.invalid;
         if (!view_id.isValid() or service.views.getView(view_id) == null) {
-            view_id = try service.views.createView(input.target.width, input.target.height, .{});
+            view_id = try service.views.createDefaultView(input.target.width, input.target.height);
             self.prism_view = view_id;
         }
         return .{
@@ -308,6 +333,11 @@ pub const PbrRenderer = struct {
     fn invalidateRecordedFrame(self: *PbrRenderer) void {
         self.exposure_history_valid = false;
         self.vol_history_valid = false;
+        if (self.prism_service) |service| {
+            if (self.prism_view) |view_id| {
+                if (service.views.getView(view_id)) |view| view.history_valid = false;
+            }
+        }
         self.gi.valid = false;
         self.dir_atlas_valid = false;
         self.local_atlas_valid = false;
@@ -874,6 +904,10 @@ pub const PbrRenderer = struct {
         const g = try self.ensureGpu(device);
         const rec = input.recorder;
         const prism_frame = try self.beginPrismFrame(input);
+        var prism_graph: ?prism.PassGraph = null;
+        defer if (prism_graph) |*graph| graph.deinit();
+        var graph_execution: ?prism.GraphExecution = null;
+        defer if (graph_execution) |*execution| execution.deinit();
 
         // Timestamp spans are injected into the passes recorded below, then resolved for async readback.
         if (!self.timing_probed and self.timing_sink != null) {
@@ -900,6 +934,7 @@ pub const PbrRenderer = struct {
 
         const hdr = self.hdr.?;
         const pp = self.frame_data.post_process;
+        const prepass_ran = pp.ssao.enabled or pp.contact_shadows.enabled;
         const physical_cfg = pp.auto_exposure.physical;
         const pre_log2: f32 = if (physical_cfg.enabled and std.math.isFinite(physical_cfg.pre_exposure_stops))
             std.math.clamp(physical_cfg.pre_exposure_stops, -12.0, 12.0)
@@ -1026,7 +1061,24 @@ pub const PbrRenderer = struct {
         try self.ensureDrawBuffer(g, &self.shadow_vs, g.l_vs_shadow, 64, (budget.shadow + 16) * shadow_slot, "shadow vs uniforms");
         try self.ensureDrawBuffer(g, &self.mask_params, g.l_mask_params, @sizeOf(layout.ShadowMaskParams), (budget.mask + 16) * mask_slot, "shadow mask uniforms");
 
+        if (prism_frame) |active| {
+            prism_graph = try prism.buildDefaultForwardPlusGraph(self.allocator, .{
+                .enable_shadows = budget_cascades > 0,
+                .enable_local_shadows = splan.tile_count > 0,
+                .enable_dynamic_gi = self.frame_data.gpu_gi.enabled and self.frame_data.dynamic_gi.origin_enabled[3] > 0 and !self.gi.failed,
+                .enable_ssao = prepass_ran,
+                .enable_screen_transport = self.screen_on,
+                .enable_volumetric = volumetric_active,
+                .enable_auto_exposure = pp.auto_exposure.enabled,
+                .enable_bloom = pp.bloom.enabled,
+            });
+            graph_execution = try self.prism_service.?.beginGraphForViewAtEpoch(active.view_id, &prism_graph.?, active.epoch);
+        }
+
         // 1. Four-cascade directional shadow atlas (2x2 quadrants).
+        if (budget_cascades > 0) {
+            if (graph_execution) |*execution| try execution.executePass(.shadows);
+        }
         var light_vps: [4]math3d.Mat4 = @splat(math3d.Mat4.identity());
         var cascade_splits: [4]f32 = .{ 10.0, 23.0, 52.0, 120.0 };
         var cascade_depth_ranges: [4]f32 = .{ 80.0, 100.0, 140.0, 220.0 };
@@ -1242,6 +1294,9 @@ pub const PbrRenderer = struct {
             any_tile_miss = any_tile_miss or tile_miss[tidx];
         }
         for (next_tile..shadow_plan.MAX_TILES) |tidx| self.local_tile_cache[tidx].invalidate();
+        if (splan.tile_count > 0) {
+            if (graph_execution) |*execution| try execution.executePass(.local_shadows);
+        }
         if (any_tile_miss) {
             const keep = shadow_q.static_cache and self.local_atlas_valid;
             try rec.beginRenderPass(.{ .label = "local shadow atlas", .depth = .{ .view = g.local_shadow.view, .depth_load = if (keep) .load else .clear } });
@@ -1288,6 +1343,7 @@ pub const PbrRenderer = struct {
         }
         var gi_active = gi_requested and !self.gi.failed;
         if (gi_active) {
+            if (graph_execution) |*execution| try execution.executePass(.dynamic_gi);
             self.gi.prepare(g, self.ring.?.buffer, gi_input) catch |err| {
                 self.gi.failed = true;
                 self.gi.valid = false;
@@ -1327,11 +1383,11 @@ pub const PbrRenderer = struct {
         }
 
         // 1.5 Depth prepass + SSAO + contact shadows + bilateral blur.
-        const prepass_ran = pp.ssao.enabled or pp.contact_shadows.enabled;
         const reuse_depth = prepass_ran and pp.quality.reuse_depth_prepass;
         const ssao_t = self.ssao.?;
         const blur_t = self.ssao_blur.?;
         if (prepass_ran) {
+            if (graph_execution) |*execution| try execution.executePass(.depth_ssao);
             try rec.beginRenderPass(.{ .label = "depth prepass", .depth = .{ .view = depth_view } });
             try rec.setBindGroup(0, g.empty_group, &.{});
             try rec.setViewport(0, 0, @floatFromInt(tex_w), @floatFromInt(tex_h));
@@ -1385,6 +1441,7 @@ pub const PbrRenderer = struct {
 
         // 2. Sky pass into the HDR target.
         {
+            if (graph_execution) |*execution| try execution.executePass(.sky);
             const sky = self.frame_data.sky;
             const sky_mode: f32 = switch (sky.kind) {
                 .procedural => 0.0,
@@ -1422,6 +1479,7 @@ pub const PbrRenderer = struct {
         try self.executePrismPoint(input, prism_frame, .before_opaque, hdr.view, null);
 
         // 3. PBR lit meshes into the HDR target.
+        if (graph_execution) |*execution| try execution.executePass(.opaque_lighting);
         try self.litPass(input, g, hdr, depth_view, probe_view, reuse_depth, .{
             .light_vps = light_vps,
             .cascade_texel_world = cascade_texel_world,
@@ -1444,12 +1502,14 @@ pub const PbrRenderer = struct {
         // 3.2 Screen-space transport replaces indirect lighting with traced reflections / diffuse bounces.
         var scene = hdr;
         if (self.screen_on) {
+            if (graph_execution) |*execution| try execution.executePass(.screen_transport);
             try self.screenResolve(input, g, hdr, depth_view, pre_gain);
             scene = self.screen.?.resolved;
         }
 
         // 3.5 Volumetric fog and god rays: scattering is composited onto the HDR scene.
         if (volumetric_active) {
+            if (graph_execution) |*execution| try execution.executePass(.volumetric);
             try self.volumetricPass(input, g, scene, depth_view, .{
                 .light_vps = light_vps,
                 .cascade_splits = cascade_splits,
@@ -1466,9 +1526,15 @@ pub const PbrRenderer = struct {
         try self.executePrismPoint(input, prism_frame, .after_opaque, scene.view, depth_view);
 
         // 4. Automatic exposure: luminance histogram, then adaptation into the 1x1 exposure texture.
+        if (pp.auto_exposure.enabled) {
+            if (graph_execution) |*execution| try execution.executePass(.auto_exposure);
+        }
         try self.autoExposure(input, g, scene, pre_log2);
 
         // 5. Bloom: downsample chain, then additive upsample back to the first level.
+        if (pp.bloom.enabled) {
+            if (graph_execution) |*execution| try execution.executePass(.bloom);
+        }
         const bloom_view: gpu.TextureViewHandle = if (pp.bloom.enabled) blk: {
             for (0..layout.BLOOM_MIPS) |i| {
                 const src_view = if (i == 0) scene.view else self.bloom[i - 1].?.view;
@@ -1515,6 +1581,7 @@ pub const PbrRenderer = struct {
 
         // 6. Post-process composite + tonemap into the frame target.
         {
+            if (graph_execution) |*execution| try execution.executePass(.post_process);
             const post_pipeline = try g.postfxFor(input.target.color_format);
             const scale_log2 = physical_cfg.scaleLog2();
             const camera_ev_bias: f32 = if (physical_cfg.enabled)
@@ -1558,7 +1625,11 @@ pub const PbrRenderer = struct {
         if (self.shadow_scratch.items.len > self.shadow_vs.capacity or self.mask_scratch.items.len > self.mask_params.capacity) return error.ShadowDrawBudgetExceeded;
         try self.flushScratch(g, &self.shadow_vs, &self.shadow_scratch, g.l_vs_shadow, 64, "shadow vs uniforms");
         try self.flushScratch(g, &self.mask_params, &self.mask_scratch, g.l_mask_params, @sizeOf(layout.ShadowMaskParams), "shadow mask uniforms");
-        if (prism_frame) |active| try self.prism_service.?.completeExtensionFrame(active.view_id);
+        if (graph_execution) |*execution| {
+            try execution.finish();
+        } else if (prism_frame) |active| {
+            try self.prism_service.?.completeExtensionFrame(active.view_id);
+        }
         self.rendered_this_frame = true;
         self.base.pbr_rendered = true;
         if (self.timing) |*t| t.endFrame(rec, first_command) catch {

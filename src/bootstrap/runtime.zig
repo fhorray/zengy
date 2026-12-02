@@ -13,6 +13,8 @@ const build_options = @import("build_options");
 
 /// Profile requested by the application.
 pub const Profile = profile_config.Profile;
+/// Rendering defaults applied to newly created desktop views.
+pub const RenderingOptions = profile_config.RenderingOptions;
 
 /// Startup configuration validated before any module is registered.
 pub const Config = struct {
@@ -20,6 +22,8 @@ pub const Config = struct {
     profile: Profile = compiledProfile(),
     /// Desktop renderer composition and optional frontends.
     renderer: rendering.Config = .{},
+    /// Default quality options copied into Prism views created by the desktop renderer.
+    rendering: profile_config.RenderingOptions = .{},
 };
 
 /// Desktop renderer configuration accepted by `Config.renderer`.
@@ -54,7 +58,7 @@ pub fn registerModules(app: *engine.App, config: Config) !void {
             try app.registerModule(input.module());
             try app.registerModule(input_sdl3.module());
             try default_plugins.registerSimulationModules(app);
-            try rendering.registerModules(app, config.renderer);
+            try rendering.registerModules(app, config.renderer, config.rendering);
         },
     }
 }

@@ -270,7 +270,7 @@ fn distributionGGX(N: vec3<f32>, H: vec3<f32>, roughness: f32) -> f32 {
 
     N_1 = N;
     H_1 = H;
-    roughness_1 = roughness;
+    roughness_1 = zengyPerceptualRoughness(roughness);
     let _e112 = roughness_1;
     let _e113 = roughness_1;
     a = (_e112 * _e113);
@@ -288,47 +288,6 @@ fn distributionGGX(N: vec3<f32>, H: vec3<f32>, roughness: f32) -> f32 {
     let _e137 = denom;
     let _e139 = denom;
     return (_e136 / max(((PI * _e137) * _e139), 0.0001f));
-}
-
-fn geometrySchlickGGX(NdotV: f32, roughness_2: f32) -> f32 {
-    var NdotV_1: f32;
-    var roughness_3: f32;
-    var r: f32;
-    var k: f32;
-
-    NdotV_1 = NdotV;
-    roughness_3 = roughness_2;
-    let _e110 = roughness_3;
-    r = (_e110 + 1f);
-    let _e114 = r;
-    let _e115 = r;
-    k = ((_e114 * _e115) / 8f);
-    let _e120 = NdotV_1;
-    let _e121 = NdotV_1;
-    let _e123 = k;
-    let _e126 = k;
-    return (_e120 / max(((_e121 * (1f - _e123)) + _e126), 0.0001f));
-}
-
-fn geometrySmith(N_2: vec3<f32>, V: vec3<f32>, L: vec3<f32>, roughness_4: f32) -> f32 {
-    var N_3: vec3<f32>;
-    var V_1: vec3<f32>;
-    var L_1: vec3<f32>;
-    var roughness_5: f32;
-
-    N_3 = N_2;
-    V_1 = V;
-    L_1 = L;
-    roughness_5 = roughness_4;
-    let _e114 = N_3;
-    let _e115 = V_1;
-    let _e119 = roughness_5;
-    let _e120 = geometrySchlickGGX(max(dot(_e114, _e115), 0f), _e119);
-    let _e121 = N_3;
-    let _e122 = L_1;
-    let _e126 = roughness_5;
-    let _e127 = geometrySchlickGGX(max(dot(_e121, _e122), 0f), _e126);
-    return (_e120 * _e127);
 }
 
 fn fresnelSchlick(cosTheta: f32, F0_: vec3<f32>) -> vec3<f32> {
@@ -1289,7 +1248,9 @@ fn evalLight(N_12: vec3<f32>, V_4: vec3<f32>, F0_4: vec3<f32>, albedo: vec3<f32>
     let _e185 = V_5;
     let _e186 = L_9;
     let _e187 = roughness_9;
-    let _e188 = geometrySmith(_e184, _e185, _e186, _e187);
+    // Shared height-correlated Smith GGX helper; adapted from Kajiya's
+    // brdf.hlsl at 9fdec0f (dual-licensed MIT/Apache-2.0).
+    let _e188 = zengyGeometrySmithGGXCorrelated(max(dot(_e184, _e185), 0.0), NdotL, _e187);
     G = _e188;
     let _e190 = NDF;
     let _e191 = G;

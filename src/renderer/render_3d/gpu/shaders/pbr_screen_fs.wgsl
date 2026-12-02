@@ -312,7 +312,7 @@ fn distributionGGX(N: vec3<f32>, H: vec3<f32>, roughness: f32) -> f32 {
 
     N_1 = N;
     H_1 = H;
-    roughness_1 = roughness;
+    roughness_1 = zengyPerceptualRoughness(roughness);
     let _e115 = roughness_1;
     let _e116 = roughness_1;
     a = (_e115 * _e116);
@@ -330,47 +330,6 @@ fn distributionGGX(N: vec3<f32>, H: vec3<f32>, roughness: f32) -> f32 {
     let _e140 = denom;
     let _e142 = denom;
     return (_e139 / max(((PI * _e140) * _e142), 0.0001f));
-}
-
-fn geometrySchlickGGX(NdotV: f32, roughness_2: f32) -> f32 {
-    var NdotV_1: f32;
-    var roughness_3: f32;
-    var r: f32;
-    var k: f32;
-
-    NdotV_1 = NdotV;
-    roughness_3 = roughness_2;
-    let _e113 = roughness_3;
-    r = (_e113 + 1f);
-    let _e117 = r;
-    let _e118 = r;
-    k = ((_e117 * _e118) / 8f);
-    let _e123 = NdotV_1;
-    let _e124 = NdotV_1;
-    let _e126 = k;
-    let _e129 = k;
-    return (_e123 / max(((_e124 * (1f - _e126)) + _e129), 0.0001f));
-}
-
-fn geometrySmith(N_2: vec3<f32>, V: vec3<f32>, L: vec3<f32>, roughness_4: f32) -> f32 {
-    var N_3: vec3<f32>;
-    var V_1: vec3<f32>;
-    var L_1: vec3<f32>;
-    var roughness_5: f32;
-
-    N_3 = N_2;
-    V_1 = V;
-    L_1 = L;
-    roughness_5 = roughness_4;
-    let _e117 = N_3;
-    let _e118 = V_1;
-    let _e122 = roughness_5;
-    let _e123 = geometrySchlickGGX(max(dot(_e117, _e118), 0f), _e122);
-    let _e124 = N_3;
-    let _e125 = L_1;
-    let _e129 = roughness_5;
-    let _e130 = geometrySchlickGGX(max(dot(_e124, _e125), 0f), _e129);
-    return (_e123 * _e130);
 }
 
 fn fresnelSchlick(cosTheta: f32, F0_: vec3<f32>) -> vec3<f32> {
@@ -1331,7 +1290,8 @@ fn evalLight(N_12: vec3<f32>, V_4: vec3<f32>, F0_4: vec3<f32>, albedo: vec3<f32>
     let _e188 = V_5;
     let _e189 = L_9;
     let _e190 = roughness_9;
-    let _e191 = geometrySmith(_e187, _e188, _e189, _e190);
+    // Shared helper uses the same correlated GGX masking as the base PBR path.
+    let _e191 = zengyGeometrySmithGGXCorrelated(max(dot(_e187, _e188), 0.0), NdotL, _e190);
     G = _e191;
     let _e193 = NDF;
     let _e194 = G;

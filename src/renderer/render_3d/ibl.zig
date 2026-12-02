@@ -6,6 +6,7 @@
 //! - 2D GGX BRDF integration LUT (`F0 * scale + bias`)
 
 const std = @import("std");
+const brdf_math = @import("brdf_math.zig");
 const pbr = @import("pbr.zig");
 
 /// 9 RGB spherical-harmonic coefficients (bands 0-2) pre-convolved with the Lambertian cosine lobe.
@@ -316,12 +317,8 @@ fn importanceSampleGGX(xi: [2]f32, roughness: f32) [3]f32 {
     return .{ @cos(phi) * sin_theta, @sin(phi) * sin_theta, cos_theta };
 }
 
-fn geometrySchlickGGXIBL(NdotV: f32, roughness: f32) f32 {
-    const k = (roughness * roughness) / 2.0;
-    return NdotV / @max(NdotV * (1.0 - k) + k, 1e-4);
-}
-
 /// Generates an RGBA8 `size x size` 2D GGX BRDF integration LUT (`R = scale`, `G = bias`).
+/// LUT integration uses the same GGX VNDF and correlated Smith masking as the live PBR shaders.
 pub fn generateBrdfLutRgba8(allocator: std.mem.Allocator, size: u32) ![]u8 {
     const out = try allocator.alloc(u8, @as(usize, size) * @as(usize, size) * 4);
     const sample_count: u32 = 64;
@@ -336,10 +333,10 @@ pub fn generateBrdfLutRgba8(allocator: std.mem.Allocator, size: u32) ![]u8 {
             var b_sum: f32 = 0.0;
             for (0..sample_count) |i| {
                 const xi = [2]f32{
-                    @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(sample_count)),
+                    (@as(f32, @floatFromInt(i)) + 0.5) / @as(f32, @floatFromInt(sample_count)),
                     radicalInverseVdC(@intCast(i)),
                 };
-                const H = importanceSampleGGX(xi, roughness);
+                const H = brdf_math.importanceSampleGgxVndf(V, roughness, xi);
                 const v_dot_h = @max(dot3(V, H), 0.0);
                 const L = [3]f32{
                     2.0 * v_dot_h * H[0] - V[0],
@@ -349,7 +346,8 @@ pub fn generateBrdfLutRgba8(allocator: std.mem.Allocator, size: u32) ![]u8 {
                 const n_dot_l = @max(L[2], 0.0);
                 const n_dot_h = @max(H[2], 0.0);
                 if (n_dot_l > 0.0) {
-                    const g = geometrySchlickGGXIBL(n_dot_v, roughness) * geometrySchlickGGXIBL(n_dot_l, roughness);
+                    const alpha = roughness * roughness;
+                    const g = brdf_math.smithGgxCorrelated(n_dot_v, n_dot_l, alpha * alpha);
                     const g_vis = (g * v_dot_h) / @max(n_dot_h * n_dot_v, 1e-4);
                     const fc = std.math.pow(f32, 1.0 - v_dot_h, 5.0);
                     a_sum += (1.0 - fc) * g_vis;
