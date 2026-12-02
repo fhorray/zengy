@@ -21,3 +21,4 @@ target/
 __pycache__/
 # Downloaded native SDKs (wgpu-native, etc.)
 .deps/
+bench.txt
