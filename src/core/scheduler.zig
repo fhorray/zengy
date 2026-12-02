@@ -77,6 +77,33 @@ pub const SystemContext = struct {
     pub fn removedSince(self: *const SystemContext, comptime T: type) world_mod.World.RemovedIterator {
         return self.world.removedSinceFrom(T, self.query_since);
     }
+
+    /// Mutable access stamped with this system's change-detection tick. Prefer `query` for batch
+    /// iteration; this helper keeps direct component access correct in parallel systems.
+    pub fn get(self: *SystemContext, entity: world_mod.EntityHandle, comptime T: type) ?*T {
+        if (self.tick != 0) return self.world.getAtTick(entity, T, self.tick);
+        return self.world.get(entity, T);
+    }
+
+    /// Read-only direct component access.
+    pub fn getConst(self: *const SystemContext, entity: world_mod.EntityHandle, comptime T: type) ?*const T {
+        return self.world.getConst(entity, T);
+    }
+
+    /// Raw mutable access stamped with this system's change-detection tick.
+    pub fn getRaw(self: *SystemContext, entity: world_mod.EntityHandle, tid: world_mod.ComponentTypeId) ?[]u8 {
+        if (self.tick != 0) return self.world.getRawAtTick(entity, tid, self.tick);
+        return self.world.getRaw(entity, tid);
+    }
+
+    /// Marks a direct or raw write at this system's own change-detection tick.
+    pub fn markChanged(self: *SystemContext, entity: world_mod.EntityHandle, comptime T: type) void {
+        if (self.tick != 0) {
+            self.world.markChangedAtTick(entity, T, self.tick);
+        } else {
+            self.world.markChanged(entity, T);
+        }
+    }
 };
 
 /// Signature implemented by all ECS system callbacks.
@@ -763,7 +790,10 @@ pub const Scheduler = struct {
             return;
         }
         if (sys.run_if) |cond| {
-            if (!cond(ctx)) {
+            var condition_ctx = ctx.*;
+            condition_ctx.tick = ctx.world.tick;
+            condition_ctx.query_since = sys.last_run_tick;
+            if (!cond(&condition_ctx)) {
                 sys.last_run_tick = ctx.world.tick;
                 return;
             }
@@ -856,19 +886,24 @@ pub const Scheduler = struct {
         defer for (bufs, buffer_initialized) |*buffer, initialized| {
             if (initialized) buffer.deinit();
         };
+        const condition_tick = ctx.world.tick;
         for (idxs, 0..) |sys_idx, k| {
-            active[k] = if (systems[sys_idx].run_if) |cond| cond(ctx) else true;
+            ctxs[k] = ctx.*;
+            ctxs[k].tick = condition_tick;
+            ctxs[k].query_since = systems[sys_idx].last_run_tick;
+            active[k] = if (systems[sys_idx].run_if) |cond| cond(&ctxs[k]) else true;
             if (!active[k]) {
-                systems[sys_idx].last_run_tick = ctx.world.tick;
-                errs[k] = null;
-                continue;
+                systems[sys_idx].last_run_tick = condition_tick;
             }
+            errs[k] = null;
+        }
+        for (idxs, 0..) |sys_idx, k| {
+            if (!active[k]) continue;
             ctx.world.advanceTick();
             ticks[k] = ctx.world.tick;
             bufs[k] = commands_mod.CommandBuffer.init(self.allocator);
             buffer_initialized[k] = true;
             errs[k] = null;
-            ctxs[k] = ctx.*;
             ctxs[k].commands = &bufs[k];
             ctxs[k].events = &event_views[k];
             ctxs[k].tick = ticks[k];

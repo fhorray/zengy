@@ -478,14 +478,20 @@ pub const World = struct {
     /// Marks `T` on `entity` as changed at the current tick (for writes made through raw pointers
     /// obtained from `getConst`/queries). No-op for untracked components.
     pub fn markChanged(self: *World, entity: EntityHandle, comptime T: type) void {
-        if (!self.isAlive(entity)) return;
-        const pool = self.pools.get(comptimeTypeId(T)) orelse return;
-        self.touch(pool, entity);
+        self.markChangedAtTick(entity, T, self.tick);
     }
 
-    fn touch(self: *World, pool: *ComponentPool, entity: EntityHandle) void {
+    /// Marks `T` on `entity` at an explicit system tick. Used by `SystemContext` so direct mutable
+    /// access follows the same per-system change cursor as query writes during parallel runs.
+    pub fn markChangedAtTick(self: *World, entity: EntityHandle, comptime T: type, tick: u64) void {
+        if (!self.isAlive(entity)) return;
+        const pool = self.pools.get(comptimeTypeId(T)) orelse return;
+        self.touch(pool, entity, tick);
+    }
+
+    fn touch(_: *World, pool: *ComponentPool, entity: EntityHandle, tick: u64) void {
         if (!pool.tracked or !pool.has(entity)) return;
-        pool.changed_ticks.items[pool.sparse.items[entity.index]] = self.tick;
+        pool.changed_ticks.items[pool.sparse.items[entity.index]] = tick;
     }
 
     /// Pre-allocates room for `extra` more components of type `tid` on entities up to slot
@@ -647,10 +653,15 @@ pub const World = struct {
     }
 
     pub fn get(self: *World, entity: EntityHandle, comptime T: type) ?*T {
+        return self.getAtTick(entity, T, self.tick);
+    }
+
+    /// Mutable access that records changes at an explicit system tick.
+    pub fn getAtTick(self: *World, entity: EntityHandle, comptime T: type, tick: u64) ?*T {
         if (!self.isAlive(entity)) return null;
         const pool = self.pools.get(comptimeTypeId(T)) orelse return null;
         const bytes = pool.getBytes(entity) orelse return null;
-        self.touch(pool, entity); // mutable access counts as a change; use getConst to read
+        self.touch(pool, entity, tick); // mutable access counts as a change; use getConst to read
         return @ptrCast(@alignCast(bytes.ptr));
     }
 
@@ -662,9 +673,14 @@ pub const World = struct {
     }
 
     pub fn getRaw(self: *World, entity: EntityHandle, tid: ComponentTypeId) ?[]u8 {
+        return self.getRawAtTick(entity, tid, self.tick);
+    }
+
+    /// Raw mutable access that records changes at an explicit system tick.
+    pub fn getRawAtTick(self: *World, entity: EntityHandle, tid: ComponentTypeId, tick: u64) ?[]u8 {
         if (!self.isAlive(entity)) return null;
         const pool = self.pools.get(tid) orelse return null;
-        self.touch(pool, entity);
+        self.touch(pool, entity, tick);
         return pool.getBytes(entity);
     }
 
