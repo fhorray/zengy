@@ -109,7 +109,11 @@ pub const HeliosService = struct {
 
 fn buildModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
-    try app.resources.insert(HeliosService, HeliosService.init(app.allocator));
+    var service = HeliosService.init(app.allocator);
+    var transferred = false;
+    errdefer if (!transferred) service.deinit();
+    try app.resources.insert(HeliosService, service);
+    transferred = true;
     const svc = app.resources.get(HeliosService).?;
     try app.services.register(.{
         .capability = "engine.render.helios",
@@ -138,6 +142,7 @@ pub fn module() engine.Module {
             .required_capabilities = &.{"engine.render.prism/1"},
         },
         .build = buildModule,
+        .rollback = stopModule,
         .stop = stopModule,
     };
 }

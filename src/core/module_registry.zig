@@ -6,7 +6,8 @@
 //! - Resolves module initialization order via topological sort over `provides_capabilities`,
 //!   `required_capabilities`, and `optional_capabilities` — independent of registration order.
 //! - Rejects missing required capabilities (`MissingRequiredCapability`) and cycles (`DependencyCycle`).
-//! - Rolls back already-initialized modules in reverse order if any `build()` or `start()` fails.
+//! - Runs a failing module's `rollback` hook, then stops prior built modules in reverse order.
+//! - Rolls back all built modules in reverse order if `start()` fails.
 //! - Executes `stopAll()` in exact reverse topological order on shutdown.
 
 const std = @import("std");
@@ -31,10 +32,18 @@ pub const ModuleLifecycleState = enum {
 };
 
 /// Pluggable application module with lifecycle hooks (`build`, `start`, `stop`).
+///
+/// `build` must clean up local, uncommitted values before returning an error. If it commits
+/// app state before a later fallible operation, `rollback` releases that state. `stop` is
+/// reserved for modules whose `build` completed successfully.
 pub const Module = struct {
     descriptor: ModuleDescriptor,
     build: *const fn (app_ctx: *anyopaque) anyerror!void,
+    /// Cleans committed partial state when `build` fails. This is distinct from `stop`,
+    /// which runs after a successful build during startup rollback or normal shutdown.
+    rollback: ?*const fn (app_ctx: *anyopaque) void = null,
     start: ?*const fn (app_ctx: *anyopaque) anyerror!void = null,
+    /// Stops a successfully built module. It is not called for a failed `build` hook.
     stop: ?*const fn (app_ctx: *anyopaque) void = null,
 };
 
@@ -163,7 +172,9 @@ pub const ModuleRegistry = struct {
             const mod = &self.modules.items[mod_idx];
             mod.module.build(app_ctx) catch |err| {
                 mod.state = .failed;
-                // Rollback previously built modules in reverse order
+                // A module may register an explicit cleanup for state committed before failure.
+                if (mod.module.rollback) |rollback_fn| rollback_fn(app_ctx);
+                // Rollback previously built modules in reverse order.
                 var j = built_count;
                 while (j > 0) {
                     j -= 1;

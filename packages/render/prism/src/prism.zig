@@ -206,7 +206,11 @@ pub fn buildDefaultForwardPlusGraph(allocator: std.mem.Allocator, opts: ForwardP
 
 fn buildModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
-    try app.resources.insert(PrismService, PrismService.init(app.allocator));
+    var service = PrismService.init(app.allocator);
+    var transferred = false;
+    errdefer if (!transferred) service.deinit();
+    try app.resources.insert(PrismService, service);
+    transferred = true;
     const svc = app.resources.get(PrismService).?;
     try app.services.register(.{
         .capability = "engine.render.prism",
@@ -235,6 +239,7 @@ pub fn module() engine.Module {
             .required_capabilities = &.{},
         },
         .build = buildModule,
+        .rollback = stopModule,
         .stop = stopModule,
     };
 }

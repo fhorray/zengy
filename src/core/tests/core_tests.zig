@@ -228,8 +228,24 @@ test "Phase 2: ModuleRegistry topological order, rollback, and reverse teardown"
         }
     };
     const ModFail = struct {
-        fn build(_: *anyopaque) !void {
+        const PartialResource = struct {
+            pub fn deinit(_: *@This()) void {
+                Trace.push('D');
+            }
+        };
+
+        fn build(raw_app: *anyopaque) !void {
+            const app: *engine.App = @ptrCast(@alignCast(raw_app));
+            try app.resources.insert(PartialResource, .{});
+            try app.addSystem(.{ .name = "failing.partial", .stage = .update, .run = noopSystem });
+            Trace.push('F');
             return error.SimulatedInitFailure;
+        }
+
+        fn rollback(raw_app: *anyopaque) void {
+            const app: *engine.App = @ptrCast(@alignCast(raw_app));
+            _ = app.resources.remove(PartialResource);
+            Trace.push('f');
         }
     };
 
@@ -286,10 +302,30 @@ test "Phase 2: ModuleRegistry topological order, rollback, and reverse teardown"
                 .required_capabilities = &.{"cap.a"},
             },
             .build = ModFail.build,
+            .rollback = ModFail.rollback,
         });
 
         try testing.expectError(error.SimulatedInitFailure, app.initialize());
-        try testing.expectEqualStrings("Aa", Trace.slice());
+        try testing.expectEqualStrings("AFDfa", Trace.slice());
+        try testing.expect(!app.resources.contains(ModFail.PartialResource));
+        try testing.expectEqual(@as(usize, 0), app.scheduler.stages[@backingInt(engine.Stage.update)].items.len);
+        try testing.expectEqual(engine.module_registry.ModuleLifecycleState.stopped, app.modules.getState("provider.a").?);
+        try testing.expectEqual(engine.module_registry.ModuleLifecycleState.failed, app.modules.getState("failing.mod").?);
+    }
+
+    // A failed first build is also stopped even though there are no earlier modules to roll back.
+    Trace.len = 0;
+    {
+        var app = engine.App.init(testing.allocator, .{});
+        defer app.deinit();
+        try app.registerModule(.{
+            .descriptor = .{ .id = "failing.first", .version = "0.1.0" },
+            .build = ModFail.build,
+            .rollback = ModFail.rollback,
+        });
+        try testing.expectError(error.SimulatedInitFailure, app.initialize());
+        try testing.expectEqualStrings("FDf", Trace.slice());
+        try testing.expect(!app.resources.contains(ModFail.PartialResource));
     }
 }
 
@@ -939,7 +975,6 @@ test "ResourceRegistry destroys in reverse insertion order, overwrite runs deini
     try testing.expectEqual(@as(u8, 'a'), res_destroy_log[1]);
     try testing.expectEqual(@as(u8, 'B'), res_destroy_log[2]);
 }
-
 
 /// Reads a positive integer from the environment (`ZENGY_FUZZ_STEPS`, `ZENGY_FUZZ_SEED`, ...), so
 /// nightly CI can run the property tests at much larger scale than the default local run.
