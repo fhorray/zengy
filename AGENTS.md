@@ -12,7 +12,7 @@
 
 ## Repository Layers
 
-- `src/core/` core SDK; `packages/` reusable optional capabilities and providers; `apps/` complete applications (`apps/runtime`, `apps/editor`); `tools/` developer automation (`cli`, `ci`); `examples/`, `projects/`, `benchmarks/`, `tests/` demos, integration sandboxes, perf and fixtures. See `docs/adr/ADR-008-application-package-boundaries.md`.
+- `src/core/` core SDK; `packages/` reusable optional capabilities and providers; `apps/runtime/` the manifest-driven runtime; `tools/` developer automation (`cli`, `ci`); `examples/`, `projects/`, `benchmarks/`, `tests/` demos, integration sandboxes, perf and fixtures. See `docs/adr/ADR-008-application-package-boundaries.md`.
 - **Forbidden reverse dependencies**: core never imports packages; packages never import `apps/`, `tools/`, `examples/` or tests; apps and tools never import each other's sources (launching an executable is fine). Application-specific UI, documents, selection and workflow stay in the application until a concrete reuse need exists; do not create a package just to split a file.
 - Run `python3 tools/ci/check_architecture.py` after moving files or changing module wiring in `build.zig`.
 

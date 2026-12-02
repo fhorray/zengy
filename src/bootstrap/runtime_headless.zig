@@ -3,7 +3,7 @@
 const std = @import("std");
 const engine = @import("engine");
 const default_plugins = @import("default_plugins");
-const profile_config = @import("profiles.zig");
+const profile_config = @import("bootstrap_profiles");
 const build_options = @import("build_options");
 
 /// Profile requested by the application.
@@ -13,6 +13,8 @@ pub const Profile = profile_config.Profile;
 pub const Config = struct {
     /// Selected profile. Headless is the only profile available in this SDK build.
     profile: Profile = compiledProfile(),
+    /// Retained for source compatibility; headless builds cannot initialize desktop rendering.
+    renderer: profile_config.RendererConfig = .{},
 };
 
 /// Returns the profile selected when this SDK module was built.

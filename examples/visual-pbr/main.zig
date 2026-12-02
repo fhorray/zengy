@@ -21,6 +21,7 @@
 
 const std = @import("std");
 const engine = @import("engine");
+const zengy = @import("zengy");
 const window_sdl3 = @import("window_sdl3");
 const graphics = @import("graphics");
 const wgpu = @import("graphics_wgpu");
@@ -855,15 +856,10 @@ pub fn main(init: std.process.Init) !void {
     var app = engine.App.init(allocator, .{});
     defer app.deinit();
 
-    try app.registerModule(window_sdl3.module());
-    try app.registerModule(wgpu.module());
-    try app.registerModule(draw_2d.module());
-    try app.registerModule(gpu_3d.module());
-    try app.registerModule(input.module());
-    try app.registerModule(input_sdl3.module());
-    try app.registerModule(camera.module());
-    try app.registerModule(render_3d.module());
-    try app.registerModule(gizmos.module());
+    try zengy.bootstrap.registerModules(&app, .{
+        .profile = .desktop,
+        .renderer = .{ .ui = false, .editor_tools = true },
+    });
 
     try app.resources.insert(window_sdl3.WindowConfig, .{
         .title = "Zengy — PBR Lighting, Shadows, Sky, AutoExposure & Tonemapping",

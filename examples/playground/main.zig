@@ -6,7 +6,6 @@
 //! - `official.script.host` (runtime bridge + isolated event posting)
 //! - `official.assets` (importer priority + caching)
 //! - `official.scene` (2D transform hierarchy + snapshot)
-//! - `app.editor.shell` (panel registry + schema inspector + undo/redo)
 //! - `official.render.3d` (3D camera + mesh extraction)
 //! - Dynamic C11 plugin (`zig-out/lib/libc_plugin.so`) via `PluginHost`
 //!
@@ -21,7 +20,6 @@ const ui_markup = @import("ui_markup");
 const scripting_host = @import("scripting_host");
 const assets = @import("assets");
 const scene = @import("scene");
-const editor_shell = @import("editor_shell");
 const camera = @import("camera");
 const render_3d = @import("render_3d");
 
@@ -51,7 +49,6 @@ pub fn main() !void {
     // 1. Register optional modules in arbitrary order (ModuleRegistry resolves topologically).
     try app.registerModule(camera.module());
     try app.registerModule(render_3d.module());
-    try app.registerModule(editor_shell.module());
     try app.registerModule(ui_core.module());
     try app.registerModule(graphics.module());
     try app.registerModule(window.module());
@@ -132,7 +129,6 @@ pub fn main() !void {
 
     const r3d = app.resources.get(render_3d.Render3DService).?;
     const child_t = app.world.getConst(child_2d, scene.Transform2D).?;
-    const shell = app.resources.get(editor_shell.EditorShellService).?;
 
     std.debug.print(
         "Playground OK:\n" ++
@@ -140,7 +136,6 @@ pub fn main() !void {
             "  UI nodes (markup): {d}, Presented frames: {d}\n" ++
             "  2D child world pos: ({d:.1}, {d:.1})\n" ++
             "  3D extracted meshes: {d}\n" ++
-            "  Editor panels: {d}\n" ++
             "  Asset content: {s}\n" ++
             "  Diagnostics logs: {d}\n",
         .{
@@ -151,7 +146,6 @@ pub fn main() !void {
             child_t.world_x,
             child_t.world_y,
             r3d.drawCount(),
-            shell.panelCount(),
             asset_svc.getBytes(config_asset).?,
             app.diagnostics.count(),
         },

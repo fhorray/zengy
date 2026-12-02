@@ -8,13 +8,13 @@
 
 const std = @import("std");
 const zengy = @import("zengy");
-const engine = zengy.engine;
-const window = zengy.window;
-const window_sdl3 = zengy.window_sdl3;
-const graphics = zengy.graphics;
-const gpu_3d = zengy.gpu_3d;
-const camera = zengy.camera;
-const render_3d = zengy.render_3d;
+const engine = @import("engine");
+const window = @import("window");
+const window_sdl3 = @import("window_sdl3");
+const graphics = @import("graphics");
+const gpu_3d = @import("gpu_3d");
+const camera = @import("camera");
+const render_3d = @import("render_3d");
 
 const Demo3DState = struct {
     allocator: std.mem.Allocator,

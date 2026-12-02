@@ -1,5 +1,4 @@
 //! Example executables and their `run-*` steps (headless, C ABI plugin, playground, visual demos, capture harness).
-//! Examples owned by an application (for example `apps/editor/examples/visual-inspector`) are registered here too.
 
 const std = @import("std");
 const Modules = @import("modules.zig").Modules;
@@ -22,7 +21,6 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const scripting_host_mod = mods.scripting_host_mod;
     const assets_mod = mods.assets_mod;
     const scene_mod = mods.scene_mod;
-    const editor_shell_mod = mods.editor_shell_mod;
     const testing_sdk_mod = mods.testing_sdk_mod;
     const scripting_python_mod = mods.scripting_python_mod;
     const input_mod = mods.input_mod;
@@ -34,10 +32,6 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const gizmos_mod = mods.gizmos_mod;
     const shapes_mod = mods.shapes_mod;
     const dev_tools_mod = mods.dev_tools_mod;
-    const picking_mod = mods.picking_mod;
-    const remote_mod = mods.remote_mod;
-    const log_mod = mods.log_mod;
-    const editor_remote_adapter_mod = mods.editor_remote_adapter_mod;
     const window_sdl3_mod = mods.window_sdl3_mod;
     const input_sdl3_mod = mods.input_sdl3_mod;
     const audio_zaudio_mod = mods.audio_zaudio_mod;
@@ -104,7 +98,6 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     playground_mod.addImport("scripting_host", scripting_host_mod);
     playground_mod.addImport("assets", assets_mod);
     playground_mod.addImport("scene", scene_mod);
-    playground_mod.addImport("editor_shell", editor_shell_mod);
     playground_mod.addImport("camera", camera_mod);
     playground_mod.addImport("render_3d", render_3d_mod);
 
@@ -255,6 +248,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .link_libc = true,
     });
     visual_2d_mod.addImport("engine", engine_mod);
+    visual_2d_mod.addImport("zengy", mods.zengy_mod);
     visual_2d_mod.addImport("window", window_mod);
     visual_2d_mod.addImport("window_sdl3", window_sdl3_mod);
     visual_2d_mod.addImport("graphics", graphics_mod);
@@ -285,6 +279,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .link_libc = true,
     });
     visual_plume_mod.addImport("engine", engine_mod);
+    visual_plume_mod.addImport("zengy", mods.zengy_mod);
     visual_plume_mod.addImport("window", window_mod);
     visual_plume_mod.addImport("window_sdl3", window_sdl3_mod);
     visual_plume_mod.addImport("graphics", graphics_mod);
@@ -315,6 +310,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .link_libc = true,
     });
     visual_ui_mod.addImport("engine", engine_mod);
+    visual_ui_mod.addImport("zengy", mods.zengy_mod);
     visual_ui_mod.addImport("window", window_mod);
     visual_ui_mod.addImport("window_sdl3", window_sdl3_mod);
     visual_ui_mod.addImport("graphics", graphics_mod);
@@ -344,6 +340,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .link_libc = true,
     });
     visual_pg_mod.addImport("engine", engine_mod);
+    visual_pg_mod.addImport("zengy", mods.zengy_mod);
     visual_pg_mod.addImport("window", window_mod);
     visual_pg_mod.addImport("window_sdl3", window_sdl3_mod);
     visual_pg_mod.addImport("graphics", graphics_mod);
@@ -404,6 +401,13 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .link_libc = true,
     });
     visual_3d_mod.addImport("zengy", mods.zengy_mod);
+    visual_3d_mod.addImport("engine", engine_mod);
+    visual_3d_mod.addImport("window", window_mod);
+    visual_3d_mod.addImport("window_sdl3", window_sdl3_mod);
+    visual_3d_mod.addImport("graphics", graphics_mod);
+    visual_3d_mod.addImport("gpu_3d", gpu_3d_mod);
+    visual_3d_mod.addImport("camera", camera_mod);
+    visual_3d_mod.addImport("render_3d", render_3d_mod);
 
     const visual_3d_exe = b.addExecutable(.{
         .name = "visual-3d",
@@ -445,6 +449,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .link_libc = true,
     });
     visual_camera_mod.addImport("engine", engine_mod);
+    visual_camera_mod.addImport("zengy", mods.zengy_mod);
     visual_camera_mod.addImport("window", window_mod);
     visual_camera_mod.addImport("window_sdl3", window_sdl3_mod);
     visual_camera_mod.addImport("graphics", graphics_mod);
@@ -476,6 +481,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .link_libc = true,
     });
     visual_gamepad_mod.addImport("engine", engine_mod);
+    visual_gamepad_mod.addImport("zengy", mods.zengy_mod);
     visual_gamepad_mod.addImport("window_sdl3", window_sdl3_mod);
     visual_gamepad_mod.addImport("graphics", graphics_mod);
     visual_gamepad_mod.addImport("graphics_wgpu", graphics_wgpu_mod);
@@ -542,6 +548,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .link_libc = true,
     });
     visual_pbr_mod.addImport("engine", engine_mod);
+    visual_pbr_mod.addImport("zengy", mods.zengy_mod);
     visual_pbr_mod.addImport("window_sdl3", window_sdl3_mod);
     visual_pbr_mod.addImport("graphics", graphics_mod);
     visual_pbr_mod.addImport("testing_sdk", testing_sdk_mod);
@@ -575,6 +582,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .link_libc = true,
     });
     visual_gizmos_mod.addImport("engine", engine_mod);
+    visual_gizmos_mod.addImport("zengy", mods.zengy_mod);
     visual_gizmos_mod.addImport("window_sdl3", window_sdl3_mod);
     visual_gizmos_mod.addImport("graphics", graphics_mod);
     visual_gizmos_mod.addImport("graphics_wgpu", graphics_wgpu_mod);
@@ -599,46 +607,6 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const run_visual_gizmos_step = b.step("run-visual-gizmos", "Open the Visual 3D Gizmos Showcase");
     run_visual_gizmos_step.dependOn(&run_visual_gizmos.step);
 
-    // Visual Shapes + Picking + Profiler + Remote Inspector Showcase. Run with `zig build run-visual-inspector`.
-    const visual_inspector_mod = b.createModule(.{
-        .root_source_file = b.path("apps/editor/examples/visual-inspector/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    visual_inspector_mod.addImport("engine", engine_mod);
-    visual_inspector_mod.addImport("window_sdl3", window_sdl3_mod);
-    visual_inspector_mod.addImport("graphics", graphics_mod);
-    visual_inspector_mod.addImport("graphics_wgpu", graphics_wgpu_mod);
-    visual_inspector_mod.addImport("draw_2d", draw_2d_mod);
-    visual_inspector_mod.addImport("gpu_3d", gpu_3d_mod);
-    visual_inspector_mod.addImport("input", input_mod);
-    visual_inspector_mod.addImport("input_sdl3", input_sdl3_mod);
-    visual_inspector_mod.addImport("ui_core", ui_core_mod);
-    visual_inspector_mod.addImport("camera", camera_mod);
-    visual_inspector_mod.addImport("render_3d", render_3d_mod);
-    visual_inspector_mod.addImport("gizmos", gizmos_mod);
-    visual_inspector_mod.addImport("shapes", shapes_mod);
-    visual_inspector_mod.addImport("dev_tools", dev_tools_mod);
-    visual_inspector_mod.addImport("editor_shell", editor_shell_mod);
-    visual_inspector_mod.addImport("picking", picking_mod);
-    visual_inspector_mod.addImport("log", log_mod);
-    visual_inspector_mod.addImport("remote", remote_mod);
-    visual_inspector_mod.addImport("remote_adapter", editor_remote_adapter_mod);
-
-    const visual_inspector_exe = b.addExecutable(.{
-        .name = "visual-inspector",
-        .root_module = visual_inspector_mod,
-    });
-    if (wgpu_missing) |fail| visual_inspector_exe.step.dependOn(&fail.step) else b.installArtifact(visual_inspector_exe);
-
-    const run_visual_inspector = b.addSystemCommand(&.{"zig-out/bin/visual-inspector.exe"});
-    run_visual_inspector.setCwd(b.path("."));
-    run_visual_inspector.step.dependOn(b.getInstallStep());
-    if (wgpu_missing) |fail| run_visual_inspector.step.dependOn(&fail.step);
-    const run_visual_inspector_step = b.step("run-visual-inspector", "Open the Visual Shapes, Picking & Profiler Showcase");
-    run_visual_inspector_step.dependOn(&run_visual_inspector.step);
-
     // Visual Prism Stage 01+02 Showcase. Run with `zig build run-visual-prism`.
     const visual_prism_mod = b.createModule(.{
         .root_source_file = b.path("examples/visual-prism/main.zig"),
@@ -647,6 +615,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .link_libc = true,
     });
     visual_prism_mod.addImport("engine", engine_mod);
+    visual_prism_mod.addImport("zengy", mods.zengy_mod);
     visual_prism_mod.addImport("window_sdl3", window_sdl3_mod);
     visual_prism_mod.addImport("graphics", graphics_mod);
     visual_prism_mod.addImport("graphics_wgpu", graphics_wgpu_mod);
@@ -681,7 +650,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
 
     // Builds and installs only the examples already running on wgpu (plus runtime DLLs), without the SDL GPU ones.
     const wgpu_examples_step = b.step("build-wgpu-examples", "Install the examples that run on the wgpu stack");
-    for ([_]*std.Build.Step.Compile{ visual_gpu_exe, visual_2d_exe, visual_plume_exe, visual_ui_exe, visual_pg_exe, visual_py_exe, visual_3d_exe, visual_camera_exe, visual_gamepad_exe, visual_audio_exe, visual_gizmos_exe, visual_inspector_exe, visual_pbr_exe, visual_prism_exe }) |exe| {
+    for ([_]*std.Build.Step.Compile{ visual_gpu_exe, visual_2d_exe, visual_plume_exe, visual_ui_exe, visual_pg_exe, visual_py_exe, visual_3d_exe, visual_camera_exe, visual_gamepad_exe, visual_audio_exe, visual_gizmos_exe, visual_pbr_exe, visual_prism_exe }) |exe| {
         wgpu_examples_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
     }
     if (wgpu_present and target.result.os.tag == .windows) {

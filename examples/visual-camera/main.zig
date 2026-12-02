@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const engine = @import("engine");
+const zengy = @import("zengy");
 const window = @import("window");
 const window_sdl3 = @import("window_sdl3");
 const graphics = @import("graphics");
@@ -183,12 +184,7 @@ pub fn main() !void {
     var app = engine.App.init(allocator, .{});
     defer app.deinit();
 
-    try app.registerModule(window_sdl3.module());
-    try app.registerModule(wgpu.module());
-    try app.registerModule(draw_2d.module());
-    try app.registerModule(gpu_3d.module());
-    try app.registerModule(input.module());
-    try app.registerModule(camera.module());
+    try zengy.bootstrap.registerModules(&app, .{ .profile = .desktop, .renderer = .{ .ui = false } });
 
     try app.resources.insert(window_sdl3.WindowConfig, .{
         .title = "Zengy — Visual Camera & Input Demo",

@@ -22,9 +22,6 @@ const engine = zengy.engine;
 const window = @import("window");
 const window_sdl3 = @import("window_sdl3");
 const graphics = @import("graphics");
-const graphics_wgpu = @import("graphics_wgpu");
-const draw_2d = @import("draw_2d");
-const scene = @import("scene");
 const physics = @import("physics");
 const ui_core = @import("ui_core");
 const ui_markup = @import("ui_markup");
@@ -238,13 +235,6 @@ fn loadDynamicPlugins(allocator: std.mem.Allocator, io: std.Io, app: *engine.App
     return plan.len;
 }
 
-fn needsPhysicsModule(plugins: []const []const u8) bool {
-    for (plugins) |p| {
-        if (plugin_paths.requestsPhysics(p)) return true;
-    }
-    return false;
-}
-
 fn scriptLanguageForPath(path: []const u8) []const u8 {
     if (std.mem.endsWith(u8, path, ".lua")) return "lua";
     return "python";
@@ -297,10 +287,10 @@ pub fn main(init: std.process.Init) !void {
     defer app.deinit();
 
     if (!headless) {
-        try app.registerModule(window_sdl3.module());
-        try app.registerModule(graphics_wgpu.module());
-        try app.registerModule(draw_2d.module());
-        try app.registerModule(ui_core.module());
+        try zengy.bootstrap.registerModules(&app, .{
+            .profile = .desktop,
+            .renderer = .{ .ui = ui_path != null },
+        });
     }
     if (entry_script) |sp| {
         try app.registerModule(scripting_host.module());
@@ -309,19 +299,6 @@ pub fn main(init: std.process.Init) !void {
         } else {
             try app.registerModule(scripting_python.module());
         }
-    }
-
-    var has_scene = false;
-    for (manifest.plugins) |plugin_name| {
-        if (std.mem.eql(u8, plugin_name, "scene")) {
-            if (!has_scene) {
-                try app.registerModule(scene.module());
-                has_scene = true;
-            }
-        }
-    }
-    if (needsPhysicsModule(manifest.plugins)) {
-        try app.registerModule(physics.module());
     }
 
     if (headless) {

@@ -1,5 +1,7 @@
 # ADR-008: Application and Package Boundaries
 
+> **Status note (2026-12-02):** This ADR records the original application/package boundary decision. The `apps/editor` application and app-local shell were later removed from the active repository scope; only the manifest-driven runtime currently remains under `apps/`.
+
 - **Status:** Accepted
 - **Date:** 2026-11-25
 
@@ -13,7 +15,7 @@ Ownership is decided by layer:
 |---|---|---|
 | Engine SDK | `src/engine.zig`, `src/core/` | Minimal headless infrastructure. |
 | Packages | `packages/` | Optional, reusable capabilities and providers with application-independent semantics. |
-| Applications | `apps/` | Product-specific composition, lifecycle, policies and workflows (`apps/runtime`, `apps/editor`). |
+| Applications | `apps/` | Product-specific composition, lifecycle, policies and workflows (currently `apps/runtime`). |
 | Tools | `tools/` | Developer automation (`cli`, `ci`). |
 | Examples / projects / tests | `examples/`, `projects/`, `tests/` | Demonstrations, integration sandboxes and fixtures. |
 
@@ -52,4 +54,4 @@ Concrete changes:
 Vendored SDL3 SDK files and their provisioning manifest live in `third_party/sdl3` (moved from `packages/sdl3`), since they are infrastructure, not a feature package. The build, CLI installer and `.paths` use the new location.
 
 ## Out of scope
-Scene documents, editor selection, document history, panels and the editor executable belong to `apps/editor` when they are built. Nothing here creates them.
+Scene documents, editor selection, document history, panels and editor executables are application-owned concerns if an editor application is reintroduced. This ADR does not create or retain them.

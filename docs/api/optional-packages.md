@@ -76,22 +76,14 @@ All packages under `packages/` are optional `engine.Module` implementations that
 - **`official.input` (`packages/input/core/src/input.zig`):** `KeyInput`, `MouseInput`, `Gamepads` (sticks, triggers, buttons, DualSense `TouchpadFinger` tracking), and `InputMap` action bindings.
 - **`official.input.haptics` / `official.input.sdl3`:** `HapticService` for dual-motor rumble and DualSense adaptive triggers (`feedback`, `weapon`, `vibration`).
 
-## 10. Editor Shell (`app.editor.shell` — `apps/editor/src/shell.zig`)
-
-Owned by the editor application, not an installable package (see the classification table in `packages/README.md`). Attach `apps/editor/src/remote_adapter.zig` to route `official.remote` edits and panel listing through it.
-
-- **Requires:** `engine.ui.tree/1`
-- **Provides:** `editor.shell/1` (`EditorShellService`)
-- **Key APIs:** `registerPanel(desc)`, `setInspectedField(&world, &types, entity, schema_id, field, val)`, `undo(&world, &types)`, `redo(&world, &types)`.
-
-## 11. 3D Renderer Foundation (`official.render.3d` — `packages/render/3d/src/render_3d.zig`)
+## 10. 3D Renderer Foundation (`official.render.3d` — `packages/render/3d/src/render_3d.zig`)
 
 - **Requires:** `engine.graphics.device/1`
 - **Provides:** `engine.render.3d/1` (`Render3DService`)
 - **Components:** `Transform3D`, `Camera3D`, `MeshRef`
 - **System:** `extract3DSystem` in `.render_extract` populates `extracted_draws` when an active `Camera3D` exists.
 
-## 12. Playground & CLI
+## 11. Playground & CLI
 
 - **Playground (`examples/playground/main.zig`):** `zig build run-playground` — end-to-end sandbox composing all optional packages and `libc_plugin.so`.
 - **Diagnostic CLI (`tools/cli/main.zig`):**

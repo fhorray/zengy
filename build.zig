@@ -7,7 +7,7 @@
 // - `c_plugin`: Phase 3 pure C11 shared library plugin (`examples/c-plugin/plugin.c`)
 // - Optional packages: `window`, `graphics`, `ui_core`, `ui_markup`,
 //   `scripting_host`, `assets`, `scene`, `render_3d`
-// - Applications: `zengy-runtime` (`apps/runtime/src/main.zig`); the editor shell is an app-local module (`apps/editor`)
+// - Application: `zengy-runtime` (`apps/runtime/src/main.zig`)
 // - `engine-cli`: Diagnostic CLI (`zig build run-cli`)
 // - `test`: Per-module test suites organized inside each module's `tests/` directory
 //

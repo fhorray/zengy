@@ -21,7 +21,6 @@ pub const Modules = struct {
     scene_mod: *std.Build.Module,
     prefab_mod: *std.Build.Module,
     physics_mod: *std.Build.Module,
-    editor_shell_mod: *std.Build.Module,
     toml_format_mod: *std.Build.Module,
     json_format_mod: *std.Build.Module,
     file_watcher_mod: *std.Build.Module,
@@ -41,8 +40,6 @@ pub const Modules = struct {
     picking_mod: *std.Build.Module,
     remote_mod: *std.Build.Module,
     log_mod: *std.Build.Module,
-    editor_remote_adapter_mod: *std.Build.Module,
-    editor_document_mod: *std.Build.Module,
     window_sdl3_mod: *std.Build.Module,
     input_sdl3_mod: *std.Build.Module,
     zaudio_pkg_mod: *std.Build.Module,
@@ -177,14 +174,6 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .optimize = optimize,
     });
     physics_mod.addImport("engine", engine_mod);
-
-    // Application-local (not a public SDK module): the editor shell lives in `apps/editor`.
-    const editor_shell_mod = b.createModule(.{
-        .root_source_file = b.path("apps/editor/src/shell.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    editor_shell_mod.addImport("engine", engine_mod);
 
     // External dependencies (validated for Zig 0.17.1)
     const z_toml_dep = b.dependency("z_toml", .{
@@ -443,25 +432,6 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     remote_mod.addImport("picking", picking_mod);
     remote_mod.addImport("log", log_mod);
 
-    // Application-local bridge between `remote` and the editor shell (`apps/editor`).
-    const editor_remote_adapter_mod = b.createModule(.{
-        .root_source_file = b.path("apps/editor/src/remote_adapter.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    editor_remote_adapter_mod.addImport("engine", engine_mod);
-    editor_remote_adapter_mod.addImport("remote", remote_mod);
-    editor_remote_adapter_mod.addImport("editor_shell", editor_shell_mod);
-
-    // Editor document (entities, selection, transform history): plain data over the world, tested headless.
-    const editor_document_mod = b.createModule(.{
-        .root_source_file = b.path("apps/editor/src/document.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    editor_document_mod.addImport("engine", engine_mod);
-    editor_document_mod.addImport("render_3d", render_3d_mod);
-
     // SDL 3.4.20 (zlib) vendored in third_party/sdl3 (Windows x64 binaries).
     const sdl3_c_mod = blk: {
         const translate_sdl3 = b.addTranslateC(.{
@@ -622,6 +592,35 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     graphics_wgpu_mod.addImport("window_sdl3", window_sdl3_mod);
     graphics_wgpu_mod.addImport("wgpu_gpu", wgpu_gpu_mod);
 
+    const bootstrap_profiles_mod = b.createModule(.{
+        .root_source_file = b.path("src/bootstrap/profiles.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const bootstrap_renderer_mod = b.createModule(.{
+        .root_source_file = b.path("src/bootstrap/renderer.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    bootstrap_renderer_mod.addImport("engine", engine_mod);
+    bootstrap_renderer_mod.addImport("bootstrap_profiles", bootstrap_profiles_mod);
+    if (selected_profile == .desktop) {
+        bootstrap_renderer_mod.addImport("graphics_wgpu", graphics_wgpu_mod);
+        bootstrap_renderer_mod.addImport("draw_2d", draw_2d_mod);
+        bootstrap_renderer_mod.addImport("render_2d", render_2d_mod);
+        bootstrap_renderer_mod.addImport("gpu_3d", gpu_3d_mod);
+        bootstrap_renderer_mod.addImport("render_3d", render_3d_mod);
+        bootstrap_renderer_mod.addImport("prism", prism_mod);
+        bootstrap_renderer_mod.addImport("helios", helios_mod);
+        bootstrap_renderer_mod.addImport("ui_widgets", ui_widgets_mod);
+        bootstrap_renderer_mod.addImport("ui_plume", ui_plume_mod);
+        bootstrap_renderer_mod.addImport("gizmos", gizmos_mod);
+        bootstrap_renderer_mod.addImport("shapes", shapes_mod);
+        bootstrap_renderer_mod.addImport("dev_tools", dev_tools_mod);
+        bootstrap_renderer_mod.addImport("picking", picking_mod);
+    }
+
     const bootstrap_runtime_mod = b.addModule("bootstrap_runtime", .{
         .root_source_file = b.path(if (selected_profile == .desktop) "src/bootstrap/runtime.zig" else "src/bootstrap/runtime_headless.zig"),
         .target = target,
@@ -630,16 +629,13 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     bootstrap_runtime_mod.addOptions("build_options", profile_options);
     bootstrap_runtime_mod.addImport("engine", engine_mod);
     bootstrap_runtime_mod.addImport("default_plugins", default_plugins_mod);
+    bootstrap_runtime_mod.addImport("bootstrap_renderer", bootstrap_renderer_mod);
+    bootstrap_runtime_mod.addImport("bootstrap_profiles", bootstrap_profiles_mod);
     if (selected_profile == .desktop) {
         bootstrap_runtime_mod.addImport("window_sdl3", window_sdl3_mod);
         bootstrap_runtime_mod.addImport("input", input_mod);
         bootstrap_runtime_mod.addImport("input_haptics", input_haptics_mod);
         bootstrap_runtime_mod.addImport("input_sdl3", input_sdl3_mod);
-        bootstrap_runtime_mod.addImport("graphics_wgpu", graphics_wgpu_mod);
-        bootstrap_runtime_mod.addImport("draw_2d", draw_2d_mod);
-        bootstrap_runtime_mod.addImport("gpu_3d", gpu_3d_mod);
-        bootstrap_runtime_mod.addImport("camera", camera_mod);
-        bootstrap_runtime_mod.addImport("render_3d", render_3d_mod);
     }
 
     zengy_mod.addImport("engine", engine_mod);
@@ -706,7 +702,6 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .scene_mod = scene_mod,
         .prefab_mod = prefab_mod,
         .physics_mod = physics_mod,
-        .editor_shell_mod = editor_shell_mod,
         .toml_format_mod = toml_format_mod,
         .json_format_mod = json_format_mod,
         .file_watcher_mod = file_watcher_mod,
@@ -726,8 +721,6 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .picking_mod = picking_mod,
         .remote_mod = remote_mod,
         .log_mod = log_mod,
-        .editor_remote_adapter_mod = editor_remote_adapter_mod,
-        .editor_document_mod = editor_document_mod,
         .window_sdl3_mod = window_sdl3_mod,
         .input_sdl3_mod = input_sdl3_mod,
         .zaudio_pkg_mod = zaudio_pkg_mod,

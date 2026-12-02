@@ -20,7 +20,6 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const scene_mod = mods.scene_mod;
     const prefab_mod = mods.prefab_mod;
     const physics_mod = mods.physics_mod;
-    const editor_shell_mod = mods.editor_shell_mod;
     const toml_format_mod = mods.toml_format_mod;
     const json_format_mod = mods.json_format_mod;
     const file_watcher_mod = mods.file_watcher_mod;
@@ -39,7 +38,6 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const picking_mod = mods.picking_mod;
     const remote_mod = mods.remote_mod;
     const log_mod = mods.log_mod;
-    const editor_remote_adapter_mod = mods.editor_remote_adapter_mod;
     const zaudio_pkg_mod = mods.zaudio_pkg_mod;
     const audio_zaudio_mod = mods.audio_zaudio_mod;
     const text_mod = mods.text_mod;
@@ -187,20 +185,6 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "scene", .mod = scene_mod },
     }, null);
 
-    addModuleTest(b, test_step, "apps/editor/tests/document_tests.zig", target, optimize, false, &.{
-        .{ .name = "engine", .mod = engine_mod },
-        .{ .name = "render_3d", .mod = render_3d_mod },
-        .{ .name = "document", .mod = mods.editor_document_mod },
-    }, null);
-
-    addModuleTest(b, test_step, "apps/editor/tests/shell_tests.zig", target, optimize, false, &.{
-        .{ .name = "engine", .mod = engine_mod },
-        .{ .name = "window", .mod = window_mod },
-        .{ .name = "graphics", .mod = graphics_mod },
-        .{ .name = "ui_core", .mod = ui_core_mod },
-        .{ .name = "editor_shell", .mod = editor_shell_mod },
-    }, null);
-
     addModuleTest(b, test_step, "packages/render/3d/tests/render_3d_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "window", .mod = window_mod },
@@ -245,18 +229,6 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "picking", .mod = picking_mod },
         .{ .name = "log", .mod = log_mod },
         .{ .name = "remote", .mod = remote_mod },
-    }, null);
-
-    addModuleTest(b, test_step, "apps/editor/tests/remote_adapter_tests.zig", target, optimize, false, &.{
-        .{ .name = "engine", .mod = engine_mod },
-        .{ .name = "window", .mod = window_mod },
-        .{ .name = "graphics", .mod = graphics_mod },
-        .{ .name = "ui_core", .mod = ui_core_mod },
-        .{ .name = "dev_tools", .mod = dev_tools_mod },
-        .{ .name = "picking", .mod = picking_mod },
-        .{ .name = "remote", .mod = remote_mod },
-        .{ .name = "editor_shell", .mod = editor_shell_mod },
-        .{ .name = "remote_adapter", .mod = editor_remote_adapter_mod },
     }, null);
 
     addModuleTest(b, test_step, "packages/log/tests/log_tests.zig", target, optimize, false, &.{

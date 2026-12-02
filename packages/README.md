@@ -60,7 +60,7 @@ Related packages are grouped by category; the public package name used by `zengy
 ## Not packages
 
 - SDL3 SDK files (headers, import library, `zengy.toml` runtime fetch) live in [`third_party/sdl3/`](../third_party/sdl3/README.md), not here. `zengy add` of an SDL3 provider installs them into `./third_party/sdl3/`.
-- The editor shell moved to `apps/editor` (see [ADR-008](../docs/adr/ADR-008-application-package-boundaries.md)); it is no longer installable with `zengy add`.
+- The editor shell is not shipped or available as an installable package while editor work is paused.
 
 ## Module classification
 
@@ -71,7 +71,7 @@ Every Zig module declared with `b.addModule(...)` in `build/` has exactly one cl
 - `source`: a public Zig module that needs a third-party Zig/C dependency declared in `build.zig.zon`, so it is used from the repository (or the Zig package) and is not offered by `zengy add`.
 - `internal`: an implementation detail of another package or SDK bootstrapping; not a supported import.
 
-Application-local modules (`editor_shell`, the editor `remote_adapter`, the runtime) are not SDK modules and are not listed. Third-party dependencies (`z_toml`, `lookout`, `yyjson`, `lua_c`, `zaudio`, `sdl3_win64`, PocketPy, SDL3 headers) are declared in `build.zig.zon` or under `third_party/`.
+The manifest-driven runtime is an application, not an SDK module. Third-party dependencies (`z_toml`, `lookout`, `yyjson`, `lua_c`, `zaudio`, `sdl3_win64`, PocketPy, SDL3 headers) are declared in `build.zig.zon` or under `third_party/`.
 
 | Module | Class | Catalog name |
 |---|---|---|

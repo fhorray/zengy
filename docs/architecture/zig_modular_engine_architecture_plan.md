@@ -1,6 +1,6 @@
 # Modular Zig Engine — Architecture, Extension SDK, and Full Roadmap
 
-> **Current layout note (2026-11-25):** repository layers (core, packages, apps, tools) and their dependency rules are defined in [ADR-008](../adr/ADR-008-application-package-boundaries.md). The editor shell and runtime now live under `apps/`. The text below preserves the original design context.
+> **Current layout note (2026-12-02):** repository layers (core, packages, apps, tools) and their dependency rules are defined in [ADR-008](../adr/ADR-008-application-package-boundaries.md). The manifest-driven runtime lives under `apps/runtime`; the editor application and its shell have been removed from the active build. The text below preserves the original design context.
 
 **Status:** technical proposal for incremental implementation.  
 **Reference date:** 2026-11-23.  
