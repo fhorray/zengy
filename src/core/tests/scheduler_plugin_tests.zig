@@ -48,6 +48,53 @@ test "replacement preserves ID and stage, swaps behavior, and resets system stat
     try testing.expectError(error.UnknownSystem, scheduler.replaceSystem(.{ .name = "missing", .run = noop }));
 }
 
+test "system IDs are unique across stages and callback replacement preserves metadata" {
+    var scheduler = engine.scheduler.Scheduler.init(testing.allocator);
+    defer scheduler.deinit();
+
+    try scheduler.addSystem(.{
+        .name = "shared.id",
+        .stage = .pre_update,
+        .owner_id = 77,
+        .sets = &.{"input"},
+        .after = &.{"input.begin"},
+        .run = noop,
+    });
+    try testing.expectError(error.DuplicateSystem, scheduler.addSystem(.{ .name = "shared.id", .stage = .update, .run = noop }));
+    try scheduler.replaceSystemCallback("shared.id", replacement);
+    const stored = scheduler.stages[@intFromEnum(engine.Stage.pre_update)].items[0];
+    try testing.expectEqual(@as(u64, 77), stored.owner_id);
+    try testing.expectEqual(engine.Stage.pre_update, stored.stage);
+    try testing.expectEqualStrings("input", stored.sets[0]);
+    try testing.expectEqualStrings("input.begin", stored.after[0]);
+    try testing.expect(stored.run == replacement);
+}
+
+test "scheduler rollback restores removals and descriptor replacements" {
+    var scheduler = engine.scheduler.Scheduler.init(testing.allocator);
+    defer scheduler.deinit();
+
+    try scheduler.addSystem(.{ .name = "preserve", .owner_id = 4, .writes = &.{"original"}, .run = noop });
+    try scheduler.addSystem(.{ .name = "remove", .stage = .post_update, .run = noop });
+    scheduler.stages[@intFromEnum(engine.Stage.update)].items[0].last_run_tick = 29;
+    var checkpoint = try scheduler.checkpoint();
+    defer checkpoint.deinit();
+
+    try scheduler.replaceSystem(.{ .name = "preserve", .owner_id = 99, .writes = &.{"changed"}, .run = replacement });
+    try testing.expect(scheduler.removeSystem("remove"));
+    try scheduler.addSystem(.{ .name = "new", .run = replacement });
+    scheduler.rollbackTo(&checkpoint);
+
+    try testing.expect(scheduler.hasSystem("preserve"));
+    try testing.expect(scheduler.hasSystem("remove"));
+    try testing.expect(!scheduler.hasSystem("new"));
+    const stored = scheduler.stages[@intFromEnum(engine.Stage.update)].items[0];
+    try testing.expectEqual(@as(u64, 4), stored.owner_id);
+    try testing.expectEqualStrings("original", stored.writes[0]);
+    try testing.expect(stored.run == noop);
+    try testing.expectEqual(@as(u64, 29), stored.last_run_tick);
+}
+
 test "removing one system frees it and retains the others" {
     var scheduler = engine.scheduler.Scheduler.init(testing.allocator);
     defer scheduler.deinit();

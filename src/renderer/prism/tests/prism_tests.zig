@@ -465,6 +465,7 @@ test "plugin-owned Prism hooks register through App and revoke on shutdown" {
         pub const required_capabilities = &.{"engine.render.prism/1"};
 
         pub fn build(app: *engine.App) !void {
+            try app.registerPluginCleanup(@ptrCast(app), verifyPluginHookCleanup);
             try prism.registerPluginHook(app, .{
                 .id = "tests.prism_overlay",
                 .owner_id = 0,
@@ -472,7 +473,6 @@ test "plugin-owned Prism hooks register through App and revoke on shutdown" {
                 .accesses = &.{.{ .resource = .frame_color, .mode = .write }},
                 .execute = lifecycleHook,
             });
-            try app.registerPluginCleanup(@ptrCast(app), verifyPluginHookCleanup);
         }
     };
 

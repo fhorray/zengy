@@ -24,7 +24,11 @@ pub const ExtensionResource = enum(u8) { scene_color, depth, frame_color };
 /// Access a plugin hook declares for a renderer-owned resource.
 pub const ResourceAccessMode = enum(u8) { read, write, read_write };
 
-/// Resource access declaration validated before a plugin hook runs.
+/// Trusted extension metadata validated before a hook runs.
+///
+/// This declaration checks that requested resources are available and allowed at the hook point.
+/// It is not a sandbox: callbacks also receive the low-level frame recorder and must obey the
+/// declared access contract themselves.
 pub const ExtensionResourceAccess = struct {
     resource: ExtensionResource,
     mode: ResourceAccessMode,

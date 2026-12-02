@@ -191,6 +191,7 @@ pub const TypeRegistry = struct {
     ) !ComponentSchema {
         const schema_id = computeSchemaId(namespace, name, version);
         if (self.schemas.get(schema_id)) |existing| {
+            if (!schemaMatches(existing, owner_id, namespace, name, version, storage, input_fields)) return error.SchemaConflict;
             return existing;
         }
 
@@ -249,16 +250,42 @@ pub const TypeRegistry = struct {
         try self.stable_names.ensureUnusedCapacity(self.allocator, 1);
 
         const lv = self.latest_version.getOrPutAssumeCapacity(schema.stable_id);
-        if (!lv.found_existing or lv.value_ptr.* < version) lv.value_ptr.* = version;
-        self.stable_names.putAssumeCapacity(schema.stable_id, schema_id);
+        const is_latest = !lv.found_existing or lv.value_ptr.* <= version;
+        if (is_latest) lv.value_ptr.* = version;
+        if (is_latest) self.stable_names.putAssumeCapacity(schema.stable_id, schema_id);
         self.schemas.putAssumeCapacity(schema_id, schema);
-        if (self.name_to_schema.getPtr(full_name)) |existing_sid| {
-            existing_sid.* = schema_id;
-            self.allocator.free(full_name);
+        if (is_latest) {
+            if (self.name_to_schema.getPtr(full_name)) |existing_sid| {
+                existing_sid.* = schema_id;
+                self.allocator.free(full_name);
+            } else {
+                self.name_to_schema.putAssumeCapacity(full_name, schema_id);
+            }
         } else {
-            self.name_to_schema.putAssumeCapacity(full_name, schema_id);
+            self.allocator.free(full_name);
         }
         return schema;
+    }
+
+    fn schemaMatches(existing: ComponentSchema, owner_id: u64, namespace: []const u8, name: []const u8, version: u32, storage: StoragePolicy, fields: []const FieldDescriptor) bool {
+        if (existing.owner_id != owner_id or existing.version != version or existing.storage != storage or
+            !std.mem.eql(u8, existing.namespace, namespace) or !std.mem.eql(u8, existing.name, name) or
+            existing.fields.len != fields.len)
+        {
+            return false;
+        }
+        var cursor: usize = 0;
+        var max_align: usize = 1;
+        for (fields, 0..) |field, index| {
+            const alignment = field.field_type.alignment();
+            max_align = @max(max_align, alignment);
+            cursor = std.mem.alignForward(usize, cursor, alignment);
+            const registered = existing.fields[index];
+            if (registered.field_type != field.field_type or registered.offset != cursor or
+                !std.mem.eql(u8, registered.name, field.name)) return false;
+            cursor += field.field_type.byteSize();
+        }
+        return existing.byte_size == std.mem.alignForward(usize, cursor, max_align);
     }
 
     /// Unregisters schemas and migrations registered under `owner_id` and frees their metadata.
@@ -301,27 +328,38 @@ pub const TypeRegistry = struct {
             _ = self.migrations.fetchRemove(key);
         }
 
-        while (true) {
-            var dead_name: ?[]const u8 = null;
-            var name_it = self.name_to_schema.iterator();
-            while (name_it.next()) |entry| {
-                if (!self.schemas.contains(entry.value_ptr.*)) {
-                    dead_name = entry.key_ptr.*;
-                    break;
-                }
-            }
-            const key = dead_name orelse break;
-            _ = self.name_to_schema.remove(key);
-            self.allocator.free(key);
-        }
-
         self.latest_version.clearRetainingCapacity();
         self.stable_names.clearRetainingCapacity();
         var rem_it = self.schemas.valueIterator();
         while (rem_it.next()) |schema| {
             const lv = self.latest_version.getOrPutAssumeCapacity(schema.stable_id);
-            if (!lv.found_existing or lv.value_ptr.* < schema.version) lv.value_ptr.* = schema.version;
-            self.stable_names.putAssumeCapacity(schema.stable_id, schema.schema_id);
+            if (!lv.found_existing or lv.value_ptr.* < schema.version) {
+                lv.value_ptr.* = schema.version;
+                self.stable_names.putAssumeCapacity(schema.stable_id, schema.schema_id);
+            }
+        }
+        while (true) {
+            var stale_name: ?[]const u8 = null;
+            var name_it = self.name_to_schema.iterator();
+            while (name_it.next()) |entry| {
+                if (!self.schemas.contains(entry.value_ptr.*)) {
+                    stale_name = entry.key_ptr.*;
+                    break;
+                }
+            }
+            const key = stale_name orelse break;
+            var fallback: ?ComponentSchema = null;
+            var schema_it = self.schemas.valueIterator();
+            while (schema_it.next()) |schema| {
+                if (!fullNameEquals(key, schema.namespace, schema.name)) continue;
+                if (fallback == null or fallback.?.version < schema.version) fallback = schema.*;
+            }
+            if (fallback) |schema| {
+                self.name_to_schema.getPtr(key).?.* = schema.schema_id;
+            } else {
+                _ = self.name_to_schema.remove(key);
+                self.allocator.free(key);
+            }
         }
 
         return removed_count;
@@ -334,7 +372,12 @@ pub const TypeRegistry = struct {
 
     /// Registers an owner-tracked migration from `from_version` to `from_version + 1`.
     pub fn registerMigrationWithOwner(self: *TypeRegistry, owner_id: u64, namespace: []const u8, name: []const u8, from_version: u32, func: MigrationFn) !void {
-        try self.migrations.put(self.allocator, .{ .stable_id = computeStableId(namespace, name), .from_version = from_version }, .{
+        const key = MigrationKey{ .stable_id = computeStableId(namespace, name), .from_version = from_version };
+        if (self.migrations.get(key)) |existing| {
+            if (existing.owner_id == owner_id and existing.func == func) return;
+            return error.MigrationConflict;
+        }
+        try self.migrations.put(self.allocator, key, .{
             .owner_id = owner_id,
             .func = func,
         });
@@ -670,8 +713,51 @@ pub const TypeRegistry = struct {
     }
 };
 
+fn fullNameEquals(full_name: []const u8, namespace: []const u8, name: []const u8) bool {
+    return full_name.len == namespace.len + 1 + name.len and
+        std.mem.startsWith(u8, full_name, namespace) and
+        full_name[namespace.len] == '.' and
+        std.mem.eql(u8, full_name[namespace.len + 1 ..], name);
+}
+
 fn identityMigration(allocator: std.mem.Allocator, old_bytes: []const u8) ![]u8 {
     return allocator.dupe(u8, old_bytes);
+}
+
+fn alternateIdentityMigration(allocator: std.mem.Allocator, old_bytes: []const u8) ![]u8 {
+    return allocator.dupe(u8, old_bytes);
+}
+
+test "schema registrations reject conflicting layouts and preserve the latest version index" {
+    const testing = std.testing;
+    var registry = TypeRegistry.init(testing.allocator);
+    defer registry.deinit();
+
+    const base_fields = [_]FieldDescriptor{.{ .name = "value", .field_type = .u32_t }};
+    const changed_fields = [_]FieldDescriptor{.{ .name = "other", .field_type = .u64_t }};
+    const v2 = try registry.registerSchema("audit", "Value", 2, .blittable, &base_fields);
+    _ = try registry.registerSchema("audit", "Value", 1, .blittable, &base_fields);
+    try testing.expectEqual(@as(u32, 2), registry.getLatest("audit", "Value").?.version);
+    try testing.expectEqual(v2.schema_id, registry.getByName("audit.Value").?.schema_id);
+
+    const owned_v3 = try registry.registerSchemaWithOwner(19, "audit", "Value", 3, .blittable, &base_fields);
+    try testing.expectEqual(owned_v3.schema_id, (try registry.registerSchemaWithOwner(19, "audit", "Value", 3, .blittable, &base_fields)).schema_id);
+    try testing.expectError(error.SchemaConflict, registry.registerSchemaWithOwner(19, "audit", "Value", 3, .blittable, &changed_fields));
+    try testing.expectError(error.SchemaConflict, registry.registerSchemaWithOwner(20, "audit", "Value", 3, .blittable, &base_fields));
+    try testing.expectEqual(@as(usize, 1), registry.unregisterByOwner(19));
+    try testing.expectEqual(@as(u32, 2), registry.getLatest("audit", "Value").?.version);
+    try testing.expectEqual(v2.schema_id, registry.getByName("audit.Value").?.schema_id);
+}
+
+test "migration key conflicts cannot silently replace existing callbacks" {
+    const testing = std.testing;
+    var registry = TypeRegistry.init(testing.allocator);
+    defer registry.deinit();
+
+    try registry.registerMigrationWithOwner(23, "audit", "Value", 1, identityMigration);
+    try registry.registerMigrationWithOwner(23, "audit", "Value", 1, identityMigration);
+    try testing.expectError(error.MigrationConflict, registry.registerMigrationWithOwner(24, "audit", "Value", 1, identityMigration));
+    try testing.expectError(error.MigrationConflict, registry.registerMigrationWithOwner(23, "audit", "Value", 1, alternateIdentityMigration));
 }
 
 test "TypeRegistry owner cleanup removes owned migrations and keeps unowned schemas" {

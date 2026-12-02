@@ -87,12 +87,12 @@ test "static plugin importer registration is removed during plugin owner cleanup
         pub const required_capabilities = &.{"engine.assets/1"};
 
         pub fn build(app: *engine.App) !void {
+            try app.registerPluginCleanup(@ptrCast(app), verifyImporterCleanup);
             try assets.registerPluginImporter(app, .{
                 .id = "plugin.raw",
                 .extension = ".pluginraw",
                 .import_fn = PluginImp.importFn,
             });
-            try app.registerPluginCleanup(@ptrCast(app), verifyImporterCleanup);
         }
     };
 

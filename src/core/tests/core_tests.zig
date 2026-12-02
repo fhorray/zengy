@@ -27,6 +27,27 @@ fn moveSystem(ctx: *engine.SystemContext) !void {
     }
 }
 
+fn pluginOverrideOriginal(_: *engine.SystemContext) !void {}
+fn pluginOverrideReplacement(_: *engine.SystemContext) !void {}
+
+test "callback overrides queued before initialization apply after plugin builds" {
+    const SystemPlugin = struct {
+        pub const id = "tests.queued_system_plugin";
+        pub fn build(app: *engine.App) !void {
+            try app.addSystem(.{ .name = "queued.system", .run = pluginOverrideOriginal, .writes = &.{"kept"} });
+        }
+    };
+
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addPlugin(SystemPlugin);
+    try app.replaceSystemCallback("queued.system", pluginOverrideReplacement);
+    try app.initialize();
+    const stored = app.scheduler.stages[@intFromEnum(engine.Stage.update)].items[0];
+    try testing.expect(stored.run == pluginOverrideReplacement);
+    try testing.expectEqualStrings("kept", stored.writes[0]);
+}
+
 test "Phase 1: Headless App with 1000 entities and movement system" {
     var app = engine.App.init(testing.allocator, .{
         .fixed_dt = 1.0 / 60.0,
@@ -330,6 +351,10 @@ test "Phase 2: ModuleRegistry topological order, rollback, and reverse teardown"
 }
 
 test "static plugins use stable IDs, typed config, idempotent registration, and ModuleRegistry lifecycle" {
+    const DifferentTypeSameId = struct {
+        pub const id = "tests.configured_plugin";
+        pub fn build(_: *engine.App) !void {}
+    };
     const ConfiguredPlugin = struct {
         pub const id = "tests.configured_plugin";
         pub const Config = struct {
@@ -354,15 +379,44 @@ test "static plugins use stable IDs, typed config, idempotent registration, and 
     try app.addPluginWithConfig(ConfiguredPlugin, ConfiguredPlugin.Config{ .value = 17 });
     try app.addPluginWithConfig(ConfiguredPlugin, ConfiguredPlugin.Config{ .value = 17 });
     try testing.expect(app.hasPlugin(ConfiguredPlugin));
+    try testing.expect(!app.hasPlugin(DifferentTypeSameId));
+    try testing.expect(!app.isPluginActive(ConfiguredPlugin));
     try testing.expectEqual(engine.module_registry.ModuleLifecycleState.discovered, app.pluginState(ConfiguredPlugin.id).?);
     try testing.expectError(error.PluginConfigurationConflict, app.addPluginWithConfig(ConfiguredPlugin, ConfiguredPlugin.Config{ .value = 18 }));
 
     try app.initialize();
     try testing.expectEqual(@as(u32, 17), ConfiguredPlugin.built_value);
     try testing.expectEqual(engine.module_registry.ModuleLifecycleState.started, app.pluginState(ConfiguredPlugin.id).?);
+    try testing.expect(app.isPluginActive(ConfiguredPlugin));
     app.shutdown();
     try testing.expectEqual(@as(u32, 0), ConfiguredPlugin.built_value);
+    try testing.expect(app.hasPlugin(ConfiguredPlugin));
+    try testing.expect(!app.isPluginActive(ConfiguredPlugin));
     try testing.expect(!app.resources.contains(ConfiguredPlugin.Config));
+}
+
+test "declared plugin capabilities participate in module resolution" {
+    const Consumer = struct {
+        pub const id = "tests.plugin_declared_capability_consumer";
+        pub const required_capabilities = &.{"custom.render.pipeline/2"};
+        pub fn build(_: *engine.App) !void {}
+    };
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addPlugin(Consumer);
+    try testing.expectError(error.MissingRequiredCapability, app.initialize());
+}
+
+test "plugin cannot require a capability it provides itself" {
+    const SelfDependent = struct {
+        pub const id = "tests.self_dependent_plugin";
+        pub const required_capabilities = &.{"zengy.plugin/tests.self_dependent_plugin"};
+        pub fn build(_: *engine.App) !void {}
+    };
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addPlugin(SelfDependent);
+    try testing.expectError(error.SelfDependency, app.initialize());
 }
 
 test "static plugin config is released when build fails without a custom rollback hook" {
@@ -382,9 +436,11 @@ test "static plugin config is released when build fails without a custom rollbac
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();
     try app.addPluginWithConfig(FailingConfiguredPlugin, .{ .value = 42 });
-    try testing.expectEqual(@as(usize, 1), app.resources.entries.count());
+    try testing.expectEqual(@as(usize, 2), app.resources.entries.count());
     try testing.expectError(error.PluginBuildFailed, app.initialize());
-    try testing.expectEqual(@as(usize, 0), app.resources.entries.count());
+    try testing.expectEqual(@as(usize, 1), app.resources.entries.count());
+    try testing.expect(app.hasPlugin(FailingConfiguredPlugin));
+    try testing.expect(!app.resources.contains(FailingConfiguredPlugin.Config));
 }
 
 test "static plugin dependencies are composed and ordered through ModuleRegistry" {
@@ -523,7 +579,7 @@ test "failed plugin dependency composition removes the parent registration" {
     try testing.expect(!app.hasPlugin(EarlierDependency));
     try testing.expect(app.hasPlugin(DifferentPlugin));
     try testing.expectEqual(@as(usize, 1), app.modules.modules.items.len);
-    try testing.expectEqual(@as(usize, 1), app.resources.entries.count());
+    try testing.expectEqual(@as(usize, 2), app.resources.entries.count());
 }
 
 test "plugin systems inherit owner ID and are removed during plugin shutdown" {
@@ -701,6 +757,43 @@ test "static plugin start failure stops plugin and revokes owned registrations" 
         engine.module_registry.ModuleLifecycleState.failed,
         app.pluginState(FailingStartPlugin.id).?,
     );
+}
+
+test "failed plugin build makes App initialization terminal" {
+    const FailingBuildPlugin = struct {
+        pub const id = "tests.failing_build_terminal_plugin";
+
+        pub fn build(_: *engine.App) !void {
+            return error.PluginBuildFailed;
+        }
+    };
+
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addPlugin(FailingBuildPlugin);
+    try testing.expectError(error.PluginBuildFailed, app.initialize());
+    try testing.expectEqual(engine.AppState.stopped, app.state);
+    try testing.expectError(error.InvalidAppState, app.initialize());
+}
+
+test "plugin composition is closed before module build callbacks run" {
+    const ChildPlugin = struct {
+        pub const id = "tests.composition_closed_child";
+        pub fn build(_: *engine.App) !void {}
+    };
+    const LatePlugin = struct {
+        pub const id = "tests.composition_closed_parent";
+        pub fn build(app: *engine.App) !void {
+            try app.addPlugin(ChildPlugin);
+        }
+    };
+
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addPlugin(LatePlugin);
+    try testing.expectError(error.PluginCompositionClosed, app.initialize());
+    try testing.expect(!app.hasPlugin(ChildPlugin));
+    try testing.expectEqual(engine.AppState.stopped, app.state);
 }
 
 test "Phase 4: TypeRegistry dynamic ComponentSchema and field reflection" {

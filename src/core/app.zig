@@ -74,6 +74,8 @@ const PluginRegistration = struct {
     remove_config: *const fn (*App) void,
 };
 
+const PendingSystemCallback = struct { name: []u8, callback: scheduler_mod.SystemFn };
+
 /// Root application container composing all core subsystems.
 pub const App = struct {
     allocator: std.mem.Allocator,
@@ -91,6 +93,7 @@ pub const App = struct {
     plugin_host: ?*abi_mod.PluginHost,
     active_plugin_owner_id: u64 = 0,
     plugin_cleanups: std.ArrayList(PluginCleanup) = .empty,
+    pending_system_callbacks: std.ArrayList(PendingSystemCallback) = .empty,
     plugin_registrations: std.ArrayList(PluginRegistration) = .empty,
     plugin_registration_depth: u32 = 0,
     parallel_io: ?*std.Io.Threaded = null,
@@ -132,6 +135,8 @@ pub const App = struct {
         }
         self.modules.deinit();
         self.plugin_cleanups.deinit(self.allocator);
+        for (self.pending_system_callbacks.items) |pending| self.allocator.free(pending.name);
+        self.pending_system_callbacks.deinit(self.allocator);
         self.plugin_registrations.deinit(self.allocator);
         self.services.deinit();
         self.types.deinit();
@@ -166,6 +171,7 @@ pub const App = struct {
     /// Registers an optional `Module` to participate in topological resolution.
     pub fn registerModule(self: *App, module: module_mod.Module) !void {
         if (self.state != .created and self.state != .configured) return error.InvalidAppState;
+        if (self.modules.registration_closed) return error.PluginCompositionClosed;
         try self.modules.register(module);
         self.state = .configured;
     }
@@ -181,8 +187,9 @@ pub const App = struct {
         }
     }
 
-    /// Registers a plugin with its typed configuration. Re-registering the same ID
-    /// with an equivalent configuration is idempotent; a different configuration fails.
+    /// Registers a plugin with its typed configuration. Config values are copied by value;
+    /// any slices, pointers, or handles inside them remain borrowed and must outlive the plugin.
+    /// Re-registering the same ID with an equivalent configuration is idempotent.
     pub fn addPluginWithConfig(
         self: *App,
         comptime Plugin: type,
@@ -205,6 +212,7 @@ pub const App = struct {
         const plugin_id = Plugin.id;
         if (plugin_id.len == 0) @compileError("plugin id must not be empty");
         const ConfigRecord = PluginConfig(Plugin);
+        const IdentityRecord = PluginIdentity(Plugin);
         if (self.modules.getState(plugin_id) != null) {
             const existing = self.resources.get(ConfigRecord) orelse return error.DuplicateModule;
             if (comptime @hasDecl(Plugin, "Config")) {
@@ -215,10 +223,15 @@ pub const App = struct {
             return error.PluginConfigurationConflict;
         }
         if (self.state != .created and self.state != .configured) return error.InvalidAppState;
+        if (self.modules.registration_closed) return error.PluginCompositionClosed;
         try self.resources.insert(ConfigRecord, .{ .value = config });
+        errdefer _ = self.resources.remove(ConfigRecord);
+        try self.resources.insert(IdentityRecord, .{});
+        errdefer _ = self.resources.remove(IdentityRecord);
         errdefer {
             _ = self.modules.unregisterDiscovered(plugin_id);
             _ = self.resources.remove(ConfigRecord);
+            _ = self.resources.remove(IdentityRecord);
         }
         try self.registerModule(PluginModule(Plugin).module());
         try self.plugin_registrations.append(self.allocator, .{
@@ -233,9 +246,11 @@ pub const App = struct {
 
     fn removePluginConfig(comptime Plugin: type) *const fn (*App) void {
         const ConfigRecord = PluginConfig(Plugin);
+        const IdentityRecord = PluginIdentity(Plugin);
         const Callback = struct {
             fn remove(app: *App) void {
                 _ = app.resources.remove(ConfigRecord);
+                _ = app.resources.remove(IdentityRecord);
             }
         };
         return Callback.remove;
@@ -254,7 +269,7 @@ pub const App = struct {
     pub fn ensurePlugin(self: *App, comptime Plugin: type) !void {
         if (!@hasDecl(Plugin, "id")) @compileError("Zig plugins must declare pub const id");
         if (self.modules.getState(Plugin.id) != null) {
-            if (!self.resources.contains(PluginConfig(Plugin))) return error.PluginIdentityConflict;
+            if (!self.resources.contains(PluginIdentity(Plugin))) return error.PluginIdentityConflict;
             return;
         }
         try self.addPlugin(Plugin);
@@ -263,7 +278,13 @@ pub const App = struct {
     /// Returns whether a plugin with the type's stable ID has been registered.
     pub fn hasPlugin(self: *const App, comptime Plugin: type) bool {
         if (!@hasDecl(Plugin, "id")) @compileError("Zig plugins must declare pub const id");
-        return self.modules.getState(Plugin.id) != null;
+        return self.modules.getState(Plugin.id) != null and self.resources.contains(PluginIdentity(Plugin));
+    }
+
+    /// Returns whether the exact plugin type has completed its start hook, if it has one.
+    pub fn isPluginActive(self: *const App, comptime Plugin: type) bool {
+        if (!self.hasPlugin(Plugin)) return false;
+        return self.modules.getState(Plugin.id) == .started;
     }
 
     /// Returns the lifecycle state of a registered plugin by its stable ID.
@@ -275,13 +296,17 @@ pub const App = struct {
         return struct { value: if (@hasDecl(Plugin, "Config")) Plugin.Config else void };
     }
 
+    fn PluginIdentity(comptime Plugin: type) type {
+        return struct { plugin_type: ?*Plugin = null };
+    }
+
     fn PluginModule(comptime Plugin: type) type {
         return struct {
             const adapter = @This();
             const plugin_id = Plugin.id;
             const plugin_capability = "zengy.plugin/" ++ Plugin.id;
             const provided_capabilities = [_][]const u8{plugin_capability};
-            const required_capabilities = dependencyCapabilities(Plugin);
+            const required_capabilities = pluginRequiredCapabilities(Plugin);
             const ConfigRecord = PluginConfig(Plugin);
 
             fn appFrom(raw_app: *anyopaque) *App {
@@ -346,12 +371,22 @@ pub const App = struct {
         };
     }
 
-    fn dependencyCapabilities(comptime Plugin: type) [if (@hasDecl(Plugin, "dependencies")) Plugin.dependencies.len else 0][]const u8 {
-        const count = if (@hasDecl(Plugin, "dependencies")) Plugin.dependencies.len else 0;
+    fn pluginRequiredCapabilities(comptime Plugin: type) [
+        (if (@hasDecl(Plugin, "dependencies")) Plugin.dependencies.len else 0) +
+            (if (@hasDecl(Plugin, "required_capabilities")) Plugin.required_capabilities.len else 0)
+    ][]const u8 {
+        const dependency_count = if (@hasDecl(Plugin, "dependencies")) Plugin.dependencies.len else 0;
+        const declared_count = if (@hasDecl(Plugin, "required_capabilities")) Plugin.required_capabilities.len else 0;
+        const count = dependency_count + declared_count;
         var capabilities: [count][]const u8 = undefined;
         if (@hasDecl(Plugin, "dependencies")) {
             inline for (Plugin.dependencies, 0..) |Dependency, index| {
                 capabilities[index] = "zengy.plugin/" ++ Dependency.id;
+            }
+        }
+        if (@hasDecl(Plugin, "required_capabilities")) {
+            inline for (Plugin.required_capabilities, 0..) |capability, index| {
+                capabilities[dependency_count + index] = capability;
             }
         }
         return capabilities;
@@ -366,19 +401,18 @@ pub const App = struct {
         _ = self.scheduler.removeSystemsByOwner(owner_id);
         _ = self.events.unsubscribeByOwner(owner_id);
         _ = self.types.unregisterByOwner(owner_id);
-        var i: usize = 0;
-        while (i < self.plugin_cleanups.items.len) {
+        var i = self.plugin_cleanups.items.len;
+        while (i > 0) {
+            i -= 1;
             const cleanup = self.plugin_cleanups.items[i];
-            if (cleanup.owner_id != owner_id) {
-                i += 1;
-                continue;
-            }
+            if (cleanup.owner_id != owner_id) continue;
             _ = self.plugin_cleanups.orderedRemove(i);
             cleanup.run();
         }
     }
 
-    /// Registers a subsystem cleanup to run when the currently building plugin rolls back or stops.
+    /// Registers a cleanup for the currently building plugin. Callbacks run in reverse registration
+    /// order during rollback or stop; their contexts must stay valid until the callback runs.
     pub fn registerPluginCleanup(self: *App, context: *anyopaque, callback: *const fn (*anyopaque, u64) void) !void {
         if (self.active_plugin_owner_id == 0) return error.NotBuildingPlugin;
         try self.plugin_cleanups.append(self.allocator, .{
@@ -406,12 +440,31 @@ pub const App = struct {
         return self.scheduler.removeSystem(name);
     }
 
-    /// Replaces a system before initialization while preserving its ID and ordering edges.
+    /// Replaces the complete system descriptor before initialization.
     pub fn replaceSystem(self: *App, desc: scheduler_mod.SystemDescriptor) !void {
         if (self.state != .created and self.state != .configured) return error.InvalidAppState;
         var owned_desc = desc;
         if (owned_desc.owner_id == 0) owned_desc.owner_id = self.active_plugin_owner_id;
         try self.scheduler.replaceSystem(owned_desc);
+    }
+
+    /// Replaces only a system callback before initialization and preserves its owner and metadata.
+    /// If the system has not been registered yet, queues the override for after module builds.
+    pub fn replaceSystemCallback(self: *App, name: []const u8, callback: scheduler_mod.SystemFn) !void {
+        if (self.state != .created and self.state != .configured) return error.InvalidAppState;
+        if (self.scheduler.hasSystem(name)) return self.scheduler.replaceSystemCallback(name, callback);
+        for (self.pending_system_callbacks.items) |*pending| {
+            if (std.mem.eql(u8, pending.name, name)) {
+                pending.callback = callback;
+                return;
+            }
+        }
+        const name_copy = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(name_copy);
+        try self.pending_system_callbacks.append(self.allocator, .{
+            .name = name_copy,
+            .callback = callback,
+        });
     }
 
     /// Returns the stable owner ID for registrations made by the currently building plugin.
@@ -462,15 +515,23 @@ pub const App = struct {
         if (self.state == .stopped or self.state == .stopping) return error.InvalidAppState;
         if (self.state == .initialized or self.state == .running) return;
 
+        // Initialization is terminal on error: module rollback may have released plugin
+        // configuration and other state that cannot be reconstructed for a second attempt.
+        errdefer self.state = .stopped;
+
         // Systems registered by modules that later fail are removed again so a failed
         // initialize leaves the scheduler as it was.
-        const sched_checkpoint = self.scheduler.checkpoint();
-        errdefer self.scheduler.rollbackTo(sched_checkpoint);
+        var sched_checkpoint = try self.scheduler.checkpoint();
+        defer sched_checkpoint.deinit();
+        errdefer self.scheduler.rollbackTo(&sched_checkpoint);
 
         try self.modules.buildAll(self);
         self.state = .configured;
 
-        errdefer self.state = .stopped;
+        for (self.pending_system_callbacks.items) |pending| {
+            try self.scheduler.replaceSystemCallback(pending.name, pending.callback);
+        }
+
         try self.modules.startAll(self);
         errdefer self.modules.stopAll(self);
 

@@ -55,8 +55,10 @@ const RegisteredModule = struct {
 /// Errors emitted while registering or topologically resolving modules.
 pub const ModuleError = error{
     DuplicateModule,
+    RegistrationClosed,
     MissingRequiredCapability,
     AmbiguousProvider,
+    SelfDependency,
     DependencyCycle,
     OutOfMemory,
 };
@@ -66,6 +68,7 @@ pub const ModuleRegistry = struct {
     allocator: std.mem.Allocator,
     modules: std.ArrayList(RegisteredModule),
     resolved_order: std.ArrayList(usize),
+    registration_closed: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) ModuleRegistry {
         return .{
@@ -81,6 +84,7 @@ pub const ModuleRegistry = struct {
     }
 
     pub fn register(self: *ModuleRegistry, module: Module) !void {
+        if (self.registration_closed) return error.RegistrationClosed;
         for (self.modules.items) |existing| {
             if (std.mem.eql(u8, existing.module.descriptor.id, module.descriptor.id)) {
                 return error.DuplicateModule;
@@ -117,6 +121,7 @@ pub const ModuleRegistry = struct {
     }
 
     pub fn resolve(self: *ModuleRegistry) ModuleError![]const usize {
+        self.registration_closed = true;
         const n = self.modules.items.len;
         self.resolved_order.clearRetainingCapacity();
         if (n == 0) return self.resolved_order.items;
@@ -135,17 +140,15 @@ pub const ModuleRegistry = struct {
         for (self.modules.items, 0..) |mod, i| {
             for (mod.module.descriptor.required_capabilities) |req| {
                 const provider_idx = (try self.findProviderModule(req)) orelse return error.MissingRequiredCapability;
-                if (provider_idx != i) {
-                    try adj[provider_idx].append(self.allocator, i);
-                    indegree[i] += 1;
-                }
+                if (provider_idx == i) return error.SelfDependency;
+                try adj[provider_idx].append(self.allocator, i);
+                indegree[i] += 1;
             }
             for (mod.module.descriptor.optional_capabilities) |opt| {
                 if (try self.findProviderModule(opt)) |provider_idx| {
-                    if (provider_idx != i) {
-                        try adj[provider_idx].append(self.allocator, i);
-                        indegree[i] += 1;
-                    }
+                    if (provider_idx == i) return error.SelfDependency;
+                    try adj[provider_idx].append(self.allocator, i);
+                    indegree[i] += 1;
                 }
             }
         }

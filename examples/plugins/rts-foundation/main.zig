@@ -77,14 +77,9 @@ pub const RtsFoundation = struct {
     /// Compose gameplay and RTS feature plugins through the engine module graph.
     pub const dependencies = .{ gameplay.GameplayFoundation, SelectionPlugin, FormationPlugin, OrdersPlugin };
 
-    /// Replaces the order system while preserving its stable ID and scheduler edges.
+    /// Replaces the resolver callback while preserving the system descriptor and scheduler edges.
     pub fn build(app: *engine.App) !void {
-        try app.replaceSystem(.{
-            .name = "rts.orders.resolve",
-            .stage = .pre_update,
-            .writes = &.{ "rts.move_order", "gameplay.nav_agent" },
-            .run = resolveRtsOrders,
-        });
+        try app.replaceSystemCallback("rts.orders.resolve", resolveRtsOrders);
     }
 
     /// Queues a target for selected members of a group using stable formation slots.

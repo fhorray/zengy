@@ -222,12 +222,8 @@ pub const Scheduler = struct {
     }
 
     pub fn addSystem(self: *Scheduler, desc: SystemDescriptor) !void {
+        if (self.hasSystem(desc.name)) return error.DuplicateSystem;
         const s_idx = @intFromEnum(desc.stage);
-        for (self.stages[s_idx].items) |existing| {
-            if (std.mem.eql(u8, existing.name, desc.name)) {
-                return error.DuplicateSystem;
-            }
-        }
         const name_copy = try self.allocator.dupe(u8, desc.name);
         errdefer self.allocator.free(name_copy);
 
@@ -267,7 +263,7 @@ pub const Scheduler = struct {
         self.dropBatchPlan(s_idx);
     }
 
-    /// Replaces a registered system while preserving its stable ID and dependency edges.
+    /// Replaces the complete descriptor of a registered system.
     /// The replacement must stay in the original stage; its change-detection tick is reset.
     pub fn replaceSystem(self: *Scheduler, desc: SystemDescriptor) !void {
         const old_stage = desc.stage;
@@ -280,6 +276,17 @@ pub const Scheduler = struct {
         self.stages[@intFromEnum(old_stage)].items[index] = replacement;
         self.freeSystem(old);
         const stage_index = @intFromEnum(old_stage);
+        self.dirty[stage_index] = true;
+        self.dropBatchPlan(stage_index);
+    }
+
+    /// Replaces only a system callback while retaining ownership and all scheduling metadata.
+    pub fn replaceSystemCallback(self: *Scheduler, name: []const u8, run: SystemFn) !void {
+        const stage = self.findSystemStage(name) orelse return error.UnknownSystem;
+        const stage_index = @intFromEnum(stage);
+        const index = self.findSystemIndex(stage, name).?;
+        self.stages[stage_index].items[index].run = run;
+        self.stages[stage_index].items[index].last_run_tick = 0;
         self.dirty[stage_index] = true;
         self.dropBatchPlan(stage_index);
     }
@@ -331,7 +338,7 @@ pub const Scheduler = struct {
         return null;
     }
 
-    fn copySystem(self: *Scheduler, desc: SystemDescriptor) !StoredSystem {
+    fn copySystem(self: *const Scheduler, desc: SystemDescriptor) !StoredSystem {
         const name_copy = try self.allocator.dupe(u8, desc.name);
         errdefer self.allocator.free(name_copy);
         const sets_copy = try dupeStringSlice(self.allocator, desc.sets);
@@ -368,14 +375,7 @@ pub const Scheduler = struct {
     }
 
     fn freeSystem(self: *Scheduler, system: StoredSystem) void {
-        self.allocator.free(system.name);
-        freeStringSlice(self.allocator, system.sets);
-        freeStringSlice(self.allocator, system.after_sets);
-        freeStringSlice(self.allocator, system.before_sets);
-        freeStringSlice(self.allocator, system.reads);
-        freeStringSlice(self.allocator, system.writes);
-        freeStringSlice(self.allocator, system.before);
-        freeStringSlice(self.allocator, system.after);
+        freeStoredSystem(self.allocator, system);
     }
 
     /// Returns whether a system with this identifier is registered in any stage.
@@ -595,6 +595,7 @@ pub const Scheduler = struct {
             .owner_id = sys.owner_id,
             .stage = sys.stage,
             .run = sys.run,
+            .run_if = sys.run_if,
             .reads = sys.reads,
             .writes = sys.writes,
             .before = sys.before,
@@ -647,27 +648,46 @@ pub const Scheduler = struct {
         return .{ .allocator = self.allocator, .order = order, .batch_ends = try ends.toOwnedSlice(self.allocator) };
     }
 
-    /// Snapshot of per-stage system counts, used to roll back systems added by a failed module.
-    pub const Checkpoint = [Stage.count]usize;
+    /// Full snapshot used to undo plugin system mutations after failed initialization.
+    pub const Checkpoint = struct {
+        allocator: std.mem.Allocator,
+        stages: [Stage.count]std.ArrayList(StoredSystem),
 
-    pub fn checkpoint(self: *const Scheduler) Checkpoint {
-        var cp: Checkpoint = undefined;
-        for (0..Stage.count) |i| cp[i] = self.stages[i].items.len;
+        pub fn deinit(self: *Checkpoint) void {
+            for (&self.stages) |*stage| {
+                for (stage.items) |system| freeStoredSystem(self.allocator, system);
+                stage.deinit(self.allocator);
+                stage.* = .empty;
+            }
+        }
+    };
+
+    pub fn checkpoint(self: *const Scheduler) !Checkpoint {
+        var cp = Checkpoint{ .allocator = self.allocator, .stages = undefined };
+        for (&cp.stages) |*stage| stage.* = .empty;
+        errdefer cp.deinit();
+        for (0..Stage.count) |i| {
+            try cp.stages[i].ensureTotalCapacity(self.allocator, self.stages[i].items.len);
+            for (self.stages[i].items) |system| {
+                var copy = try self.copySystem(asDescriptor(system));
+                copy.last_run_tick = system.last_run_tick;
+                cp.stages[i].appendAssumeCapacity(copy);
+            }
+        }
         return cp;
     }
 
-    /// Removes every system registered after `cp` was taken and marks affected stages for rebuild.
-    pub fn rollbackTo(self: *Scheduler, cp: Checkpoint) void {
-        var changed: [Stage.count]bool = @splat(false);
+    /// Restores every system descriptor and its change-detection state from `cp`.
+    pub fn rollbackTo(self: *Scheduler, cp: *Checkpoint) void {
         for (0..Stage.count) |i| {
-            while (self.stages[i].items.len > cp[i]) {
-                const sys = self.stages[i].pop().?;
-                self.freeSystem(sys);
-                self.dirty[i] = true;
-                changed[i] = true;
-            }
+            for (self.stages[i].items) |system| self.freeSystem(system);
+            self.stages[i].deinit(self.allocator);
+            self.stages[i] = cp.stages[i];
+            cp.stages[i] = .empty;
+            self.execution_order[i].clearRetainingCapacity();
+            self.dirty[i] = true;
+            self.dropBatchPlan(i);
         }
-        for (changed, 0..) |did_change, i| if (did_change) self.dropBatchPlan(i);
     }
 
     /// Rejects non-finite or non-positive fixed timesteps before they can poison the accumulator.
@@ -879,3 +899,14 @@ pub const Scheduler = struct {
         return fixed_steps;
     }
 };
+
+fn freeStoredSystem(allocator: std.mem.Allocator, system: StoredSystem) void {
+    allocator.free(system.name);
+    Scheduler.freeStringSlice(allocator, system.sets);
+    Scheduler.freeStringSlice(allocator, system.after_sets);
+    Scheduler.freeStringSlice(allocator, system.before_sets);
+    Scheduler.freeStringSlice(allocator, system.reads);
+    Scheduler.freeStringSlice(allocator, system.writes);
+    Scheduler.freeStringSlice(allocator, system.before);
+    Scheduler.freeStringSlice(allocator, system.after);
+}
