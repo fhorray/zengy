@@ -21,3 +21,26 @@ Run the visual pilot with:
 ```sh
 zig build run-visual-3d -Dzengy-profile=desktop
 ```
+
+## Zig plugins
+
+Use `App.addPlugin` for statically known Zig plugins. Each plugin type has a required
+`build(app) !void` function and may define `start(app) !void`, `stop(app) void`, and
+`rollback(app) void` lifecycle hooks:
+
+```zig
+const GamePlugin = struct {
+    pub fn build(app: *zengy.App) !void {
+        try app.registerComponent(Health);
+        try app.addSystem(.{ .name = "game.health", .stage = .update, .run = updateHealth });
+    }
+};
+
+try app.addPlugin(GamePlugin);
+```
+
+Plugins are identified by their Zig type name and use the normal module lifecycle order.
+Register them before `initialize`; registering the same type twice returns
+`error.DuplicateModule`. `rollback` is called if `build` fails after committing app state.
+`stop` is called after a successful build during startup rollback or shutdown. C ABI
+extensions continue to use the versioned plugin host.

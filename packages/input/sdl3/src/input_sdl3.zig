@@ -138,12 +138,12 @@ fn pollSdlGamepads(raw_ctx: ?*anyopaque, gamepads: *input.Gamepads) void {
         const lz = std.math.clamp(normAxis(c.SDL_GetGamepadAxis(pad, c.SDL_GAMEPAD_AXIS_LEFT_TRIGGER)), 0.0, 1.0);
         const rz = std.math.clamp(normAxis(c.SDL_GetGamepadAxis(pad, c.SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)), 0.0, 1.0);
 
-        g.axes[@intFromEnum(input.GamepadAxis.left_stick_x)] = lx;
-        g.axes[@intFromEnum(input.GamepadAxis.left_stick_y)] = ly;
-        g.axes[@intFromEnum(input.GamepadAxis.right_stick_x)] = rx;
-        g.axes[@intFromEnum(input.GamepadAxis.right_stick_y)] = ry;
-        g.axes[@intFromEnum(input.GamepadAxis.left_z)] = lz;
-        g.axes[@intFromEnum(input.GamepadAxis.right_z)] = rz;
+        g.axes[@backingInt(input.GamepadAxis.left_stick_x)] = lx;
+        g.axes[@backingInt(input.GamepadAxis.left_stick_y)] = ly;
+        g.axes[@backingInt(input.GamepadAxis.right_stick_x)] = rx;
+        g.axes[@backingInt(input.GamepadAxis.right_stick_y)] = ry;
+        g.axes[@backingInt(input.GamepadAxis.left_z)] = lz;
+        g.axes[@backingInt(input.GamepadAxis.right_z)] = rz;
 
         g.buttons.setDown(.left_trigger, lz > 0.5);
         g.buttons.setDown(.right_trigger, rz > 0.5);
@@ -267,8 +267,18 @@ fn attachSdl3HapticsSystem(ctx: *engine.SystemContext) !void {
 fn buildModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
     _ = c.SDL_SetHint(c.SDL_HINT_JOYSTICK_HIDAPI_PS5, "1");
-    const ok = c.SDL_InitSubSystem(c.SDL_INIT_GAMEPAD);
-    try app.resources.insert(SdlGamepadState, .{ .initialized_subsys = ok });
+    if (!c.SDL_InitSubSystem(c.SDL_INIT_GAMEPAD)) return error.SdlGamepadInitFailed;
+
+    // SDL is acquired before the resource registry can take ownership of its state.
+    // Release the subsystem if allocating/inserting that state fails.
+    var owns_subsystem = true;
+    errdefer if (owns_subsystem) c.SDL_QuitSubSystem(c.SDL_INIT_GAMEPAD);
+    try app.resources.insert(SdlGamepadState, .{ .initialized_subsys = true });
+    owns_subsystem = false;
+
+    // From here the module has committed resources and backend pointers. Keep direct
+    // build failures safe too; ModuleRegistry may call rollback again, which is idempotent.
+    errdefer stopModule(raw_app);
     const st = app.resources.get(SdlGamepadState).?;
 
     if (app.resources.get(input.Gamepads)) |gps| {
@@ -314,6 +324,7 @@ pub fn module() engine.Module {
             .required_capabilities = &.{"engine.input.state/1"},
         },
         .build = buildModule,
+        .rollback = stopModule,
         .stop = stopModule,
     };
 }

@@ -504,14 +504,30 @@ fn audioUpdateSystem(ctx: *engine.SystemContext) !void {
 
 const MODULE_OWNER_ID: u64 = 2035;
 
+const AudioModuleOwnership = struct {
+    owns_service: bool,
+};
+
 /// Start attempts a recoverable failure gets before an `AudioPlayer` stops trying.
 const AUDIO_START_RETRY_LIMIT: u8 = 3;
 
 fn buildAudioModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
-    if (!app.resources.contains(AudioService)) {
-        try app.resources.insert(AudioService, AudioService.init(app.allocator));
+    const owns_service = !app.resources.contains(AudioService);
+    if (owns_service) {
+        var service = AudioService.init(app.allocator);
+        var transferred = false;
+        errdefer if (!transferred) service.deinit();
+        try app.resources.insert(AudioService, service);
+        transferred = true;
     }
+    var ownership_transferred = false;
+    errdefer {
+        if (owns_service and !ownership_transferred) _ = app.resources.remove(AudioService);
+    }
+    try app.resources.insert(AudioModuleOwnership, .{ .owns_service = owns_service });
+    ownership_transferred = true;
+
     const svc = app.resources.get(AudioService).?;
     try app.services.register(.{
         .capability = "engine.audio",
@@ -536,7 +552,11 @@ fn startAudioModule(_: *anyopaque) !void {}
 fn stopAudioModule(raw_app: *anyopaque) void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
     _ = app.services.unregisterByOwner(MODULE_OWNER_ID);
-    _ = app.resources.remove(AudioService);
+    if (app.resources.get(AudioModuleOwnership)) |ownership| {
+        const owns_service = ownership.owns_service;
+        _ = app.resources.remove(AudioModuleOwnership);
+        if (owns_service) _ = app.resources.remove(AudioService);
+    }
 }
 
 /// Returns the `official.audio` module providing `engine.audio/1`.
@@ -548,7 +568,31 @@ pub fn module() engine.Module {
             .provides_capabilities = &.{"engine.audio/1"},
         },
         .build = buildAudioModule,
+        .rollback = stopAudioModule,
         .start = startAudioModule,
         .stop = stopAudioModule,
     };
+}
+
+test "audio module shutdown preserves a service it did not create" {
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+
+    try app.resources.insert(AudioService, AudioService.init(app.allocator));
+    const original = app.resources.get(AudioService).?;
+    try buildAudioModule(&app);
+    stopAudioModule(&app);
+
+    try std.testing.expect(app.resources.get(AudioService) == original);
+}
+
+test "audio module shutdown releases a service it created" {
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+
+    try buildAudioModule(&app);
+    try std.testing.expect(app.resources.contains(AudioService));
+    stopAudioModule(&app);
+
+    try std.testing.expect(!app.resources.contains(AudioService));
 }

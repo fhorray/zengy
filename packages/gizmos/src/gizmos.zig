@@ -15,6 +15,10 @@ const camera = @import("camera");
 /// Module owner identifier for `official.gizmos`.
 pub const MODULE_OWNER_ID: u64 = 2040;
 
+const GizmoModuleOwnership = struct {
+    owns_service: bool,
+};
+
 /// Single 3D gizmo line vertex (`28 bytes`, tightly packed for GPU upload).
 pub const GizmoVertex = extern struct {
     pos: [3]f32,
@@ -688,9 +692,21 @@ fn extractGizmosSystem(ctx: *engine.SystemContext) !void {
 
 fn buildGizmosModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
-    if (!app.resources.contains(GizmoService)) {
-        try app.resources.insert(GizmoService, GizmoService.init(app.allocator));
+    const owns_service = !app.resources.contains(GizmoService);
+    if (owns_service) {
+        var service = GizmoService.init(app.allocator);
+        var transferred = false;
+        errdefer if (!transferred) service.deinit();
+        try app.resources.insert(GizmoService, service);
+        transferred = true;
     }
+    var ownership_transferred = false;
+    errdefer {
+        if (owns_service and !ownership_transferred) _ = app.resources.remove(GizmoService);
+    }
+    try app.resources.insert(GizmoModuleOwnership, .{ .owns_service = owns_service });
+    ownership_transferred = true;
+
     const svc = app.resources.get(GizmoService).?;
     try app.services.register(.{
         .capability = "engine.gizmos",
@@ -711,10 +727,11 @@ fn buildGizmosModule(raw_app: *anyopaque) !void {
 fn stopGizmosModule(raw_app: *anyopaque) void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
     _ = app.services.unregisterByOwner(MODULE_OWNER_ID);
-    if (app.resources.get(GizmoService)) |svc| {
-        svc.deinit();
+    if (app.resources.get(GizmoModuleOwnership)) |ownership| {
+        const owns_service = ownership.owns_service;
+        _ = app.resources.remove(GizmoModuleOwnership);
+        if (owns_service) _ = app.resources.remove(GizmoService);
     }
-    _ = app.resources.remove(GizmoService);
 }
 
 /// Returns the `official.gizmos` module providing `engine.gizmos/1`.
@@ -727,6 +744,30 @@ pub fn module() engine.Module {
             .required_capabilities = &.{"engine.camera/1"},
         },
         .build = buildGizmosModule,
+        .rollback = stopGizmosModule,
         .stop = stopGizmosModule,
     };
+}
+
+test "gizmos module shutdown preserves a service it did not create" {
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+
+    try app.resources.insert(GizmoService, GizmoService.init(app.allocator));
+    const original = app.resources.get(GizmoService).?;
+    try buildGizmosModule(&app);
+    stopGizmosModule(&app);
+
+    try std.testing.expect(app.resources.get(GizmoService) == original);
+}
+
+test "gizmos module shutdown releases a service it created" {
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+
+    try buildGizmosModule(&app);
+    try std.testing.expect(app.resources.contains(GizmoService));
+    stopGizmosModule(&app);
+
+    try std.testing.expect(!app.resources.contains(GizmoService));
 }

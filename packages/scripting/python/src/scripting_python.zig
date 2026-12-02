@@ -294,6 +294,10 @@ fn createPythonRuntime(allocator: std.mem.Allocator, bridge: *scripting_host.Scr
     const idx = try acquireVmIndex();
     errdefer releaseVmIndex(idx);
     c.py_switchvm(idx);
+    errdefer {
+        c.py_switchvm(idx);
+        c.py_resetvm();
+    }
 
     // Per-VM `zengy` package (`zengy`, `zengy.input`, `zengy.Key`).
     // The bridge pointer lives in the module dict, avoiding process-wide globals.
@@ -425,6 +429,7 @@ const PythonModuleHandle = struct {
 
 fn buildModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
+    if (app.resources.contains(PythonModuleHandle)) return error.PythonRuntimeAlreadyRegistered;
     const host = app.resources.get(scripting_host.ScriptingHost) orelse return error.MissingScriptingHost;
     const rt_idx = try host.registerRuntime(.{
         .language_id = "python",
@@ -432,7 +437,10 @@ fn buildModule(raw_app: *anyopaque) !void {
         .api_version = 1,
     }, vtable);
 
+    var runtime_transferred = false;
+    errdefer if (!runtime_transferred) host.destroyRuntime(rt_idx);
     try app.resources.insert(PythonModuleHandle, .{ .runtime_idx = rt_idx });
+    runtime_transferred = true;
 }
 
 fn stopModule(raw_app: *anyopaque) void {
@@ -454,6 +462,7 @@ pub fn module() engine.Module {
             .required_capabilities = &.{"engine.script.host/1"},
         },
         .build = buildModule,
+        .rollback = stopModule,
         .stop = stopModule,
     };
 }

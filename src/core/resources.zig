@@ -107,12 +107,18 @@ pub const ResourceRegistry = struct {
 
     /// Returns `true` if resource `T` is currently registered.
     pub fn contains(self: *const ResourceRegistry, comptime T: type) bool {
-        return self.entries.contains(typeId(T));
+        const entry = self.entries.get(typeId(T)) orelse return false;
+        return std.mem.eql(u8, entry.name, @typeName(T));
     }
 
     /// Removes and destroys resource `T`, returning `false` if it was not present.
     pub fn remove(self: *ResourceRegistry, comptime T: type) bool {
-        const kv = self.entries.fetchRemove(typeId(T)) orelse return false;
+        const key = typeId(T);
+        const entry = self.entries.get(key) orelse return false;
+        // `typeId` is a hash, not a unique type identity. Never remove another type's
+        // resource if two compile-time names happen to collide.
+        if (!std.mem.eql(u8, entry.name, @typeName(T))) return false;
+        const kv = self.entries.fetchRemove(key).?;
         if (std.mem.indexOfScalar(u64, self.order.items, kv.key)) |pos| _ = self.order.orderedRemove(pos);
         kv.value.destroy_fn(kv.value.ptr, self.allocator);
         return true;

@@ -20,6 +20,14 @@ pub const cluster = @import("cluster.zig");
 /// Owner ID used when registering 3D rendering services and components.
 pub const MODULE_OWNER_ID: u64 = 2009;
 
+const ModuleOwnership = struct {
+    owns_render_service: bool,
+    owns_material_registry: bool,
+    owns_ambient_light: bool,
+    owns_sky_environment: bool,
+    owns_fog_settings: bool,
+};
+
 /// 3D spatial transform component.
 pub const Transform3D = struct {
     position: [3]f32 = .{ 0, 0, 0 },
@@ -368,8 +376,8 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 .sky_tint = rp.sky_tint,
                 .ground_tint = rp.ground_tint,
                 .diffuse_scale = rp.diffuse_scale,
-                .environment_texture=rp.environment_texture,
-                .environment_mips=rp.environment_mips,
+                .environment_texture = rp.environment_texture,
+                .environment_mips = rp.environment_mips,
             });
         }
     }
@@ -381,7 +389,7 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
     svc.pbr_frame = .{
         .camera_key = @bitCast(primary.entity),
         .dynamic_gi = if (ctx.resources.getConst(pbr.DynamicGiGrid)) |grid| grid.* else .{},
-        .gpu_gi=if(ctx.resources.getConst(pbr.GpuGiInput)) |input| input.* else .{},
+        .gpu_gi = if (ctx.resources.getConst(pbr.GpuGiInput)) |input| input.* else .{},
         .camera_position = if (cam_pose) |cp| cp.position else .{ 0, 0, 0 },
         .camera_forward = .{ cam_fwd.x, cam_fwd.y, cam_fwd.z },
         .view_matrix = vw,
@@ -422,11 +430,35 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
 
 fn buildModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
-    try app.resources.insert(Render3DService, Render3DService.init(app.allocator));
+    const owns_render_service = !app.resources.contains(Render3DService);
+    const owns_material_registry = !app.resources.contains(pbr.MaterialRegistry);
+    const owns_ambient_light = !app.resources.contains(pbr.AmbientLight);
+    const owns_sky_environment = !app.resources.contains(pbr.SkyEnvironment);
+    const owns_fog_settings = !app.resources.contains(pbr.FogSettings);
+    var module_state_transferred = false;
+    errdefer if (!module_state_transferred) {
+        if (owns_fog_settings) _ = app.resources.remove(pbr.FogSettings);
+        if (owns_sky_environment) _ = app.resources.remove(pbr.SkyEnvironment);
+        if (owns_ambient_light) _ = app.resources.remove(pbr.AmbientLight);
+        if (owns_material_registry) _ = app.resources.remove(pbr.MaterialRegistry);
+        if (owns_render_service) _ = app.resources.remove(Render3DService);
+    };
+
+    if (owns_render_service) {
+        var service = Render3DService.init(app.allocator);
+        var transferred = false;
+        errdefer if (!transferred) service.deinit();
+        try app.resources.insert(Render3DService, service);
+        transferred = true;
+    }
     const svc = app.resources.get(Render3DService).?;
 
-    if (!app.resources.contains(pbr.MaterialRegistry)) {
-        try app.resources.insert(pbr.MaterialRegistry, try pbr.MaterialRegistry.init(app.allocator));
+    if (owns_material_registry) {
+        var materials = try pbr.MaterialRegistry.init(app.allocator);
+        var transferred = false;
+        errdefer if (!transferred) materials.deinit();
+        try app.resources.insert(pbr.MaterialRegistry, materials);
+        transferred = true;
     }
     if (!app.resources.contains(pbr.AmbientLight)) {
         try app.resources.insert(pbr.AmbientLight, .{});
@@ -437,6 +469,15 @@ fn buildModule(raw_app: *anyopaque) !void {
     if (!app.resources.contains(pbr.FogSettings)) {
         try app.resources.insert(pbr.FogSettings, .{});
     }
+
+    try app.resources.insert(ModuleOwnership, .{
+        .owns_render_service = owns_render_service,
+        .owns_material_registry = owns_material_registry,
+        .owns_ambient_light = owns_ambient_light,
+        .owns_sky_environment = owns_sky_environment,
+        .owns_fog_settings = owns_fog_settings,
+    });
+    module_state_transferred = true;
 
     _ = try app.registerComponent(Transform3D);
     _ = try app.registerComponent(MeshRef);
@@ -464,8 +505,19 @@ fn buildModule(raw_app: *anyopaque) !void {
 fn stopModule(raw_app: *anyopaque) void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
     _ = app.services.unregisterByOwner(MODULE_OWNER_ID);
-    _ = app.resources.remove(Render3DService);
-    _ = app.resources.remove(pbr.MaterialRegistry);
+    if (app.resources.get(ModuleOwnership)) |ownership| {
+        const owns_render_service = ownership.owns_render_service;
+        const owns_material_registry = ownership.owns_material_registry;
+        const owns_ambient_light = ownership.owns_ambient_light;
+        const owns_sky_environment = ownership.owns_sky_environment;
+        const owns_fog_settings = ownership.owns_fog_settings;
+        _ = app.resources.remove(ModuleOwnership);
+        if (owns_render_service) _ = app.resources.remove(Render3DService);
+        if (owns_material_registry) _ = app.resources.remove(pbr.MaterialRegistry);
+        if (owns_ambient_light) _ = app.resources.remove(pbr.AmbientLight);
+        if (owns_sky_environment) _ = app.resources.remove(pbr.SkyEnvironment);
+        if (owns_fog_settings) _ = app.resources.remove(pbr.FogSettings);
+    }
 }
 
 pub fn module() engine.Module {
@@ -477,6 +529,51 @@ pub fn module() engine.Module {
             .required_capabilities = &.{ "engine.graphics.device/1", "engine.camera/1" },
         },
         .build = buildModule,
+        .rollback = stopModule,
         .stop = stopModule,
     };
+}
+
+test "render3d module preserves pre-existing service resources on shutdown" {
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+
+    try app.resources.insert(Render3DService, Render3DService.init(app.allocator));
+    try app.resources.insert(pbr.MaterialRegistry, try pbr.MaterialRegistry.init(app.allocator));
+    try app.resources.insert(pbr.AmbientLight, .{});
+    try app.resources.insert(pbr.SkyEnvironment, .{});
+    try app.resources.insert(pbr.FogSettings, .{});
+    const original_service = app.resources.get(Render3DService).?;
+    const original_materials = app.resources.get(pbr.MaterialRegistry).?;
+    const original_ambient = app.resources.get(pbr.AmbientLight).?;
+    const original_sky = app.resources.get(pbr.SkyEnvironment).?;
+    const original_fog = app.resources.get(pbr.FogSettings).?;
+
+    try buildModule(&app);
+    stopModule(&app);
+
+    try std.testing.expect(app.resources.get(Render3DService) == original_service);
+    try std.testing.expect(app.resources.get(pbr.MaterialRegistry) == original_materials);
+    try std.testing.expect(app.resources.get(pbr.AmbientLight) == original_ambient);
+    try std.testing.expect(app.resources.get(pbr.SkyEnvironment) == original_sky);
+    try std.testing.expect(app.resources.get(pbr.FogSettings) == original_fog);
+}
+
+test "render3d module releases only resources it created" {
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+
+    try buildModule(&app);
+    try std.testing.expect(app.resources.contains(Render3DService));
+    try std.testing.expect(app.resources.contains(pbr.MaterialRegistry));
+    try std.testing.expect(app.resources.contains(pbr.AmbientLight));
+    try std.testing.expect(app.resources.contains(pbr.SkyEnvironment));
+    try std.testing.expect(app.resources.contains(pbr.FogSettings));
+    stopModule(&app);
+
+    try std.testing.expect(!app.resources.contains(Render3DService));
+    try std.testing.expect(!app.resources.contains(pbr.MaterialRegistry));
+    try std.testing.expect(!app.resources.contains(pbr.AmbientLight));
+    try std.testing.expect(!app.resources.contains(pbr.SkyEnvironment));
+    try std.testing.expect(!app.resources.contains(pbr.FogSettings));
 }

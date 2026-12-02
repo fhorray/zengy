@@ -149,6 +149,53 @@ pub const App = struct {
         self.state = .configured;
     }
 
+    /// Registers a statically known Zig plugin through the module lifecycle adapter.
+    ///
+    /// `Plugin.build(app)` is required. Optional `start(app) !void`, `stop(app) void`,
+    /// and `rollback(app) void` hooks are forwarded to the module registry. Plugins are
+    /// identified by their Zig type name; registering the same plugin type twice returns
+    /// `DuplicateModule`. Registration is allowed only before initialization.
+    pub fn addPlugin(self: *App, comptime Plugin: type) !void {
+        try self.registerModule(PluginModule(Plugin).module());
+    }
+
+    fn PluginModule(comptime Plugin: type) type {
+        return struct {
+            const adapter = @This();
+            const plugin_id = std.fmt.comptimePrint("zig.plugin:{s}", .{@typeName(Plugin)});
+
+            fn appFrom(raw_app: *anyopaque) *App {
+                return @ptrCast(@alignCast(raw_app));
+            }
+
+            fn build(raw_app: *anyopaque) anyerror!void {
+                try Plugin.build(appFrom(raw_app));
+            }
+
+            fn rollback(raw_app: *anyopaque) void {
+                if (@hasDecl(Plugin, "rollback")) Plugin.rollback(appFrom(raw_app));
+            }
+
+            fn start(raw_app: *anyopaque) anyerror!void {
+                if (@hasDecl(Plugin, "start")) try Plugin.start(appFrom(raw_app));
+            }
+
+            fn stop(raw_app: *anyopaque) void {
+                if (@hasDecl(Plugin, "stop")) Plugin.stop(appFrom(raw_app));
+            }
+
+            fn module() module_mod.Module {
+                return .{
+                    .descriptor = .{ .id = plugin_id, .version = "1" },
+                    .build = adapter.build,
+                    .rollback = if (@hasDecl(Plugin, "rollback")) adapter.rollback else null,
+                    .start = if (@hasDecl(Plugin, "start")) adapter.start else null,
+                    .stop = if (@hasDecl(Plugin, "stop")) adapter.stop else null,
+                };
+            }
+        };
+    }
+
     /// Pre-registers a Zig component type in the `World`.
     pub fn registerComponent(self: *App, comptime T: type) !world_mod.ComponentTypeId {
         return self.world.registerComponent(T);

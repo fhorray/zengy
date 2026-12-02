@@ -225,6 +225,7 @@ const LuaModuleHandle = struct {
 
 fn buildModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
+    if (app.resources.contains(LuaModuleHandle)) return error.LuaRuntimeAlreadyRegistered;
     const host = app.resources.get(scripting_host.ScriptingHost) orelse return error.MissingScriptingHost;
     const rt_idx = try host.registerRuntime(.{
         .language_id = "lua",
@@ -232,7 +233,10 @@ fn buildModule(raw_app: *anyopaque) !void {
         .api_version = 1,
     }, vtable);
 
+    var runtime_transferred = false;
+    errdefer if (!runtime_transferred) host.destroyRuntime(rt_idx);
     try app.resources.insert(LuaModuleHandle, .{ .runtime_idx = rt_idx });
+    runtime_transferred = true;
 }
 
 fn stopModule(raw_app: *anyopaque) void {
@@ -254,6 +258,7 @@ pub fn module() engine.Module {
             .required_capabilities = &.{"engine.script.host/1"},
         },
         .build = buildModule,
+        .rollback = stopModule,
         .stop = stopModule,
     };
 }

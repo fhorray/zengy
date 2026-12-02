@@ -329,6 +329,75 @@ test "Phase 2: ModuleRegistry topological order, rollback, and reverse teardown"
     }
 }
 
+test "Phase 2: typed Zig plugins use the module lifecycle adapter" {
+    const Trace = struct {
+        var events: [8]u8 = undefined;
+        var len: usize = 0;
+
+        fn push(value: u8) void {
+            events[len] = value;
+            len += 1;
+        }
+
+        fn view() []const u8 {
+            return events[0..len];
+        }
+    };
+    const GoodPlugin = struct {
+        pub fn build(_: *engine.App) !void {
+            Trace.push('b');
+        }
+
+        pub fn start(_: *engine.App) !void {
+            Trace.push('s');
+        }
+
+        pub fn stop(_: *engine.App) void {
+            Trace.push('x');
+        }
+    };
+    const FailingPlugin = struct {
+        const Partial = struct {
+            pub fn deinit(_: *@This()) void {
+                Trace.push('D');
+            }
+        };
+
+        pub fn build(app: *engine.App) !void {
+            try app.resources.insert(Partial, .{});
+            Trace.push('f');
+            return error.PluginBuildFailed;
+        }
+
+        pub fn rollback(app: *engine.App) void {
+            _ = app.resources.remove(Partial);
+            Trace.push('r');
+        }
+    };
+
+    Trace.len = 0;
+    {
+        var app = engine.App.init(testing.allocator, .{});
+        defer app.deinit();
+        try app.addPlugin(GoodPlugin);
+        try testing.expectError(error.DuplicateModule, app.addPlugin(GoodPlugin));
+        try app.initialize();
+        try testing.expectEqualStrings("bs", Trace.view());
+        app.shutdown();
+        try testing.expectEqualStrings("bsx", Trace.view());
+    }
+
+    Trace.len = 0;
+    {
+        var app = engine.App.init(testing.allocator, .{});
+        defer app.deinit();
+        try app.addPlugin(FailingPlugin);
+        try testing.expectError(error.PluginBuildFailed, app.initialize());
+        try testing.expectEqualStrings("fDr", Trace.view());
+        try testing.expect(!app.resources.contains(FailingPlugin.Partial));
+    }
+}
+
 test "Phase 4: TypeRegistry dynamic ComponentSchema and field reflection" {
     var reg = engine.TypeRegistry.init(testing.allocator);
     defer reg.deinit();

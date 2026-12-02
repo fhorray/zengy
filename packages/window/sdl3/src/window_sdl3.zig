@@ -79,6 +79,8 @@ fn buildModule(raw_app: *anyopaque) !void {
     // SDL subsystems are ref-counted: only release the video subsystem if this module initialised it.
     const owns_sdl = c.SDL_WasInit(c.SDL_INIT_VIDEO) == 0;
     if (owns_sdl and !c.SDL_InitSubSystem(c.SDL_INIT_VIDEO)) return sdlError("SDL_InitSubSystem failed");
+    var owns_sdl_locally = owns_sdl;
+    errdefer if (owns_sdl_locally) c.SDL_QuitSubSystem(c.SDL_INIT_VIDEO);
 
     var flags: c.SDL_WindowFlags = c.SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (cfg.resizable) flags |= c.SDL_WINDOW_RESIZABLE;
@@ -92,10 +94,12 @@ fn buildModule(raw_app: *anyopaque) !void {
     const sdl_window = c.SDL_CreateWindow(&title_buf, @intCast(cfg.width), @intCast(cfg.height), flags) orelse {
         return sdlError("SDL_CreateWindow failed");
     };
-    errdefer c.SDL_DestroyWindow(sdl_window);
+    var owns_window_locally = true;
+    errdefer if (owns_window_locally) c.SDL_DestroyWindow(sdl_window);
 
     var window_svc = window.WindowService.init(app.allocator, &app.events);
-    errdefer window_svc.deinit();
+    var owns_window_svc_locally = true;
+    errdefer if (owns_window_svc_locally) window_svc.deinit();
     const handle = try window_svc.createWindow(.{
         .title = cfg.title,
         .width = cfg.width,
@@ -115,6 +119,12 @@ fn buildModule(raw_app: *anyopaque) !void {
         .dpi_scale = c.SDL_GetWindowDisplayScale(sdl_window),
         .owns_sdl = owns_sdl,
     });
+
+    // Resource insertion commits ownership to SdlState. From here on a failed
+    // service registration is handled by the module rollback hook via stopModule.
+    owns_window_svc_locally = false;
+    owns_window_locally = false;
+    owns_sdl_locally = false;
 
     const state = app.resources.get(SdlState).?;
     state.window_svc.setClipboardVTable(.{
@@ -181,7 +191,7 @@ fn applyRequestedCursor(state: *SdlState) void {
     if (desired == state.applied_cursor) return;
     state.applied_cursor = desired;
 
-    const idx = @intFromEnum(desired);
+    const idx = @backingInt(desired);
     if (state.cursors[idx] == null) {
         const sys_id: c.SDL_SystemCursor = switch (desired) {
             .default => c.SDL_SYSTEM_CURSOR_DEFAULT,
@@ -373,6 +383,7 @@ pub fn module() engine.Module {
             .provides_capabilities = &.{ "engine.window/1", "engine.input/1" },
         },
         .build = buildModule,
+        .rollback = stopModule,
         .stop = stopModule,
     };
 }
