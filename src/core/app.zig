@@ -30,6 +30,7 @@ const abi_mod = @import("abi.zig");
 pub const AppState = enum {
     created,
     configured,
+    initializing,
     initialized,
     running,
     stopping,
@@ -74,7 +75,99 @@ const PluginRegistration = struct {
     remove_config: *const fn (*App) void,
 };
 
-const PendingSystemCallback = struct { name: []u8, callback: scheduler_mod.SystemFn };
+const OwnedSystemDescriptor = struct {
+    allocator: std.mem.Allocator,
+    descriptor: scheduler_mod.SystemDescriptor,
+
+    fn clone(allocator: std.mem.Allocator, source: scheduler_mod.SystemDescriptor) !OwnedSystemDescriptor {
+        const name = try allocator.dupe(u8, source.name);
+        errdefer allocator.free(name);
+        const sets = try cloneStringList(allocator, source.sets);
+        errdefer freeStringList(allocator, sets);
+        const after_sets = try cloneStringList(allocator, source.after_sets);
+        errdefer freeStringList(allocator, after_sets);
+        const before_sets = try cloneStringList(allocator, source.before_sets);
+        errdefer freeStringList(allocator, before_sets);
+        const reads = try cloneStringList(allocator, source.reads);
+        errdefer freeStringList(allocator, reads);
+        const writes = try cloneStringList(allocator, source.writes);
+        errdefer freeStringList(allocator, writes);
+        const before = try cloneStringList(allocator, source.before);
+        errdefer freeStringList(allocator, before);
+        const after = try cloneStringList(allocator, source.after);
+        var descriptor = source;
+        descriptor.name = name;
+        descriptor.sets = sets;
+        descriptor.after_sets = after_sets;
+        descriptor.before_sets = before_sets;
+        descriptor.reads = reads;
+        descriptor.writes = writes;
+        descriptor.before = before;
+        descriptor.after = after;
+        return .{ .allocator = allocator, .descriptor = descriptor };
+    }
+
+    fn deinit(self: *OwnedSystemDescriptor) void {
+        self.allocator.free(self.descriptor.name);
+        freeStringList(self.allocator, self.descriptor.sets);
+        freeStringList(self.allocator, self.descriptor.after_sets);
+        freeStringList(self.allocator, self.descriptor.before_sets);
+        freeStringList(self.allocator, self.descriptor.reads);
+        freeStringList(self.allocator, self.descriptor.writes);
+        freeStringList(self.allocator, self.descriptor.before);
+        freeStringList(self.allocator, self.descriptor.after);
+    }
+};
+
+const SystemOverrideOperation = union(enum) {
+    disable,
+    callback: scheduler_mod.SystemFn,
+    descriptor: OwnedSystemDescriptor,
+};
+
+const PendingSystemOverride = struct {
+    name: []u8,
+    owner_id: u64,
+    operation: SystemOverrideOperation,
+};
+
+const PluginHookPhase = enum { none, build, rollback, start, stop, cleanup };
+
+fn deinitSystemOverrideOperation(operation: SystemOverrideOperation) void {
+    switch (operation) {
+        .disable, .callback => {},
+        .descriptor => |descriptor| {
+            var owned = descriptor;
+            owned.deinit();
+        },
+    }
+}
+
+fn deinitPendingSystemOverride(allocator: std.mem.Allocator, pending: PendingSystemOverride) void {
+    allocator.free(pending.name);
+    deinitSystemOverrideOperation(pending.operation);
+}
+
+fn cloneStringList(allocator: std.mem.Allocator, source: []const []const u8) ![]const []const u8 {
+    if (source.len == 0) return &.{};
+    const copy = try allocator.alloc([]const u8, source.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (copy[0..initialized]) |item| allocator.free(item);
+        allocator.free(copy);
+    }
+    for (source, 0..) |item, i| {
+        copy[i] = try allocator.dupe(u8, item);
+        initialized += 1;
+    }
+    return copy;
+}
+
+fn freeStringList(allocator: std.mem.Allocator, items: []const []const u8) void {
+    if (items.len == 0) return;
+    for (items) |item| allocator.free(item);
+    allocator.free(items);
+}
 
 /// Root application container composing all core subsystems.
 pub const App = struct {
@@ -92,10 +185,12 @@ pub const App = struct {
     diagnostics: diagnostics_mod.Diagnostics,
     plugin_host: ?*abi_mod.PluginHost,
     active_plugin_owner_id: u64 = 0,
+    active_plugin_hook_phase: PluginHookPhase = .none,
     plugin_cleanups: std.ArrayList(PluginCleanup) = .empty,
-    pending_system_callbacks: std.ArrayList(PendingSystemCallback) = .empty,
+    pending_system_overrides: std.ArrayList(PendingSystemOverride) = .empty,
     plugin_registrations: std.ArrayList(PluginRegistration) = .empty,
     plugin_registration_depth: u32 = 0,
+    system_registration_closed: bool = false,
     parallel_io: ?*std.Io.Threaded = null,
     should_quit: bool,
 
@@ -135,8 +230,8 @@ pub const App = struct {
         }
         self.modules.deinit();
         self.plugin_cleanups.deinit(self.allocator);
-        for (self.pending_system_callbacks.items) |pending| self.allocator.free(pending.name);
-        self.pending_system_callbacks.deinit(self.allocator);
+        for (self.pending_system_overrides.items) |pending| deinitPendingSystemOverride(self.allocator, pending);
+        self.pending_system_overrides.deinit(self.allocator);
         self.plugin_registrations.deinit(self.allocator);
         self.services.deinit();
         self.types.deinit();
@@ -170,8 +265,8 @@ pub const App = struct {
 
     /// Registers an optional `Module` to participate in topological resolution.
     pub fn registerModule(self: *App, module: module_mod.Module) !void {
-        if (self.state != .created and self.state != .configured) return error.InvalidAppState;
         if (self.modules.registration_closed) return error.PluginCompositionClosed;
+        if (self.state != .created and self.state != .configured) return error.InvalidAppState;
         try self.modules.register(module);
         self.state = .configured;
     }
@@ -222,8 +317,8 @@ pub const App = struct {
             }
             return error.PluginConfigurationConflict;
         }
-        if (self.state != .created and self.state != .configured) return error.InvalidAppState;
         if (self.modules.registration_closed) return error.PluginCompositionClosed;
+        if (self.state != .created and self.state != .configured) return error.InvalidAppState;
         try self.resources.insert(ConfigRecord, .{ .value = config });
         errdefer _ = self.resources.remove(ConfigRecord);
         try self.resources.insert(IdentityRecord, .{});
@@ -317,8 +412,11 @@ pub const App = struct {
                 const app = appFrom(raw_app);
                 const config = app.resources.get(ConfigRecord).?.value;
                 const previous_owner = app.active_plugin_owner_id;
+                const previous_phase = app.active_plugin_hook_phase;
                 app.active_plugin_owner_id = pluginOwnerId(Plugin.id);
+                app.active_plugin_hook_phase = .build;
                 defer app.active_plugin_owner_id = previous_owner;
+                defer app.active_plugin_hook_phase = previous_phase;
                 if (comptime @hasDecl(Plugin, "Config")) {
                     try Plugin.build(app, config);
                 } else {
@@ -329,8 +427,11 @@ pub const App = struct {
             fn rollback(raw_app: *anyopaque) void {
                 const app = appFrom(raw_app);
                 const previous_owner = app.active_plugin_owner_id;
+                const previous_phase = app.active_plugin_hook_phase;
                 app.active_plugin_owner_id = pluginOwnerId(Plugin.id);
+                app.active_plugin_hook_phase = .rollback;
                 defer app.active_plugin_owner_id = previous_owner;
+                defer app.active_plugin_hook_phase = previous_phase;
                 if (@hasDecl(Plugin, "rollback")) Plugin.rollback(app);
                 app.cleanupPluginOwnedRegistrations(app.active_plugin_owner_id);
                 _ = app.resources.remove(ConfigRecord);
@@ -339,16 +440,22 @@ pub const App = struct {
             fn start(raw_app: *anyopaque) anyerror!void {
                 const app = appFrom(raw_app);
                 const previous_owner = app.active_plugin_owner_id;
+                const previous_phase = app.active_plugin_hook_phase;
                 app.active_plugin_owner_id = pluginOwnerId(Plugin.id);
+                app.active_plugin_hook_phase = .start;
                 defer app.active_plugin_owner_id = previous_owner;
+                defer app.active_plugin_hook_phase = previous_phase;
                 if (@hasDecl(Plugin, "start")) try Plugin.start(app);
             }
 
             fn stop(raw_app: *anyopaque) void {
                 const app = appFrom(raw_app);
                 const previous_owner = app.active_plugin_owner_id;
+                const previous_phase = app.active_plugin_hook_phase;
                 app.active_plugin_owner_id = pluginOwnerId(Plugin.id);
+                app.active_plugin_hook_phase = .stop;
                 defer app.active_plugin_owner_id = previous_owner;
+                defer app.active_plugin_hook_phase = previous_phase;
                 if (@hasDecl(Plugin, "stop")) Plugin.stop(app);
                 app.cleanupPluginOwnedRegistrations(app.active_plugin_owner_id);
                 _ = app.resources.remove(ConfigRecord);
@@ -407,7 +514,10 @@ pub const App = struct {
             const cleanup = self.plugin_cleanups.items[i];
             if (cleanup.owner_id != owner_id) continue;
             _ = self.plugin_cleanups.orderedRemove(i);
+            const previous_phase = self.active_plugin_hook_phase;
+            self.active_plugin_hook_phase = .cleanup;
             cleanup.run();
+            self.active_plugin_hook_phase = previous_phase;
         }
     }
 
@@ -415,6 +525,7 @@ pub const App = struct {
     /// order during rollback or stop; their contexts must stay valid until the callback runs.
     pub fn registerPluginCleanup(self: *App, context: *anyopaque, callback: *const fn (*anyopaque, u64) void) !void {
         if (self.active_plugin_owner_id == 0) return error.NotBuildingPlugin;
+        if (self.active_plugin_hook_phase != .build and self.active_plugin_hook_phase != .start) return error.PluginTeardownInProgress;
         try self.plugin_cleanups.append(self.allocator, .{
             .owner_id = self.active_plugin_owner_id,
             .context = context,
@@ -429,42 +540,121 @@ pub const App = struct {
 
     /// Registers a system descriptor in the `Scheduler`.
     pub fn addSystem(self: *App, desc: scheduler_mod.SystemDescriptor) !void {
+        try self.validateSystemConfigurationPhase();
         var owned_desc = desc;
         if (owned_desc.owner_id == 0) owned_desc.owner_id = self.active_plugin_owner_id;
         try self.scheduler.addSystem(owned_desc);
     }
 
-    /// Disables a registered system before initialization; returns false when no ID matches.
+    /// Queues a system disable for initialization. Returns true when accepted; unknown IDs fail initialization.
     pub fn disableSystem(self: *App, name: []const u8) !bool {
-        if (self.state != .created and self.state != .configured) return error.InvalidAppState;
-        return self.scheduler.removeSystem(name);
+        try self.validateSystemConfigurationPhase();
+        return try self.queueSystemOverride(name, .disable);
     }
 
-    /// Replaces the complete system descriptor before initialization.
+    /// Replaces the complete system descriptor before system registration closes.
     pub fn replaceSystem(self: *App, desc: scheduler_mod.SystemDescriptor) !void {
-        if (self.state != .created and self.state != .configured) return error.InvalidAppState;
+        try self.validateSystemConfigurationPhase();
         var owned_desc = desc;
         if (owned_desc.owner_id == 0) owned_desc.owner_id = self.active_plugin_owner_id;
-        try self.scheduler.replaceSystem(owned_desc);
+        const owned = try OwnedSystemDescriptor.clone(self.allocator, owned_desc);
+        _ = try self.queueSystemOverride(owned.descriptor.name, .{ .descriptor = owned });
     }
 
-    /// Replaces only a system callback before initialization and preserves its owner and metadata.
-    /// If the system has not been registered yet, queues the override for after module builds.
+    /// Replaces a callback while preserving its system metadata. Overrides are applied after all
+    /// module builds; game-level requests take precedence over plugin framework customizations.
     pub fn replaceSystemCallback(self: *App, name: []const u8, callback: scheduler_mod.SystemFn) !void {
-        if (self.state != .created and self.state != .configured) return error.InvalidAppState;
-        if (self.scheduler.hasSystem(name)) return self.scheduler.replaceSystemCallback(name, callback);
-        for (self.pending_system_callbacks.items) |*pending| {
-            if (std.mem.eql(u8, pending.name, name)) {
-                pending.callback = callback;
-                return;
-            }
+        try self.validateSystemConfigurationPhase();
+        _ = try self.queueSystemOverride(name, .{ .callback = callback });
+    }
+
+    fn validateSystemConfigurationPhase(self: *const App) !void {
+        if (self.state != .created and self.state != .configured and self.state != .initializing) return error.InvalidAppState;
+        if (self.system_registration_closed) return error.SystemRegistrationClosed;
+        switch (self.active_plugin_hook_phase) {
+            .start => return error.SystemRegistrationClosed,
+            .rollback, .stop, .cleanup => return error.PluginTeardownInProgress,
+            .none, .build => {},
         }
+    }
+
+    fn queueSystemOverride(self: *App, name: []const u8, operation: SystemOverrideOperation) !bool {
+        var transferred = false;
+        defer if (!transferred) deinitSystemOverrideOperation(operation);
+        const owner_id = if (self.active_plugin_hook_phase == .build) self.active_plugin_owner_id else 0;
+        for (self.pending_system_overrides.items) |*pending| {
+            if (!std.mem.eql(u8, pending.name, name)) continue;
+            if (pending.owner_id == 0 and owner_id != 0) return true;
+            if (owner_id == 0) {
+                pending.owner_id = 0;
+                deinitSystemOverrideOperation(pending.operation);
+                pending.operation = operation;
+                transferred = true;
+                return true;
+            }
+            if (pending.owner_id != owner_id) {
+                if (sameSystemOverride(pending.operation, operation)) return true;
+                return error.SystemOverrideConflict;
+            }
+            if (sameSystemOverride(pending.operation, operation)) return true;
+            if (std.meta.activeTag(pending.operation) == std.meta.activeTag(operation)) {
+                deinitSystemOverrideOperation(pending.operation);
+                pending.operation = operation;
+                transferred = true;
+                return true;
+            }
+            return error.SystemOverrideConflict;
+        }
+
         const name_copy = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(name_copy);
-        try self.pending_system_callbacks.append(self.allocator, .{
+        try self.pending_system_overrides.append(self.allocator, .{
             .name = name_copy,
-            .callback = callback,
+            .owner_id = owner_id,
+            .operation = operation,
         });
+        transferred = true;
+        return true;
+    }
+
+    fn sameSystemOverride(a: SystemOverrideOperation, b: SystemOverrideOperation) bool {
+        return switch (a) {
+            .disable => b == .disable,
+            .callback => |callback| switch (b) {
+                .disable => false,
+                .callback => |other| callback == other,
+                .descriptor => false,
+            },
+            .descriptor => |descriptor| switch (b) {
+                .disable, .callback => false,
+                .descriptor => |other| sameSystemDescriptor(descriptor.descriptor, other.descriptor),
+            },
+        };
+    }
+
+    fn sameSystemDescriptor(a: scheduler_mod.SystemDescriptor, b: scheduler_mod.SystemDescriptor) bool {
+        return std.mem.eql(u8, a.name, b.name) and
+            a.run == b.run and
+            a.stage == b.stage and
+            a.run_if == b.run_if and
+            a.exclusive == b.exclusive and
+            a.thread_affinity == b.thread_affinity and
+            a.owner_id == b.owner_id and
+            sameStringList(a.sets, b.sets) and
+            sameStringList(a.after_sets, b.after_sets) and
+            sameStringList(a.before_sets, b.before_sets) and
+            sameStringList(a.reads, b.reads) and
+            sameStringList(a.writes, b.writes) and
+            sameStringList(a.before, b.before) and
+            sameStringList(a.after, b.after);
+    }
+
+    fn sameStringList(a: []const []const u8, b: []const []const u8) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |left, right| {
+            if (!std.mem.eql(u8, left, right)) return false;
+        }
+        return true;
     }
 
     /// Returns the stable owner ID for registrations made by the currently building plugin.
@@ -513,10 +703,12 @@ pub const App = struct {
     /// Resolves and builds all modules, starts them, compiles schedules, and runs `.startup`.
     pub fn initialize(self: *App) !void {
         if (self.state == .stopped or self.state == .stopping) return error.InvalidAppState;
+        if (self.state == .initializing) return error.InitializationInProgress;
         if (self.state == .initialized or self.state == .running) return;
 
         // Initialization is terminal on error: module rollback may have released plugin
         // configuration and other state that cannot be reconstructed for a second attempt.
+        self.state = .initializing;
         errdefer self.state = .stopped;
 
         // Systems registered by modules that later fail are removed again so a failed
@@ -526,14 +718,19 @@ pub const App = struct {
         errdefer self.scheduler.rollbackTo(&sched_checkpoint);
 
         try self.modules.buildAll(self);
-        self.state = .configured;
+        // Cover failures while applying user overrides as well as later start/schedule failures.
+        errdefer self.modules.stopAll(self);
 
-        for (self.pending_system_callbacks.items) |pending| {
-            try self.scheduler.replaceSystemCallback(pending.name, pending.callback);
+        for (self.pending_system_overrides.items) |pending| {
+            switch (pending.operation) {
+                .disable => if (!self.scheduler.removeSystem(pending.name)) return error.UnknownSystem,
+                .callback => |callback| try self.scheduler.replaceSystemCallback(pending.name, callback),
+                .descriptor => |descriptor| try self.scheduler.replaceSystem(descriptor.descriptor),
+            }
         }
 
+        self.system_registration_closed = true;
         try self.modules.startAll(self);
-        errdefer self.modules.stopAll(self);
 
         if (self.config.enable_parallel and self.parallel_io == null) {
             const pio = try self.allocator.create(std.Io.Threaded);
@@ -658,7 +855,7 @@ pub const App = struct {
 
     /// Executes `.shutdown` systems, drains remaining events, and stops modules in reverse order.
     pub fn shutdown(self: *App) void {
-        if (self.state == .stopped or self.state == .stopping) return;
+        if (self.state == .stopped or self.state == .stopping or self.state == .initializing) return;
         self.state = .stopping;
 
         var ctx = self.makeSystemContext(0.0);

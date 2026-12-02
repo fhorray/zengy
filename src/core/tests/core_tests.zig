@@ -29,12 +29,14 @@ fn moveSystem(ctx: *engine.SystemContext) !void {
 
 fn pluginOverrideOriginal(_: *engine.SystemContext) !void {}
 fn pluginOverrideReplacement(_: *engine.SystemContext) !void {}
+fn pluginOverrideFramework(_: *engine.SystemContext) !void {}
 
 test "callback overrides queued before initialization apply after plugin builds" {
     const SystemPlugin = struct {
         pub const id = "tests.queued_system_plugin";
         pub fn build(app: *engine.App) !void {
             try app.addSystem(.{ .name = "queued.system", .run = pluginOverrideOriginal, .writes = &.{"kept"} });
+            try app.replaceSystemCallback("queued.system", pluginOverrideFramework);
         }
     };
 
@@ -46,6 +48,193 @@ test "callback overrides queued before initialization apply after plugin builds"
     const stored = app.scheduler.stages[@intFromEnum(engine.Stage.update)].items[0];
     try testing.expect(stored.run == pluginOverrideReplacement);
     try testing.expectEqualStrings("kept", stored.writes[0]);
+}
+
+test "full system descriptors can be replaced before initialization" {
+    const SystemPlugin = struct {
+        pub const id = "tests.full_descriptor_replacement_plugin";
+        pub fn build(app: *engine.App) !void {
+            try app.addSystem(.{
+                .name = "descriptor.system",
+                .run = pluginOverrideOriginal,
+                .writes = &.{"original"},
+            });
+        }
+    };
+
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addPlugin(SystemPlugin);
+    try app.replaceSystem(.{
+        .name = "descriptor.system",
+        .run = pluginOverrideReplacement,
+        .writes = &.{"replacement"},
+        .thread_affinity = .worker,
+    });
+    try app.initialize();
+    const stage = &app.scheduler.stages[@intFromEnum(engine.Stage.update)];
+    try testing.expectEqual(@as(usize, 1), stage.items.len);
+    try testing.expect(stage.items[0].run == pluginOverrideReplacement);
+    try testing.expectEqualStrings("replacement", stage.items[0].writes[0]);
+    try testing.expectEqual(@as(@TypeOf(stage.items[0].thread_affinity), .worker), stage.items[0].thread_affinity);
+}
+
+var invalid_override_stop_count: u32 = 0;
+
+test "invalid pending override stops every module built before the error" {
+    const Provider = struct {
+        pub const id = "tests.invalid_override_teardown_provider";
+        pub fn build(app: *engine.App) !void {
+            try app.addSystem(.{ .name = "valid.system", .run = pluginOverrideOriginal });
+        }
+        pub fn stop(_: *engine.App) void {
+            invalid_override_stop_count += 1;
+        }
+    };
+
+    invalid_override_stop_count = 0;
+    {
+        var app = engine.App.init(testing.allocator, .{});
+        defer app.deinit();
+        try app.addPlugin(Provider);
+        try app.replaceSystemCallback("misspelled.system", pluginOverrideReplacement);
+        try testing.expectError(error.UnknownSystem, app.initialize());
+        try testing.expectEqual(@as(u32, 1), invalid_override_stop_count);
+        try testing.expectEqual(engine.AppState.stopped, app.state);
+    }
+    try testing.expectEqual(@as(u32, 1), invalid_override_stop_count);
+}
+
+test "initialization rejects reentrant initialize and tick calls from build hooks" {
+    const ReentrantPlugin = struct {
+        pub const id = "tests.reentrant_initialization_plugin";
+        pub fn build(app: *engine.App) !void {
+            try testing.expectError(error.InitializationInProgress, app.initialize());
+            try testing.expectError(error.InvalidAppState, app.tick(1.0 / 60.0));
+            try app.addSystem(.{ .name = "registered.during.build", .run = pluginOverrideOriginal });
+        }
+    };
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addPlugin(ReentrantPlugin);
+    try app.initialize();
+    try testing.expect(app.scheduler.hasSystem("registered.during.build"));
+}
+
+test "systems registered during plugin start are rejected" {
+    const InvalidStartPlugin = struct {
+        pub const id = "tests.system_registration_during_start";
+        pub fn build(_: *engine.App) !void {}
+        pub fn start(app: *engine.App) !void {
+            try app.addSystem(.{ .name = "too.late", .run = pluginOverrideOriginal });
+        }
+    };
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addPlugin(InvalidStartPlugin);
+    try testing.expectError(error.SystemRegistrationClosed, app.initialize());
+    try testing.expect(!app.scheduler.hasSystem("too.late"));
+}
+
+test "system overrides requested during plugin start are rejected" {
+    const OverrideAtStartPlugin = struct {
+        pub const id = "tests.system_override_during_start";
+        pub fn build(app: *engine.App) !void {
+            try app.addSystem(.{ .name = "already.built", .run = pluginOverrideOriginal });
+        }
+        pub fn start(app: *engine.App) !void {
+            try testing.expectError(
+                error.SystemRegistrationClosed,
+                app.replaceSystemCallback("already.built", pluginOverrideReplacement),
+            );
+        }
+    };
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addPlugin(OverrideAtStartPlugin);
+    try app.initialize();
+    const stage = &app.scheduler.stages[@intFromEnum(engine.Stage.update)];
+    try testing.expect(stage.items[0].run == pluginOverrideOriginal);
+}
+
+test "plugin frameworks conflict on a shared system and game overrides take precedence" {
+    const Provider = struct {
+        pub const id = "tests.override_conflict_provider";
+        pub fn build(app: *engine.App) !void {
+            try app.addSystem(.{ .name = "shared.framework.system", .run = pluginOverrideOriginal });
+        }
+    };
+    const FrameworkA = struct {
+        pub const id = "tests.override_conflict_framework_a";
+        pub const dependencies = .{Provider};
+        pub fn build(app: *engine.App) !void {
+            try app.replaceSystemCallback("shared.framework.system", pluginOverrideFramework);
+        }
+    };
+    const FrameworkB = struct {
+        pub const id = "tests.override_conflict_framework_b";
+        pub const dependencies = .{Provider};
+        pub fn build(app: *engine.App) !void {
+            try app.replaceSystemCallback("shared.framework.system", pluginOverrideReplacement);
+        }
+    };
+
+    var conflicted = engine.App.init(testing.allocator, .{});
+    defer conflicted.deinit();
+    try conflicted.addPlugin(FrameworkA);
+    try conflicted.addPlugin(FrameworkB);
+    try testing.expectError(error.SystemOverrideConflict, conflicted.initialize());
+
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addPlugin(FrameworkA);
+    try app.replaceSystemCallback("shared.framework.system", pluginOverrideReplacement);
+    try app.initialize();
+    const stage = &app.scheduler.stages[@intFromEnum(engine.Stage.update)];
+    try testing.expect(stage.items[0].run == pluginOverrideReplacement);
+}
+
+var cleanup_registration_rejected = false;
+
+fn cleanupNoop(_: *anyopaque, _: u64) void {}
+
+fn registerCleanupDuringCleanup(context: *anyopaque, _: u64) void {
+    const app: *engine.App = @ptrCast(@alignCast(context));
+    app.registerPluginCleanup(context, cleanupNoop) catch |err| {
+        cleanup_registration_rejected = err == error.PluginTeardownInProgress;
+    };
+}
+
+test "cleanup callbacks cannot append new cleanup work during teardown" {
+    const CleanupPlugin = struct {
+        pub const id = "tests.cleanup_registration_closed_plugin";
+        pub fn build(app: *engine.App) !void {
+            try app.registerPluginCleanup(@ptrCast(app), registerCleanupDuringCleanup);
+        }
+    };
+    cleanup_registration_rejected = false;
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addPlugin(CleanupPlugin);
+    try app.initialize();
+    app.shutdown();
+    try testing.expect(cleanup_registration_rejected);
+    try testing.expectEqual(@as(usize, 0), app.plugin_cleanups.items.len);
+}
+
+test "systems can be disabled before their plugin builds them" {
+    const DisablePlugin = struct {
+        pub const id = "tests.pending_system_disable_plugin";
+        pub fn build(app: *engine.App) !void {
+            try app.addSystem(.{ .name = "disabled.later", .run = pluginOverrideOriginal });
+        }
+    };
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addPlugin(DisablePlugin);
+    try testing.expect(try app.disableSystem("disabled.later"));
+    try app.initialize();
+    try testing.expect(!app.scheduler.hasSystem("disabled.later"));
 }
 
 test "Phase 1: Headless App with 1000 entities and movement system" {
@@ -329,7 +518,7 @@ test "Phase 2: ModuleRegistry topological order, rollback, and reverse teardown"
         try testing.expectError(error.SimulatedInitFailure, app.initialize());
         try testing.expectEqualStrings("AFDfa", Trace.slice());
         try testing.expect(!app.resources.contains(ModFail.PartialResource));
-        try testing.expectEqual(@as(usize, 0), app.scheduler.stages[@backingInt(engine.Stage.update)].items.len);
+        try testing.expectEqual(@as(usize, 0), app.scheduler.stages[@intFromEnum(engine.Stage.update)].items.len);
         try testing.expectEqual(engine.module_registry.ModuleLifecycleState.stopped, app.modules.getState("provider.a").?);
         try testing.expectEqual(engine.module_registry.ModuleLifecycleState.failed, app.modules.getState("failing.mod").?);
     }
@@ -405,6 +594,56 @@ test "declared plugin capabilities participate in module resolution" {
     defer app.deinit();
     try app.addPlugin(Consumer);
     try testing.expectError(error.MissingRequiredCapability, app.initialize());
+}
+
+var capability_lifecycle_order: [4]u8 = undefined;
+var capability_lifecycle_count: usize = 0;
+
+fn recordCapabilityLifecycle(tag: u8) void {
+    capability_lifecycle_order[capability_lifecycle_count] = tag;
+    capability_lifecycle_count += 1;
+}
+
+fn graphicsProviderBuild(_: *anyopaque) anyerror!void {
+    recordCapabilityLifecycle('P');
+}
+
+fn graphicsProviderStop(_: *anyopaque) void {
+    recordCapabilityLifecycle('p');
+}
+
+test "plugin capability orders provider build and reverse shutdown" {
+    const GraphicsConsumer = struct {
+        pub const id = "tests.graphics_capability_consumer";
+        pub const required_capabilities = &.{"engine.test.graphics/1"};
+        pub fn build(_: *engine.App) !void {
+            recordCapabilityLifecycle('C');
+        }
+        pub fn stop(_: *engine.App) void {
+            recordCapabilityLifecycle('c');
+        }
+    };
+
+    capability_lifecycle_count = 0;
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addPlugin(GraphicsConsumer);
+    try app.registerModule(.{
+        .descriptor = .{
+            .id = "tests.graphics_capability_provider",
+            .version = "1.0.0",
+            .provides_capabilities = &.{"engine.test.graphics/1"},
+        },
+        .build = graphicsProviderBuild,
+        .stop = graphicsProviderStop,
+    });
+    try app.initialize();
+    try testing.expectEqual(@as(usize, 2), capability_lifecycle_count);
+    try testing.expectEqualSlices(u8, "PC", capability_lifecycle_order[0..2]);
+
+    app.shutdown();
+    try testing.expectEqual(@as(usize, 4), capability_lifecycle_count);
+    try testing.expectEqualSlices(u8, "PCcp", capability_lifecycle_order[0..4]);
 }
 
 test "plugin cannot require a capability it provides itself" {
@@ -1852,6 +2091,79 @@ test "parallel scheduler really runs eligible systems concurrently" {
     app.scheduler.setParallel(threaded.io());
     try app.tick(1.0 / 60.0);
     try testing.expectEqual(@as(u32, 3), barrier_all_met.load(.acquire));
+}
+
+const ParallelRunGate = struct { enabled: bool = true };
+var parallel_skipped_count: std.atomic.Value(u32) = .init(0);
+var parallel_active_a_count: std.atomic.Value(u32) = .init(0);
+var parallel_active_b_count: std.atomic.Value(u32) = .init(0);
+
+fn neverRunInParallel(_: *const engine.SystemContext) bool {
+    return false;
+}
+
+fn gateRunInParallel(ctx: *const engine.SystemContext) bool {
+    return ctx.resources.get(ParallelRunGate).?.enabled;
+}
+
+fn parallelSkippedSystem(_: *engine.SystemContext) !void {
+    _ = parallel_skipped_count.fetchAdd(1, .acq_rel);
+}
+
+fn parallelActiveSystemA(_: *engine.SystemContext) !void {
+    _ = parallel_active_a_count.fetchAdd(1, .acq_rel);
+}
+
+fn parallelActiveSystemB(_: *engine.SystemContext) !void {
+    _ = parallel_active_b_count.fetchAdd(1, .acq_rel);
+}
+
+test "parallel run_if skips and reactivates indexed command buffers safely" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{ .async_limit = .limited(3) });
+    defer threaded.deinit();
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.resources.insert(ParallelRunGate, .{});
+    parallel_skipped_count.store(0, .release);
+    parallel_active_a_count.store(0, .release);
+    parallel_active_b_count.store(0, .release);
+    try app.addSystem(.{
+        .name = "parallel.skipped",
+        .run = parallelSkippedSystem,
+        .run_if = neverRunInParallel,
+        .thread_affinity = .worker,
+        .reads = &.{"gate.0"},
+    });
+    try app.addSystem(.{
+        .name = "parallel.active.a",
+        .run = parallelActiveSystemA,
+        .run_if = gateRunInParallel,
+        .thread_affinity = .worker,
+        .reads = &.{"gate.1"},
+    });
+    try app.addSystem(.{
+        .name = "parallel.active.b",
+        .run = parallelActiveSystemB,
+        .run_if = gateRunInParallel,
+        .thread_affinity = .worker,
+        .reads = &.{"gate.2"},
+    });
+    app.scheduler.setParallel(threaded.io());
+
+    try app.tick(1.0 / 60.0);
+    try testing.expectEqual(@as(u32, 0), parallel_skipped_count.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), parallel_active_a_count.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), parallel_active_b_count.load(.acquire));
+
+    app.resources.get(ParallelRunGate).?.enabled = false;
+    try app.tick(1.0 / 60.0);
+    try testing.expectEqual(@as(u32, 1), parallel_active_a_count.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), parallel_active_b_count.load(.acquire));
+
+    app.resources.get(ParallelRunGate).?.enabled = true;
+    try app.tick(1.0 / 60.0);
+    try testing.expectEqual(@as(u32, 2), parallel_active_a_count.load(.acquire));
+    try testing.expectEqual(@as(u32, 2), parallel_active_b_count.load(.acquire));
 }
 
 fn badStructuralSystem(ctx: *engine.SystemContext) !void {

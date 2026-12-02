@@ -773,9 +773,13 @@ pub const Scheduler = struct {
         defer self.allocator.free(ticks);
         const active = try self.allocator.alloc(bool, n);
         defer self.allocator.free(active);
+        const buffer_initialized = try self.allocator.alloc(bool, n);
+        defer self.allocator.free(buffer_initialized);
+        @memset(buffer_initialized, false);
 
-        var made: usize = 0;
-        defer for (bufs[0..made]) |*bf| bf.deinit();
+        defer for (bufs, buffer_initialized) |*buffer, initialized| {
+            if (initialized) buffer.deinit();
+        };
         for (idxs, 0..) |sys_idx, k| {
             active[k] = if (systems[sys_idx].run_if) |cond| cond(ctx) else true;
             if (!active[k]) {
@@ -785,7 +789,7 @@ pub const Scheduler = struct {
             ctx.world.advanceTick();
             ticks[k] = ctx.world.tick;
             bufs[k] = commands_mod.CommandBuffer.init(self.allocator);
-            made += 1;
+            buffer_initialized[k] = true;
             errs[k] = null;
             ctxs[k] = ctx.*;
             ctxs[k].commands = &bufs[k];
@@ -816,7 +820,7 @@ pub const Scheduler = struct {
     pub fn runStage(self: *Scheduler, stage: Stage, ctx: *SystemContext) !void {
         if (stage == .render_extract and !self.render_extract_enabled) return;
 
-        const s_idx = @intFromEnum(stage);
+        const s_idx = @backingInt(stage);
         const was_dirty = self.dirty[s_idx];
         if (was_dirty) {
             try self.buildStageSchedule(stage);
