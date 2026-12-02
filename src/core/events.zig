@@ -100,25 +100,54 @@ fn copyQueuedEvent(allocator: std.mem.Allocator, envelope: EventEnvelope) !Queue
 /// Owns events posted by one parallel system until the scheduler merges them in stable order.
 pub const EventPostBuffer = struct {
     allocator: std.mem.Allocator,
-    events: std.ArrayList(QueuedEvent) = .empty,
+    storage: []QueuedEvent = &.{},
+    head: usize = 0,
+    len: usize = 0,
     capacity: usize,
     overflow_policy: OverflowPolicy,
     total_posted: u64 = 0,
     dropped_events: u64 = 0,
 
-    /// Creates a worker-local buffer with a deterministic share of the main bus capacity.
+    /// Number of bytes used by one retained event slot, excluding payloads larger than inline storage.
+    pub const queued_event_storage_size = @sizeOf(QueuedEvent);
+
+    /// Creates a worker-local ring buffer bounded by the main bus capacity.
     pub fn init(allocator: std.mem.Allocator, capacity: usize, overflow_policy: OverflowPolicy) EventPostBuffer {
         return .{ .allocator = allocator, .capacity = capacity, .overflow_policy = overflow_policy };
     }
 
     /// Releases events that were not transferred to the shared event bus.
     pub fn deinit(self: *EventPostBuffer) void {
-        for (self.events.items) |*event| event.freeHeap(self.allocator);
-        self.events.deinit(self.allocator);
+        if (self.storage.len > 0) {
+            for (0..self.len) |offset| {
+                const index = (self.head + offset) % self.storage.len;
+                self.storage[index].freeHeap(self.allocator);
+            }
+            self.allocator.free(self.storage);
+        }
+        self.storage = &.{};
+        self.head = 0;
+        self.len = 0;
+    }
+
+    fn ensureSlot(self: *EventPostBuffer) !void {
+        if (self.len < self.storage.len) return;
+        const new_capacity = if (self.storage.len == 0)
+            @min(self.capacity, 4)
+        else
+            self.storage.len + @min(self.storage.len, self.capacity - self.storage.len);
+        const replacement = try self.allocator.alloc(QueuedEvent, new_capacity);
+        errdefer self.allocator.free(replacement);
+        for (0..self.len) |offset| {
+            replacement[offset] = self.storage[(self.head + offset) % self.storage.len];
+        }
+        if (self.storage.len > 0) self.allocator.free(self.storage);
+        self.storage = replacement;
+        self.head = 0;
     }
 
     fn post(self: *EventPostBuffer, envelope: EventEnvelope) !void {
-        if (self.events.items.len >= self.capacity and self.overflow_policy == .drop_newest) {
+        if (self.len >= self.capacity and self.overflow_policy == .drop_newest) {
             self.total_posted += 1;
             self.dropped_events += 1;
             return;
@@ -130,12 +159,18 @@ pub const EventPostBuffer = struct {
         }
         const event = try copyQueuedEvent(self.allocator, envelope);
         errdefer event.freeHeap(self.allocator);
-        if (self.events.items.len >= self.capacity) {
-            const oldest = self.events.orderedRemove(0);
-            oldest.freeHeap(self.allocator);
+        if (self.len >= self.capacity) {
+            self.storage[self.head].freeHeap(self.allocator);
+            self.storage[self.head] = event;
+            self.head = (self.head + 1) % self.storage.len;
             self.dropped_events += 1;
+            self.total_posted += 1;
+            return;
         }
-        try self.events.append(self.allocator, event);
+        try self.ensureSlot();
+        const tail = (self.head + self.len) % self.storage.len;
+        self.storage[tail] = event;
+        self.len += 1;
         self.total_posted += 1;
     }
 };
@@ -339,14 +374,17 @@ pub const EventBus = struct {
         if (self.allocator.ptr != buffer.allocator.ptr or self.allocator.vtable != buffer.allocator.vtable) {
             return error.AllocatorMismatch;
         }
-        for (buffer.events.items) |*event| {
+        for (0..buffer.len) |offset| {
+            const index = (buffer.head + offset) % buffer.storage.len;
+            const event = &buffer.storage[index];
             self.enqueueOwned(event.*);
             event.name_heap = null;
             event.payload_heap = null;
         }
-        self.total_posted += buffer.total_posted - buffer.events.items.len;
+        self.total_posted += buffer.total_posted - buffer.len;
         self.dropped_events += buffer.dropped_events;
-        buffer.events.clearRetainingCapacity();
+        buffer.head = 0;
+        buffer.len = 0;
         buffer.total_posted = 0;
         buffer.dropped_events = 0;
     }
@@ -392,7 +430,7 @@ pub const EventBus = struct {
     }
 
     pub fn pendingCount(self: *const EventBus) usize {
-        if (self.post_buffer) |buffer| return buffer.events.items.len;
+        if (self.post_buffer) |buffer| return buffer.len;
         return self.queue_len;
     }
 
@@ -440,4 +478,37 @@ test "parallel event views expose post-only semantics and merge bounded counters
     try std.testing.expectEqual(@as(u64, 2), bus.total_posted);
     try std.testing.expectEqual(@as(u64, 1), bus.dropped_events);
     try std.testing.expectEqual(@as(usize, 1), bus.pendingCount());
+}
+
+test "empty parallel event buffers do not allocate queue storage" {
+    var buffer = EventPostBuffer.init(std.testing.allocator, 4096, .drop_newest);
+    defer buffer.deinit();
+    try std.testing.expectEqual(@as(usize, 0), buffer.storage.len);
+    try std.testing.expectEqual(@as(usize, 0), buffer.len);
+}
+
+test "drop_oldest worker event buffers evict in constant time and preserve newest order" {
+    var buffer = EventPostBuffer.init(std.testing.allocator, 3, .drop_oldest);
+    defer buffer.deinit();
+    var view = EventBus.initPostBuffer(std.testing.allocator, &buffer);
+    for (1..6) |id| try view.post(.{ .name = "ring", .payload = "", .entity_handle = id });
+
+    const Recorder = struct {
+        ids: [3]u64 = undefined,
+        len: usize = 0,
+        fn onEvent(raw: ?*anyopaque, event: EventEnvelope) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.ids[self.len] = event.entity_handle;
+            self.len += 1;
+        }
+    };
+    var bus = EventBus.init(std.testing.allocator, 3, .drop_oldest);
+    defer bus.deinit();
+    var recorder = Recorder{};
+    _ = try bus.subscribe(1, "ring", Recorder.onEvent, &recorder);
+    try bus.mergePostBuffer(&buffer);
+    try std.testing.expectEqual(@as(u64, 5), bus.total_posted);
+    try std.testing.expectEqual(@as(u64, 2), bus.dropped_events);
+    _ = bus.drain();
+    try std.testing.expectEqual([_]u64{ 3, 4, 5 }, recorder.ids);
 }

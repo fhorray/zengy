@@ -2003,7 +2003,7 @@ test "handles from another World are rejected and generations keep the world tag
 
 var removed_seen: u32 = 0;
 fn observeRemoved(ctx: *engine.SystemContext) !void {
-    var it = ctx.world.removedSince(Health);
+    var it = ctx.removedSince(Health);
     while (it.next()) |_| removed_seen += 1;
 }
 
@@ -2064,6 +2064,74 @@ test "disabled and gated systems advance removal cursors so logs stay pruned" {
     try testing.expectEqual(@as(u32, 0), removed_seen);
 }
 
+var parallel_removed_a: std.atomic.Value(u32) = .init(0);
+var parallel_removed_b: std.atomic.Value(u32) = .init(0);
+
+fn observeRemovedParallelA(ctx: *engine.SystemContext) !void {
+    var it = ctx.removedSince(Health);
+    while (it.next()) |_| _ = parallel_removed_a.fetchAdd(1, .acq_rel);
+}
+
+fn observeRemovedParallelB(ctx: *engine.SystemContext) !void {
+    var it = ctx.removedSince(Health);
+    while (it.next()) |_| _ = parallel_removed_b.fetchAdd(1, .acq_rel);
+}
+
+test "parallel systems use individual cursors for removed-component queries" {
+    parallel_removed_a.store(0, .release);
+    parallel_removed_b.store(0, .release);
+    var threaded = std.Io.Threaded.init(testing.allocator, .{ .async_limit = .limited(3) });
+    defer threaded.deinit();
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.world.enableChangeTracking(Health);
+    try app.addSystem(.{
+        .name = "removed.parallel.a",
+        .stage = .pre_update,
+        .run = observeRemovedParallelA,
+        .thread_affinity = .worker,
+        .reads = &.{"removed.a"},
+    });
+    try app.addSystem(.{
+        .name = "removed.parallel.b",
+        .stage = .pre_update,
+        .run = observeRemovedParallelB,
+        .thread_affinity = .worker,
+        .reads = &.{"removed.b"},
+    });
+    app.scheduler.setParallel(threaded.io());
+    try app.initialize();
+    const entity = try app.world.spawn();
+    try app.world.set(entity, Health, .{});
+    _ = try app.world.remove(entity, Health);
+    app.world.query_since = app.world.tick;
+    try app.tick(1.0 / 60.0);
+    try testing.expectEqual(@as(u32, 1), parallel_removed_a.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), parallel_removed_b.load(.acquire));
+}
+
+test "fixed-only stepping prunes logs without startup, update, or shutdown consumers pinning them" {
+    removed_seen = 0;
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.world.enableChangeTracking(Health);
+    try app.addSystem(.{ .name = "removed.startup", .stage = .startup, .run = parallelNoop });
+    try app.addSystem(.{ .name = "removed.update", .stage = .update, .run = observeRemoved });
+    try app.addSystem(.{ .name = "removed.shutdown", .stage = .shutdown, .run = parallelNoop });
+    const entity = try app.world.spawn();
+    try app.world.set(entity, Health, .{});
+    try app.initialize();
+
+    for (0..1000) |_| {
+        _ = try app.world.remove(entity, Health);
+        try app.world.set(entity, Health, .{});
+        try app.tickFixed();
+        const pool = app.world.pools.get(engine.World.comptimeTypeId(Health)).?;
+        try testing.expect(pool.removed_log.items.len <= 1);
+    }
+    try testing.expectEqual(@as(u32, 0), removed_seen);
+}
+
 const RemovalCursorGate = struct { open: bool = false };
 fn removalCursorGateOpen(ctx: *const engine.SystemContext) bool {
     return ctx.resources.get(RemovalCursorGate).?.open;
@@ -2102,11 +2170,11 @@ test "parallel event view allocation failure cleans initialized worker buffers" 
     app.scheduler.setParallel(threaded.io());
     try app.initialize();
     try app.tick(1.0 / 60.0); // Compile and cache the stage plan before fault injection.
-    failing.fail_index = failing.alloc_index + 9; // event_views follows six scratch arrays, event_buffers, and two quota reserves.
+    failing.fail_index = failing.alloc_index + 7; // event_views follows six scratch arrays and event_buffers.
     try testing.expectError(error.OutOfMemory, app.tick(1.0 / 60.0));
 }
 
-test "parallel event quotas are aggregate-bounded and deterministic per overflow policy" {
+test "parallel event buffers preserve serial overflow semantics per policy" {
     const Recorder = struct {
         ids: [3]u64 = undefined,
         len: usize = 0,
@@ -2117,8 +2185,8 @@ test "parallel event quotas are aggregate-bounded and deterministic per overflow
         }
     };
     const cases = .{
-        .{ .policy = engine.events.OverflowPolicy.drop_newest, .expected = [_]u64{ 1, 2, 4 } },
-        .{ .policy = engine.events.OverflowPolicy.drop_oldest, .expected = [_]u64{ 3, 5, 6 } },
+        .{ .policy = engine.events.OverflowPolicy.drop_newest, .expected = [_]u64{ 1, 2, 3 } },
+        .{ .policy = engine.events.OverflowPolicy.drop_oldest, .expected = [_]u64{ 4, 5, 6 } },
     };
     inline for (cases) |case| {
         var threaded = std.Io.Threaded.init(testing.allocator, .{ .async_limit = .limited(3) });
@@ -2153,6 +2221,53 @@ test "parallel event quotas are aggregate-bounded and deterministic per overflow
     }
 }
 
+fn unevenBurstA(ctx: *engine.SystemContext) !void {
+    for (0..80) |id| try ctx.events.post(.{ .name = "parallel.uneven", .payload = "", .entity_handle = id });
+}
+
+fn unevenBurstB(ctx: *engine.SystemContext) !void {
+    for (1000..1010) |id| try ctx.events.post(.{ .name = "parallel.uneven", .payload = "", .entity_handle = id });
+}
+
+test "parallel event buffers borrow unused capacity from lower-volume systems" {
+    const Recorder = struct {
+        ids: [100]u64 = undefined,
+        len: usize = 0,
+        fn onEvent(raw: ?*anyopaque, event: engine.EventEnvelope) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.ids[self.len] = event.entity_handle;
+            self.len += 1;
+        }
+    };
+    var threaded = std.Io.Threaded.init(testing.allocator, .{ .async_limit = .limited(3) });
+    defer threaded.deinit();
+    var app = engine.App.init(testing.allocator, .{ .event_queue_capacity = 100 });
+    defer app.deinit();
+    var recorder = Recorder{};
+    _ = try app.events.subscribe(1, "parallel.uneven", Recorder.onEvent, &recorder);
+    try app.addSystem(.{
+        .name = "parallel.uneven.a",
+        .stage = .fixed_update,
+        .run = unevenBurstA,
+        .thread_affinity = .worker,
+        .reads = &.{"uneven.a"},
+    });
+    try app.addSystem(.{
+        .name = "parallel.uneven.b",
+        .stage = .fixed_update,
+        .run = unevenBurstB,
+        .thread_affinity = .worker,
+        .reads = &.{"uneven.b"},
+    });
+    app.scheduler.setParallel(threaded.io());
+    try app.tick(1.0 / 60.0);
+    try testing.expectEqual(@as(usize, 90), recorder.len);
+    for (0..80) |id| try testing.expectEqual(@as(u64, id), recorder.ids[id]);
+    for (0..10) |i| try testing.expectEqual(@as(u64, 1000 + i), recorder.ids[80 + i]);
+    try testing.expectEqual(@as(u64, 90), app.events.total_posted);
+    try testing.expectEqual(@as(u64, 0), app.events.dropped_events);
+}
+
 test "parallel event posts match serial order when capacity is sufficient" {
     const Recorder = struct {
         ids: [6]u64 = undefined,
@@ -2163,10 +2278,17 @@ test "parallel event posts match serial order when capacity is sufficient" {
             self.len += 1;
         }
     };
-    inline for (.{ false, true }) |parallel| {
+    inline for (.{
+        .{ .parallel = false, .fallback = false },
+        .{ .parallel = true, .fallback = false },
+        .{ .parallel = true, .fallback = true },
+    }) |case| {
         var threaded = std.Io.Threaded.init(testing.allocator, .{ .async_limit = .limited(3) });
         defer threaded.deinit();
-        var app = engine.App.init(testing.allocator, .{ .event_queue_capacity = 8 });
+        var app = engine.App.init(testing.allocator, .{
+            .event_queue_capacity = 8,
+            .parallel_event_buffer_budget_bytes = if (case.fallback) 0 else engine.scheduler.Scheduler.default_parallel_event_buffer_budget_bytes,
+        });
         defer app.deinit();
         var recorder = Recorder{};
         _ = try app.events.subscribe(1, "parallel.burst", Recorder.onEvent, &recorder);
@@ -2184,7 +2306,7 @@ test "parallel event posts match serial order when capacity is sufficient" {
             .thread_affinity = .worker,
             .reads = &.{"burst.b"},
         });
-        if (parallel) app.scheduler.setParallel(threaded.io());
+        if (case.parallel) app.scheduler.setParallel(threaded.io());
         try app.tick(1.0 / 60.0);
         try testing.expectEqual(@as(usize, 6), recorder.len);
         try testing.expectEqual([_]u64{ 1, 2, 3, 4, 5, 6 }, recorder.ids);
@@ -2470,7 +2592,7 @@ fn churnSystem(ctx: *engine.SystemContext) !void {
 
 var soak_removed_seen: u64 = 0;
 fn soakObserver(ctx: *engine.SystemContext) !void {
-    var it = ctx.world.removedSince(Health);
+    var it = ctx.removedSince(Health);
     while (it.next()) |_| soak_removed_seen += 1;
 }
 

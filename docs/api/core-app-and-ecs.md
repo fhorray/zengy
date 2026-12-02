@@ -65,9 +65,14 @@ pub const AppConfig = struct {
 - `world.has(entity, T) bool` — Checks component presence.
 - `world.remove(entity, T) !bool` — Removes component `T` and records a removal event for `removedSince(T)`.
 - `world.enableChangeTracking(T) !void` — Opt-in change tracking (`added`/`changed` filters) for component `T`.
-- `world.removedSince(T, since_tick) []const EntityHandle` — Queries entities that had `T` removed since `since_tick` (pruned by the scheduler).
+- `world.removedSince(T)` — Queries removals since `world.query_since`; system callbacks should use `ctx.removedSince(T)` so each system gets its own cursor.
 - `world.registerDynamicComponent(name, size) !ComponentTypeId` — Registers a runtime-sized component pool.
 - `world.setRaw(entity, type_id, bytes) !void` / `world.getRaw(entity, type_id) ?[]u8` — Raw byte access for schemas and scripting bridges.
+
+The scheduler prunes removal records against recurring simulation-stage systems. Startup and
+shutdown systems do not retain the full gameplay history; shutdown callbacks can inspect records
+that remain retained for recurring consumers. `tickFixed()` advances the cursors of stages it skips,
+so systems in those stages do not pin the removal log indefinitely.
 
 ### Queries
 
@@ -158,8 +163,10 @@ pub const EventEnvelope = struct {
 - `events.drain() usize` — Dispatches all queued events to matching subscribers.
 
 In a parallel system, `SystemContext.events` is a post-only worker view. `post` buffers up to the
-system's deterministic share of the bus capacity; the scheduler merges those events in schedule
-order at the barrier. A worker view rejects `subscribe`, returns `false`/`0` from unsubscribe
+full EventBus capacity for that system; the scheduler merges buffers in schedule order, preserving
+the serial overflow result. If the batch exceeds `AppConfig.parallel_event_buffer_budget_bytes`,
+the scheduler runs it serially. Dynamically allocated payload bytes are outside this inline-storage
+budget. A worker view rejects `subscribe`, returns `false`/`0` from unsubscribe
 operations, returns zero from `drain`, reports only its local pending count, and leaves bus counters
 at zero until merge. The owning `App.events` bus retains subscriptions and reports aggregate counters.
 

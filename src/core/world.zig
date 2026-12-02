@@ -19,8 +19,8 @@
 //!   never store them across stages. Mutable access marks tracked components as changed.
 //! - The top 8 bits of a handle's generation carry `WorldId.index & 0xFF`, so a handle from another
 //!   World is rejected by `isAlive`/`get`/`set` (worlds sharing those 8 bits cannot tell each other apart).
-//! - `removedSince(T)` reports removals/despawns of tracked components per system; the scheduler prunes
-//!   the log once every system has seen it.
+//! - `SystemContext.removedSince(T)` uses a per-system cursor; the scheduler prunes logs against
+//!   recurring-stage consumers and advances cursors for stages skipped by fixed-only stepping.
 //! - `active_queries` tracks open iterators and rejects structural mutations (`spawn`,
 //!   `despawn`, `set`, `remove`) while a query is active; use `CommandBuffer` instead.
 
@@ -522,16 +522,21 @@ pub const World = struct {
         }
     };
 
-    /// Removal events for `T` since the running system last ran (all unpruned events outside
-    /// systems). Requires `enableChangeTracking(T)`; untracked or unknown types yield nothing.
+    /// Removal events for `T` after `World.query_since`. Scheduled systems should use
+    /// `SystemContext.removedSince` for their per-system cursor. Requires change tracking.
     pub fn removedSince(self: *const World, comptime T: type) RemovedIterator {
-        const pool = self.pools.get(comptimeTypeId(T)) orelse return .{ .records = &.{}, .since = 0 };
-        return .{ .records = pool.removed_log.items, .since = self.query_since };
+        return self.removedSinceFrom(T, self.query_since);
     }
 
-    /// Drops removal records at or before `tick`. The scheduler calls this with the oldest
-    /// `last_run_tick` of all systems after each stage; call it yourself when driving a world
-    /// without a scheduler, otherwise logs of tracked pools grow without bound.
+    /// Removal events for `T` after an explicit per-system cursor.
+    pub fn removedSinceFrom(self: *const World, comptime T: type, since: u64) RemovedIterator {
+        const pool = self.pools.get(comptimeTypeId(T)) orelse return .{ .records = &.{}, .since = since };
+        return .{ .records = pool.removed_log.items, .since = since };
+    }
+
+    /// Drops removal records at or before `tick`. The scheduler uses the oldest recurring-stage
+    /// consumer cursor; startup and shutdown systems do not retain gameplay history. Call this
+    /// yourself when driving a world without a scheduler, otherwise logs can grow without bound.
     pub fn pruneRemoved(self: *World, tick: u64) void {
         for (self.pool_list.items) |pool| {
             if (!pool.tracked) continue;

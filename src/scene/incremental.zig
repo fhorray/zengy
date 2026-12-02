@@ -152,7 +152,7 @@ fn Propagator(comptime Local: type, comptime Global: type, comptime compose: any
                 while (q.next()) |row| try dirty.append(allocator, row.entity);
             }
             // Entities whose Parent was removed become roots and must be recomputed.
-            var removed = world.removedSince(scene.Parent);
+            var removed = ctx.removedSince(scene.Parent);
             while (removed.next()) |gone| {
                 if (world.isAlive(gone) and world.has(gone, Local)) try dirty.append(allocator, gone);
             }
@@ -222,17 +222,25 @@ pub fn install(app: *engine.App) !void {
     try app.addSystem(.{
         .name = "scene.propagate_local_2d",
         .stage = .post_update,
-        .thread_affinity = .any,
-        .reads = engine.access.components(.{ LocalTransform2D, scene.Parent, graph.HierarchyLinks }),
-        .writes = engine.access.components(.{GlobalTransform2D}),
+        .thread_affinity = .main,
+        .reads = &.{
+            engine.access.components(.{ LocalTransform2D, scene.Parent, graph.HierarchyLinks })[0],
+            engine.access.components(.{ LocalTransform2D, scene.Parent, graph.HierarchyLinks })[1],
+            engine.access.components(.{ LocalTransform2D, scene.Parent, graph.HierarchyLinks })[2],
+        },
+        .writes = &.{ engine.access.components(.{GlobalTransform2D})[0], engine.access.resources(.{PropagationState})[0] },
         .run = propagateLocal2DSystem,
     });
     try app.addSystem(.{
         .name = "scene.propagate_local_3d",
         .stage = .post_update,
-        .thread_affinity = .any,
-        .reads = engine.access.components(.{ LocalTransform3D, scene.Parent, graph.HierarchyLinks }),
-        .writes = engine.access.components(.{GlobalTransform3D}),
+        .thread_affinity = .main,
+        .reads = &.{
+            engine.access.components(.{ LocalTransform3D, scene.Parent, graph.HierarchyLinks })[0],
+            engine.access.components(.{ LocalTransform3D, scene.Parent, graph.HierarchyLinks })[1],
+            engine.access.components(.{ LocalTransform3D, scene.Parent, graph.HierarchyLinks })[2],
+        },
+        .writes = &.{ engine.access.components(.{GlobalTransform3D})[0], engine.access.resources(.{PropagationState})[0] },
         .run = propagateLocal3DSystem,
     });
 }

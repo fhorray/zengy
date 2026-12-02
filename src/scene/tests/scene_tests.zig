@@ -261,6 +261,22 @@ test "incremental 2D propagation matches TRS composition" {
     try testing.expectApproxEqAbs(@as(f32, 20), g.ty, 0.001);
 }
 
+test "incremental transform propagation remains safe with parallel scheduler enabled" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{ .async_limit = .limited(3) });
+    defer threaded.deinit();
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    app.scheduler.setParallel(threaded.io());
+
+    const root = try spawnLocal(&app.world, 4, 2);
+    const child = try spawnLocal(&app.world, 3, 1);
+    try scene.graph.reparent(&app.world, child, root, .{});
+    try app.tick(1.0 / 60.0);
+    try testing.expectEqual(@as(f32, 7), app.world.getConst(child, inc.GlobalTransform2D).?.tx);
+    try testing.expectEqual(@as(f32, 3), app.world.getConst(child, inc.GlobalTransform2D).?.ty);
+}
+
 test "incremental propagation touches only dirty subtrees" {
     inc_changed_globals = 0;
     var app = engine.App.init(testing.allocator, .{});

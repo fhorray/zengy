@@ -83,6 +83,10 @@ for advanced or external contracts, but they must exactly match the correspondin
 (`component:<fully-qualified-type>` or `resource:<fully-qualified-type>`) to describe a conflict.
 Disabled systems and systems whose `run_if` condition is false advance their change/removal cursor
 at each skipped stage; when re-enabled, they do not replay changes from the skipped interval.
+Parallel event buffers retain up to the EventBus capacity per system, preserving serial overflow
+order at merge. If the batch's maximum inline event storage exceeds
+`AppConfig.parallel_event_buffer_budget_bytes`, the scheduler runs that batch serially. Heap
+allocations for dynamically sized event payloads are outside this inline-storage budget.
 C ABI extensions continue to use the versioned plugin host independently.
 See [ADR-011](../adr/ADR-011-static-plugin-composition.md) and the
 [plugin guide](../guides/plugins.md) for examples and lifecycle details, and the

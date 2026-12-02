@@ -58,6 +58,9 @@ pub const AppConfig = struct {
     enable_parallel: bool = false,
     /// Optional worker limit when `enable_parallel` is true (`null` uses default CPU-scaled limit).
     parallel_threads: ?usize = null,
+    /// Maximum inline event-buffer storage used by one parallel system batch before it falls back
+    /// to serial execution. Dynamically allocated event payload bytes are excluded from this budget.
+    parallel_event_buffer_budget_bytes: usize = scheduler_mod.Scheduler.default_parallel_event_buffer_budget_bytes,
 };
 
 const PluginCleanup = struct {
@@ -200,6 +203,7 @@ pub const App = struct {
         var sched = scheduler_mod.Scheduler.init(allocator);
         sched.fixed_dt = config.fixed_dt;
         sched.max_fixed_steps = config.max_fixed_steps;
+        sched.parallel_event_buffer_budget_bytes = config.parallel_event_buffer_budget_bytes;
 
         return .{
             .allocator = allocator,

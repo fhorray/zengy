@@ -72,6 +72,11 @@ pub const SystemContext = struct {
         if (self.tick != 0) return world_mod.Query(spec).initWith(self.world, self.query_since, self.tick);
         return self.world.query(spec);
     }
+
+    /// Removal events after this system's change-detection cursor.
+    pub fn removedSince(self: *const SystemContext, comptime T: type) world_mod.World.RemovedIterator {
+        return self.world.removedSinceFrom(T, self.query_since);
+    }
 };
 
 /// Signature implemented by all ECS system callbacks.
@@ -153,6 +158,10 @@ pub const SchedulerError = error{
 
 /// Deterministic stage-based system scheduler with fixed-timestep accumulator.
 pub const Scheduler = struct {
+    /// Default budget for inline event storage and growth headroom in one parallel system batch.
+    /// Batches that exceed it use serial execution, preserving EventBus semantics without buffers.
+    pub const default_parallel_event_buffer_budget_bytes = 16 * 1024 * 1024;
+
     allocator: std.mem.Allocator,
     stages: [Stage.count]std.ArrayList(StoredSystem),
     execution_order: [Stage.count]std.ArrayList(usize),
@@ -161,6 +170,7 @@ pub const Scheduler = struct {
     max_fixed_steps: u32,
     accumulator: f64,
     render_extract_enabled: bool,
+    parallel_event_buffer_budget_bytes: usize,
     /// When set, conflict-free systems that opted in (`thread_affinity` `.worker` or `.any`) run
     /// concurrently on this `Io`'s thread pool (see `setParallel`). Null keeps execution serial.
     io: ?std.Io = null,
@@ -177,6 +187,7 @@ pub const Scheduler = struct {
             .max_fixed_steps = 8,
             .accumulator = 0.0,
             .render_extract_enabled = false,
+            .parallel_event_buffer_budget_bytes = default_parallel_event_buffer_budget_bytes,
             .io = null,
             .batch_plans = @splat(null),
         };
@@ -788,7 +799,11 @@ pub const Scheduler = struct {
                 var j = i;
                 while (j < members.len and isParallelEligible(systems[members[j]])) j += 1;
                 if (j - i >= 2) {
-                    try self.runParallelRun(members[i..j], systems, ctx);
+                    if (self.canBufferParallelEvents(j - i, ctx.events.max_queue_len)) {
+                        try self.runParallelRun(members[i..j], systems, ctx);
+                    } else {
+                        for (members[i..j]) |sys_idx| try runOne(ctx, &systems[sys_idx]);
+                    }
                     i = j;
                 } else {
                     try runOne(ctx, &systems[members[i]]);
@@ -796,6 +811,12 @@ pub const Scheduler = struct {
                 }
             }
         }
+    }
+
+    fn canBufferParallelEvents(self: *const Scheduler, system_count: usize, queue_capacity: usize) bool {
+        if (queue_capacity == 0) return true;
+        const max_slots = self.parallel_event_buffer_budget_bytes / events_mod.EventPostBuffer.queued_event_storage_size / 2;
+        return queue_capacity <= max_slots and system_count <= max_slots / queue_capacity;
     }
 
     fn runParallelRun(self: *Scheduler, idxs: []const usize, systems: []StoredSystem, ctx: *SystemContext) !void {
@@ -815,17 +836,10 @@ pub const Scheduler = struct {
         defer self.allocator.free(buffer_initialized);
         @memset(buffer_initialized, false);
         const event_buffers = try self.allocator.alloc(events_mod.EventPostBuffer, n);
-        const bus_capacity = ctx.events.max_queue_len;
-        const base_capacity = bus_capacity / n;
-        const extra_capacity = bus_capacity % n;
         for (0..n) |k| {
-            const gets_extra = if (ctx.events.overflow_policy == .drop_newest)
-                k < extra_capacity
-            else
-                k >= n - extra_capacity;
             event_buffers[k] = events_mod.EventPostBuffer.init(
                 ctx.events.allocator,
-                base_capacity + @intFromBool(gets_extra),
+                ctx.events.max_queue_len,
                 ctx.events.overflow_policy,
             );
         }
@@ -833,7 +847,6 @@ pub const Scheduler = struct {
             for (event_buffers) |*buffer| buffer.deinit();
             self.allocator.free(event_buffers);
         }
-        for (event_buffers) |*buffer| try buffer.events.ensureTotalCapacityPrecise(ctx.events.allocator, buffer.capacity);
         const event_views = try self.allocator.alloc(events_mod.EventBus, n);
         defer self.allocator.free(event_views);
         for (0..n) |k| {
@@ -918,13 +931,14 @@ pub const Scheduler = struct {
         // Removal events older than every system's last run can no longer be observed.
         var oldest: u64 = std.math.maxInt(u64);
         var any = false;
-        for (self.stages) |stage_systems| {
+        for (self.stages, 0..) |stage_systems, stage_index| {
+            if (stage_index == @intFromEnum(Stage.startup) or stage_index == @intFromEnum(Stage.shutdown)) continue;
             for (stage_systems.items) |sys| {
                 oldest = @min(oldest, sys.last_run_tick);
                 any = true;
             }
         }
-        if (any) ctx.world.pruneRemoved(oldest);
+        ctx.world.pruneRemoved(if (any) oldest else std.math.maxInt(u64));
     }
 
     /// Executes exactly one `.fixed_update` tick deterministically (no accumulator)
@@ -933,6 +947,10 @@ pub const Scheduler = struct {
         try self.validateFixedTimestep();
         ctx.dt = @floatCast(self.fixed_dt);
         ctx.fixed_dt = @floatCast(self.fixed_dt);
+        self.advanceSkippedStage(.pre_update, ctx.world.tick);
+        self.advanceSkippedStage(.update, ctx.world.tick);
+        self.advanceSkippedStage(.post_update, ctx.world.tick);
+        self.advanceSkippedStage(.render_extract, ctx.world.tick);
         try self.runStage(.fixed_update, ctx);
         _ = ctx.events.drain();
     }
