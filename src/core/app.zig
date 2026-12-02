@@ -121,6 +121,7 @@ const OwnedSystemDescriptor = struct {
 
 const SystemOverrideOperation = union(enum) {
     disable,
+    remove,
     callback: scheduler_mod.SystemFn,
     descriptor: OwnedSystemDescriptor,
 };
@@ -135,7 +136,7 @@ const PluginHookPhase = enum { none, build, rollback, start, stop, cleanup };
 
 fn deinitSystemOverrideOperation(operation: SystemOverrideOperation) void {
     switch (operation) {
-        .disable, .callback => {},
+        .disable, .remove, .callback => {},
         .descriptor => |descriptor| {
             var owned = descriptor;
             owned.deinit();
@@ -224,13 +225,10 @@ pub const App = struct {
             self.shutdown();
         }
         // Unload external C ABI plugins if shutdown() was not called (e.g. failed startup).
-        if (self.plugin_host) |host| {
-            host.deinit();
-            self.plugin_host = null;
-        }
+        self.deinitPluginHost();
         self.modules.deinit();
         self.plugin_cleanups.deinit(self.allocator);
-        for (self.pending_system_overrides.items) |pending| deinitPendingSystemOverride(self.allocator, pending);
+        self.clearPendingSystemOverrides();
         self.pending_system_overrides.deinit(self.allocator);
         self.plugin_registrations.deinit(self.allocator);
         self.services.deinit();
@@ -261,6 +259,24 @@ pub const App = struct {
         );
         self.plugin_host = host;
         return host;
+    }
+
+    fn deinitPluginHost(self: *App) void {
+        if (self.plugin_host) |host| {
+            host.deinit();
+            self.plugin_host = null;
+        }
+    }
+
+    fn deinitPluginHostBeforeModuleRollback(raw_app: *anyopaque) void {
+        const app: *App = @ptrCast(@alignCast(raw_app));
+        app.deinitPluginHost();
+    }
+
+    fn clearPendingSystemOverrides(self: *App) void {
+        for (self.pending_system_overrides.items) |pending| deinitPendingSystemOverride(self.allocator, pending);
+        self.pending_system_overrides.deinit(self.allocator);
+        self.pending_system_overrides = .empty;
     }
 
     /// Registers an optional `Module` to participate in topological resolution.
@@ -521,13 +537,21 @@ pub const App = struct {
         }
     }
 
+    /// Returns the active plugin owner when extension registrations are still permitted.
+    pub fn requirePluginRegistrationOwner(self: *const App) !u64 {
+        const owner_id = self.currentPluginOwnerId() orelse return error.NotBuildingPlugin;
+        return switch (self.active_plugin_hook_phase) {
+            .build, .start => owner_id,
+            .none, .rollback, .stop, .cleanup => error.PluginRegistrationClosed,
+        };
+    }
+
     /// Registers a cleanup for the currently building plugin. Callbacks run in reverse registration
     /// order during rollback or stop; their contexts must stay valid until the callback runs.
     pub fn registerPluginCleanup(self: *App, context: *anyopaque, callback: *const fn (*anyopaque, u64) void) !void {
-        if (self.active_plugin_owner_id == 0) return error.NotBuildingPlugin;
-        if (self.active_plugin_hook_phase != .build and self.active_plugin_hook_phase != .start) return error.PluginTeardownInProgress;
+        const owner_id = try self.requirePluginRegistrationOwner();
         try self.plugin_cleanups.append(self.allocator, .{
-            .owner_id = self.active_plugin_owner_id,
+            .owner_id = owner_id,
             .context = context,
             .callback = callback,
         });
@@ -550,6 +574,12 @@ pub const App = struct {
     pub fn disableSystem(self: *App, name: []const u8) !bool {
         try self.validateSystemConfigurationPhase();
         return try self.queueSystemOverride(name, .disable);
+    }
+
+    /// Queues full removal of a system from the schedule graph before initialization.
+    pub fn removeSystem(self: *App, name: []const u8) !bool {
+        try self.validateSystemConfigurationPhase();
+        return try self.queueSystemOverride(name, .remove);
     }
 
     /// Replaces the complete system descriptor before system registration closes.
@@ -620,13 +650,14 @@ pub const App = struct {
     fn sameSystemOverride(a: SystemOverrideOperation, b: SystemOverrideOperation) bool {
         return switch (a) {
             .disable => b == .disable,
+            .remove => b == .remove,
             .callback => |callback| switch (b) {
-                .disable => false,
+                .disable, .remove => false,
                 .callback => |other| callback == other,
                 .descriptor => false,
             },
             .descriptor => |descriptor| switch (b) {
-                .disable, .callback => false,
+                .disable, .remove, .callback => false,
                 .descriptor => |other| sameSystemDescriptor(descriptor.descriptor, other.descriptor),
             },
         };
@@ -671,7 +702,7 @@ pub const App = struct {
         storage: reflection_mod.StoragePolicy,
         fields: []const reflection_mod.FieldDescriptor,
     ) !reflection_mod.ComponentSchema {
-        const owner_id = self.currentPluginOwnerId() orelse return error.NotBuildingPlugin;
+        const owner_id = try self.requirePluginRegistrationOwner();
         return self.types.registerSchemaWithOwner(owner_id, namespace, name, version, storage, fields);
     }
 
@@ -683,7 +714,7 @@ pub const App = struct {
         from_version: u32,
         migration: reflection_mod.MigrationFn,
     ) !void {
-        const owner_id = self.currentPluginOwnerId() orelse return error.NotBuildingPlugin;
+        const owner_id = try self.requirePluginRegistrationOwner();
         try self.types.registerMigrationWithOwner(owner_id, namespace, name, from_version, migration);
     }
 
@@ -717,20 +748,27 @@ pub const App = struct {
         defer sched_checkpoint.deinit();
         errdefer self.scheduler.rollbackTo(&sched_checkpoint);
 
-        try self.modules.buildAll(self);
+        try self.modules.buildAllWithRollbackHook(self, deinitPluginHostBeforeModuleRollback);
         // Cover failures while applying user overrides as well as later start/schedule failures.
         errdefer self.modules.stopAll(self);
+        // Dynamic plugins may depend on services or resources owned by modules being stopped.
+        errdefer self.deinitPluginHost();
 
         for (self.pending_system_overrides.items) |pending| {
             switch (pending.operation) {
-                .disable => if (!self.scheduler.removeSystem(pending.name)) return error.UnknownSystem,
+                .disable => {
+                    if (self.scheduler.isSystemEnabled(pending.name) == null) return error.UnknownSystem;
+                    try self.scheduler.setSystemEnabled(pending.name, false);
+                },
+                .remove => if (!self.scheduler.removeSystem(pending.name)) return error.UnknownSystem,
                 .callback => |callback| try self.scheduler.replaceSystemCallback(pending.name, callback),
                 .descriptor => |descriptor| try self.scheduler.replaceSystem(descriptor.descriptor),
             }
         }
+        self.clearPendingSystemOverrides();
 
         self.system_registration_closed = true;
-        try self.modules.startAll(self);
+        try self.modules.startAllWithRollbackHook(self, deinitPluginHostBeforeModuleRollback);
 
         if (self.config.enable_parallel and self.parallel_io == null) {
             const pio = try self.allocator.create(std.Io.Threaded);
@@ -863,10 +901,7 @@ pub const App = struct {
         _ = self.events.drain();
 
         // Unload external C ABI plugins before stopping modules and unregistering their services.
-        if (self.plugin_host) |host| {
-            host.deinit();
-            self.plugin_host = null;
-        }
+        self.deinitPluginHost();
 
         self.modules.stopAll(self);
         self.state = .stopped;

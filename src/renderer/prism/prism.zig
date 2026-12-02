@@ -177,7 +177,7 @@ pub const PrismService = struct {
 /// Registers a render hook under the stable ID of the plugin currently building in `app`.
 /// The owner cleanup is attached to the app lifecycle, so the hook is revoked on rollback or stop.
 pub fn registerPluginHook(app: *engine.App, hook: RenderExtensionHook) !void {
-    const owner_id = app.currentPluginOwnerId() orelse return error.NotBuildingPlugin;
+    const owner_id = try app.requirePluginRegistrationOwner();
     const service = app.resources.get(PrismService) orelse return error.PrismNotRegistered;
     var owned = hook;
     owned.owner_id = owner_id;

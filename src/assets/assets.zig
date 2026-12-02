@@ -344,7 +344,7 @@ pub const AssetService = struct {
 /// Registers an importer as owned by the plugin currently building in `app`.
 /// The importer is removed automatically if that plugin rolls back or stops.
 pub fn registerPluginImporter(app: *engine.App, desc: ImporterDescriptor) !void {
-    const owner_id = app.currentPluginOwnerId() orelse return error.NotBuildingPlugin;
+    const owner_id = try app.requirePluginRegistrationOwner();
     const service = app.resources.get(AssetService) orelse return error.AssetServiceUnavailable;
     var owned_desc = desc;
     owned_desc.owner_id = owner_id;

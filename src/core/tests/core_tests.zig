@@ -30,6 +30,16 @@ fn moveSystem(ctx: *engine.SystemContext) !void {
 fn pluginOverrideOriginal(_: *engine.SystemContext) !void {}
 fn pluginOverrideReplacement(_: *engine.SystemContext) !void {}
 fn pluginOverrideFramework(_: *engine.SystemContext) !void {}
+var disabled_system_run_count: std.atomic.Value(u32) = .init(0);
+var dependent_system_run_count: std.atomic.Value(u32) = .init(0);
+
+fn countDisabledSystem(_: *engine.SystemContext) !void {
+    _ = disabled_system_run_count.fetchAdd(1, .acq_rel);
+}
+
+fn countDependentSystem(_: *engine.SystemContext) !void {
+    _ = dependent_system_run_count.fetchAdd(1, .acq_rel);
+}
 
 test "callback overrides queued before initialization apply after plugin builds" {
     const SystemPlugin = struct {
@@ -168,14 +178,22 @@ test "plugin frameworks conflict on a shared system and game overrides take prec
         pub const id = "tests.override_conflict_framework_a";
         pub const dependencies = .{Provider};
         pub fn build(app: *engine.App) !void {
-            try app.replaceSystemCallback("shared.framework.system", pluginOverrideFramework);
+            try app.replaceSystem(.{
+                .name = "shared.framework.system",
+                .run = pluginOverrideFramework,
+                .exclusive = true,
+            });
         }
     };
     const FrameworkB = struct {
         pub const id = "tests.override_conflict_framework_b";
         pub const dependencies = .{Provider};
         pub fn build(app: *engine.App) !void {
-            try app.replaceSystemCallback("shared.framework.system", pluginOverrideReplacement);
+            try app.replaceSystem(.{
+                .name = "shared.framework.system",
+                .run = pluginOverrideReplacement,
+                .exclusive = false,
+            });
         }
     };
 
@@ -201,8 +219,12 @@ fn cleanupNoop(_: *anyopaque, _: u64) void {}
 fn registerCleanupDuringCleanup(context: *anyopaque, _: u64) void {
     const app: *engine.App = @ptrCast(@alignCast(context));
     app.registerPluginCleanup(context, cleanupNoop) catch |err| {
-        cleanup_registration_rejected = err == error.PluginTeardownInProgress;
+        cleanup_registration_rejected = err == error.PluginRegistrationClosed;
     };
+}
+
+test {
+    _ = @import("app_lifecycle_audit_tests.zig");
 }
 
 test "cleanup callbacks cannot append new cleanup work during teardown" {
@@ -226,15 +248,48 @@ test "systems can be disabled before their plugin builds them" {
     const DisablePlugin = struct {
         pub const id = "tests.pending_system_disable_plugin";
         pub fn build(app: *engine.App) !void {
-            try app.addSystem(.{ .name = "disabled.later", .run = pluginOverrideOriginal });
+            try app.addSystem(.{ .name = "disabled.later", .stage = .fixed_update, .run = countDisabledSystem });
+            try app.addSystem(.{ .name = "runs.after.disabled", .stage = .fixed_update, .run = countDependentSystem, .after = &.{"disabled.later"} });
         }
     };
+    disabled_system_run_count.store(0, .release);
+    dependent_system_run_count.store(0, .release);
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();
     try app.addPlugin(DisablePlugin);
     try testing.expect(try app.disableSystem("disabled.later"));
     try app.initialize();
-    try testing.expect(!app.scheduler.hasSystem("disabled.later"));
+    try testing.expect(app.scheduler.hasSystem("disabled.later"));
+    try testing.expectEqual(@as(?bool, false), app.scheduler.isSystemEnabled("disabled.later"));
+    try app.tickFixed();
+    try testing.expectEqual(@as(u32, 0), disabled_system_run_count.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), dependent_system_run_count.load(.acquire));
+}
+
+test "removing a system deletes its scheduling node and exposes broken dependencies" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addSystem(.{ .name = "removed.anchor", .run = pluginOverrideOriginal });
+    try app.addSystem(.{ .name = "removed.dependent", .run = pluginOverrideReplacement, .after = &.{"removed.anchor"} });
+    try testing.expect(try app.removeSystem("removed.anchor"));
+    try testing.expectError(error.UnknownSystemDependency, app.initialize());
+}
+
+test "failed initialization restores the enabled state of overridden systems" {
+    const StartFailurePlugin = struct {
+        pub const id = "tests.enabled_system_rollback_plugin";
+        pub fn build(_: *engine.App) !void {}
+        pub fn start(_: *engine.App) !void {
+            return error.StartFailure;
+        }
+    };
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.addSystem(.{ .name = "rollback.enabled.system", .run = pluginOverrideOriginal });
+    try app.addPlugin(StartFailurePlugin);
+    try testing.expect(try app.disableSystem("rollback.enabled.system"));
+    try testing.expectError(error.StartFailure, app.initialize());
+    try testing.expectEqual(@as(?bool, true), app.scheduler.isSystemEnabled("rollback.enabled.system"));
 }
 
 test "Phase 1: Headless App with 1000 entities and movement system" {

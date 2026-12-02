@@ -69,6 +69,56 @@ const QueuedEvent = struct {
     }
 };
 
+fn copyQueuedEvent(allocator: std.mem.Allocator, envelope: EventEnvelope) !QueuedEvent {
+    var ev: QueuedEvent = .{
+        .name_hash = std.hash.Wyhash.hash(0, envelope.name),
+        .name_len = envelope.name.len,
+        .name_inline = undefined,
+        .name_heap = null,
+        .payload_len = envelope.payload.len,
+        .payload_inline = undefined,
+        .payload_heap = null,
+        .world_id = envelope.world_id,
+        .entity_handle = envelope.entity_handle,
+    };
+
+    if (envelope.name.len <= INLINE_NAME_CAP) {
+        @memcpy(ev.name_inline[0..envelope.name.len], envelope.name);
+    } else {
+        ev.name_heap = try allocator.dupe(u8, envelope.name);
+    }
+    errdefer if (ev.name_heap) |heap| allocator.free(heap);
+
+    if (envelope.payload.len <= INLINE_PAYLOAD_CAP) {
+        @memcpy(ev.payload_inline[0..envelope.payload.len], envelope.payload);
+    } else {
+        ev.payload_heap = try allocator.dupe(u8, envelope.payload);
+    }
+    return ev;
+}
+
+/// Owns events posted by one parallel system until the scheduler merges them in stable order.
+pub const EventPostBuffer = struct {
+    allocator: std.mem.Allocator,
+    events: std.ArrayList(QueuedEvent) = .empty,
+
+    /// Creates an empty worker-local event buffer.
+    pub fn init(allocator: std.mem.Allocator) EventPostBuffer {
+        return .{ .allocator = allocator };
+    }
+
+    /// Releases events that were not transferred to the shared event bus.
+    pub fn deinit(self: *EventPostBuffer) void {
+        for (self.events.items) |*event| event.freeHeap(self.allocator);
+        self.events.deinit(self.allocator);
+    }
+
+    fn append(self: *EventPostBuffer, event: QueuedEvent) !void {
+        errdefer event.freeHeap(self.allocator);
+        try self.events.append(self.allocator, event);
+    }
+};
+
 pub const EventBus = struct {
     allocator: std.mem.Allocator,
     max_queue_len: usize,
@@ -82,6 +132,8 @@ pub const EventBus = struct {
     dropped_events: u64,
     total_posted: u64,
     total_drained: u64,
+    post_buffer: ?*EventPostBuffer = null,
+    owns_storage: bool = true,
 
     pub fn init(allocator: std.mem.Allocator, max_queue_len: usize, overflow_policy: OverflowPolicy) EventBus {
         const cap = if (max_queue_len == 0) 1 else max_queue_len;
@@ -102,7 +154,28 @@ pub const EventBus = struct {
         };
     }
 
+    /// Creates a lightweight `SystemContext` event view that buffers posts for one worker.
+    pub fn initPostBuffer(allocator: std.mem.Allocator, buffer: *EventPostBuffer) EventBus {
+        return .{
+            .allocator = allocator,
+            .max_queue_len = 0,
+            .overflow_policy = .drop_newest,
+            .queue = &.{},
+            .queue_head = 0,
+            .queue_len = 0,
+            .subscriptions = .empty,
+            .next_sub_id = 1,
+            .dispatch_depth = 0,
+            .dropped_events = 0,
+            .total_posted = 0,
+            .total_drained = 0,
+            .post_buffer = buffer,
+            .owns_storage = false,
+        };
+    }
+
     pub fn deinit(self: *EventBus) void {
+        if (!self.owns_storage) return;
         for (0..self.queue_len) |i| {
             const idx = (self.queue_head + i) % self.queue.len;
             self.queue[idx].freeHeap(self.allocator);
@@ -124,6 +197,7 @@ pub const EventBus = struct {
         callback: EventCallback,
         user_data: ?*anyopaque,
     ) !SubscriptionId {
+        if (self.post_buffer != null) return error.ParallelEventWriterCannotSubscribe;
         const name_copy = try self.allocator.dupe(u8, event_name);
         errdefer self.allocator.free(name_copy);
 
@@ -144,6 +218,7 @@ pub const EventBus = struct {
     }
 
     pub fn unsubscribe(self: *EventBus, sub_id: SubscriptionId) bool {
+        if (self.post_buffer != null) return false;
         for (self.subscriptions.items, 0..) |*sub, idx| {
             if (sub.id == sub_id and !sub.pending_remove) {
                 if (self.dispatch_depth > 0) {
@@ -159,6 +234,7 @@ pub const EventBus = struct {
     }
 
     pub fn unsubscribeByOwner(self: *EventBus, owner_id: u64) usize {
+        if (self.post_buffer != null) return 0;
         var removed: usize = 0;
         if (self.dispatch_depth > 0) {
             for (self.subscriptions.items) |*sub| {
@@ -196,41 +272,24 @@ pub const EventBus = struct {
     }
 
     pub fn post(self: *EventBus, envelope: EventEnvelope) !void {
+        const ev = try copyQueuedEvent(self.allocator, envelope);
+        if (self.post_buffer) |buffer| return buffer.append(ev);
+        self.enqueueOwned(ev);
+    }
+
+    fn enqueueOwned(self: *EventBus, ev: QueuedEvent) void {
         if (self.queue.len == 0) {
             self.total_posted += 1;
             self.dropped_events += 1;
+            ev.freeHeap(self.allocator);
             return;
         }
 
         if (self.queue_len >= self.queue.len and self.overflow_policy == .drop_newest) {
             self.total_posted += 1;
             self.dropped_events += 1;
+            ev.freeHeap(self.allocator);
             return;
-        }
-
-        var ev: QueuedEvent = .{
-            .name_hash = std.hash.Wyhash.hash(0, envelope.name),
-            .name_len = envelope.name.len,
-            .name_inline = undefined,
-            .name_heap = null,
-            .payload_len = envelope.payload.len,
-            .payload_inline = undefined,
-            .payload_heap = null,
-            .world_id = envelope.world_id,
-            .entity_handle = envelope.entity_handle,
-        };
-
-        if (envelope.name.len <= INLINE_NAME_CAP) {
-            @memcpy(ev.name_inline[0..envelope.name.len], envelope.name);
-        } else {
-            ev.name_heap = try self.allocator.dupe(u8, envelope.name);
-        }
-        errdefer if (ev.name_heap) |h| self.allocator.free(h);
-
-        if (envelope.payload.len <= INLINE_PAYLOAD_CAP) {
-            @memcpy(ev.payload_inline[0..envelope.payload.len], envelope.payload);
-        } else {
-            ev.payload_heap = try self.allocator.dupe(u8, envelope.payload);
         }
 
         self.total_posted += 1;
@@ -247,7 +306,21 @@ pub const EventBus = struct {
         self.queue_len += 1;
     }
 
+    /// Transfers worker-local posts into this bus, applying its normal capacity policy.
+    pub fn mergePostBuffer(self: *EventBus, buffer: *EventPostBuffer) !void {
+        if (self.allocator.ptr != buffer.allocator.ptr or self.allocator.vtable != buffer.allocator.vtable) {
+            return error.AllocatorMismatch;
+        }
+        for (buffer.events.items) |*event| {
+            self.enqueueOwned(event.*);
+            event.name_heap = null;
+            event.payload_heap = null;
+        }
+        buffer.events.clearRetainingCapacity();
+    }
+
     pub fn drain(self: *EventBus) usize {
+        if (self.post_buffer != null) return 0;
         if (self.dispatch_depth > 0) return 0;
         const count = self.queue_len;
         if (count == 0) return 0;
@@ -287,6 +360,7 @@ pub const EventBus = struct {
     }
 
     pub fn pendingCount(self: *const EventBus) usize {
+        if (self.post_buffer) |buffer| return buffer.events.items.len;
         return self.queue_len;
     }
 

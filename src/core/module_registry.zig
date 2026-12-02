@@ -181,6 +181,15 @@ pub const ModuleRegistry = struct {
     }
 
     pub fn buildAll(self: *ModuleRegistry, app_ctx: *anyopaque) !void {
+        return self.buildAllWithRollbackHook(app_ctx, null);
+    }
+
+    /// Builds all modules and calls `before_rollback` before module rollback hooks if building fails.
+    pub fn buildAllWithRollbackHook(
+        self: *ModuleRegistry,
+        app_ctx: *anyopaque,
+        before_rollback: ?*const fn (*anyopaque) void,
+    ) !void {
         _ = try self.resolve();
 
         var built_count: usize = 0;
@@ -188,6 +197,7 @@ pub const ModuleRegistry = struct {
             const mod = &self.modules.items[mod_idx];
             mod.module.build(app_ctx) catch |err| {
                 mod.state = .failed;
+                if (before_rollback) |hook| hook(app_ctx);
                 // A module may register an explicit cleanup for state committed before failure.
                 if (mod.module.rollback) |rollback_fn| rollback_fn(app_ctx);
                 // Rollback previously built modules in reverse order.
@@ -209,11 +219,21 @@ pub const ModuleRegistry = struct {
     }
 
     pub fn startAll(self: *ModuleRegistry, app_ctx: *anyopaque) !void {
+        return self.startAllWithRollbackHook(app_ctx, null);
+    }
+
+    /// Starts all modules and calls `before_rollback` before stopping built modules if startup fails.
+    pub fn startAllWithRollbackHook(
+        self: *ModuleRegistry,
+        app_ctx: *anyopaque,
+        before_rollback: ?*const fn (*anyopaque) void,
+    ) !void {
         for (self.resolved_order.items) |mod_idx| {
             const mod = &self.modules.items[mod_idx];
             if (mod.module.start) |start_fn| {
                 start_fn(app_ctx) catch |err| {
                     mod.state = .failed;
+                    if (before_rollback) |hook| hook(app_ctx);
                     // Rollback all started AND built modules in reverse topological order. The module
                     // whose `start` failed was already built, so its `stop` must release that state too.
                     mod.state = .built;

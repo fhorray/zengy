@@ -66,15 +66,13 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         "run-advanced-navigation",
         "test-advanced-navigation",
     );
-    const occlusion_fade_tests = addHeadlessPluginExample(
+    const occlusion_fade_tests = addOcclusionFadeExample(
         b,
         target,
         optimize,
         engine_mod,
-        "occlusion-fade",
-        "examples/plugins/occlusion-fade/main.zig",
-        "run-occlusion-fade",
-        "test-occlusion-fade",
+        camera_mod,
+        render_3d_mod,
     );
     const procedural_world_tests = addHeadlessPluginExample(
         b,
@@ -913,5 +911,40 @@ fn addHeadlessPluginExample(
     const tests = b.addTest(.{ .root_module = tests_mod });
     const run_tests = b.addRunArtifact(tests);
     b.step(test_step_name, b.fmt("Test the headless {s} plugin example", .{slug})).dependOn(&run_tests.step);
+    return &run_tests.step;
+}
+
+fn addOcclusionFadeExample(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    engine_mod: *std.Build.Module,
+    camera_mod: *std.Build.Module,
+    render_3d_mod: *std.Build.Module,
+) *std.Build.Step {
+    const occlusion_fade_mod = b.createModule(.{
+        .root_source_file = b.path("examples/plugins/occlusion-fade/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    occlusion_fade_mod.addImport("engine", engine_mod);
+    occlusion_fade_mod.addImport("camera", camera_mod);
+    occlusion_fade_mod.addImport("render_3d", render_3d_mod);
+    const exe = b.addExecutable(.{ .name = "occlusion-fade", .root_module = occlusion_fade_mod });
+    b.installArtifact(exe);
+    const run = b.addRunArtifact(exe);
+    b.step("run-occlusion-fade", "Run the headless occlusion-fade plugin example").dependOn(&run.step);
+
+    const occlusion_fade_tests_mod = b.createModule(.{
+        .root_source_file = b.path("examples/plugins/occlusion-fade/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    occlusion_fade_tests_mod.addImport("engine", engine_mod);
+    occlusion_fade_tests_mod.addImport("camera", camera_mod);
+    occlusion_fade_tests_mod.addImport("render_3d", render_3d_mod);
+    const tests = b.addTest(.{ .root_module = occlusion_fade_tests_mod });
+    const run_tests = b.addRunArtifact(tests);
+    b.step("test-occlusion-fade", "Test the headless occlusion-fade plugin example").dependOn(&run_tests.step);
     return &run_tests.step;
 }

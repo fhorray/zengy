@@ -89,9 +89,12 @@ when the plugin rolls back or stops. Its context must remain valid through the p
 `stop` callback. Asset importers can use `assets.registerPluginImporter(app, descriptor)` to
 associate and remove importers automatically.
 
-Before `initialize`, `app.disableSystem(name)` removes a system and `app.replaceSystem(desc)`
-replaces one while preserving its stable name and ordering edges. The scheduler continues to
-validate system access declarations and stage ordering.
+Before `initialize`, `app.disableSystem(name)` skips a system while keeping its node and ordering
+edges in the scheduler graph. Use `app.removeSystem(name)` to remove the node; remaining systems
+that refer to it then fail schedule validation. `app.replaceSystemCallback(name, callback)` keeps
+the original metadata, while `app.replaceSystem(desc)` replaces the full descriptor. Use
+`engine.access.components(.{ T })` and `engine.access.resources(.{ T })` to create canonical,
+type-derived access keys shared by independently authored systems.
 
 Ownership applies to registrations. It does not mean a plugin exclusively owns shared
 components, entities, or resources. Plugins should remove only the data they are responsible

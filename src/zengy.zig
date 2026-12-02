@@ -2,6 +2,8 @@
 
 /// Core engine and ECS types.
 pub const core = @import("engine");
+/// Type-derived scheduler access identifiers for components and resources.
+pub const access = core.access;
 /// Platform capabilities and native providers.
 pub const platform = struct {
     /// Window capability contract.

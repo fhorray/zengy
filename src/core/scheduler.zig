@@ -102,7 +102,9 @@ pub const SystemDescriptor = struct {
     stage: Stage = .update,
     run: SystemFn,
     run_if: ?RunConditionFn = null,
+    /// Declared shared data reads; prefer `engine.access.components` or `.resources` keys.
     reads: []const []const u8 = &.{},
+    /// Declared shared data writes; prefer `engine.access.components` or `.resources` keys.
     writes: []const []const u8 = &.{},
     before: []const []const u8 = &.{},
     after: []const []const u8 = &.{},
@@ -125,6 +127,7 @@ const StoredSystem = struct {
     after: []const []const u8,
     exclusive: bool,
     thread_affinity: ThreadAffinity,
+    enabled: bool = true,
     /// World tick at which this system last ran; drives `.added`/`.changed` query filters.
     last_run_tick: u64 = 0,
 };
@@ -370,6 +373,7 @@ pub const Scheduler = struct {
             .after = after_copy,
             .exclusive = desc.exclusive,
             .thread_affinity = desc.thread_affinity,
+            .enabled = true,
             .last_run_tick = 0,
         };
     }
@@ -386,6 +390,21 @@ pub const Scheduler = struct {
             }
         }
         return false;
+    }
+
+    /// Returns whether a registered system is enabled for execution.
+    pub fn isSystemEnabled(self: *const Scheduler, name: []const u8) ?bool {
+        const stage = self.findSystemStage(name) orelse return null;
+        const index = self.findSystemIndex(stage, name).?;
+        return self.stages[@intFromEnum(stage)].items[index].enabled;
+    }
+
+    /// Enables or disables a system without removing its ordering node from the schedule graph.
+    pub fn setSystemEnabled(self: *Scheduler, name: []const u8, enabled: bool) !void {
+        const stage = self.findSystemStage(name) orelse return error.UnknownSystem;
+        const stage_index = @intFromEnum(stage);
+        const index = self.findSystemIndex(stage, name).?;
+        self.stages[stage_index].items[index].enabled = enabled;
     }
 
     fn containsName(names: []const []const u8, name: []const u8) bool {
@@ -670,6 +689,7 @@ pub const Scheduler = struct {
             try cp.stages[i].ensureTotalCapacity(self.allocator, self.stages[i].items.len);
             for (self.stages[i].items) |system| {
                 var copy = try self.copySystem(asDescriptor(system));
+                copy.enabled = system.enabled;
                 copy.last_run_tick = system.last_run_tick;
                 cp.stages[i].appendAssumeCapacity(copy);
             }
@@ -699,8 +719,9 @@ pub const Scheduler = struct {
     /// thread pool (for example a `std.Io.Threaded`). Results are identical to serial execution as
     /// long as every system truthfully declares its `reads`/`writes` and parallel systems only
     /// touch the world through queries, `get`, and their own `CommandBuffer` (structural mutation
-    /// during a parallel phase fails with `error.MutationDuringParallelPhase`). `ctx.events`,
-    /// `ctx.diagnostics`, and resources are not synchronized: parallel systems must not share them.
+    /// during a parallel phase fails with `error.MutationDuringParallelPhase`). Event posts are
+    /// buffered per system and merged by schedule order; diagnostics and resources are not
+    /// synchronized, so parallel systems must not mutate shared diagnostics or resources.
     pub fn setParallel(self: *Scheduler, io: ?std.Io) void {
         self.io = io;
     }
@@ -711,11 +732,12 @@ pub const Scheduler = struct {
     }
 
     fn isParallelEligible(sys: StoredSystem) bool {
-        return !sys.exclusive and (sys.thread_affinity == .worker or sys.thread_affinity == .any);
+        return sys.enabled and !sys.exclusive and (sys.thread_affinity == .worker or sys.thread_affinity == .any);
     }
 
     /// Runs one system serially with its own change-detection tick.
     fn runOne(ctx: *SystemContext, sys: *StoredSystem) !void {
+        if (!sys.enabled) return;
         if (sys.run_if) |cond| {
             if (!cond(ctx)) return;
         }
@@ -776,6 +798,17 @@ pub const Scheduler = struct {
         const buffer_initialized = try self.allocator.alloc(bool, n);
         defer self.allocator.free(buffer_initialized);
         @memset(buffer_initialized, false);
+        const event_buffers = try self.allocator.alloc(events_mod.EventPostBuffer, n);
+        defer {
+            for (event_buffers) |*buffer| buffer.deinit();
+            self.allocator.free(event_buffers);
+        }
+        const event_views = try self.allocator.alloc(events_mod.EventBus, n);
+        defer self.allocator.free(event_views);
+        for (0..n) |k| {
+            event_buffers[k] = events_mod.EventPostBuffer.init(ctx.events.allocator);
+            event_views[k] = events_mod.EventBus.initPostBuffer(ctx.events.allocator, &event_buffers[k]);
+        }
 
         defer for (bufs, buffer_initialized) |*buffer, initialized| {
             if (initialized) buffer.deinit();
@@ -793,6 +826,7 @@ pub const Scheduler = struct {
             errs[k] = null;
             ctxs[k] = ctx.*;
             ctxs[k].commands = &bufs[k];
+            ctxs[k].events = &event_views[k];
             ctxs[k].tick = ticks[k];
             ctxs[k].query_since = systems[sys_idx].last_run_tick;
         }
@@ -815,6 +849,7 @@ pub const Scheduler = struct {
             systems[sys_idx].last_run_tick = ticks[k];
             try ctx.commands.append(&ctxs[k].commands.*);
         }
+        for (0..n) |k| try ctx.events.mergePostBuffer(&event_buffers[k]);
     }
 
     pub fn runStage(self: *Scheduler, stage: Stage, ctx: *SystemContext) !void {

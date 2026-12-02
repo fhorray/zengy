@@ -14,10 +14,12 @@ pub const Cell = struct { x: u8, y: u8 };
 /// Obstacle map shared by all agents in the navigation world.
 pub const NavigationGrid = struct {
     blocked: [CELL_COUNT]bool = @splat(false),
+    revision: u64 = 0,
 
     /// Marks a cell blocked or traversable, returning false for out-of-bounds coordinates.
     pub fn setBlocked(self: *NavigationGrid, cell: Cell, value: bool) bool {
         const index = cellIndex(cell) orelse return false;
+        if (self.blocked[index] != value) self.revision +%= 1;
         self.blocked[index] = value;
         return true;
     }
@@ -31,6 +33,9 @@ pub const NavigationAgent = struct {
     path_len: u16 = 0,
     path_cursor: u16 = 0,
     route_failed: bool = false,
+    route_calculated: bool = false,
+    planned_goal: Cell = .{ .x = 0, .y = 0 },
+    planned_grid_revision: u64 = 0,
 };
 
 /// Registers the obstacle map, agent component, and fixed-update pathing system.
@@ -45,8 +50,8 @@ pub const AdvancedNavigationPlugin = struct {
         try app.addSystem(.{
             .name = "examples.advanced_navigation.step_agents",
             .stage = .fixed_update,
-            .reads = &.{"navigation.grid"},
-            .writes = &.{"navigation.agents"},
+            .reads = engine.access.resources(.{NavigationGrid}),
+            .writes = engine.access.components(.{NavigationAgent}),
             .run = stepAgents,
         });
     }
@@ -119,7 +124,16 @@ fn stepAgents(ctx: *engine.SystemContext) !void {
     defer query.deinit();
     while (query.next()) |row| {
         const agent = row.write(NavigationAgent);
-        if (agent.path_len == 0 and !agent.route_failed) {
+        if (!agent.route_calculated or
+            !std.meta.eql(agent.planned_goal, agent.goal) or
+            agent.planned_grid_revision != grid.revision)
+        {
+            agent.path_len = 0;
+            agent.path_cursor = 0;
+            agent.route_failed = false;
+            agent.route_calculated = true;
+            agent.planned_goal = agent.goal;
+            agent.planned_grid_revision = grid.revision;
             if (findPath(grid, agent.position, agent.goal, &agent.path)) |length| {
                 agent.path_len = length;
             } else {
@@ -187,4 +201,45 @@ test "advanced navigation plugin advances a crowd of ECS agents" {
     }
     for (0..4) |_| try app.tickFixed();
     for (entities) |entity| try std.testing.expectEqual(@as(u8, 3), app.world.get(entity, NavigationAgent).?.position.x);
+}
+
+test "advanced navigation recalculates when the goal changes" {
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0, .max_frames = 0 });
+    defer app.deinit();
+    try app.addPlugin(AdvancedNavigationPlugin);
+    try app.initialize();
+
+    const entity = try app.world.spawn();
+    try app.world.set(entity, NavigationAgent, .{ .goal = .{ .x = 4, .y = 0 } });
+    try app.tickFixed();
+    try std.testing.expectEqual(@as(u8, 1), app.world.get(entity, NavigationAgent).?.position.x);
+
+    app.world.get(entity, NavigationAgent).?.goal = .{ .x = 0, .y = 4 };
+    try app.tickFixed();
+    const agent = app.world.get(entity, NavigationAgent).?;
+    try std.testing.expectEqual(Cell{ .x = 0, .y = 0 }, agent.position);
+    try std.testing.expectEqual(Cell{ .x = 0, .y = 4 }, agent.path[agent.path_len - 1]);
+}
+
+test "advanced navigation retries failed routes after the grid changes" {
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0, .max_frames = 0 });
+    defer app.deinit();
+    try app.addPlugin(AdvancedNavigationPlugin);
+    try app.initialize();
+    const grid = app.resources.get(NavigationGrid).?;
+    for (0..GRID_SIDE) |y| _ = grid.setBlocked(.{ .x = 1, .y = @intCast(y) }, true);
+
+    const entity = try app.world.spawn();
+    try app.world.set(entity, NavigationAgent, .{
+        .position = .{ .x = 0, .y = 0 },
+        .goal = .{ .x = 2, .y = 0 },
+    });
+    try app.tickFixed();
+    try std.testing.expect(app.world.get(entity, NavigationAgent).?.route_failed);
+
+    _ = grid.setBlocked(.{ .x = 1, .y = 8 }, false);
+    try app.tickFixed();
+    const agent = app.world.get(entity, NavigationAgent).?;
+    try std.testing.expect(!agent.route_failed);
+    try std.testing.expect(agent.path_len > 0);
 }

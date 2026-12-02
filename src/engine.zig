@@ -18,6 +18,8 @@
 
 pub const app = @import("core/app.zig");
 pub const world = @import("core/world.zig");
+/// Type-derived scheduler access identifiers for components and resources.
+pub const access = @import("core/access.zig");
 pub const scheduler = @import("core/scheduler.zig");
 pub const commands = @import("core/commands.zig");
 pub const events = @import("core/events.zig");

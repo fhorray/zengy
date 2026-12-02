@@ -74,8 +74,11 @@ and `app.registerPluginMigration` assign reflection schemas/migrations to the bu
 subsystems can attach teardown work with `app.registerPluginCleanup(context, callback)`;
 Prism plugins can use `zengy.renderer.prism.registerPluginHook(app, descriptor)` for owner-aware
 PBR command-recording hooks with declared resource access.
-`app.disableSystem` and `app.replaceSystem` work before
-initialization. C ABI extensions continue to use the versioned plugin host independently.
+`app.disableSystem` skips execution while preserving the ordering node; `app.removeSystem` removes
+the node and lets schedule validation report broken references. `app.replaceSystemCallback` keeps
+metadata, and `app.replaceSystem` replaces the full descriptor. Typed scheduler access keys are
+available through `engine.access.components(.{ T })` and `engine.access.resources(.{ T })`.
+C ABI extensions continue to use the versioned plugin host independently.
 See [ADR-011](../adr/ADR-011-static-plugin-composition.md) and the
 [plugin guide](../guides/plugins.md) for examples and lifecycle details, and the
 [implementation roadmap](../roadmap/plugin-system-implementation.md) for implementation status.

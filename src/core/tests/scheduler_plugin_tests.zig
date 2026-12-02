@@ -7,6 +7,53 @@ const testing = std.testing;
 fn noop(_: *engine.SystemContext) !void {}
 fn replacement(_: *engine.SystemContext) !void {}
 
+fn parallelEventProducerA(ctx: *engine.SystemContext) !void {
+    const name: [70]u8 = @splat('n');
+    const payload: [160]u8 = @splat('A');
+    for (0..16) |_| try ctx.events.post(.{ .name = &name, .payload = &payload });
+}
+
+fn parallelEventProducerB(ctx: *engine.SystemContext) !void {
+    const name: [70]u8 = @splat('n');
+    const payload: [160]u8 = @splat('B');
+    for (0..16) |_| try ctx.events.post(.{ .name = &name, .payload = &payload });
+}
+
+const ParallelEventCapture = struct {
+    events: [32]u8 = undefined,
+    count: usize = 0,
+};
+
+fn captureParallelEvent(raw: ?*anyopaque, event: engine.events.EventEnvelope) void {
+    const capture: *ParallelEventCapture = @ptrCast(@alignCast(raw.?));
+    capture.events[capture.count] = event.payload[0];
+    capture.count += 1;
+}
+
+test "parallel systems buffer and merge events in scheduler order" {
+    var app = engine.App.init(testing.allocator, .{ .enable_parallel = true, .parallel_threads = 3 });
+    defer app.deinit();
+    var capture = ParallelEventCapture{};
+    _ = try app.events.subscribe(0, "*", captureParallelEvent, &capture);
+    try app.addSystem(.{
+        .name = "parallel.event.producer.a",
+        .run = parallelEventProducerA,
+        .reads = &.{"parallel.event.source.a"},
+        .thread_affinity = .worker,
+    });
+    try app.addSystem(.{
+        .name = "parallel.event.producer.b",
+        .run = parallelEventProducerB,
+        .reads = &.{"parallel.event.source.b"},
+        .thread_affinity = .worker,
+    });
+
+    try app.tick(1.0 / 60.0);
+    try testing.expectEqual(@as(usize, 32), capture.count);
+    for (capture.events[0..16]) |tag| try testing.expectEqual(@as(u8, 'A'), tag);
+    for (capture.events[16..32]) |tag| try testing.expectEqual(@as(u8, 'B'), tag);
+}
+
 test "owner removal deletes only owned systems and invalidates compiled state" {
     var scheduler = engine.scheduler.Scheduler.init(testing.allocator);
     defer scheduler.deinit();

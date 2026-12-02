@@ -491,13 +491,18 @@ pub const World = struct {
     /// Pre-allocates room for `extra` more components of type `tid` on entities up to slot
     /// `max_entity_index`, so subsequent `setRaw` calls for them cannot hit OutOfMemory.
     pub fn reserveComponentSlots(self: *World, tid: ComponentTypeId, extra: usize, max_entity_index: u32) !void {
+        try self.checkMutable();
         const pool = self.pools.get(tid) orelse return error.ComponentNotRegistered;
         try pool.reserve(self.allocator, extra, max_entity_index);
     }
 
-    /// Pre-allocates the free list so `n` future despawns cannot hit OutOfMemory.
+    /// Pre-allocates bookkeeping so `n` future despawns cannot hit OutOfMemory.
     pub fn reserveDespawns(self: *World, n: usize) !void {
+        try self.checkMutable();
         try self.free_indices.ensureUnusedCapacity(self.allocator, n);
+        for (self.pool_list.items) |pool| {
+            if (pool.tracked) try pool.removed_log.ensureUnusedCapacity(self.allocator, n);
+        }
     }
 
     /// Iterator over entities whose tracked component `T` was removed (or whose entity was
