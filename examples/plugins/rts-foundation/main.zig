@@ -64,7 +64,7 @@ pub const OrdersPlugin = struct {
         try app.addSystem(.{
             .name = "rts.orders.resolve",
             .stage = .pre_update,
-            .writes = &.{ "rts.move_order", "gameplay.nav_agent" },
+            .writes = engine.access.components(.{ MoveOrder, gameplay.NavAgent }),
             .run = resolveOrders,
         });
     }

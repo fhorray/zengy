@@ -101,10 +101,14 @@ pub const SystemDescriptor = struct {
     owner_id: u64 = 0,
     stage: Stage = .update,
     run: SystemFn,
+    /// When false, the system is skipped and its change/removal cursor advances; reactivation
+    /// observes changes from the latest skipped stage rather than replaying the gated interval.
     run_if: ?RunConditionFn = null,
     /// Declared shared data reads; prefer `engine.access.components` or `.resources` keys.
+    /// Manual strings are advanced hints and must exactly match the canonical key to conflict.
     reads: []const []const u8 = &.{},
     /// Declared shared data writes; prefer `engine.access.components` or `.resources` keys.
+    /// Manual strings are advanced hints and must exactly match the canonical key to conflict.
     writes: []const []const u8 = &.{},
     before: []const []const u8 = &.{},
     after: []const []const u8 = &.{},
@@ -735,11 +739,23 @@ pub const Scheduler = struct {
         return sys.enabled and !sys.exclusive and (sys.thread_affinity == .worker or sys.thread_affinity == .any);
     }
 
+    fn advanceSkippedStage(self: *Scheduler, stage: Stage, tick: u64) void {
+        for (self.stages[@backingInt(stage)].items) |*sys| sys.last_run_tick = tick;
+    }
+
     /// Runs one system serially with its own change-detection tick.
     fn runOne(ctx: *SystemContext, sys: *StoredSystem) !void {
-        if (!sys.enabled) return;
+        // Skipped systems observe the current cursor: re-enabling them does not replay removals
+        // from the time they were disabled or gated off.
+        if (!sys.enabled) {
+            sys.last_run_tick = ctx.world.tick;
+            return;
+        }
         if (sys.run_if) |cond| {
-            if (!cond(ctx)) return;
+            if (!cond(ctx)) {
+                sys.last_run_tick = ctx.world.tick;
+                return;
+            }
         }
         // Each system gets its own tick so it sees changes made by others since it last ran,
         // but not its own writes from that run.
@@ -799,14 +815,28 @@ pub const Scheduler = struct {
         defer self.allocator.free(buffer_initialized);
         @memset(buffer_initialized, false);
         const event_buffers = try self.allocator.alloc(events_mod.EventPostBuffer, n);
+        const bus_capacity = ctx.events.max_queue_len;
+        const base_capacity = bus_capacity / n;
+        const extra_capacity = bus_capacity % n;
+        for (0..n) |k| {
+            const gets_extra = if (ctx.events.overflow_policy == .drop_newest)
+                k < extra_capacity
+            else
+                k >= n - extra_capacity;
+            event_buffers[k] = events_mod.EventPostBuffer.init(
+                ctx.events.allocator,
+                base_capacity + @intFromBool(gets_extra),
+                ctx.events.overflow_policy,
+            );
+        }
         defer {
             for (event_buffers) |*buffer| buffer.deinit();
             self.allocator.free(event_buffers);
         }
+        for (event_buffers) |*buffer| try buffer.events.ensureTotalCapacityPrecise(ctx.events.allocator, buffer.capacity);
         const event_views = try self.allocator.alloc(events_mod.EventBus, n);
         defer self.allocator.free(event_views);
         for (0..n) |k| {
-            event_buffers[k] = events_mod.EventPostBuffer.init(ctx.events.allocator);
             event_views[k] = events_mod.EventBus.initPostBuffer(ctx.events.allocator, &event_buffers[k]);
         }
 
@@ -816,6 +846,7 @@ pub const Scheduler = struct {
         for (idxs, 0..) |sys_idx, k| {
             active[k] = if (systems[sys_idx].run_if) |cond| cond(ctx) else true;
             if (!active[k]) {
+                systems[sys_idx].last_run_tick = ctx.world.tick;
                 errs[k] = null;
                 continue;
             }
@@ -853,7 +884,10 @@ pub const Scheduler = struct {
     }
 
     pub fn runStage(self: *Scheduler, stage: Stage, ctx: *SystemContext) !void {
-        if (stage == .render_extract and !self.render_extract_enabled) return;
+        if (stage == .render_extract and !self.render_extract_enabled) {
+            self.advanceSkippedStage(stage, ctx.world.tick);
+            return;
+        }
 
         const s_idx = @backingInt(stage);
         const was_dirty = self.dirty[s_idx];
@@ -933,6 +967,8 @@ pub const Scheduler = struct {
         try self.runStage(.post_update, ctx);
         if (self.render_extract_enabled) {
             try self.runStage(.render_extract, ctx);
+        } else {
+            self.advanceSkippedStage(.render_extract, ctx.world.tick);
         }
         _ = ctx.events.drain();
         return fixed_steps;

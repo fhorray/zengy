@@ -24,6 +24,8 @@ pub const FadeState = struct {
 pub const SightLine = struct {
     origin: Vec2 = .{ .x = 0, .y = 0 },
     target: Vec2 = .{ .x = 0, .y = 0 },
+    /// False when an adapter cannot supply a current camera-to-focus segment.
+    valid: bool = true,
     blocked_alpha: f32 = 0.25,
     fade_speed: f32 = 4.0,
 };
@@ -55,6 +57,7 @@ pub const OcclusionFadeCameraPlugin = struct {
         _ = try app.registerComponent(camera.Camera);
         _ = try app.registerComponent(camera.CameraPose);
         _ = try app.registerComponent(OcclusionCameraFocus);
+        app.resources.get(SightLine).?.valid = false;
         try app.addSystem(.{
             .name = "examples.occlusion_fade.update_camera_sight_line",
             .stage = .fixed_update,
@@ -92,7 +95,7 @@ pub const OcclusionFadePbrPlugin = struct {
             .name = "examples.occlusion_fade.sync_pbr_materials",
             .stage = .fixed_update,
             .after = &.{"examples.occlusion_fade.update"},
-            .reads = engine.access.components(.{FadeState, PbrFadeBinding}),
+            .reads = engine.access.components(.{ FadeState, PbrFadeBinding }),
             .writes = engine.access.resources(.{pbr.MaterialRegistry}),
             .run = syncPbrMaterials,
         });
@@ -112,8 +115,11 @@ pub const OcclusionFadePlugin = struct {
         try app.addSystem(.{
             .name = "examples.occlusion_fade.update",
             .stage = .fixed_update,
-            .reads = &.{ "camera.sight_line", "world.occluders" },
-            .writes = &.{"render.material_alpha"},
+            .reads = &.{
+                engine.access.resources(.{SightLine})[0],
+                engine.access.components(.{Occluder})[0],
+            },
+            .writes = engine.access.components(.{FadeState}),
             .run = updateFade,
         });
     }
@@ -144,7 +150,7 @@ fn updateFade(ctx: *engine.SystemContext) !void {
     const max_delta = @max(0.0, sight.fade_speed) * ctx.fixedDeltaSeconds();
     while (query.next()) |row| {
         const box = row.read(Occluder).*;
-        const target_alpha = if (segmentIntersectsBox(sight.origin, sight.target, box))
+        const target_alpha = if (sight.valid and segmentIntersectsBox(sight.origin, sight.target, box))
             std.math.clamp(sight.blocked_alpha, 0.0, 1.0)
         else
             1.0;
@@ -164,6 +170,7 @@ fn syncPbrMaterials(ctx: *engine.SystemContext) !void {
         var material = current.*;
         material.base_color[3] = binding.original_alpha * fade;
         material.alpha_mode = if (fade < 1.0) .blend else binding.original_alpha_mode;
+        if (material.base_color[3] == current.base_color[3] and material.alpha_mode == current.alpha_mode) continue;
         if (!registry.update(binding.material, material)) return error.InvalidMaterialHandle;
     }
 }
@@ -191,6 +198,9 @@ fn updateSightLineFromCamera(ctx: *engine.SystemContext) !void {
     if (selected) |active| {
         sight.origin = .{ .x = active.pose.position[0], .y = active.pose.position[1] };
         sight.target = active.target;
+        sight.valid = true;
+    } else {
+        sight.valid = false;
     }
 }
 
@@ -303,6 +313,9 @@ test "PBR adapter fades and restores the bound material without a GPU" {
     const restored = registry.getConst(handle).?;
     try std.testing.expectApproxEqAbs(@as(f32, 0.8), restored.base_color[3], 0.0001);
     try std.testing.expectEqual(pbr.AlphaMode.opaque_, restored.alpha_mode);
+    registry.slots.items[handle.index].dirty = false;
+    try app.tickFixed();
+    try std.testing.expect(!registry.slots.items[handle.index].dirty);
 }
 
 test "camera adapter uses the lowest-order active camera and its focus" {
@@ -337,8 +350,20 @@ test "camera adapter uses the lowest-order active camera and its focus" {
     try app.world.set(earlier, camera.CameraPose, .{ .position = .{ 5, 6, 2 } });
     try app.world.set(earlier, OcclusionCameraFocus, .{ .target = .{ .x = 15, .y = 6 } });
 
+    const blocker = try app.world.spawn();
+    try app.world.set(blocker, Occluder, .{ .min = .{ .x = 9, .y = 5 }, .max = .{ .x = 10, .y = 7 } });
+    try app.world.set(blocker, FadeState, .{});
+
     try app.tickFixed();
     const sight = app.resources.get(SightLine).?;
     try std.testing.expectEqual(Vec2{ .x = 5, .y = 6 }, sight.origin);
     try std.testing.expectEqual(Vec2{ .x = 15, .y = 6 }, sight.target);
+    try std.testing.expect(sight.valid);
+    try std.testing.expect(app.world.get(blocker, FadeState).?.alpha < 1.0);
+
+    _ = try app.world.despawn(earlier);
+    _ = try app.world.despawn(selected);
+    try app.tickFixed();
+    try std.testing.expect(!sight.valid);
+    try std.testing.expectEqual(@as(f32, 1.0), app.world.get(blocker, FadeState).?.alpha);
 }

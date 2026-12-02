@@ -157,6 +157,12 @@ pub const EventEnvelope = struct {
 - `events.post(envelope) !void` — Enqueues an event, enforcing `max_queue_len` and `overflow_policy` (`dropped_events` counter incremented on overflow).
 - `events.drain() usize` — Dispatches all queued events to matching subscribers.
 
+In a parallel system, `SystemContext.events` is a post-only worker view. `post` buffers up to the
+system's deterministic share of the bus capacity; the scheduler merges those events in schedule
+order at the barrier. A worker view rejects `subscribe`, returns `false`/`0` from unsubscribe
+operations, returns zero from `drain`, reports only its local pending count, and leaves bus counters
+at zero until merge. The owning `App.events` bus retains subscriptions and reports aggregate counters.
+
 ---
 
 ## 6. ResourceRegistry (`src/core/resources.zig`)

@@ -101,10 +101,14 @@ fn copyQueuedEvent(allocator: std.mem.Allocator, envelope: EventEnvelope) !Queue
 pub const EventPostBuffer = struct {
     allocator: std.mem.Allocator,
     events: std.ArrayList(QueuedEvent) = .empty,
+    capacity: usize,
+    overflow_policy: OverflowPolicy,
+    total_posted: u64 = 0,
+    dropped_events: u64 = 0,
 
-    /// Creates an empty worker-local event buffer.
-    pub fn init(allocator: std.mem.Allocator) EventPostBuffer {
-        return .{ .allocator = allocator };
+    /// Creates a worker-local buffer with a deterministic share of the main bus capacity.
+    pub fn init(allocator: std.mem.Allocator, capacity: usize, overflow_policy: OverflowPolicy) EventPostBuffer {
+        return .{ .allocator = allocator, .capacity = capacity, .overflow_policy = overflow_policy };
     }
 
     /// Releases events that were not transferred to the shared event bus.
@@ -113,9 +117,26 @@ pub const EventPostBuffer = struct {
         self.events.deinit(self.allocator);
     }
 
-    fn append(self: *EventPostBuffer, event: QueuedEvent) !void {
+    fn post(self: *EventPostBuffer, envelope: EventEnvelope) !void {
+        if (self.events.items.len >= self.capacity and self.overflow_policy == .drop_newest) {
+            self.total_posted += 1;
+            self.dropped_events += 1;
+            return;
+        }
+        if (self.capacity == 0) {
+            self.total_posted += 1;
+            self.dropped_events += 1;
+            return;
+        }
+        const event = try copyQueuedEvent(self.allocator, envelope);
         errdefer event.freeHeap(self.allocator);
+        if (self.events.items.len >= self.capacity) {
+            const oldest = self.events.orderedRemove(0);
+            oldest.freeHeap(self.allocator);
+            self.dropped_events += 1;
+        }
         try self.events.append(self.allocator, event);
+        self.total_posted += 1;
     }
 };
 
@@ -154,12 +175,14 @@ pub const EventBus = struct {
         };
     }
 
-    /// Creates a lightweight `SystemContext` event view that buffers posts for one worker.
+    /// Creates a lightweight post-only event view for one parallel worker. The view buffers posts
+    /// up to its assigned capacity and cannot subscribe, unsubscribe, drain, or inspect the shared
+    /// bus. Counters are accounted on the owning bus when `mergePostBuffer` runs.
     pub fn initPostBuffer(allocator: std.mem.Allocator, buffer: *EventPostBuffer) EventBus {
         return .{
             .allocator = allocator,
-            .max_queue_len = 0,
-            .overflow_policy = .drop_newest,
+            .max_queue_len = buffer.capacity,
+            .overflow_policy = buffer.overflow_policy,
             .queue = &.{},
             .queue_head = 0,
             .queue_len = 0,
@@ -272,8 +295,13 @@ pub const EventBus = struct {
     }
 
     pub fn post(self: *EventBus, envelope: EventEnvelope) !void {
+        if (self.post_buffer) |buffer| return buffer.post(envelope);
+        if (self.queue.len == 0 or (self.queue_len >= self.queue.len and self.overflow_policy == .drop_newest)) {
+            self.total_posted += 1;
+            self.dropped_events += 1;
+            return;
+        }
         const ev = try copyQueuedEvent(self.allocator, envelope);
-        if (self.post_buffer) |buffer| return buffer.append(ev);
         self.enqueueOwned(ev);
     }
 
@@ -316,7 +344,11 @@ pub const EventBus = struct {
             event.name_heap = null;
             event.payload_heap = null;
         }
+        self.total_posted += buffer.total_posted - buffer.events.items.len;
+        self.dropped_events += buffer.dropped_events;
         buffer.events.clearRetainingCapacity();
+        buffer.total_posted = 0;
+        buffer.dropped_events = 0;
     }
 
     pub fn drain(self: *EventBus) usize {
@@ -372,3 +404,40 @@ pub const EventBus = struct {
         return active;
     }
 };
+
+test "drop_newest drops full queues before allocating event copies" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var bus = EventBus.init(failing.allocator(), 1, .drop_newest);
+    defer bus.deinit();
+    try bus.post(.{ .name = "kept", .payload = "" });
+    failing.fail_index = failing.alloc_index;
+    const long_name = "this event name is deliberately longer than the inline name storage capacity";
+    try bus.post(.{ .name = long_name, .payload = "" });
+    try std.testing.expectEqual(@as(u64, 2), bus.total_posted);
+    try std.testing.expectEqual(@as(u64, 1), bus.dropped_events);
+    try std.testing.expectEqual(@as(usize, 1), bus.pendingCount());
+}
+
+test "parallel event views expose post-only semantics and merge bounded counters" {
+    var buffer = EventPostBuffer.init(std.testing.allocator, 1, .drop_newest);
+    defer buffer.deinit();
+    var view = EventBus.initPostBuffer(std.testing.allocator, &buffer);
+    try view.post(.{ .name = "kept", .payload = "" });
+    try view.post(.{ .name = "dropped", .payload = "" });
+    try std.testing.expectEqual(@as(usize, 1), view.pendingCount());
+    try std.testing.expectEqual(@as(usize, 0), view.drain());
+    try std.testing.expectEqual(@as(usize, 0), view.subscriptionCount());
+    try std.testing.expect(!view.unsubscribe(1));
+    try std.testing.expectEqual(@as(usize, 0), view.unsubscribeByOwner(1));
+    try std.testing.expectError(error.ParallelEventWriterCannotSubscribe, view.subscribe(1, "x", struct {
+        fn callback(_: ?*anyopaque, _: EventEnvelope) void {}
+    }.callback, null));
+    try std.testing.expectEqual(@as(u64, 0), view.total_posted);
+
+    var bus = EventBus.init(std.testing.allocator, 1, .drop_newest);
+    defer bus.deinit();
+    try bus.mergePostBuffer(&buffer);
+    try std.testing.expectEqual(@as(u64, 2), bus.total_posted);
+    try std.testing.expectEqual(@as(u64, 1), bus.dropped_events);
+    try std.testing.expectEqual(@as(usize, 1), bus.pendingCount());
+}

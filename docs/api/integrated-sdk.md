@@ -78,6 +78,11 @@ PBR command-recording hooks with declared resource access.
 the node and lets schedule validation report broken references. `app.replaceSystemCallback` keeps
 metadata, and `app.replaceSystem` replaces the full descriptor. Typed scheduler access keys are
 available through `engine.access.components(.{ T })` and `engine.access.resources(.{ T })`.
+Use those canonical type-derived keys for scheduler conflict hints. Manual strings remain useful
+for advanced or external contracts, but they must exactly match the corresponding canonical key
+(`component:<fully-qualified-type>` or `resource:<fully-qualified-type>`) to describe a conflict.
+Disabled systems and systems whose `run_if` condition is false advance their change/removal cursor
+at each skipped stage; when re-enabled, they do not replay changes from the skipped interval.
 C ABI extensions continue to use the versioned plugin host independently.
 See [ADR-011](../adr/ADR-011-static-plugin-composition.md) and the
 [plugin guide](../guides/plugins.md) for examples and lifecycle details, and the

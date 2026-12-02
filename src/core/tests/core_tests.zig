@@ -55,7 +55,7 @@ test "callback overrides queued before initialization apply after plugin builds"
     try app.addPlugin(SystemPlugin);
     try app.replaceSystemCallback("queued.system", pluginOverrideReplacement);
     try app.initialize();
-    const stored = app.scheduler.stages[@intFromEnum(engine.Stage.update)].items[0];
+    const stored = app.scheduler.stages[@backingInt(engine.Stage.update)].items[0];
     try testing.expect(stored.run == pluginOverrideReplacement);
     try testing.expectEqualStrings("kept", stored.writes[0]);
 }
@@ -82,7 +82,7 @@ test "full system descriptors can be replaced before initialization" {
         .thread_affinity = .worker,
     });
     try app.initialize();
-    const stage = &app.scheduler.stages[@intFromEnum(engine.Stage.update)];
+    const stage = &app.scheduler.stages[@backingInt(engine.Stage.update)];
     try testing.expectEqual(@as(usize, 1), stage.items.len);
     try testing.expect(stage.items[0].run == pluginOverrideReplacement);
     try testing.expectEqualStrings("replacement", stage.items[0].writes[0]);
@@ -163,7 +163,7 @@ test "system overrides requested during plugin start are rejected" {
     defer app.deinit();
     try app.addPlugin(OverrideAtStartPlugin);
     try app.initialize();
-    const stage = &app.scheduler.stages[@intFromEnum(engine.Stage.update)];
+    const stage = &app.scheduler.stages[@backingInt(engine.Stage.update)];
     try testing.expect(stage.items[0].run == pluginOverrideOriginal);
 }
 
@@ -208,7 +208,7 @@ test "plugin frameworks conflict on a shared system and game overrides take prec
     try app.addPlugin(FrameworkA);
     try app.replaceSystemCallback("shared.framework.system", pluginOverrideReplacement);
     try app.initialize();
-    const stage = &app.scheduler.stages[@intFromEnum(engine.Stage.update)];
+    const stage = &app.scheduler.stages[@backingInt(engine.Stage.update)];
     try testing.expect(stage.items[0].run == pluginOverrideReplacement);
 }
 
@@ -573,7 +573,7 @@ test "Phase 2: ModuleRegistry topological order, rollback, and reverse teardown"
         try testing.expectError(error.SimulatedInitFailure, app.initialize());
         try testing.expectEqualStrings("AFDfa", Trace.slice());
         try testing.expect(!app.resources.contains(ModFail.PartialResource));
-        try testing.expectEqual(@as(usize, 0), app.scheduler.stages[@intFromEnum(engine.Stage.update)].items.len);
+        try testing.expectEqual(@as(usize, 0), app.scheduler.stages[@backingInt(engine.Stage.update)].items.len);
         try testing.expectEqual(engine.module_registry.ModuleLifecycleState.stopped, app.modules.getState("provider.a").?);
         try testing.expectEqual(engine.module_registry.ModuleLifecycleState.failed, app.modules.getState("failing.mod").?);
     }
@@ -2037,6 +2037,160 @@ test "removed-component events: remove, despawn, per-system visibility, and prun
     try testing.expect(!(try app.world.remove(a, Health)));
     try app.tick(1.0 / 60.0);
     try testing.expectEqual(@as(u32, 2), removed_seen);
+}
+
+test "disabled and gated systems advance removal cursors so logs stay pruned" {
+    removed_seen = 0;
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.resources.insert(RemovalCursorGate, .{});
+    try app.world.enableChangeTracking(Health);
+    try app.addSystem(.{ .name = "removed.gated", .stage = .update, .run = observeRemoved, .run_if = removalCursorGateOpen });
+    try app.addSystem(.{ .name = "removed.disabled", .stage = .update, .run = observeRemoved });
+    try app.addSystem(.{ .name = "removed.render_extract", .stage = .render_extract, .run = observeRemoved });
+    try app.scheduler.setSystemEnabled("removed.disabled", false);
+    const entity = try app.world.spawn();
+    try app.world.set(entity, Health, .{});
+
+    for (0..20) |_| {
+        _ = try app.world.remove(entity, Health);
+        try app.world.set(entity, Health, .{});
+        try app.tick(1.0 / 60.0);
+        const pool = app.world.pools.get(engine.World.comptimeTypeId(Health)).?;
+        try testing.expect(pool.removed_log.items.len <= 1);
+    }
+    app.resources.get(RemovalCursorGate).?.open = true;
+    try app.tick(1.0 / 60.0);
+    try testing.expectEqual(@as(u32, 0), removed_seen);
+}
+
+const RemovalCursorGate = struct { open: bool = false };
+fn removalCursorGateOpen(ctx: *const engine.SystemContext) bool {
+    return ctx.resources.get(RemovalCursorGate).?.open;
+}
+
+fn burstEventsA(ctx: *engine.SystemContext) !void {
+    for (1..4) |id| try ctx.events.post(.{ .name = "parallel.burst", .payload = "", .entity_handle = id });
+}
+
+fn burstEventsB(ctx: *engine.SystemContext) !void {
+    for (4..7) |id| try ctx.events.post(.{ .name = "parallel.burst", .payload = "", .entity_handle = id });
+}
+
+fn parallelNoop(_: *engine.SystemContext) !void {}
+
+test "parallel event view allocation failure cleans initialized worker buffers" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var threaded = std.Io.Threaded.init(testing.allocator, .{ .async_limit = .limited(3) });
+    defer threaded.deinit();
+    var app = engine.App.init(failing.allocator(), .{});
+    defer app.deinit();
+    try app.addSystem(.{
+        .name = "parallel.oom.a",
+        .stage = .fixed_update,
+        .run = parallelNoop,
+        .thread_affinity = .worker,
+        .reads = &.{"oom.a"},
+    });
+    try app.addSystem(.{
+        .name = "parallel.oom.b",
+        .stage = .fixed_update,
+        .run = parallelNoop,
+        .thread_affinity = .worker,
+        .reads = &.{"oom.b"},
+    });
+    app.scheduler.setParallel(threaded.io());
+    try app.initialize();
+    try app.tick(1.0 / 60.0); // Compile and cache the stage plan before fault injection.
+    failing.fail_index = failing.alloc_index + 9; // event_views follows six scratch arrays, event_buffers, and two quota reserves.
+    try testing.expectError(error.OutOfMemory, app.tick(1.0 / 60.0));
+}
+
+test "parallel event quotas are aggregate-bounded and deterministic per overflow policy" {
+    const Recorder = struct {
+        ids: [3]u64 = undefined,
+        len: usize = 0,
+        fn onEvent(raw: ?*anyopaque, event: engine.EventEnvelope) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.ids[self.len] = event.entity_handle;
+            self.len += 1;
+        }
+    };
+    const cases = .{
+        .{ .policy = engine.events.OverflowPolicy.drop_newest, .expected = [_]u64{ 1, 2, 4 } },
+        .{ .policy = engine.events.OverflowPolicy.drop_oldest, .expected = [_]u64{ 3, 5, 6 } },
+    };
+    inline for (cases) |case| {
+        var threaded = std.Io.Threaded.init(testing.allocator, .{ .async_limit = .limited(3) });
+        defer threaded.deinit();
+        var app = engine.App.init(testing.allocator, .{
+            .event_queue_capacity = 3,
+            .event_overflow_policy = case.policy,
+        });
+        defer app.deinit();
+        var recorder = Recorder{};
+        _ = try app.events.subscribe(1, "parallel.burst", Recorder.onEvent, &recorder);
+        try app.addSystem(.{
+            .name = "parallel.burst.a",
+            .stage = .fixed_update,
+            .run = burstEventsA,
+            .thread_affinity = .worker,
+            .reads = &.{"burst.a"},
+        });
+        try app.addSystem(.{
+            .name = "parallel.burst.b",
+            .stage = .fixed_update,
+            .run = burstEventsB,
+            .thread_affinity = .worker,
+            .reads = &.{"burst.b"},
+        });
+        app.scheduler.setParallel(threaded.io());
+        try app.tick(1.0 / 60.0);
+        try testing.expectEqual(@as(usize, 3), recorder.len);
+        try testing.expectEqual(case.expected, recorder.ids);
+        try testing.expectEqual(@as(u64, 6), app.events.total_posted);
+        try testing.expectEqual(@as(u64, 3), app.events.dropped_events);
+    }
+}
+
+test "parallel event posts match serial order when capacity is sufficient" {
+    const Recorder = struct {
+        ids: [6]u64 = undefined,
+        len: usize = 0,
+        fn onEvent(raw: ?*anyopaque, event: engine.EventEnvelope) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.ids[self.len] = event.entity_handle;
+            self.len += 1;
+        }
+    };
+    inline for (.{ false, true }) |parallel| {
+        var threaded = std.Io.Threaded.init(testing.allocator, .{ .async_limit = .limited(3) });
+        defer threaded.deinit();
+        var app = engine.App.init(testing.allocator, .{ .event_queue_capacity = 8 });
+        defer app.deinit();
+        var recorder = Recorder{};
+        _ = try app.events.subscribe(1, "parallel.burst", Recorder.onEvent, &recorder);
+        try app.addSystem(.{
+            .name = "parallel.burst.a",
+            .stage = .fixed_update,
+            .run = burstEventsA,
+            .thread_affinity = .worker,
+            .reads = &.{"burst.a"},
+        });
+        try app.addSystem(.{
+            .name = "parallel.burst.b",
+            .stage = .fixed_update,
+            .run = burstEventsB,
+            .thread_affinity = .worker,
+            .reads = &.{"burst.b"},
+        });
+        if (parallel) app.scheduler.setParallel(threaded.io());
+        try app.tick(1.0 / 60.0);
+        try testing.expectEqual(@as(usize, 6), recorder.len);
+        try testing.expectEqual([_]u64{ 1, 2, 3, 4, 5, 6 }, recorder.ids);
+        try testing.expectEqual(@as(u64, 6), app.events.total_posted);
+        try testing.expectEqual(@as(u64, 0), app.events.dropped_events);
+    }
 }
 
 const PC1 = struct { v: u64 = 0 };

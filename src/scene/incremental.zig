@@ -223,16 +223,16 @@ pub fn install(app: *engine.App) !void {
         .name = "scene.propagate_local_2d",
         .stage = .post_update,
         .thread_affinity = .any,
-        .reads = &.{ "LocalTransform2D", "Parent", "HierarchyLinks" },
-        .writes = &.{"GlobalTransform2D"},
+        .reads = engine.access.components(.{ LocalTransform2D, scene.Parent, graph.HierarchyLinks }),
+        .writes = engine.access.components(.{GlobalTransform2D}),
         .run = propagateLocal2DSystem,
     });
     try app.addSystem(.{
         .name = "scene.propagate_local_3d",
         .stage = .post_update,
         .thread_affinity = .any,
-        .reads = &.{ "LocalTransform3D", "Parent", "HierarchyLinks" },
-        .writes = &.{"GlobalTransform3D"},
+        .reads = engine.access.components(.{ LocalTransform3D, scene.Parent, graph.HierarchyLinks }),
+        .writes = engine.access.components(.{GlobalTransform3D}),
         .run = propagateLocal3DSystem,
     });
 }
