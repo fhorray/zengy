@@ -90,6 +90,15 @@ pub const KeyCode = struct {
     pub const delete: u8 = 76;
 };
 
+/// One digital input transition in the order it was received during a frame.
+pub const InputTransition = struct {
+    control: union(enum) {
+        key: u8,
+        mouse: MouseButton,
+    },
+    down: bool,
+};
+
 /// Per-frame input state service (`engine.input/1`).
 pub const InputService = struct {
     mouse_x: f32 = 0,
@@ -107,6 +116,10 @@ pub const InputService = struct {
     last_text: [64]u8 = @splat(0),
     last_text_len: usize = 0,
     requested_cursor: CursorShape = .default,
+    // Append new service fields to preserve offsets used by existing capability consumers.
+    keys_released: [256]bool = @splat(false),
+    transitions: [520]InputTransition = undefined,
+    transition_count: usize = 0,
 
     pub fn beginFrame(self: *InputService) void {
         self.mouse_clicked = .{ false, false, false };
@@ -116,6 +129,8 @@ pub const InputService = struct {
         self.scroll_x = 0;
         self.scroll_y = 0;
         @memset(&self.keys_pressed, false);
+        @memset(&self.keys_released, false);
+        self.transition_count = 0;
         self.last_text_len = 0;
         self.requested_cursor = .default;
     }
@@ -136,8 +151,10 @@ pub const InputService = struct {
         const idx = @backingInt(button);
         if (down and !self.mouse_down[idx]) {
             self.mouse_clicked[idx] = true;
+            self.appendTransition(.{ .mouse = button }, true);
         } else if (!down and self.mouse_down[idx]) {
             self.mouse_released[idx] = true;
+            self.appendTransition(.{ .mouse = button }, false);
         }
         self.mouse_down[idx] = down;
     }
@@ -145,8 +162,34 @@ pub const InputService = struct {
     pub fn injectKey(self: *InputService, key_code: u8, down: bool) void {
         if (down and !self.keys_down[key_code]) {
             self.keys_pressed[key_code] = true;
+            self.appendTransition(.{ .key = key_code }, true);
+        } else if (!down and self.keys_down[key_code]) {
+            self.keys_released[key_code] = true;
+            self.appendTransition(.{ .key = key_code }, false);
         }
         self.keys_down[key_code] = down;
+    }
+
+    /// Releases all held keyboard and mouse controls, for example when the window loses focus.
+    pub fn releaseAll(self: *InputService) void {
+        for (&self.keys_down, 0..) |is_down, index| {
+            if (is_down) self.injectKey(@intCast(index), false);
+        }
+        for (std.enums.values(MouseButton)) |button| {
+            if (self.isMouseDown(button)) self.injectMouseButton(button, false);
+        }
+        self.modifiers = .{};
+    }
+
+    fn appendTransition(self: *InputService, control: @FieldType(InputTransition, "control"), down: bool) void {
+        if (self.transition_count >= self.transitions.len) return;
+        self.transitions[self.transition_count] = .{ .control = control, .down = down };
+        self.transition_count += 1;
+    }
+
+    /// Returns digital transitions in their original frame order.
+    pub fn inputTransitions(self: *const InputService) []const InputTransition {
+        return self.transitions[0..self.transition_count];
     }
 
     pub fn injectModifiers(self: *InputService, mods: KeyModifiers) void {
@@ -179,6 +222,11 @@ pub const InputService = struct {
 
     pub fn wasKeyPressed(self: *const InputService, key_code: u8) bool {
         return self.keys_pressed[key_code];
+    }
+
+    /// Returns whether `key_code` was released during the current frame.
+    pub fn wasKeyReleased(self: *const InputService, key_code: u8) bool {
+        return self.keys_released[key_code];
     }
 
     pub fn setRequestedCursor(self: *InputService, shape: CursorShape) void {
@@ -391,6 +439,7 @@ pub fn module() engine.Module {
             .provides_capabilities = &.{ "engine.window/1", "engine.input/1" },
         },
         .build = buildModule,
+        .rollback = stopModule,
         .stop = stopModule,
     };
 }

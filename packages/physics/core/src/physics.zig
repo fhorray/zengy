@@ -494,6 +494,7 @@ pub fn module() engine.Module {
             .provides_capabilities = &.{ "engine.physics/1", "engine.physics.backend/1" },
         },
         .build = buildModule,
+        .rollback = stopModule,
         .stop = stopModule,
     };
 }

@@ -4,10 +4,12 @@ const std = @import("std");
 const engine = @import("engine");
 const default_plugins = @import("default_plugins");
 const window_sdl3 = @import("window_sdl3");
+const input = @import("input");
+const input_haptics = @import("input_haptics");
+const input_sdl3 = @import("input_sdl3");
 const graphics_wgpu = @import("graphics_wgpu");
 const draw_2d = @import("draw_2d");
 const gpu_3d = @import("gpu_3d");
-const camera = @import("camera");
 const render_3d = @import("render_3d");
 const profile_config = @import("profiles.zig");
 const build_options = @import("build_options");
@@ -46,12 +48,29 @@ pub fn registerModules(app: *engine.App, config: Config) !void {
         .headless => try default_plugins.registerDefaultModules(app),
         .desktop => {
             try app.registerModule(window_sdl3.module());
+            try app.registerModule(input_haptics.module());
+            try app.registerModule(input.module());
+            try app.registerModule(input_sdl3.module());
             try app.registerModule(graphics_wgpu.module());
+            try default_plugins.registerSimulationModules(app);
             try app.registerModule(draw_2d.module());
             try app.registerModule(gpu_3d.module());
-            try app.registerModule(camera.module());
             try app.registerModule(render_3d.module());
         },
+    }
+}
+
+test "desktop bootstrap registers canonical input modules" {
+    if (compiledProfile() == .desktop) {
+        var app = engine.App.init(std.testing.allocator, .{});
+        defer app.deinit();
+        try registerModules(&app, .{ .profile = .desktop });
+        try std.testing.expectEqual(engine.module_registry.ModuleLifecycleState.discovered, app.modules.getState("official.input").?);
+        try std.testing.expectEqual(engine.module_registry.ModuleLifecycleState.discovered, app.modules.getState("official.input.sdl3").?);
+        try std.testing.expectEqual(engine.module_registry.ModuleLifecycleState.discovered, app.modules.getState("official.input.haptics").?);
+        try std.testing.expectEqual(engine.module_registry.ModuleLifecycleState.discovered, app.modules.getState("official.prefab").?);
+        try std.testing.expectEqual(engine.module_registry.ModuleLifecycleState.discovered, app.modules.getState("official.physics").?);
+        try std.testing.expectEqual(engine.module_registry.ModuleLifecycleState.discovered, app.modules.getState("official.scene").?);
     }
 }
 
@@ -69,5 +88,7 @@ test "headless bootstrap initializes the standard bundle" {
         try app.initialize();
         try std.testing.expect(app.services.hasService("engine.window", 1));
         try std.testing.expect(app.services.hasService("engine.graphics.device", 1));
+        try std.testing.expect(app.services.hasService("engine.prefab", 1));
+        try std.testing.expect(app.services.hasService("engine.physics", 1));
     }
 }

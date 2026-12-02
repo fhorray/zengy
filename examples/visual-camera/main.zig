@@ -89,7 +89,7 @@ fn updateDemoSystem(ctx: *engine.SystemContext) !void {
     // Left-click 3D ray picking via Camera.viewportToWorld.
     if (mouse.justPressed(.left)) {
         if (ctx.world.get(st.cam_entity, camera.Camera)) |cam| {
-            if (cam.viewportToWorld(motion.position)) |ray| {
+            if (cam.viewportToWorld(motion.position())) |ray| {
                 var best_idx: ?usize = null;
                 var best_t: f32 = std.math.floatMax(f32);
                 for (st.cubes, 0..) |item, i| {

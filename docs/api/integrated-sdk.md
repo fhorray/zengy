@@ -14,7 +14,7 @@ defer app.deinit();
 try zengy.bootstrap.registerModules(&app, .{ .profile = .headless });
 ```
 
-The headless profile registers the existing default module bundle and does not initialize SDL3 or wgpu. The desktop profile registers the SDL3/wgpu, 2D draw, 3D GPU, camera, and 3D render modules used by the visual 3D example. Keep individual modules available for specialized compositions and tests.
+The headless profile registers the default module bundle, including assets, scene, prefab, and the backend-neutral physics contract; it does not initialize SDL3 or wgpu. Physics runs in no-op mode until an optional backend is selected. The desktop profile registers SDL3 keyboard/mouse and gamepad input, haptics, wgpu, the same backend-neutral simulation and asset modules, 2D draw, 3D GPU, and 3D rendering. Keep individual modules available for specialized compositions and tests.
 
 Run the visual pilot with:
 

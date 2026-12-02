@@ -135,7 +135,7 @@ fn updateShowcase(ctx: *engine.SystemContext) !void {
     // Interactive 3D ray picking & gizmo dragging with Left Mouse Button (DPI-aware).
     const pos = box_tf.position;
     const half = [3]f32{ box_tf.scale[0] * 0.5, box_tf.scale[1] * 0.5, box_tf.scale[2] * 0.5 };
-    var pick_pos = motion.position;
+    var pick_pos = motion.position();
     if (window_sdl3.pixelSize(st.app)) |px| {
         pick_pos[0] *= px.dpi_scale;
         pick_pos[1] *= px.dpi_scale;
@@ -279,14 +279,14 @@ fn updateShowcase(ctx: *engine.SystemContext) !void {
                 };
                 const anchor = [3]f32{ pos[0] + r_vec[0], pos[1] + r_vec[1], pos[2] + r_vec[2] };
                 const tip = [3]f32{ anchor[0] + tan3[0] * 0.5, anchor[1] + tan3[1] * 0.5, anchor[2] + tan3[2] * 0.5 };
-                var angle_delta = motion.delta[0] * 0.01;
+                var angle_delta = motion.delta()[0] * 0.01;
                 if (cam.worldToViewport(anchor)) |p0| {
                     if (cam.worldToViewport(tip)) |p1| {
                         const tx = p1[0] - p0[0];
                         const ty = p1[1] - p0[1];
                         const tlen = @sqrt(tx * tx + ty * ty);
                         if (tlen > 1e-3) {
-                            angle_delta = ((motion.delta[0] * tx + motion.delta[1] * ty) / tlen) * 0.012;
+                            angle_delta = ((motion.delta()[0] * tx + motion.delta()[1] * ty) / tlen) * 0.012;
                         }
                     }
                 }

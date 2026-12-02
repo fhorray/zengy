@@ -498,21 +498,21 @@ pub fn freeCameraSystem(ctx: *engine.SystemContext) !void {
             state.initialized = true;
         }
 
-        if (@abs(scroll.delta[1]) > 0.001) {
+        if (@abs(scroll.delta()[1]) > 0.001) {
             state.speed_multiplier = std.math.clamp(
-                state.speed_multiplier * (1.0 + scroll.delta[1] * cfg.scroll_factor),
+                state.speed_multiplier * (1.0 + scroll.delta()[1] * cfg.scroll_factor),
                 0.1,
                 10.0,
             );
         }
 
         const looking = if (cfg.look_button) |btn| mouse.pressed(btn) else true;
-        if (looking and (@abs(motion.delta[0]) > 0.0 or @abs(motion.delta[1]) > 0.0)) {
+        if (looking and (@abs(motion.delta()[0]) > 0.0 or @abs(motion.delta()[1]) > 0.0)) {
             const dx_sign: f32 = if (cfg.invert_x) -1.0 else 1.0;
             const dy_sign: f32 = if (cfg.invert_y) 1.0 else -1.0;
-            state.yaw += motion.delta[0] * cfg.sensitivity * dx_sign;
+            state.yaw += motion.delta()[0] * cfg.sensitivity * dx_sign;
             state.pitch = std.math.clamp(
-                state.pitch + motion.delta[1] * cfg.sensitivity * dy_sign,
+                state.pitch + motion.delta()[1] * cfg.sensitivity * dy_sign,
                 -1.52,
                 1.52,
             );

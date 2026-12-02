@@ -101,7 +101,7 @@ fn updateInspector(ctx: *engine.SystemContext) !void {
     }
 
     // DPI-aware picking update so HiDPI screens match camera viewport coordinates.
-    var pick_pos = motion.position;
+    var pick_pos = motion.position();
     if (window_sdl3.pixelSize(st.app)) |px| {
         pick_pos[0] *= px.dpi_scale;
         pick_pos[1] *= px.dpi_scale;
@@ -111,7 +111,7 @@ fn updateInspector(ctx: *engine.SystemContext) !void {
         ctx.resources,
         ctx.events,
         pick_pos,
-        motion.delta,
+        motion.delta(),
         mouse.pressed(.left),
         mouse.justPressed(.left),
         mouse.justReleased(.left),
@@ -171,7 +171,7 @@ fn renderOverlay(ctx: *engine.SystemContext) !void {
     try st.gfx.submitDrawCommands(st.rt, &.{
         .{ .text = .{ .x = 16, .y = 16, .content = st.hud_line1[0..st.hud_line1_len], .color = .{ .r = 0.55, .g = 0.95, .b = 0.70, .a = 1.0 } } },
         .{ .text = .{ .x = 16, .y = 38, .content = st.hud_line2[0..st.hud_line2_len], .color = .{ .r = 0.95, .g = 0.97, .b = 1.0, .a = 1.0 } } },
-        .{ .text = .{ .x = 16, .y = 60, .content = st.hud_line3[0..st.remote_preview_len + 8], .color = .{ .r = 0.85, .g = 0.90, .b = 1.0, .a = 0.95 } } },
+        .{ .text = .{ .x = 16, .y = 60, .content = st.hud_line3[0 .. st.remote_preview_len + 8], .color = .{ .r = 0.85, .g = 0.90, .b = 1.0, .a = 0.95 } } },
     });
     _ = try st.gfx.present(st.rt);
 }

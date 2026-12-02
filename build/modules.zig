@@ -318,6 +318,8 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     default_plugins_mod.addImport("ui_core", ui_core_mod);
     default_plugins_mod.addImport("assets", assets_mod);
     default_plugins_mod.addImport("scene", scene_mod);
+    default_plugins_mod.addImport("prefab", prefab_mod);
+    default_plugins_mod.addImport("physics", physics_mod);
     default_plugins_mod.addImport("scripting_host", scripting_host_mod);
     default_plugins_mod.addImport("toml_format", toml_format_mod);
     default_plugins_mod.addImport("json_format", json_format_mod);
@@ -630,6 +632,9 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     bootstrap_runtime_mod.addImport("default_plugins", default_plugins_mod);
     if (selected_profile == .desktop) {
         bootstrap_runtime_mod.addImport("window_sdl3", window_sdl3_mod);
+        bootstrap_runtime_mod.addImport("input", input_mod);
+        bootstrap_runtime_mod.addImport("input_haptics", input_haptics_mod);
+        bootstrap_runtime_mod.addImport("input_sdl3", input_sdl3_mod);
         bootstrap_runtime_mod.addImport("graphics_wgpu", graphics_wgpu_mod);
         bootstrap_runtime_mod.addImport("draw_2d", draw_2d_mod);
         bootstrap_runtime_mod.addImport("gpu_3d", gpu_3d_mod);

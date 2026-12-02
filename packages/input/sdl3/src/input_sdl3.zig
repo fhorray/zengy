@@ -97,10 +97,7 @@ fn pollSdlGamepads(raw_ctx: ?*anyopaque, gamepads: *input.Gamepads) void {
 
     for (0..input.MAX_GAMEPADS) |slot| {
         const pad = st.handles[slot] orelse {
-            gamepads.slots[slot].connected = false;
-            gamepads.slots[slot].instance_id = 0;
-            gamepads.slots[slot].name_len = 0;
-            gamepads.slots[slot].axes = @splat(0.0);
+            gamepads.slots[slot].disconnect();
             continue;
         };
 

@@ -390,6 +390,7 @@ pub fn module() engine.Module {
             .provides_capabilities = &.{"engine.prefab/1"},
         },
         .build = buildModule,
+        .rollback = stopModule,
         .stop = stopModule,
     };
 }

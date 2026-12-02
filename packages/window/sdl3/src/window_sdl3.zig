@@ -293,6 +293,9 @@ pub fn pollEvents(app: *engine.App) void {
             c.SDL_EVENT_WINDOW_MINIMIZED => {
                 refreshPixelSize(state);
             },
+            c.SDL_EVENT_WINDOW_FOCUS_LOST => {
+                state.input_svc.releaseAll();
+            },
             c.SDL_EVENT_KEY_DOWN, c.SDL_EVENT_KEY_UP => {
                 syncModifiers(state, ev.key.mod);
                 if (ev.key.repeat) continue;

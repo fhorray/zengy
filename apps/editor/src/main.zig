@@ -111,7 +111,7 @@ fn updateEditor(ctx: *engine.SystemContext) !void {
     const win = windowSize(st.app);
 
     // Hierarchy row click.
-    const pos = motion.position;
+    const pos = motion.position();
     const click = mouse.justPressed(.left);
     if (click and pos[0] < LEFT_W and pos[1] >= LIST_TOP) {
         const row: usize = @intFromFloat((pos[1] - LIST_TOP) / ROW_H);
@@ -130,7 +130,7 @@ fn updateEditor(ctx: *engine.SystemContext) !void {
         ctx.resources,
         ctx.events,
         pick_pos,
-        motion.delta,
+        motion.delta(),
         mouse.pressed(.left) and in_viewport,
         click and in_viewport,
         mouse.justReleased(.left) and in_viewport,

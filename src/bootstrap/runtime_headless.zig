@@ -42,4 +42,6 @@ test "headless bootstrap initializes the standard bundle" {
     try app.initialize();
     try std.testing.expect(app.services.hasService("engine.window", 1));
     try std.testing.expect(app.services.hasService("engine.graphics.device", 1));
+    try std.testing.expect(app.services.hasService("engine.prefab", 1));
+    try std.testing.expect(app.services.hasService("engine.physics", 1));
 }

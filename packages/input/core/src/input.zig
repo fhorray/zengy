@@ -3,8 +3,8 @@
 //!
 //! Provides typed `KeyCode` (USB HID scancodes), `MouseButton`, `GamepadButton`
 //! (including D-Pad, face buttons, bumpers, triggers, thumbsticks, touchpad),
-//! `GamepadAxis`, `Gamepads`, generic `ButtonInput(T)`, plus
-//! `AccumulatedMouseMotion` and `AccumulatedMouseScroll` updated in `.pre_update`.
+//! `GamepadAxis`, `Gamepads`, generic `ButtonInput(T)`, and views over the active
+//! window provider's canonical keyboard and pointer state.
 
 const std = @import("std");
 const engine = @import("engine");
@@ -159,7 +159,7 @@ pub fn ButtonInput(comptime T: type) type {
 
         /// Records a press transition for `item`.
         pub fn press(self: *Self, item: T) void {
-            const idx: usize = @intFromEnum(item);
+            const idx: usize = @backingInt(item);
             if (idx >= cap) return;
             if (!self.down[idx]) self.just_pressed[idx] = true;
             self.down[idx] = true;
@@ -167,7 +167,7 @@ pub fn ButtonInput(comptime T: type) type {
 
         /// Records a release transition for `item`.
         pub fn release(self: *Self, item: T) void {
-            const idx: usize = @intFromEnum(item);
+            const idx: usize = @backingInt(item);
             if (idx >= cap) return;
             if (self.down[idx]) self.just_released[idx] = true;
             self.down[idx] = false;
@@ -180,19 +180,19 @@ pub fn ButtonInput(comptime T: type) type {
 
         /// Returns `true` while `item` is held down.
         pub fn pressed(self: *const Self, item: T) bool {
-            const idx: usize = @intFromEnum(item);
+            const idx: usize = @backingInt(item);
             return idx < cap and self.down[idx];
         }
 
         /// Returns `true` on the frame `item` transitioned from up to down.
         pub fn justPressed(self: *const Self, item: T) bool {
-            const idx: usize = @intFromEnum(item);
+            const idx: usize = @backingInt(item);
             return idx < cap and self.just_pressed[idx];
         }
 
         /// Returns `true` on the frame `item` transitioned from down to up.
         pub fn justReleased(self: *const Self, item: T) bool {
-            const idx: usize = @intFromEnum(item);
+            const idx: usize = @backingInt(item);
             return idx < cap and self.just_released[idx];
         }
 
@@ -214,11 +214,80 @@ pub fn ButtonInput(comptime T: type) type {
     };
 }
 
-/// Resource alias for keyboard `ButtonInput(KeyCode)`.
-pub const KeyInput = ButtonInput(KeyCode);
+/// Read view over canonical keyboard state owned by the active `window.InputService`.
+pub const KeyInput = WindowButtonInput(KeyCode);
 
-/// Resource alias for mouse `ButtonInput(MouseButton)`.
-pub const MouseInput = ButtonInput(MouseButton);
+/// Read view over canonical mouse-button state owned by the active `window.InputService`.
+pub const MouseInput = WindowButtonInput(MouseButton);
+
+/// Typed button-state view backed by the platform input service.
+fn WindowButtonInput(comptime T: type) type {
+    return struct {
+        const Self = @This();
+
+        input: *window.InputService,
+
+        fn code(item: T) u8 {
+            return @backingInt(item);
+        }
+
+        /// Returns whether this input is currently held.
+        pub fn pressed(self: *const Self, item: T) bool {
+            if (T == KeyCode) return self.input.isKeyDown(code(item));
+            return self.input.isMouseDown(@fromBackingInt(@intCast(code(item))));
+        }
+
+        /// Returns whether this input was pressed since the provider's last `beginFrame`.
+        pub fn justPressed(self: *const Self, item: T) bool {
+            if (T == KeyCode) return self.input.wasKeyPressed(code(item));
+            return self.input.wasMouseClicked(@fromBackingInt(@intCast(code(item))));
+        }
+
+        /// Returns whether this input was released since the provider's last `beginFrame`.
+        pub fn justReleased(self: *const Self, item: T) bool {
+            if (T == KeyCode) return self.input.wasKeyReleased(code(item));
+            return self.input.wasMouseReleased(@fromBackingInt(@intCast(code(item))));
+        }
+
+        /// Returns whether any input in `items` is currently held.
+        pub fn anyPressed(self: *const Self, items: []const T) bool {
+            for (items) |item| {
+                if (self.pressed(item)) return true;
+            }
+            return false;
+        }
+
+        /// Returns whether any input in `items` was pressed this frame.
+        pub fn anyJustPressed(self: *const Self, items: []const T) bool {
+            for (items) |item| {
+                if (self.justPressed(item)) return true;
+            }
+            return false;
+        }
+
+        /// Injects a press into the canonical platform input service.
+        pub fn press(self: *Self, item: T) void {
+            self.setDown(item, true);
+        }
+
+        /// Injects a release into the canonical platform input service.
+        pub fn release(self: *Self, item: T) void {
+            self.setDown(item, false);
+        }
+
+        /// Injects a state transition through the canonical platform input service.
+        pub fn setDown(self: *Self, item: T, is_down: bool) void {
+            if (T == KeyCode) {
+                self.input.injectKey(code(item), is_down);
+            } else {
+                self.input.injectMouseButton(@fromBackingInt(@intCast(code(item))), is_down);
+            }
+        }
+
+        /// Kept for source compatibility. Frame edges are owned by `InputService`.
+        pub fn beginFrame(_: *Self) void {}
+    };
+}
 
 /// Resource alias for gamepad `ButtonInput(GamepadButton)`.
 pub const GamepadButtonInput = ButtonInput(GamepadButton);
@@ -255,6 +324,17 @@ pub const GamepadState = struct {
         self.name_len = n;
     }
 
+    /// Clears a disconnected device while preserving release edges for the current frame.
+    pub fn disconnect(self: *GamepadState) void {
+        for (std.enums.values(GamepadButton)) |button| self.buttons.release(button);
+        self.connected = false;
+        self.instance_id = 0;
+        self.axes = @splat(0.0);
+        self.touchpad_fingers = @splat(.{});
+        self.touchpad_finger_count = 0;
+        self.setName("");
+    }
+
     /// Returns `true` while `btn` is held down.
     pub fn pressed(self: *const GamepadState, btn: GamepadButton) bool {
         return self.buttons.pressed(btn);
@@ -272,7 +352,7 @@ pub const GamepadState = struct {
 
     /// Returns deadzone-filtered analog axis value.
     pub fn axis(self: *const GamepadState, ax: GamepadAxis) f32 {
-        const v = self.axes[@intFromEnum(ax)];
+        const v = self.axes[@backingInt(ax)];
         return if (@abs(v) < self.deadzone) 0.0 else v;
     }
 
@@ -345,15 +425,29 @@ pub const Gamepads = struct {
     }
 };
 
-/// Accumulated mouse pointer movement delta for the current frame.
+/// Read view over pointer position and movement in the canonical window input service.
 pub const AccumulatedMouseMotion = struct {
-    delta: [2]f32 = .{ 0.0, 0.0 },
-    position: [2]f32 = .{ 0.0, 0.0 },
+    input: *window.InputService,
+
+    /// Returns pointer movement accumulated since the provider's last `beginFrame`.
+    pub fn delta(self: *const @This()) [2]f32 {
+        return .{ self.input.mouse_delta_x, self.input.mouse_delta_y };
+    }
+
+    /// Returns the current pointer position in logical window coordinates.
+    pub fn position(self: *const @This()) [2]f32 {
+        return .{ self.input.mouse_x, self.input.mouse_y };
+    }
 };
 
-/// Accumulated mouse wheel scroll delta for the current frame.
+/// Read view over wheel movement in the canonical window input service.
 pub const AccumulatedMouseScroll = struct {
-    delta: [2]f32 = .{ 0.0, 0.0 },
+    input: *window.InputService,
+
+    /// Returns wheel movement accumulated since the provider's last `beginFrame`.
+    pub fn delta(self: *const @This()) [2]f32 {
+        return .{ self.input.scroll_x, self.input.scroll_y };
+    }
 };
 
 /// Service (`engine.input.state/1`) holding pointers to the active input resources.
@@ -363,20 +457,12 @@ pub const BevyInputService = struct {
     motion: *AccumulatedMouseMotion,
     scroll: *AccumulatedMouseScroll,
     gamepads: *Gamepads,
-    win_input: ?*const window.InputService = null,
+    win_input: ?*window.InputService = null,
 };
 
-/// `.pre_update` system that synchronizes `KeyInput`, `MouseInput`,
-/// `AccumulatedMouseMotion`, `AccumulatedMouseScroll`, and `Gamepads`.
-pub fn syncInputSystem(ctx: *engine.SystemContext) !void {
+/// `.pre_update` system that advances gamepad edges and polls the selected backend.
+pub fn pollGamepadsSystem(ctx: *engine.SystemContext) !void {
     const svc = ctx.resources.get(BevyInputService) orelse return;
-    const keys = svc.keys;
-    const mouse = svc.mouse;
-    const motion = svc.motion;
-    const scroll = svc.scroll;
-
-    keys.beginFrame();
-    mouse.beginFrame();
     for (&svc.gamepads.slots) |*slot| {
         slot.buttons.beginFrame();
     }
@@ -384,32 +470,32 @@ pub fn syncInputSystem(ctx: *engine.SystemContext) !void {
     if (svc.gamepads.backend) |be| {
         be.pollFn(be.ctx, svc.gamepads);
     }
+}
 
-    const win_input = svc.win_input orelse return;
-
-    for (std.enums.values(KeyCode)) |kc| {
-        keys.setDown(kc, win_input.isKeyDown(@intFromEnum(kc)));
-    }
-
-    mouse.setDown(.left, win_input.isMouseDown(.left));
-    mouse.setDown(.right, win_input.isMouseDown(.right));
-    mouse.setDown(.middle, win_input.isMouseDown(.middle));
-
-    motion.delta = .{ win_input.mouse_delta_x, win_input.mouse_delta_y };
-    motion.position = .{ win_input.mouse_x, win_input.mouse_y };
-    scroll.delta = .{ win_input.scroll_x, win_input.scroll_y };
+/// Compatibility entry point. Keyboard, mouse and pointer input are already canonical;
+/// this now advances only gamepad state.
+pub fn syncInputSystem(ctx: *engine.SystemContext) !void {
+    try pollGamepadsSystem(ctx);
 }
 
 fn buildModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
-    try app.resources.insert(KeyInput, .{});
-    try app.resources.insert(MouseInput, .{});
-    try app.resources.insert(AccumulatedMouseMotion, .{});
-    try app.resources.insert(AccumulatedMouseScroll, .{});
-    try app.resources.insert(Gamepads, .{});
-
     const win_entry = try app.services.getService("engine.input", 1);
-    const win_input: *const window.InputService = @ptrCast(@alignCast(win_entry.api_ptr));
+    const win_input: *window.InputService = @ptrCast(@alignCast(@constCast(win_entry.api_ptr)));
+
+    if (app.resources.contains(KeyInput) or
+        app.resources.contains(MouseInput) or
+        app.resources.contains(AccumulatedMouseMotion) or
+        app.resources.contains(AccumulatedMouseScroll) or
+        app.resources.contains(Gamepads) or
+        app.resources.contains(BevyInputService)) return error.InputStateAlreadyRegistered;
+    errdefer stopModule(raw_app);
+
+    try app.resources.insert(KeyInput, .{ .input = win_input });
+    try app.resources.insert(MouseInput, .{ .input = win_input });
+    try app.resources.insert(AccumulatedMouseMotion, .{ .input = win_input });
+    try app.resources.insert(AccumulatedMouseScroll, .{ .input = win_input });
+    try app.resources.insert(Gamepads, .{});
 
     try app.resources.insert(BevyInputService, .{
         .keys = app.resources.get(KeyInput).?,
@@ -432,9 +518,9 @@ fn buildModule(raw_app: *anyopaque) !void {
     });
 
     try app.scheduler.addSystem(.{
-        .name = "input.sync",
+        .name = "input.gamepads.poll",
         .stage = .pre_update,
-        .run = syncInputSystem,
+        .run = pollGamepadsSystem,
     });
 }
 
@@ -459,6 +545,7 @@ pub fn module() engine.Module {
             .required_capabilities = &.{"engine.input/1"},
         },
         .build = buildModule,
+        .rollback = stopModule,
         .stop = stopModule,
     };
 }
