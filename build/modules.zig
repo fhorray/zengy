@@ -58,6 +58,8 @@ pub const Modules = struct {
     wgpu_present: bool,
     /// Fail step that steps needing the SDK depend on when it is missing.
     wgpu_missing: ?*std.Build.Step.Fail,
+    /// Whether native desktop providers are part of the selected SDK profile.
+    desktop_profile: bool,
 };
 
 /// Declares all modules and external dependency wiring for `target`/`optimize`.
@@ -736,5 +738,6 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .wgpu_root = wgpu_root,
         .wgpu_present = wgpu_present,
         .wgpu_missing = wgpu_missing,
+        .desktop_profile = selected_profile == .desktop,
     };
 }

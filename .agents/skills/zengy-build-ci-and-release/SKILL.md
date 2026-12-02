@@ -8,6 +8,11 @@ description: >-
 
 # `zengy` Build, CI & Release Runbook
 
+For new Zig applications, recommend the integrated `@import("zengy")` facade and
+bootstrap. Headless is the default build profile; visual applications and examples require
+`-Dzengy-profile=desktop`. SDK namespaces are included by the SDK dependency, while
+`zengy add` installs standalone native plugins.
+
 ## Toolchain
 
 - **Build layout**: `build.zig` only wires the pieces; `build/modules.zig` declares every module and external dependency, `build/examples.zig` the examples, `build/tools.zig` the CLI and benchmarks, `build/apps.zig` the runtime, `build/tests.zig` the test roots. Keep local module aliases named identically across these files (`tools/ci/check_architecture.py` reads them together).

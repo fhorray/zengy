@@ -3,6 +3,8 @@
 - **Status:** Accepted
 - **Date:** 2026-11-23
 
+> **Status note (2026-12-02):** Partially superseded by [ADR-009](ADR-009-integrated-sdk-profiles.md): the minimal core remains the low-level headless foundation, while `@import("zengy")` is now the recommended application entrypoint. The core dependency boundary in this ADR remains active.
+
 ## Context
 To support headless simulations, custom UI backends, multiple scripting runtimes, and replaceable renderers without coupling, the core library must have zero mandatory dependencies on windowing, GPU APIs, audio, physics, or scripting VMs.
 

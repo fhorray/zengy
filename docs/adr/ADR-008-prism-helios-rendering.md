@@ -4,6 +4,8 @@
 - **Date:** 2026-11-24
 - **Related:** ADR-001, ADR-002, ADR-003, ADR-005, ADR-006, ADR-007
 
+> **Status note (2026-12-02):** The former “future” Helios layer is implemented under `packages/render/helios/` and can be selected by the desktop bootstrap. The rest of this ADR remains the architectural record for the staged Prism migration.
+
 ## Context
 
 `zengy` has a working Forward+ PBR renderer in the former `packages/graphics/sdlgpu/src/pbr_backend.zig` (now `packages/render/3d/src/gpu/pbr/`) paired with scene extraction in `packages/render/3d/src/render_3d.zig`. As rendering features expand (multi-view rendering, temporal histories, advanced shadows, reflections, atmosphere, and optional hybrid/ray-traced lighting), monolithic backend policy in `pbr_backend.zig` becomes harder to validate headlessly, reuse across views, or extend from third-party packages.

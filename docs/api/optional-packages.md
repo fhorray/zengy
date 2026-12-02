@@ -1,6 +1,13 @@
-# Optional Packages, Playground & CLI Reference
+# SDK Namespaces, Modules & CLI Reference
 
-All packages under `packages/` are optional `engine.Module` implementations that depend only on the public SDK (`@import("engine")`) or other optional packages — never modifying `src/core/`.
+The integrated SDK (`@import("zengy")`) re-exports the public namespaces and provides
+headless and desktop bootstraps. Use it for new applications instead of installing core
+namespaces one at a time. The modules described here remain composable `engine.Module`
+implementations for custom Zig compositions and tests. The `zengy add` catalog is reserved
+for independent native plugins; currently it includes `physics-jolt` and `physics-rapier`.
+
+All modules under `packages/` depend on the public SDK (`@import("engine")`) or other
+modules, never modifying `src/core/`.
 
 ---
 
@@ -70,11 +77,11 @@ All packages under `packages/` are optional `engine.Module` implementations that
   - Strict JSON loader, TOML bridge (`toml_format.tableToJsonValue`), and CRC-32 binary cooked format
   - `CellStreamer` with per-frame entity budget, cancellation, and cell unloading
 
-## 9. Camera & Input (`official.camera`, `official.input`, `official.input.haptics`, `official.input.sdl3`)
+## 9. Camera & Input (SDK namespaces)
 
-- **`official.camera` (`packages/camera/src/camera.zig`):** `Camera`, `Projection`, `CameraPose`, `CameraService` driving `render-2d` and `render-3d` view/projection matrices.
-- **`official.input` (`packages/input/core/src/input.zig`):** `KeyInput`, `MouseInput`, `Gamepads` (sticks, triggers, buttons, DualSense `TouchpadFinger` tracking), and `InputMap` action bindings.
-- **`official.input.haptics` / `official.input.sdl3`:** `HapticService` for dual-motor rumble and DualSense adaptive triggers (`feedback`, `weapon`, `vibration`).
+- **`zengy.camera` (`packages/camera/src/camera.zig`):** `Camera`, `Projection`, `CameraPose`, `CameraService` driving `render-2d` and `render-3d` view/projection matrices.
+- **`zengy.input` (`packages/input/core/src/input.zig`):** canonical keyboard, mouse, pointer, and wheel state is exposed from the shared window `InputService`; `Gamepads` retain generic button inputs, with `InputMap` action bindings.
+- **`zengy.input.haptics` / `zengy.input.sdl3`:** haptic service and SDL3 provider for dual-motor rumble and adaptive triggers.
 
 ## 10. 3D Renderer Foundation (`official.render.3d` — `packages/render/3d/src/render_3d.zig`)
 

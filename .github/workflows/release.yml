@@ -21,19 +21,23 @@ jobs:
     outputs:
       tag: ${{ steps.set.outputs.tag }}
       prerelease: ${{ steps.set.outputs.prerelease }}
+      commit: ${{ steps.set.outputs.commit }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+      - name: Test release metadata
+        run: python3 -m unittest tools/ci/test_release_metadata.py
       - id: set
+        name: Validate tag and resolve commit
+        env:
+          RELEASE_EVENT_NAME: ${{ github.event_name }}
+          RELEASE_REF: ${{ github.ref }}
+          RELEASE_REF_NAME: ${{ github.ref_name }}
+          RELEASE_INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
-            echo "prerelease=false" >> "$GITHUB_OUTPUT"
-          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
-            echo "prerelease=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "Unsupported ref for release: ${{ github.ref }}" >&2
-            exit 1
-          fi
+          python3 tools/ci/resolve_release.py >> "$GITHUB_OUTPUT"
 
   build-windows:
     name: Package Windows x64
@@ -41,6 +45,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.commit }}
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
@@ -78,6 +84,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.commit }}
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
@@ -143,6 +151,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.commit }}
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1

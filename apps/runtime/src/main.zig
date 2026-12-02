@@ -11,12 +11,13 @@
 //! mode = "2d"
 //! entry_script = "scripts/main.py"
 //! ui = "ui/hud.html"
-//! plugins = ["scene", "physics", "physics-jolt"]
+//! # Optional native shared-library plugin paths (SDK features use the profile).
+//! plugins = []
 //! ```
 
 const std = @import("std");
-const plugin_paths = @import("plugin_paths.zig");
 const hook_tracker = @import("hook_tracker.zig");
+const runtime_shared = @import("runtime_shared.zig");
 const zengy = @import("zengy");
 const engine = zengy.engine;
 const window = @import("window");
@@ -44,10 +45,6 @@ const RuntimeState = struct {
     hooks: hook_tracker.HookTracker = .{},
 };
 
-fn readFileCwd(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
-    return try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(4 * 1024 * 1024));
-}
-
 fn onUiAction(user_ctx: ?*anyopaque, ev: engine.EventEnvelope) void {
     const st: *RuntimeState = @ptrCast(@alignCast(user_ctx orelse return));
     if (st.script) |sc| {
@@ -57,39 +54,13 @@ fn onUiAction(user_ctx: ?*anyopaque, ev: engine.EventEnvelope) void {
     }
 }
 
-fn invokeOptionalHook(
-    tracker: *hook_tracker.HookTracker,
-    hook: hook_tracker.Hook,
-    host: *scripting_host.ScriptingHost,
-    sc: scripting_host.ScriptModuleHandle,
-    fn_name: []const u8,
-    arg: []const u8,
-) void {
-    if (!tracker.shouldCall(hook)) return;
-    const res = host.invokeScript(sc, fn_name, arg);
-    if (res.ok) {
-        tracker.recordSuccess();
-        return;
-    }
-    // A hook the script does not define is optional: remember that and stop looking it up.
-    if (std.mem.eql(u8, res.error_message, "python function not found") or
-        std.mem.eql(u8, res.error_message, "lua function not found"))
-    {
-        tracker.markMissing(hook);
-        return;
-    }
-    if (tracker.recordError(res.error_message)) {
-        std.debug.print("[zengy-runtime] script error in '{s}': {s}\n", .{ fn_name, res.error_message });
-    }
-}
-
 fn runtimeFixedUpdateSystem(ctx: *engine.SystemContext) !void {
     const st = ctx.resources.get(RuntimeState) orelse return;
     if (st.script) |sc| {
         if (st.host) |h| {
             var dt_buf: [32]u8 = undefined;
             const dt_str = std.fmt.bufPrint(&dt_buf, "{d:.5}", .{ctx.fixedDeltaSeconds()}) catch "0.01667";
-            invokeOptionalHook(&st.hooks, .fixed_update, h, sc, "fixed_update", dt_str);
+            runtime_shared.invokeOptionalHook(&st.hooks, .fixed_update, h, sc, "fixed_update", dt_str);
         }
     }
 }
@@ -130,7 +101,7 @@ fn runtimeUpdateSystem(ctx: *engine.SystemContext) !void {
         if (st.host) |h| {
             var dt_buf: [32]u8 = undefined;
             const dt_str = std.fmt.bufPrint(&dt_buf, "{d:.5}", .{ctx.dt}) catch "0.016";
-            invokeOptionalHook(&st.hooks, .update, h, sc, "update", dt_str);
+            runtime_shared.invokeOptionalHook(&st.hooks, .update, h, sc, "update", dt_str);
         }
     }
 }
@@ -139,39 +110,8 @@ fn runtimeDestroySystem(ctx: *engine.SystemContext) !void {
     const st = ctx.resources.get(RuntimeState) orelse return;
     if (st.script) |sc| {
         if (st.host) |h| {
-            invokeOptionalHook(&st.hooks, .destroy, h, sc, "destroy", "");
+            runtime_shared.invokeOptionalHook(&st.hooks, .destroy, h, sc, "destroy", "");
         }
-    }
-}
-
-const HeadlessScriptState = struct {
-    host: *scripting_host.ScriptingHost,
-    script: ?scripting_host.ScriptModuleHandle,
-    hooks: hook_tracker.HookTracker = .{},
-};
-
-fn headlessFixedUpdateSystem(ctx: *engine.SystemContext) !void {
-    const st = ctx.resources.get(HeadlessScriptState) orelse return;
-    if (st.script) |sc| {
-        var dt_buf: [32]u8 = undefined;
-        const dt_str = std.fmt.bufPrint(&dt_buf, "{d:.5}", .{ctx.fixedDeltaSeconds()}) catch "0.01667";
-        invokeOptionalHook(&st.hooks, .fixed_update, st.host, sc, "fixed_update", dt_str);
-    }
-}
-
-fn headlessUpdateSystem(ctx: *engine.SystemContext) !void {
-    const st = ctx.resources.get(HeadlessScriptState) orelse return;
-    if (st.script) |sc| {
-        var dt_buf: [32]u8 = undefined;
-        const dt_str = std.fmt.bufPrint(&dt_buf, "{d:.5}", .{ctx.dt}) catch "0.016";
-        invokeOptionalHook(&st.hooks, .update, st.host, sc, "update", dt_str);
-    }
-}
-
-fn headlessDestroySystem(ctx: *engine.SystemContext) !void {
-    const st = ctx.resources.get(HeadlessScriptState) orelse return;
-    if (st.script) |sc| {
-        invokeOptionalHook(&st.hooks, .destroy, st.host, sc, "destroy", "");
     }
 }
 
@@ -204,51 +144,6 @@ fn runtimeRenderSystem(ctx: *engine.SystemContext) !void {
     _ = try st.gfx.present(st.rt);
 }
 
-fn loadDynamicPlugins(allocator: std.mem.Allocator, io: std.Io, app: *engine.App, manifest_plugins: []const []const u8) !usize {
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    for (manifest_plugins) |spec| {
-        if (!plugin_paths.isSharedLibName(spec)) {
-            std.debug.print(
-                "[zengy-runtime] ignoring game.toml plugin entry '{s}': plugins must be shared-library paths; SDK features are selected through the application profile.\n",
-                .{spec},
-            );
-        }
-    }
-
-    // Auto-discovered libraries in .zengy/plugins/ (directory order is filesystem-dependent, so
-    // planLoadOrder sorts them and removes duplicates of explicitly listed libraries).
-    var discovered: std.ArrayList([]const u8) = .empty;
-    if (std.Io.Dir.cwd().openDir(io, ".zengy/plugins", .{ .iterate = true })) |opened| {
-        var dir = opened;
-        defer dir.close(io);
-        var it = dir.iterate();
-        while (try it.next(io)) |entry| {
-            if (entry.kind != .file or !plugin_paths.isSharedLibName(entry.name)) continue;
-            try discovered.append(arena, try arena.dupe(u8, entry.name));
-        }
-    } else |err| switch (err) {
-        error.FileNotFound => {},
-        else => return err,
-    }
-
-    const plan = try plugin_paths.planLoadOrder(arena, manifest_plugins, ".zengy/plugins", discovered.items);
-    for (plan) |path| {
-        const ph = try app.ensurePluginHost();
-        const h = try ph.loadSharedLibrary(path);
-        const rc = ph.startPlugin(h);
-        if (rc != .ok) return error.PluginStartFailed;
-    }
-    return plan.len;
-}
-
-fn scriptLanguageForPath(path: []const u8) []const u8 {
-    if (std.mem.endsWith(u8, path, ".lua")) return "lua";
-    return "python";
-}
-
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
@@ -273,7 +168,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const manifest_bytes = readFileCwd(allocator, io, "game.toml") catch |err| {
+    const manifest_bytes = runtime_shared.readFileCwd(allocator, io, "game.toml") catch |err| {
         std.debug.print("[zengy-runtime] could not read 'game.toml' in current directory: {}\n", .{err});
         return err;
     };
@@ -292,55 +187,21 @@ pub fn main(init: std.process.Init) !void {
     const entry_script: ?[]const u8 = if (manifest.entry_script.len > 0) manifest.entry_script else null;
     const ui_path: ?[]const u8 = if (manifest.ui.len > 0) manifest.ui else null;
 
+    if (headless) return runtime_shared.runHeadless(allocator, io, &manifest, headless_ticks, parallel);
+
     var app = engine.App.init(allocator, .{ .fixed_dt = 1.0 / 60.0, .enable_parallel = parallel });
     defer app.deinit();
 
     try zengy.bootstrap.registerModules(&app, .{
-        .profile = if (headless) .headless else .desktop,
+        .profile = .desktop,
         .renderer = .{ .ui = ui_path != null },
     });
     if (entry_script) |sp| {
-        if (std.mem.eql(u8, scriptLanguageForPath(sp), "lua")) {
+        if (std.mem.eql(u8, runtime_shared.scriptLanguageForPath(sp), "lua")) {
             try app.registerModule(scripting_lua.module());
         } else {
             try app.registerModule(scripting_python.module());
         }
-    }
-
-    if (headless) {
-        try app.scheduler.addSystem(.{ .name = "runtime.headless_fixed_update", .stage = .fixed_update, .run = headlessFixedUpdateSystem });
-        try app.scheduler.addSystem(.{ .name = "runtime.headless_update", .stage = .update, .run = headlessUpdateSystem });
-        try app.scheduler.addSystem(.{ .name = "runtime.headless_destroy", .stage = .shutdown, .run = headlessDestroySystem });
-        try app.initialize();
-        const dynamic_loaded = try loadDynamicPlugins(allocator, io, &app, manifest.plugins);
-
-        var loaded_script: ?scripting_host.ScriptModuleHandle = null;
-        if (entry_script) |sp| {
-            const host = app.resources.get(scripting_host.ScriptingHost).?;
-            const src = try readFileCwd(allocator, io, sp);
-            defer allocator.free(src);
-            const rt_idx = host.findRuntimeByLanguage(scriptLanguageForPath(sp)) orelse return error.MissingScriptingRuntime;
-            loaded_script = try host.loadScript(rt_idx, sp, src);
-            try app.resources.insert(HeadlessScriptState, .{
-                .host = host,
-                .script = loaded_script,
-            });
-            invokeOptionalHook(&app.resources.get(HeadlessScriptState).?.hooks, .start, host, loaded_script.?, "start", "");
-        }
-
-        var t: u64 = 0;
-        while (t < headless_ticks and !app.should_quit) : (t += 1) {
-            try app.tick(1.0 / 60.0);
-        }
-
-        const phys_steps: u64 = if (app.resources.get(physics.PhysicsService)) |ps| ps.step_count else 0;
-        const phys_backend = if (app.resources.get(physics.PhysicsService)) |ps| ps.hasBackend() else false;
-        app.shutdown();
-        std.debug.print(
-            "{{\"mode\":\"headless\",\"ticks\":{d},\"dynamic_plugins\":{d},\"physics_steps\":{d},\"physics_backend\":{},\"status\":\"ok\"}}\n",
-            .{ t, dynamic_loaded, phys_steps, phys_backend },
-        );
-        return;
     }
 
     try app.resources.insert(window_sdl3.WindowConfig, .{
@@ -356,7 +217,7 @@ pub fn main(init: std.process.Init) !void {
     try app.scheduler.addSystem(.{ .name = "runtime.destroy", .stage = .shutdown, .run = runtimeDestroySystem });
 
     try app.initialize();
-    _ = try loadDynamicPlugins(allocator, io, &app, manifest.plugins);
+    _ = try runtime_shared.loadDynamicPlugins(allocator, io, &app, manifest.plugins);
 
     const i_entry = try app.services.getService("engine.input", 1);
     const input: *window.InputService = @ptrCast(@alignCast(@constCast(i_entry.api_ptr)));
@@ -367,7 +228,7 @@ pub fn main(init: std.process.Init) !void {
 
     var has_ui = false;
     if (ui_path) |up| {
-        const ui_src = try readFileCwd(allocator, io, up);
+        const ui_src = try runtime_shared.readFileCwd(allocator, io, up);
         defer allocator.free(ui_src);
         try ui_markup.parseIntoTree(allocator, ui_src, tree);
         has_ui = true;
@@ -377,9 +238,9 @@ pub fn main(init: std.process.Init) !void {
     var loaded_script: ?scripting_host.ScriptModuleHandle = null;
     if (entry_script) |sp| {
         const host = host_opt.?;
-        const src = try readFileCwd(allocator, io, sp);
+        const src = try runtime_shared.readFileCwd(allocator, io, sp);
         defer allocator.free(src);
-        const rt_idx = host.findRuntimeByLanguage(scriptLanguageForPath(sp)) orelse return error.MissingScriptingRuntime;
+        const rt_idx = host.findRuntimeByLanguage(runtime_shared.scriptLanguageForPath(sp)) orelse return error.MissingScriptingRuntime;
         loaded_script = try host.loadScript(rt_idx, sp, src);
     }
 
@@ -402,7 +263,7 @@ pub fn main(init: std.process.Init) !void {
     defer st_ptr.cmds.deinit(allocator);
 
     if (loaded_script) |sc| {
-        invokeOptionalHook(&st_ptr.hooks, .start, host_opt.?, sc, "start", "");
+        runtime_shared.invokeOptionalHook(&st_ptr.hooks, .start, host_opt.?, sc, "start", "");
     }
 
     _ = try app.events.subscribe(9010, "ui.action", onUiAction, st_ptr);

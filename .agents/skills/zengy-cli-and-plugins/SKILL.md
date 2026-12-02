@@ -9,15 +9,20 @@ description: >-
 # `zengy` CLI, Runtime & Plugin Workflows
 
 `zengy` supports two distinct user project modes without requiring a clone of the engine repo.
+For new native Zig applications, recommend the integrated `@import("zengy")` facade and
+`zengy.bootstrap.registerModules` profiles. `@import("engine")` remains the lower-level
+custom-composition API. SDK feature namespaces are included by the engine dependency and are
+not individually installed through `zengy add`.
 
 ## 1. Manifesto-Driven `game.toml` Projects
 
 - Commands:
   - `zengy new <name>` — scaffolds a minimal `game.toml` project.
-  - `zengy add <spec>` — installs an official package name, GitHub URL/`owner/repo[@tag]`, or local path; compiles native plugins (Zig or Rust+Zig) into `.zengy/plugins/` (`.dll` / `.so` / `.dylib`).
-  - `zengy install` (`zengy i`) — reads `plugins = [...]` from `game.toml` and installs/builds them.
+  - `zengy add <spec>` — installs an official plugin name, GitHub URL/`owner/repo[@tag]`, or local plugin path; official installable plugins currently include `physics-jolt` and `physics-rapier`. This compiles native plugins into `.zengy/plugins/` (`.dll` / `.so` / `.dylib`). Legacy SDK feature names resolve to the integrated `zengy.*` namespace and do not copy source files.
+  - `zengy install` (`zengy i`) — reads shared-library plugin paths from `plugins = [...]` in `game.toml` and installs/builds them.
   - `zengy run` / `zengy-runtime [--headless --ticks N]` — runs `game.toml` visually or headlessly.
 - **No `build.zig.zon` hook edits**: `game.toml` projects skip `zengy.toml` `build.zig` provisioning because `zengy-runtime` ships runtime libraries.
+- SDK features are selected by the runtime profile and bootstrap, not by `game.toml` plugin entries; `plugins` is for separately built native shared libraries.
 
 ## 2. Native Zig Projects (`build.zig` + `build.zig.zon`)
 

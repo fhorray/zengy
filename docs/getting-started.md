@@ -1,6 +1,6 @@
 # Getting Started with `zengy`
 
-This guide walks you through setting up `zengy`, running the built-in examples, composing your own headless or visual application, and using the `zengy` CLI.
+This guide walks through the integrated `zengy` SDK, its headless and desktop bootstraps, built-in examples, and the CLI.
 
 ## 1. Prerequisites
 
@@ -11,7 +11,7 @@ This guide walks you through setting up `zengy`, running the built-in examples, 
 ## 2. Verify Your Environment
 
 ```bash
-# Run all 50+ test steps (core, C ABI, packages, scripting, 2D/3D, text)
+# Run the repository test suite
 zig build test --summary all
 
 # Cross-compile all Windows visual executables from Linux/macOS
@@ -25,7 +25,26 @@ zig build run-cli -Dcli-cmd=test-scenario
 
 ## 3. Composing an Application
 
-### Minimal Headless App (no SDL / GPU)
+New Zig applications should depend on `@import("zengy")` and use the bootstrap to select
+the standard profile. The headless profile is the default and has no SDL3/wgpu runtime
+dependency:
+
+```zig
+const std = @import("std");
+const zengy = @import("zengy");
+
+pub fn main() !void {
+    var app = zengy.App.init(std.heap.page_allocator, .{ .max_frames = 10 });
+    defer app.deinit();
+    try zengy.bootstrap.registerModules(&app, .{ .profile = .headless });
+    try app.run();
+}
+```
+
+The `@import("engine")` core remains supported for applications that need a custom,
+low-level module composition.
+
+### Custom Low-Level Headless Composition (no SDL / GPU)
 
 ```zig
 const std = @import("std");
@@ -58,30 +77,34 @@ pub fn main() !void {
 
 ### Visual 2D / UI / 3D App
 
-Register `window_sdl3.module()` and `graphics_wgpu.module()` instead of their headless counterparts, then hand the OS loop to `window_sdl3.runVisualLoop(&app)`:
+For the standard visual stack, use the desktop bootstrap. Build the project with
+`-Dzengy-profile=desktop`; the bootstrap registers SDL3, wgpu and the shared renderer stack.
+Install the pinned wgpu-native SDK as described above, and install SDL3 on Linux/macOS.
 
 ```zig
-try app.registerModule(window_sdl3.module());
-try app.registerModule(graphics_wgpu.module());
-try app.registerModule(scene.module());
-try app.registerModule(render_2d.module());
-try app.registerModule(ui_core.module());
+const std = @import("std");
+const zengy = @import("zengy");
 
-try app.resources.insert(window_sdl3.WindowConfig, .{
-    .title = "My Zengy Game",
-    .width = 1280,
-    .height = 720,
-    .resizable = true,
-});
-
-try app.initialize();
-try window_sdl3.runVisualLoop(&app);
+pub fn main() !void {
+    var app = zengy.App.init(std.heap.page_allocator, .{});
+    defer app.deinit();
+    try zengy.bootstrap.registerModules(&app, .{ .profile = .desktop });
+    try zengy.window_sdl3.runVisualLoop(&app);
+}
 ```
+
+Insert `zengy.window_sdl3.WindowConfig` into `app.resources` before calling
+`runVisualLoop` when you need a custom title, window size or resizable setting.
+
+For example, build a visual demo with `zig build run-visual-2d -Dzengy-profile=desktop`.
+SDK features such as `camera`, `input`, `scene` and `physics` are namespaces in the integrated
+SDK, not packages to install individually. `zengy add` is for standalone native plugins such
+as `physics-jolt` and `physics-rapier`.
 
 ## 4. Next Reading
 
 - [Package Catalog](../packages/README.md)
-- [PocketPy Python Scripting]( ../packages/scripting/python/README.md)
+- [PocketPy Python Scripting](../packages/scripting/python/README.md)
 - [wgpu Backend](../packages/graphics/wgpu/README.md)
 - [2D Renderer](../packages/render/2d/README.md) & [3D Renderer](../packages/render/3d/README.md)
 - [Releasing & Distribution Guide](releasing.md)

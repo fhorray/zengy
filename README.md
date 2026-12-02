@@ -1,7 +1,8 @@
 # Zig Modular Engine (`zengy`)
 
-**`zengy` is a headless-first, modular 2D/3D engine written in Zig.**  
-Start with a tiny, fast simulation core—then plug in only the capabilities your game, tool, or server actually needs.
+**`zengy` is a headless-first, modular 2D/3D engine written in Zig.**
+For a new Zig game, use the integrated `@import("zengy")` SDK and its headless or desktop
+bootstrap. The lower-level `@import("engine")` core remains available for custom compositions.
 
 ---
 
@@ -13,10 +14,14 @@ Most game engines force every project to carry a window manager, GPU driver, UI 
 
 1. **The Core is 100% Headless (`engine`)**  
    Out of the box, you get an Entity Component System (ECS), a deterministic frame/fixed-timestep loop, events, resources, and diagnostics—with **zero** dependencies on SDL, GPUs, UI, or scripting languages.
-2. **Everything Else is Optional & Replaceable**  
-   Want to open a window and draw 2D sprites or 3D meshes? Register the visual modules. Want to run the exact same game logic on a Linux server or in CI? Leave the visual modules out.
-3. **No Lock-In**  
-   Official packages (SDL3 windowing, wgpu-native rendering, 2D/3D renderers, UI, Lua, PocketPy/Python) are just regular plugins. You can omit them, mix and match them, or write your own in Zig or via the C ABI (`include/engine_extension.h`).
+2. **One SDK, Selectable Profiles**
+   The integrated SDK re-exports the official engine namespaces. Its headless bootstrap
+   provides simulation without SDL3 or wgpu; the desktop bootstrap composes SDL3, wgpu,
+   rendering and optional UI/lighting layers.
+3. **Replaceable Providers**
+   Engine features remain modular contracts. Backend modules can be selected in custom Zig
+   compositions, while independently installed native physics plugins and external C ABI
+   extensions remain optional (`include/engine_extension.h`).
 
 ---
 
@@ -38,72 +43,59 @@ zig build test
 # Try a headless 1,000-entity simulation (no window/GPU required)
 zig build run-headless
 
-# Try the visual demos (Windows x64 SDL3 bundled; Linux/macOS require system SDL3)
-zig build run-visual-2d          # 2D sprites, camera & mouse/WASD controls
-zig build run-visual-ui          # UI panels, buttons, text input & scrolling
-zig build run-visual-3d -Dzengy-profile=desktop # 3D meshes, depth buffer & camera movement
-zig build run-visual-playground  # Combined 2D scene + interactive UI overlay
-zig build run-visual-python      # Optional PocketPy (Python) script drawing on GPU
+# Provision the pinned wgpu-native SDK once for visual targets.
+python tools/wgpu/install_wgpu.py --output .deps/wgpu-native
+
+# Visual targets use the desktop SDK profile. Windows x64 SDL3 is fetched by the build;
+# Linux and macOS require system SDL3.
+zig build run-visual-2d -Dzengy-profile=desktop
+zig build run-visual-ui -Dzengy-profile=desktop
+zig build run-visual-3d -Dzengy-profile=desktop
+zig build run-visual-playground -Dzengy-profile=desktop
+zig build run-visual-python -Dzengy-profile=desktop
 ```
 
 ---
 
 ## Your First `zengy` App
 
-A minimal headless simulation takes only a few lines of Zig:
+A minimal headless application uses the integrated SDK and standard bootstrap:
 
 ```zig
 const std = @import("std");
-const engine = @import("engine");
-
-const Position = struct { x: f32, y: f32 };
-const Velocity = struct { dx: f32, dy: f32 };
-
-fn moveSystem(ctx: *engine.SystemContext) !void {
-    var q = try ctx.query(.{ .write = .{Position}, .read = .{Velocity} });
-    defer q.deinit();
-
-    while (q.next()) |row| {
-        const pos = row.write(Position);
-        const vel = row.read(Velocity);
-        pos.x += vel.dx * ctx.dt;
-        pos.y += vel.dy * ctx.dt;
-    }
-}
+const zengy = @import("zengy");
 
 pub fn main() !void {
-    var app = engine.App.init(std.heap.page_allocator, .{ .max_frames = 60 });
+    var app = zengy.App.init(std.heap.page_allocator, .{ .max_frames = 60 });
     defer app.deinit();
-
-    _ = try app.registerComponent(Position);
-    _ = try app.registerComponent(Velocity);
-    try app.scheduler.addSystem(.{ .name = "move", .stage = .update, .run = moveSystem });
-
-    const player = try app.world.spawn();
-    try app.world.set(player, Position, .{ .x = 0, .y = 0 });
-    try app.world.set(player, Velocity, .{ .dx = 10, .dy = 5 });
-
-    try app.run(); // Runs 60 deterministic frames headlessly
+    try zengy.bootstrap.registerModules(&app, .{ .profile = .headless });
+    try app.run();
 }
 ```
 
-When you are ready to add graphics, simply register the optional modules you want (for example `window_sdl3`, `graphics_wgpu`, `render_2d`, `render_3d`, or `ui_core`)—your `moveSystem` and components stay unchanged.
+For a visual app, build with `-Dzengy-profile=desktop` and call
+`zengy.bootstrap.registerModules(&app, .{ .profile = .desktop })`. The bootstrap selects the
+standard SDL3/wgpu renderer. Run the window event loop with
+`zengy.window_sdl3.runVisualLoop(&app)`; `RendererConfig` controls optional UI, Helios,
+debugging and picking tools. Use `@import("engine")` only when you want to assemble the
+lower-level core and modules yourself.
 
 ---
 
-## Available Building Blocks (All Optional)
+## Integrated SDK Features and Native Plugins
 
-| What you want to add | Official Package(s) | Notes |
+The namespaces below are available through `zengy.*`; do not install them one by one. The
+underlying modules remain composable in Zig. `zengy add` is for independent native plugin
+packages.
+
+| Feature | SDK namespaces | Notes |
 |---|---|---|
-| **Native Window & Input** | `window-sdl3` (or `window` for headless) | Resizable window, DPI scaling, keyboard, mouse, text input |
-| **GPU Rendering** | `graphics-wgpu` (or `graphics` for headless) | wgpu-native (Vulkan/DX12/Metal through one WebGPU API) with WGSL shaders, 2D batching, clipping, PBR Forward+ and Helios GI |
-| **2D Scenes & Sprites** | `scene` + `render-2d` | `Transform2D`, `Camera2D`, `Sprite`, `Visibility`, layer sorting |
-| **3D Scenes & glTF** | `render-3d` | `Transform3D`, `Camera3D`, `MeshRef`, glTF 2.0 loader, frustum culling |
-| **UI & Text** | `ui-core`, `ui-markup`, `text` | Shared retained UI IR (`ui-core`) for any frontend, HTML-like in-game markup (`ui-markup`), TTF text & icons ([ADR-0001](docs/adr/0001-layered-ui-architecture.md)) |
-| **Editor & Tooling UI** | `ui-widgets`, `ui-plume` | Visual-agnostic widget runtime + opinionated widget kit for editors, inspectors, and tooling |
-| **Scripting** | `scripting-host` + `scripting-lua` or `scripting-python` | Bring your own language, or opt into Lua 5.4 / PocketPy (Python) |
-| **C / Native Plugins** | `include/engine_extension.h` | Load `.dll` / `.so` / `.dylib` plugins dynamically at runtime |
-| **Automated Testing** | `testing` + `zengy` CLI | Deterministic TOML scenarios & offscreen framebuffer capture |
+| **Window & Input** | `zengy.window`, `zengy.input`, `zengy.window_sdl3` | Headless/software provider by default; SDL3 in desktop profile |
+| **Rendering** | `zengy.graphics`, `zengy.graphics_wgpu`, `zengy.render_2d`, `zengy.render_3d`, `zengy.prism`, `zengy.helios` | One wgpu device, WGSL, 2D/3D and optional indirect lighting |
+| **Simulation & Content** | `zengy.scene`, `zengy.prefab`, `zengy.assets`, `zengy.physics`, `zengy.camera`, `zengy.input` | Backend-neutral scene, assets and physics; optional physics solver plugins |
+| **UI & Scripting** | `zengy.ui_core`, `zengy.ui_widgets`, `zengy.ui_plume`, `zengy.scripting_host`, `zengy.scripting_lua`, `zengy.scripting_python` | Optional modules registered by the selected bootstrap or custom composition |
+| **Independent native physics plugins** | `physics-jolt`, `physics-rapier` | Current official `zengy add` packages; these are separate from the SDK namespaces |
+| **C ABI extensions** | `include/engine_extension.h` | Versioned `.dll` / `.so` / `.dylib` plugin boundary |
 
 ### Zero-Boilerplate Projects with `zengy` CLI
 
@@ -116,9 +108,9 @@ cd my-game
 zengy install
 zengy run
 
-# Or install individual official packages into ./packages/ for custom Zig builds
+# Install a native solver plugin only if the project needs one.
 zengy list-official
-zengy add physics
+zengy add physics-jolt
 ```
 
 ---

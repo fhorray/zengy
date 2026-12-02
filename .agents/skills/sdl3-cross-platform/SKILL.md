@@ -8,15 +8,19 @@ description: >-
 
 # SDL3 Cross-Platform Packaging & Linking
 
-`zengy` never stores prebuilt SDL3 binaries in git. Follow the platform rules below so end users and contributors do not hit missing-library errors.
+`zengy` never stores prebuilt SDL3 binaries in git. New Zig projects should use the integrated
+`@import("zengy")` SDK and select the desktop profile for visual builds. The CLI alias
+`zengy add window-sdl3` resolves to an SDK namespace; it does not install a separate package
+or provision SDL3. Follow the platform rules below so contributors and release bundles do not
+hit missing-library errors.
 
 ## Platform Matrix
 
 1. **Windows x64 (`windows-x86_64`)**
    - `build.zig.zon` pins `sdl3_win64` (`SDL3-3.4.20-win32-x64.zip`).
    - `build.zig` installs `SDL3.dll` into `zig-out/bin/` when building for `windows` + `x86_64`.
-   - `third_party/sdl3/zengy.toml` runs `zig fetch --save=sdl3_win64` and installs `SDL3.dll` via a `// zengy:begin sdl3` block in user `build.zig` files.
-   - `.github/workflows/release.yml` (`build-windows`) bundles `zengy.exe`, `zengy-runtime.exe`, and `SDL3.dll`.
+   - The engine build uses the pinned `sdl3_win64` dependency and installs `SDL3.dll` into `zig-out/bin/` for Windows x64 visual targets. The `third_party/sdl3/zengy.toml` manifest is a legacy/manual project hook, not an official `zengy add` package.
+   - `.github/workflows/release.yml` (`build-windows`) bundles `zengy.exe`, `zengy-runtime.exe`, `SDL3.dll`, and `wgpu_native.dll`.
 
 2. **macOS arm64 (`macos-aarch64`)**
    - Upstream `libsdl-org/SDL` releases macOS binaries only as `.dmg` (`SDL3-3.4.20.dmg`), which `zig fetch` cannot extract. Therefore `third_party/sdl3/zengy.toml` does not have a `macos-aarch64` `[[dependency]]` entry.
@@ -24,7 +28,7 @@ description: >-
    - **Native `zig build` of visual targets on macOS**: requires system SDL3 (`brew install sdl3`) for linking `zengy-runtime` and `examples/visual-*`.
 
 3. **Linux x64 (`linux-x86_64`)**
-   - `build-linux` in `.github/workflows/release.yml` ships only the `zengy` CLI (`zig build cli`), which does not link SDL3. Visual builds on Linux link the distro's system SDL3 package.
+   - `build-linux` in `.github/workflows/release.yml` builds and bundles the CLI and runtime with SDL3 and wgpu-native shared libraries. It smoke-tests an extracted archive in headless mode. Native visual builds on Linux use the distro's SDL3 development package.
 
 ## Rules & Pitfalls
 

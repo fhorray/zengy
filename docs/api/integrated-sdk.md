@@ -4,6 +4,10 @@ The public `zengy` module is a facade over the existing SDK modules. It re-expor
 
 Use the SDK dependency and supported bootstrap profiles instead of installing core namespaces one at a time. `zengy add camera`, `zengy add input`, `zengy add scene`, and other legacy core names now print their `zengy.*` namespace and do not copy duplicate package sources. The official CLI package list is reserved for independent native plugins such as `physics-jolt` and `physics-rapier`.
 
+For manifest-driven `game.toml` projects, the runtime profile selects the integrated SDK
+features. The `plugins` field is for separately built native shared-library paths; it does
+not accept SDK namespace names such as `scene` or `physics`.
+
 ## Profiles
 
 Build with `-Dzengy-profile=headless` (the default) or `-Dzengy-profile=desktop`. A headless build rejects a desktop startup request with `error.DesktopProfileNotEnabled` before registering modules. A desktop build can run either profile.
