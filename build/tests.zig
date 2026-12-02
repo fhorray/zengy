@@ -47,6 +47,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
 
     // Per-module test suites
     const test_step = b.step("test", "Run all per-module unit, integration, and C ABI tests");
+    for (examples.plugin_example_test_steps) |example_tests| test_step.dependOn(example_tests);
 
     const sdk_tests = b.addTest(.{ .root_module = zengy_mod });
     test_step.dependOn(&b.addRunArtifact(sdk_tests).step);

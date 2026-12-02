@@ -7,6 +7,7 @@ const Modules = @import("modules.zig").Modules;
 pub const Result = struct {
     install_c_plugin: *std.Build.Step.InstallArtifact,
     capture_check_step: *std.Build.Step,
+    plugin_example_test_steps: [3]*std.Build.Step,
 };
 
 /// Adds all examples. Returns the pieces the test suite depends on.
@@ -54,6 +55,37 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     fog_of_war_mod.addImport("engine", engine_mod);
     fog_of_war_mod.addImport("graphics", graphics_mod);
     fog_of_war_mod.addImport("prism", prism_mod);
+
+    const advanced_navigation_tests = addHeadlessPluginExample(
+        b,
+        target,
+        optimize,
+        engine_mod,
+        "advanced-navigation",
+        "examples/plugins/advanced-navigation/main.zig",
+        "run-advanced-navigation",
+        "test-advanced-navigation",
+    );
+    const occlusion_fade_tests = addHeadlessPluginExample(
+        b,
+        target,
+        optimize,
+        engine_mod,
+        "occlusion-fade",
+        "examples/plugins/occlusion-fade/main.zig",
+        "run-occlusion-fade",
+        "test-occlusion-fade",
+    );
+    const procedural_world_tests = addHeadlessPluginExample(
+        b,
+        target,
+        optimize,
+        engine_mod,
+        "procedural-world",
+        "examples/plugins/procedural-world/main.zig",
+        "run-procedural-world",
+        "test-procedural-world",
+    );
 
     // Headless ECS example (Phase 1 gate)
     const headless_mod = b.createModule(.{
@@ -855,5 +887,31 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     return .{
         .install_c_plugin = install_c_plugin,
         .capture_check_step = capture_check_step,
+        .plugin_example_test_steps = .{ advanced_navigation_tests, occlusion_fade_tests, procedural_world_tests },
     };
+}
+
+fn addHeadlessPluginExample(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    engine_mod: *std.Build.Module,
+    comptime slug: []const u8,
+    comptime source: []const u8,
+    comptime run_step_name: []const u8,
+    comptime test_step_name: []const u8,
+) *std.Build.Step {
+    const app_mod = b.createModule(.{ .root_source_file = b.path(source), .target = target, .optimize = optimize });
+    app_mod.addImport("engine", engine_mod);
+    const exe = b.addExecutable(.{ .name = slug, .root_module = app_mod });
+    b.installArtifact(exe);
+    const run = b.addRunArtifact(exe);
+    b.step(run_step_name, b.fmt("Run the headless {s} plugin example", .{slug})).dependOn(&run.step);
+
+    const tests_mod = b.createModule(.{ .root_source_file = b.path(source), .target = target, .optimize = optimize });
+    tests_mod.addImport("engine", engine_mod);
+    const tests = b.addTest(.{ .root_module = tests_mod });
+    const run_tests = b.addRunArtifact(tests);
+    b.step(test_step_name, b.fmt("Test the headless {s} plugin example", .{slug})).dependOn(&run_tests.step);
+    return &run_tests.step;
 }
