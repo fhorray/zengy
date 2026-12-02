@@ -13,7 +13,8 @@
 //! Run with: `zig build run-editor`
 
 const std = @import("std");
-const engine = @import("engine");
+const zengy = @import("zengy");
+const engine = zengy.engine;
 const window_sdl3 = @import("window_sdl3");
 const graphics = @import("graphics");
 const wgpu = @import("graphics_wgpu");

@@ -2,7 +2,8 @@
 """Lightweight architecture guard for zengy (see docs/adr/ADR-008-application-package-boundaries.md).
 
 Checks, without modifying any file:
-  * core (`src/`) does not import packages/apps/tools/examples through build wiring or relative paths;
+  * core (`src/core/`, `src/engine.zig`) does not import packages/apps/tools/examples through build wiring or relative paths;
+  * the explicit SDK facade/bootstrap boundary (`src/zengy.zig`, `src/bootstrap/`) may compose packages, but not apps/tools/examples;
   * packages do not depend on apps, tools, examples, projects, benchmarks or tests;
   * apps and tools do not import each other's sources;
   * no production module dependency cycles, and no package/core module can reach a forbidden layer indirectly;
@@ -26,10 +27,11 @@ import re
 import sys
 import tempfile
 
-LAYERS = ["src", "packages", "apps", "tools", "examples", "projects", "benchmarks", "tests"]
+LAYERS = ["src", "sdk", "packages", "apps", "tools", "examples", "projects", "benchmarks", "tests"]
 # layer -> layers it must not depend on in production code
 FORBIDDEN = {
     "src": {"packages", "apps", "tools", "examples", "projects", "benchmarks", "tests"},
+    "sdk": {"apps", "tools", "examples", "projects", "benchmarks", "tests"},
     "packages": {"apps", "tools", "examples", "projects", "benchmarks", "tests"},
     "apps": {"tools", "examples", "projects", "benchmarks", "tests"},
     "tools": {"apps", "examples", "projects", "benchmarks", "tests"},
@@ -46,6 +48,13 @@ def layer_of(path):
     """Top-level layer of a repo-relative posix path ('' for build-level files)."""
     top = path.split("/", 1)[0]
     return top if top in LAYERS else ""
+
+
+def module_layer(path):
+    """Treat the public facade and bootstrap as the only package-composing SDK layer."""
+    if path == "src/zengy.zig" or path.startswith("src/bootstrap/"):
+        return "sdk"
+    return layer_of(path)
 
 
 def read_build(root):
@@ -210,7 +219,7 @@ def check(root):
         mods, edges, unclassified = parse_build(text)
         notes += [f"unclassified edge: {u}" for u in unclassified]
         for a, b in edges:
-            la, lb = layer_of(mods[a]), layer_of(mods[b])
+            la, lb = module_layer(mods[a]), module_layer(mods[b])
             if la in FORBIDDEN and lb in FORBIDDEN[la]:
                 errors.append(f"build: {la} module '{a}' ({mods[a]}) imports {lb} module '{b}' ({mods[b]})")
         for u in unclassified:
@@ -219,7 +228,7 @@ def check(root):
         for a, b in edges:
             graph.setdefault(a, []).append(b)
         for a in mods:
-            la = layer_of(mods[a])
+            la = module_layer(mods[a])
             if la not in FORBIDDEN:
                 continue
             seen, queue = {a: None}, [a]

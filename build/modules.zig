@@ -6,6 +6,9 @@ const std = @import("std");
 /// Modules shared by the other build files. Field names match the local names used in `create`.
 pub const Modules = struct {
     engine_mod: *std.Build.Module,
+    zengy_mod: *std.Build.Module,
+    bootstrap_runtime_mod: *std.Build.Module,
+    default_plugins_mod: *std.Build.Module,
     c_abi_mod: *std.Build.Module,
     window_mod: *std.Build.Module,
     graphics_mod: *std.Build.Module,
@@ -30,6 +33,7 @@ pub const Modules = struct {
     camera_mod: *std.Build.Module,
     state_mod: *std.Build.Module,
     audio_mod: *std.Build.Module,
+    audio_sdl3_mod: *std.Build.Module,
     render_3d_mod: *std.Build.Module,
     gizmos_mod: *std.Build.Module,
     shapes_mod: *std.Build.Module,
@@ -61,9 +65,21 @@ pub const Modules = struct {
 
 /// Declares all modules and external dependency wiring for `target`/`optimize`.
 pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) Modules {
-    // Public Zig SDK module ("engine")
+    const selected_profile_name = b.option([]const u8, "zengy-profile", "SDK profile: headless or desktop") orelse "headless";
+    const selected_profile = std.meta.stringToEnum(@import("../src/bootstrap/profiles.zig").Profile, selected_profile_name) orelse
+        @panic("Invalid -Dzengy-profile value. Supported profiles: headless, desktop.");
+    const profile_options = b.addOptions();
+    profile_options.addOption([]const u8, "compiled_profile", selected_profile_name);
+
+    // Legacy headless core SDK module ("engine").
     const engine_mod = b.addModule("engine", .{
         .root_source_file = b.path("src/engine.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const zengy_mod = b.addModule("zengy", .{
+        .root_source_file = b.path(if (selected_profile == .desktop) "src/zengy.zig" else "src/zengy_headless.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -604,9 +620,75 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     graphics_wgpu_mod.addImport("window_sdl3", window_sdl3_mod);
     graphics_wgpu_mod.addImport("wgpu_gpu", wgpu_gpu_mod);
 
+    const bootstrap_runtime_mod = b.addModule("bootstrap_runtime", .{
+        .root_source_file = b.path(if (selected_profile == .desktop) "src/bootstrap/runtime.zig" else "src/bootstrap/runtime_headless.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    bootstrap_runtime_mod.addOptions("build_options", profile_options);
+    bootstrap_runtime_mod.addImport("engine", engine_mod);
+    bootstrap_runtime_mod.addImport("default_plugins", default_plugins_mod);
+    if (selected_profile == .desktop) {
+        bootstrap_runtime_mod.addImport("window_sdl3", window_sdl3_mod);
+        bootstrap_runtime_mod.addImport("graphics_wgpu", graphics_wgpu_mod);
+        bootstrap_runtime_mod.addImport("draw_2d", draw_2d_mod);
+        bootstrap_runtime_mod.addImport("gpu_3d", gpu_3d_mod);
+        bootstrap_runtime_mod.addImport("camera", camera_mod);
+        bootstrap_runtime_mod.addImport("render_3d", render_3d_mod);
+    }
+
+    zengy_mod.addImport("engine", engine_mod);
+    zengy_mod.addImport("default_plugins", default_plugins_mod);
+    zengy_mod.addImport("bootstrap_runtime", bootstrap_runtime_mod);
+    zengy_mod.addImport("window", window_mod);
+    zengy_mod.addImport("graphics", graphics_mod);
+    zengy_mod.addImport("assets", assets_mod);
+    zengy_mod.addImport("scene", scene_mod);
+    zengy_mod.addImport("prefab", prefab_mod);
+    zengy_mod.addImport("physics", physics_mod);
+    zengy_mod.addImport("ui_core", ui_core_mod);
+    zengy_mod.addImport("ui_markup", ui_markup_mod);
+    zengy_mod.addImport("ui_widgets", ui_widgets_mod);
+    zengy_mod.addImport("ui_plume", ui_plume_mod);
+    zengy_mod.addImport("scripting_host", scripting_host_mod);
+    zengy_mod.addImport("scripting_lua", scripting_lua_mod);
+    zengy_mod.addImport("scripting_python", scripting_python_mod);
+    zengy_mod.addImport("toml_format", toml_format_mod);
+    zengy_mod.addImport("json_format", json_format_mod);
+    zengy_mod.addImport("input", input_mod);
+    zengy_mod.addImport("input_haptics", input_haptics_mod);
+    zengy_mod.addImport("camera", camera_mod);
+    zengy_mod.addImport("state", state_mod);
+    zengy_mod.addImport("audio", audio_mod);
+    zengy_mod.addImport("render_3d", render_3d_mod);
+    zengy_mod.addImport("gizmos", gizmos_mod);
+    zengy_mod.addImport("shapes", shapes_mod);
+    zengy_mod.addImport("dev_tools", dev_tools_mod);
+    zengy_mod.addImport("picking", picking_mod);
+    zengy_mod.addImport("remote", remote_mod);
+    zengy_mod.addImport("log", log_mod);
+    zengy_mod.addImport("testing", testing_sdk_mod);
+    zengy_mod.addImport("file_watcher", file_watcher_mod);
+    zengy_mod.addImport("text", text_mod);
+    zengy_mod.addImport("render_2d", render_2d_mod);
+    zengy_mod.addImport("prism", prism_mod);
+    zengy_mod.addImport("helios", helios_mod);
+    if (selected_profile == .desktop) {
+        zengy_mod.addImport("window_sdl3", window_sdl3_mod);
+        zengy_mod.addImport("input_sdl3", input_sdl3_mod);
+        zengy_mod.addImport("audio_zaudio", audio_zaudio_mod);
+        zengy_mod.addImport("audio_sdl3", audio_sdl3_mod);
+        zengy_mod.addImport("draw_2d", draw_2d_mod);
+        zengy_mod.addImport("gpu_3d", gpu_3d_mod);
+        zengy_mod.addImport("wgpu_gpu", wgpu_gpu_mod);
+        zengy_mod.addImport("graphics_wgpu", graphics_wgpu_mod);
+    }
 
     return .{
         .engine_mod = engine_mod,
+        .zengy_mod = zengy_mod,
+        .bootstrap_runtime_mod = bootstrap_runtime_mod,
+        .default_plugins_mod = default_plugins_mod,
         .c_abi_mod = c_abi_mod,
         .window_mod = window_mod,
         .graphics_mod = graphics_mod,
@@ -631,6 +713,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .camera_mod = camera_mod,
         .state_mod = state_mod,
         .audio_mod = audio_mod,
+        .audio_sdl3_mod = audio_sdl3_mod,
         .render_3d_mod = render_3d_mod,
         .gizmos_mod = gizmos_mod,
         .shapes_mod = shapes_mod,

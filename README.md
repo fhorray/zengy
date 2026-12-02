@@ -41,7 +41,7 @@ zig build run-headless
 # Try the visual demos (Windows x64 SDL3 bundled; Linux/macOS require system SDL3)
 zig build run-visual-2d          # 2D sprites, camera & mouse/WASD controls
 zig build run-visual-ui          # UI panels, buttons, text input & scrolling
-zig build run-visual-3d          # 3D meshes, depth buffer & camera movement
+zig build run-visual-3d -Dzengy-profile=desktop # 3D meshes, depth buffer & camera movement
 zig build run-visual-playground  # Combined 2D scene + interactive UI overlay
 zig build run-visual-python      # Optional PocketPy (Python) script drawing on GPU
 ```

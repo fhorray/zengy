@@ -39,6 +39,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .link_libc = true,
     });
     runtime_mod.addImport("engine", engine_mod);
+    runtime_mod.addImport("zengy", mods.zengy_mod);
     runtime_mod.addImport("window", window_mod);
     runtime_mod.addImport("window_sdl3", window_sdl3_mod);
     runtime_mod.addImport("graphics", graphics_mod);
@@ -67,6 +68,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .link_libc = true,
     });
     editor_mod.addImport("engine", engine_mod);
+    editor_mod.addImport("zengy", mods.zengy_mod);
     editor_mod.addImport("window_sdl3", window_sdl3_mod);
     editor_mod.addImport("graphics", graphics_mod);
     editor_mod.addImport("graphics_wgpu", graphics_wgpu_mod);

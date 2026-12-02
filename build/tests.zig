@@ -6,6 +6,8 @@ const Modules = @import("modules.zig").Modules;
 /// Registers every test root. `examples` supplies the C plugin install and capture check steps.
 pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, mods: Modules, examples: @import("examples.zig").Result) void {
     const engine_mod = mods.engine_mod;
+    const zengy_mod = mods.zengy_mod;
+    const bootstrap_runtime_mod = mods.bootstrap_runtime_mod;
     const c_abi_mod = mods.c_abi_mod;
     const window_mod = mods.window_mod;
     const graphics_mod = mods.graphics_mod;
@@ -47,6 +49,11 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
 
     // Per-module test suites
     const test_step = b.step("test", "Run all per-module unit, integration, and C ABI tests");
+
+    const sdk_tests = b.addTest(.{ .root_module = zengy_mod });
+    test_step.dependOn(&b.addRunArtifact(sdk_tests).step);
+    const bootstrap_tests = b.addTest(.{ .root_module = bootstrap_runtime_mod });
+    test_step.dependOn(&b.addRunArtifact(bootstrap_tests).step);
 
     const addModuleTest = struct {
         fn add(

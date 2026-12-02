@@ -1,6 +1,6 @@
 # Optional Engine Packages (`packages/`)
 
-`packages/` contains all **optional, modular capabilities** built on top of the minimal headless core (`@import("engine")`).
+`packages/` contains all **optional, modular capabilities** built on top of the minimal headless core (`@import("engine")`). The integrated facade (`@import("zengy")`) re-exports the same core types and selected package namespaces for applications that want one SDK import.
 
 **Architectural Rule:** `src/core/` **never** imports anything from `packages/`. Applications and games opt into only the capabilities they need via `app.registerModule(...)`, and any community package can replace an official provider by implementing the same capability contract.
 
@@ -66,16 +66,18 @@ Related packages are grouped by category; the public package name used by `zengy
 
 Every Zig module declared with `b.addModule(...)` in `build/` has exactly one class. `tools/ci/check_architecture.py` fails when a module is missing here or an `installable` module has no matching CLI catalog entry.
 
-- `sdk`: the engine core module.
+- `sdk`: the headless `engine` core module or integrated `zengy` facade.
 - `installable`: a package users add with `zengy add <catalog name>`.
 - `source`: a public Zig module that needs a third-party Zig/C dependency declared in `build.zig.zon`, so it is used from the repository (or the Zig package) and is not offered by `zengy add`.
-- `internal`: an implementation detail of another package; not a supported import.
+- `internal`: an implementation detail of another package or SDK bootstrapping; not a supported import.
 
 Application-local modules (`editor_shell`, the editor `remote_adapter`, the runtime) are not SDK modules and are not listed. Third-party dependencies (`z_toml`, `lookout`, `yyjson`, `lua_c`, `zaudio`, `sdl3_win64`, PocketPy, SDL3 headers) are declared in `build.zig.zon` or under `third_party/`.
 
 | Module | Class | Catalog name |
 |---|---|---|
 | `engine` | sdk | |
+| `zengy` | sdk | |
+| `bootstrap_runtime` | internal | |
 | `window` | installable | `window` |
 | `window_sdl3` | installable | `window-sdl3` |
 | `graphics` | installable | `graphics` |

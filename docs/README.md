@@ -55,7 +55,7 @@ zig build run-visual-plume
 zig build run-visual-ui
 zig build run-visual-playground
 zig build run-visual-python
-zig build run-visual-3d
+zig build run-visual-3d -Dzengy-profile=desktop
 zig build run-visual-camera
 zig build run-visual-gamepad
 zig build run-visual-audio

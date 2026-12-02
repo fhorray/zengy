@@ -403,15 +403,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .optimize = optimize,
         .link_libc = true,
     });
-    visual_3d_mod.addImport("engine", engine_mod);
-    visual_3d_mod.addImport("window", window_mod);
-    visual_3d_mod.addImport("window_sdl3", window_sdl3_mod);
-    visual_3d_mod.addImport("graphics", graphics_mod);
-    visual_3d_mod.addImport("graphics_wgpu", graphics_wgpu_mod);
-    visual_3d_mod.addImport("draw_2d", draw_2d_mod);
-    visual_3d_mod.addImport("gpu_3d", gpu_3d_mod);
-    visual_3d_mod.addImport("camera", camera_mod);
-    visual_3d_mod.addImport("render_3d", render_3d_mod);
+    visual_3d_mod.addImport("zengy", mods.zengy_mod);
 
     const visual_3d_exe = b.addExecutable(.{
         .name = "visual-3d",

@@ -4,18 +4,17 @@
 //! `Camera3D` projection/culling in `.render_extract`, and a 2D HUD text overlay.
 //! Use WASD / Arrow keys to move the camera.
 //!
-//! Run with: `zig build run-visual-3d`
+//! Run with: `zig build run-visual-3d -Dzengy-profile=desktop`
 
 const std = @import("std");
-const engine = @import("engine");
-const window = @import("window");
-const window_sdl3 = @import("window_sdl3");
-const graphics = @import("graphics");
-const wgpu = @import("graphics_wgpu");
-const draw_2d = @import("draw_2d");
-const gpu_3d = @import("gpu_3d");
-const camera = @import("camera");
-const render_3d = @import("render_3d");
+const zengy = @import("zengy");
+const engine = zengy.engine;
+const window = zengy.window;
+const window_sdl3 = zengy.window_sdl3;
+const graphics = zengy.graphics;
+const gpu_3d = zengy.gpu_3d;
+const camera = zengy.camera;
+const render_3d = zengy.render_3d;
 
 const Demo3DState = struct {
     allocator: std.mem.Allocator,
@@ -96,12 +95,7 @@ pub fn main() !void {
     var app = engine.App.init(allocator, .{});
     defer app.deinit();
 
-    try app.registerModule(window_sdl3.module());
-    try app.registerModule(wgpu.module());
-    try app.registerModule(draw_2d.module());
-    try app.registerModule(gpu_3d.module());
-    try app.registerModule(camera.module());
-    try app.registerModule(render_3d.module());
+    try zengy.bootstrap.registerModules(&app, .{ .profile = .desktop });
 
     try app.resources.insert(window_sdl3.WindowConfig, .{
         .title = "Zengy — Phase E Visual 3D",
