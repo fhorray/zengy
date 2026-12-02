@@ -1,6 +1,6 @@
 # `official.physics.rapier` (`packages/physics/rapier`)
 
-Rapier3D (Rust) backend for `official.physics` (`packages/physics/core`).
+Rapier3D (Rust) backend for `official.physics` (`src/physics`).
 
 ## Requirements
 

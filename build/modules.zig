@@ -92,37 +92,37 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     const c_abi_mod = translate_c.createModule();
 
     // Optional packages (Phases 5-13)
-    const window_mod = b.addModule("window", .{
-        .root_source_file = b.path("packages/window/core/src/window.zig"),
+    const window_mod = b.createModule(.{
+        .root_source_file = b.path("src/platform/window/window.zig"),
         .target = target,
         .optimize = optimize,
     });
     window_mod.addImport("engine", engine_mod);
 
-    const graphics_mod = b.addModule("graphics", .{
-        .root_source_file = b.path("packages/graphics/core/src/graphics.zig"),
+    const graphics_mod = b.createModule(.{
+        .root_source_file = b.path("src/renderer/gpu/graphics.zig"),
         .target = target,
         .optimize = optimize,
     });
     graphics_mod.addImport("engine", engine_mod);
 
-    const ui_core_mod = b.addModule("ui_core", .{
-        .root_source_file = b.path("packages/ui/core/src/ui_core.zig"),
+    const ui_core_mod = b.createModule(.{
+        .root_source_file = b.path("src/ui/ui_core.zig"),
         .target = target,
         .optimize = optimize,
     });
     ui_core_mod.addImport("engine", engine_mod);
     ui_core_mod.addImport("graphics", graphics_mod);
 
-    const ui_markup_mod = b.addModule("ui_markup", .{
+    const ui_markup_mod = b.createModule(.{
         .root_source_file = b.path("packages/ui/markup/src/ui_markup.zig"),
         .target = target,
         .optimize = optimize,
     });
     ui_markup_mod.addImport("ui_core", ui_core_mod);
 
-    const ui_widgets_mod = b.addModule("ui_widgets", .{
-        .root_source_file = b.path("packages/ui/widgets/src/ui_widgets.zig"),
+    const ui_widgets_mod = b.createModule(.{
+        .root_source_file = b.path("src/ui/widgets/ui_widgets.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -131,8 +131,8 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     ui_widgets_mod.addImport("graphics", graphics_mod);
     ui_widgets_mod.addImport("ui_core", ui_core_mod);
 
-    const ui_plume_mod = b.addModule("ui_plume", .{
-        .root_source_file = b.path("packages/ui/plume/src/ui_plume.zig"),
+    const ui_plume_mod = b.createModule(.{
+        .root_source_file = b.path("src/ui/plume/ui_plume.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -142,36 +142,36 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     ui_plume_mod.addImport("ui_core", ui_core_mod);
     ui_plume_mod.addImport("ui_widgets", ui_widgets_mod);
 
-    const scripting_host_mod = b.addModule("scripting_host", .{
-        .root_source_file = b.path("packages/scripting/host/src/scripting_host.zig"),
+    const scripting_host_mod = b.createModule(.{
+        .root_source_file = b.path("src/scripting/scripting_host.zig"),
         .target = target,
         .optimize = optimize,
     });
     scripting_host_mod.addImport("engine", engine_mod);
 
-    const assets_mod = b.addModule("assets", .{
-        .root_source_file = b.path("packages/assets/src/assets.zig"),
+    const assets_mod = b.createModule(.{
+        .root_source_file = b.path("src/assets/assets.zig"),
         .target = target,
         .optimize = optimize,
     });
     assets_mod.addImport("engine", engine_mod);
 
-    const scene_mod = b.addModule("scene", .{
-        .root_source_file = b.path("packages/scene/src/scene.zig"),
+    const scene_mod = b.createModule(.{
+        .root_source_file = b.path("src/scene/scene.zig"),
         .target = target,
         .optimize = optimize,
     });
     scene_mod.addImport("engine", engine_mod);
 
-    const prefab_mod = b.addModule("prefab", .{
-        .root_source_file = b.path("packages/prefab/src/prefab.zig"),
+    const prefab_mod = b.createModule(.{
+        .root_source_file = b.path("src/scene/prefab/prefab.zig"),
         .target = target,
         .optimize = optimize,
     });
     prefab_mod.addImport("engine", engine_mod);
 
-    const physics_mod = b.addModule("physics", .{
-        .root_source_file = b.path("packages/physics/core/src/physics.zig"),
+    const physics_mod = b.createModule(.{
+        .root_source_file = b.path("src/physics/physics.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -200,16 +200,16 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .flags = &.{"-std=c11"},
     });
 
-    const toml_format_mod = b.addModule("toml_format", .{
-        .root_source_file = b.path("packages/formats/toml/src/toml_format.zig"),
+    const toml_format_mod = b.createModule(.{
+        .root_source_file = b.path("src/serialization/toml/toml_format.zig"),
         .target = target,
         .optimize = optimize,
     });
     toml_format_mod.addImport("engine", engine_mod);
     toml_format_mod.addImport("toml", z_toml_dep.module("toml"));
 
-    const json_format_mod = b.addModule("json_format", .{
-        .root_source_file = b.path("packages/formats/json/src/json_format.zig"),
+    const json_format_mod = b.createModule(.{
+        .root_source_file = b.path("src/serialization/json/json_format.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -217,16 +217,16 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     json_format_mod.addImport("engine", engine_mod);
     json_format_mod.addImport("yyjson_c", yyjson_c_mod);
 
-    const file_watcher_mod = b.addModule("file_watcher", .{
-        .root_source_file = b.path("packages/tooling/file-watcher/src/file_watcher.zig"),
+    const file_watcher_mod = b.createModule(.{
+        .root_source_file = b.path("src/platform/filesystem/file_watcher.zig"),
         .target = target,
         .optimize = optimize,
     });
     file_watcher_mod.addImport("engine", engine_mod);
     file_watcher_mod.addImport("lookout", lookout_dep.module("lookout"));
 
-    const testing_sdk_mod = b.addModule("testing_sdk", .{
-        .root_source_file = b.path("packages/testing/src/testing_sdk.zig"),
+    const testing_sdk_mod = b.addModule("zengy_testing", .{
+        .root_source_file = b.path("src/testing/testing_sdk.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -259,7 +259,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .flags = &.{"-std=c99"},
     });
 
-    const scripting_lua_mod = b.addModule("scripting_lua", .{
+    const scripting_lua_mod = b.createModule(.{
         .root_source_file = b.path("packages/scripting/lua/src/scripting_lua.zig"),
         .target = target,
         .optimize = optimize,
@@ -288,7 +288,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         break :blk mod;
     };
 
-    const scripting_python_mod = b.addModule("scripting_python", .{
+    const scripting_python_mod = b.createModule(.{
         .root_source_file = b.path("packages/scripting/python/src/scripting_python.zig"),
         .target = target,
         .optimize = optimize,
@@ -298,8 +298,8 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     scripting_python_mod.addImport("scripting_host", scripting_host_mod);
     scripting_python_mod.addImport("pocketpy_c", pocketpy_c_mod);
 
-    const default_plugins_mod = b.addModule("default_plugins", .{
-        .root_source_file = b.path("packages/default-plugins/src/default_plugins.zig"),
+    const default_plugins_mod = b.createModule(.{
+        .root_source_file = b.path("src/bootstrap/default_modules.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -315,37 +315,37 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     default_plugins_mod.addImport("toml_format", toml_format_mod);
     default_plugins_mod.addImport("json_format", json_format_mod);
 
-    const input_mod = b.addModule("input", .{
-        .root_source_file = b.path("packages/input/core/src/input.zig"),
+    const input_mod = b.createModule(.{
+        .root_source_file = b.path("src/platform/input/input.zig"),
         .target = target,
         .optimize = optimize,
     });
     input_mod.addImport("engine", engine_mod);
     input_mod.addImport("window", window_mod);
 
-    const input_haptics_mod = b.addModule("input_haptics", .{
-        .root_source_file = b.path("packages/input/haptics/src/haptics.zig"),
+    const input_haptics_mod = b.createModule(.{
+        .root_source_file = b.path("src/platform/input/haptics/haptics.zig"),
         .target = target,
         .optimize = optimize,
     });
     input_haptics_mod.addImport("engine", engine_mod);
 
-    const camera_mod = b.addModule("camera", .{
-        .root_source_file = b.path("packages/camera/src/camera.zig"),
+    const camera_mod = b.createModule(.{
+        .root_source_file = b.path("src/renderer/camera/camera.zig"),
         .target = target,
         .optimize = optimize,
     });
     camera_mod.addImport("engine", engine_mod);
 
-    const state_mod = b.addModule("state", .{
-        .root_source_file = b.path("packages/state/src/state.zig"),
+    const state_mod = b.createModule(.{
+        .root_source_file = b.path("src/core/state/state.zig"),
         .target = target,
         .optimize = optimize,
     });
     state_mod.addImport("engine", engine_mod);
 
-    const audio_mod = b.addModule("audio", .{
-        .root_source_file = b.path("packages/audio/core/src/audio.zig"),
+    const audio_mod = b.createModule(.{
+        .root_source_file = b.path("src/audio/audio.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -360,8 +360,8 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     camera_mod.addImport("input", input_mod);
     camera_mod.addImport("scene", scene_mod);
 
-    const render_3d_mod = b.addModule("render_3d", .{
-        .root_source_file = b.path("packages/render/3d/src/render_3d.zig"),
+    const render_3d_mod = b.createModule(.{
+        .root_source_file = b.path("src/renderer/render_3d/render_3d.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -369,31 +369,31 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     render_3d_mod.addImport("camera", camera_mod);
     render_3d_mod.addImport("scene", scene_mod);
 
-    const gizmos_mod = b.addModule("gizmos", .{
-        .root_source_file = b.path("packages/gizmos/src/gizmos.zig"),
+    const gizmos_mod = b.createModule(.{
+        .root_source_file = b.path("src/renderer/gizmos/gizmos.zig"),
         .target = target,
         .optimize = optimize,
     });
     gizmos_mod.addImport("engine", engine_mod);
     gizmos_mod.addImport("camera", camera_mod);
 
-    const shapes_mod = b.addModule("shapes", .{
-        .root_source_file = b.path("packages/shapes/src/shapes.zig"),
+    const shapes_mod = b.createModule(.{
+        .root_source_file = b.path("src/renderer/geometry/shapes.zig"),
         .target = target,
         .optimize = optimize,
     });
     shapes_mod.addImport("engine", engine_mod);
     shapes_mod.addImport("render_3d", render_3d_mod);
 
-    const dev_tools_mod = b.addModule("dev_tools", .{
-        .root_source_file = b.path("packages/dev-tools/src/dev_tools.zig"),
+    const dev_tools_mod = b.createModule(.{
+        .root_source_file = b.path("src/diagnostics/dev_tools.zig"),
         .target = target,
         .optimize = optimize,
     });
     dev_tools_mod.addImport("engine", engine_mod);
 
-    const picking_mod = b.addModule("picking", .{
-        .root_source_file = b.path("packages/picking/src/picking.zig"),
+    const picking_mod = b.createModule(.{
+        .root_source_file = b.path("src/interaction/picking/picking.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -402,27 +402,27 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     picking_mod.addImport("input", input_mod);
     picking_mod.addImport("render_3d", render_3d_mod);
 
-    const remote_mod = b.addModule("remote", .{
+    const remote_mod = b.createModule(.{
         .root_source_file = b.path("packages/remote/src/remote.zig"),
         .target = target,
         .optimize = optimize,
     });
-    const log_mod = b.addModule("log", .{
-        .root_source_file = b.path("packages/log/src/log.zig"),
+    const log_mod = b.createModule(.{
+        .root_source_file = b.path("src/diagnostics/logging/log.zig"),
         .target = target,
         .optimize = optimize,
     });
     log_mod.addImport("engine", engine_mod);
 
-    const prism_mod = b.addModule("prism", .{
-        .root_source_file = b.path("packages/render/prism/src/prism.zig"),
+    const prism_mod = b.createModule(.{
+        .root_source_file = b.path("src/renderer/prism/prism.zig"),
         .target = target,
         .optimize = optimize,
     });
     prism_mod.addImport("engine", engine_mod);
 
-    const helios_mod = b.addModule("helios", .{
-        .root_source_file = b.path("packages/render/helios/src/helios.zig"),
+    const helios_mod = b.createModule(.{
+        .root_source_file = b.path("src/renderer/helios/helios.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -437,7 +437,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     // SDL 3.4.20 (zlib) vendored in third_party/sdl3 (Windows x64 binaries).
     const sdl3_c_mod = blk: {
         const translate_sdl3 = b.addTranslateC(.{
-            .root_source_file = b.path("packages/window/sdl3/src/sdl3_bundle.h"),
+            .root_source_file = b.path("src/platform/backends/sdl3/sdl3_bundle.h"),
             .target = target,
             .optimize = optimize,
         });
@@ -449,8 +449,8 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         break :blk mod;
     };
 
-    const window_sdl3_mod = b.addModule("window_sdl3", .{
-        .root_source_file = b.path("packages/window/sdl3/src/window_sdl3.zig"),
+    const window_sdl3_mod = b.createModule(.{
+        .root_source_file = b.path("src/platform/backends/sdl3/window_sdl3.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -459,8 +459,8 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     window_sdl3_mod.addImport("window", window_mod);
     window_sdl3_mod.addImport("sdl3_c", sdl3_c_mod);
 
-    const input_sdl3_mod = b.addModule("input_sdl3", .{
-        .root_source_file = b.path("packages/input/sdl3/src/input_sdl3.zig"),
+    const input_sdl3_mod = b.createModule(.{
+        .root_source_file = b.path("src/platform/backends/sdl3/input/input_sdl3.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -470,8 +470,8 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     input_sdl3_mod.addImport("input_haptics", input_haptics_mod);
     input_sdl3_mod.addImport("sdl3_c", sdl3_c_mod);
 
-    const audio_sdl3_mod = b.addModule("audio_sdl3", .{
-        .root_source_file = b.path("packages/audio/sdl3/src/audio_sdl3.zig"),
+    const audio_sdl3_mod = b.createModule(.{
+        .root_source_file = b.path("src/audio/backends/sdl3/audio_sdl3.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -487,8 +487,8 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     const zaudio_pkg_mod = zaudio_dep.module("root");
     const miniaudio_lib = zaudio_dep.artifact("miniaudio");
 
-    const audio_zaudio_mod = b.addModule("audio_zaudio", .{
-        .root_source_file = b.path("packages/audio/zaudio/src/audio_zaudio.zig"),
+    const audio_zaudio_mod = b.createModule(.{
+        .root_source_file = b.path("src/audio/backends/zaudio/audio_zaudio.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -497,21 +497,21 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     audio_zaudio_mod.addImport("zaudio", zaudio_pkg_mod);
     audio_zaudio_mod.linkLibrary(miniaudio_lib);
 
-    const text_mod = b.addModule("text", .{
-        .root_source_file = b.path("packages/render/text/src/text.zig"),
+    const text_mod = b.createModule(.{
+        .root_source_file = b.path("src/renderer/text/text.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
-    text_mod.addIncludePath(b.path("packages/render/text/src"));
+    text_mod.addIncludePath(b.path("src/renderer/text/src"));
     text_mod.addCSourceFile(.{
-        .file = b.path("packages/render/text/src/ttf_impl.c"),
+        .file = b.path("src/renderer/text/ttf_impl.c"),
         .flags = &.{"-O2"},
     });
     text_mod.addImport("graphics", graphics_mod);
 
-    const render_2d_mod = b.addModule("render_2d", .{
-        .root_source_file = b.path("packages/render/2d/src/render_2d.zig"),
+    const render_2d_mod = b.createModule(.{
+        .root_source_file = b.path("src/renderer/render_2d/render_2d.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -522,8 +522,8 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
 
     // GPU executor for draw commands and sprite quads. Needs only the neutral graphics contract + text atlases.
     // GPU renderer for unlit meshes and gizmos (neutral graphics contract only).
-    const gpu_3d_mod = b.addModule("gpu_3d", .{
-        .root_source_file = b.path("packages/render/3d/src/gpu/gpu_3d.zig"),
+    const gpu_3d_mod = b.createModule(.{
+        .root_source_file = b.path("src/renderer/render_3d/gpu/gpu_3d.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -534,8 +534,8 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     gpu_3d_mod.addImport("dev_tools", dev_tools_mod);
     gpu_3d_mod.addImport("prism", prism_mod);
 
-    const draw_2d_mod = b.addModule("draw_2d", .{
-        .root_source_file = b.path("packages/render/2d/src/draw_2d.zig"),
+    const draw_2d_mod = b.createModule(.{
+        .root_source_file = b.path("src/renderer/render_2d/draw_2d.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -555,7 +555,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
 
     // Typed access to the pinned webgpu.h/wgpu.h for the Zig resource layer.
     const translate_wgpu = b.addTranslateC(.{
-        .root_source_file = b.path("packages/graphics/wgpu/src/wgpu_c.h"),
+        .root_source_file = b.path("src/renderer/gpu/wgpu/wgpu_c.h"),
         .target = target,
         .optimize = optimize,
     });
@@ -564,8 +564,8 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
 
     // Native device layer: the C bridge (surface/swapchain) plus the Zig implementation of
     // `graphics.gpu.GpuDevice`. Owns every wgpu-native call so renderers never see WGPU* types.
-    const wgpu_gpu_mod = b.addModule("wgpu_gpu", .{
-        .root_source_file = b.path("packages/graphics/wgpu/src/gpu_device.zig"),
+    const wgpu_gpu_mod = b.createModule(.{
+        .root_source_file = b.path("src/renderer/gpu/wgpu/gpu_device.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -578,13 +578,13 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     wgpu_gpu_mod.addIncludePath(wgpu_include);
     wgpu_gpu_mod.addLibraryPath(wgpu_lib);
     wgpu_gpu_mod.addCSourceFiles(.{
-        .files = &.{"packages/graphics/wgpu/src/bridge.c"},
+        .files = &.{"src/renderer/gpu/wgpu/bridge.c"},
         .flags = &.{"-std=c11"},
     });
     wgpu_gpu_mod.linkSystemLibrary("wgpu_native", .{ .preferred_link_mode = .dynamic });
 
-    const graphics_wgpu_mod = b.addModule("graphics_wgpu", .{
-        .root_source_file = b.path("packages/graphics/wgpu/src/graphics_wgpu.zig"),
+    const graphics_wgpu_mod = b.createModule(.{
+        .root_source_file = b.path("src/renderer/gpu/wgpu/graphics_wgpu.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -623,7 +623,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         bootstrap_renderer_mod.addImport("picking", picking_mod);
     }
 
-    const bootstrap_runtime_mod = b.addModule("bootstrap_runtime", .{
+    const bootstrap_runtime_mod = b.createModule(.{
         .root_source_file = b.path(if (selected_profile == .desktop) "src/bootstrap/runtime.zig" else "src/bootstrap/runtime_headless.zig"),
         .target = target,
         .optimize = optimize,
@@ -641,7 +641,6 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     }
 
     zengy_mod.addImport("engine", engine_mod);
-    zengy_mod.addImport("default_plugins", default_plugins_mod);
     zengy_mod.addImport("bootstrap_runtime", bootstrap_runtime_mod);
     zengy_mod.addImport("window", window_mod);
     zengy_mod.addImport("graphics", graphics_mod);

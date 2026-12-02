@@ -1,6 +1,6 @@
 # `official.physics.jolt` (`packages/physics/jolt`)
 
-Jolt Physics (v5.7.0, C++17) backend for `official.physics` (`packages/physics/core`).
+Jolt Physics (v5.7.0, C++17) backend for `official.physics` (`src/physics`).
 
 ## Features
 

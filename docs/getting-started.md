@@ -89,11 +89,11 @@ pub fn main() !void {
     var app = zengy.App.init(std.heap.page_allocator, .{});
     defer app.deinit();
     try zengy.bootstrap.registerModules(&app, .{ .profile = .desktop });
-    try zengy.window_sdl3.runVisualLoop(&app);
+    try zengy.platform.sdl3.window.runVisualLoop(&app);
 }
 ```
 
-Insert `zengy.window_sdl3.WindowConfig` into `app.resources` before calling
+Insert `zengy.platform.sdl3.window.WindowConfig` into `app.resources` before calling
 `runVisualLoop` when you need a custom title, window size or resizable setting.
 
 For example, build a visual demo with `zig build run-visual-2d -Dzengy-profile=desktop`.
@@ -105,6 +105,6 @@ as `physics-jolt` and `physics-rapier`.
 
 - [Package Catalog](../packages/README.md)
 - [PocketPy Python Scripting](../packages/scripting/python/README.md)
-- [wgpu Backend](../packages/graphics/wgpu/README.md)
-- [2D Renderer](../packages/render/2d/README.md) & [3D Renderer](../packages/render/3d/README.md)
+- [wgpu Backend](../src/renderer/gpu/wgpu/README.md)
+- [2D Renderer](../src/renderer/render_2d/README.md) & [3D Renderer](../src/renderer/render_3d/README.md)
 - [Releasing & Distribution Guide](releasing.md)

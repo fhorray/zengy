@@ -8,13 +8,13 @@ input and the native surface. SDL_GPU, SPIR-V and GLSL are gone from the build; 
 ## Layout
 
 ```
-packages/graphics/core    neutral contract: GpuDevice vtable, handles, descriptors, CommandRecorder,
+src/renderer/gpu    neutral contract: GpuDevice vtable, handles, descriptors, CommandRecorder,
                           FrameRenderer list, TextureStore, capture types (no backend types)
-packages/graphics/wgpu    provider: wgpu-native bridge (C), GpuDevice implementation, surface/swapchain, capture
-packages/render/2d        draw-command renderer (tessellation, batching, text/icons, clipping)
-packages/render/3d        unlit meshes + gizmos, PBR Forward+ renderer (src/gpu), WGSL in src/gpu/shaders
-packages/render/prism     orchestration/capabilities (the PBR renderer executes the passes)
-packages/render/helios    CPU BVH + solver; GPU probe update runs in render/3d (dynamic_gi_cs.wgsl)
+src/renderer/gpu/wgpu    provider: wgpu-native bridge (C), GpuDevice implementation, surface/swapchain, capture
+src/renderer/render_2d        draw-command renderer (tessellation, batching, text/icons, clipping)
+src/renderer/render_3d        unlit meshes + gizmos, PBR Forward+ renderer (src/gpu), WGSL in src/gpu/shaders
+src/renderer/prism     orchestration/capabilities (the PBR renderer executes the passes)
+src/renderer/helios    CPU BVH + solver; GPU probe update runs in render/3d (dynamic_gi_cs.wgsl)
 ```
 
 Renderers never talk to wgpu: each registers a `FrameRenderer` with `GraphicsDeviceService`, records neutral
@@ -53,7 +53,7 @@ allocation in the render path. Pipelines are created once per variant.
 
 ## Shaders
 
-WGSL is the source of truth (`packages/render/3d/src/gpu/shaders/*.wgsl`, plus hand-written WGSL next to each
+WGSL is the source of truth (`src/renderer/render_3d/gpu/shaders/*.wgsl`, plus hand-written WGSL next to each
 renderer). The PBR set was produced from the former GLSL with `tools/wgpu/port_shaders.py` (Naga 27.0.0 + a sampler
 splitter + bind-group remap) and then **validated by creating the pipelines on a real device**, which catches
 problems Naga's CLI does not (for example `subgroupBarrier` needing an optional feature, empty bind-group layouts

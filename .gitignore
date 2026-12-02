@@ -1,5 +1,8 @@
 .zig-cache/
-zig-out/
+zig-out
+zig-out-fast
+tests/golden/
+include/projects/
 *.o
 *.so
 *.dylib

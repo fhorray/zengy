@@ -76,7 +76,7 @@ pub fn main() !void {
 For a visual app, build with `-Dzengy-profile=desktop` and call
 `zengy.bootstrap.registerModules(&app, .{ .profile = .desktop })`. The bootstrap selects the
 standard SDL3/wgpu renderer. Run the window event loop with
-`zengy.window_sdl3.runVisualLoop(&app)`; `RendererConfig` controls optional UI, Helios,
+`zengy.platform.sdl3.window.runVisualLoop(&app)`; `RendererConfig` controls optional UI, Helios,
 debugging and picking tools. Use `@import("engine")` only when you want to assemble the
 lower-level core and modules yourself.
 
@@ -90,10 +90,10 @@ packages.
 
 | Feature | SDK namespaces | Notes |
 |---|---|---|
-| **Window & Input** | `zengy.window`, `zengy.input`, `zengy.window_sdl3` | Headless/software provider by default; SDL3 in desktop profile |
-| **Rendering** | `zengy.graphics`, `zengy.graphics_wgpu`, `zengy.render_2d`, `zengy.render_3d`, `zengy.prism`, `zengy.helios` | One wgpu device, WGSL, 2D/3D and optional indirect lighting |
-| **Simulation & Content** | `zengy.scene`, `zengy.prefab`, `zengy.assets`, `zengy.physics`, `zengy.camera`, `zengy.input` | Backend-neutral scene, assets and physics; optional physics solver plugins |
-| **UI & Scripting** | `zengy.ui_core`, `zengy.ui_widgets`, `zengy.ui_plume`, `zengy.scripting_host`, `zengy.scripting_lua`, `zengy.scripting_python` | Optional modules registered by the selected bootstrap or custom composition |
+| **Window & Input** | `zengy.platform.window`, `zengy.platform.input`, `zengy.platform.sdl3` | Headless/software provider by default; SDL3 in desktop profile |
+| **Rendering** | `zengy.renderer.gpu`, `zengy.renderer.wgpu`, `zengy.renderer.render_2d`, `zengy.renderer.render_3d`, `zengy.renderer.prism`, `zengy.renderer.helios` | One wgpu device, WGSL, 2D/3D and optional indirect lighting |
+| **Simulation & Content** | `zengy.scene.graph`, `zengy.scene.prefab`, `zengy.assets`, `zengy.physics`, `zengy.renderer.camera` | Backend-neutral scene, assets and physics; optional physics solver plugins |
+| **UI & Scripting** | `zengy.ui.core`, `zengy.ui.widgets`, `zengy.ui.plume`, `zengy.scripting.host`, `zengy.scripting.lua`, `zengy.scripting.python` | Integrated domains registered by the selected bootstrap or custom composition |
 | **Independent native physics plugins** | `physics-jolt`, `physics-rapier` | Current official `zengy add` packages; these are separate from the SDK namespaces |
 | **C ABI extensions** | `include/engine_extension.h` | Versioned `.dll` / `.so` / `.dylib` plugin boundary |
 

@@ -24,7 +24,7 @@ pub fn main(init: std.process.Init) !void {
 
     const manifest_bytes = try runtime_shared.readFileCwd(allocator, io, "game.toml");
     defer allocator.free(manifest_bytes);
-    var manifest = try zengy.toml_format.TomlService.parseGameManifest(allocator, manifest_bytes);
+    var manifest = try zengy.serialization.toml.TomlService.parseGameManifest(allocator, manifest_bytes);
     defer manifest.deinit(allocator);
 
     if (!std.mem.eql(u8, manifest.mode, "headless")) {

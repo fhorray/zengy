@@ -3,22 +3,22 @@ on:
   workflow_dispatch:
   push:
     paths:
-      - 'packages/graphics/wgpu/**'
+      - 'src/renderer/gpu/wgpu/**'
       - 'tools/wgpu/**'
       - 'examples/visual-wgpu/**'
-      - 'packages/window/sdl3/**'
+      - 'src/platform/backends/sdl3/**'
       - 'packages/render/**'
-      - 'packages/graphics/core/**'
+      - 'src/renderer/gpu/**'
       - 'build.zig'
       - '.github/workflows/wgpu-foundation.yml'
   pull_request:
     paths:
-      - 'packages/graphics/wgpu/**'
+      - 'src/renderer/gpu/wgpu/**'
       - 'tools/wgpu/**'
       - 'examples/visual-wgpu/**'
-      - 'packages/window/sdl3/**'
+      - 'src/platform/backends/sdl3/**'
       - 'packages/render/**'
-      - 'packages/graphics/core/**'
+      - 'src/renderer/gpu/**'
       - 'build.zig'
       - '.github/workflows/wgpu-foundation.yml'
 permissions:

@@ -1,95 +1,115 @@
 //! Headless public SDK facade (`@import("zengy")` in headless builds).
-//!
-//! Native provider namespaces are omitted from this profile so consumers can build
-//! the integrated SDK without SDL3 or wgpu-native development files.
 
-/// Legacy core SDK and canonical core type definitions.
-pub const engine = @import("engine");
-/// Official default optional module composition.
-pub const default_plugins = @import("default_plugins");
-/// Startup profiles and shared module composition.
-pub const bootstrap = @import("bootstrap_runtime");
-/// Window capability and service types.
-pub const window = @import("window");
-/// Backend-neutral graphics contracts and resources.
-pub const graphics = @import("graphics");
+/// Core engine and ECS types.
+pub const core = @import("engine");
+/// Backend-neutral platform capabilities.
+pub const platform = struct {
+    /// Window capability contract.
+    pub const window = @import("window");
+    /// Input actions and mappings.
+    pub const input = @import("input");
+    /// Input haptics contract.
+    pub const haptics = @import("input_haptics");
+};
+/// Renderer systems and backend-neutral GPU contracts.
+pub const renderer = struct {
+    /// GPU contract and resource types.
+    pub const gpu = @import("graphics");
+    /// Camera components and systems.
+    pub const camera = @import("camera");
+    /// 2D rendering extraction.
+    pub const render_2d = @import("render_2d");
+    /// 3D scene rendering.
+    pub const render_3d = @import("render_3d");
+    /// Prism render orchestration.
+    pub const prism = @import("prism");
+    /// Helios indirect lighting.
+    pub const helios = @import("helios");
+    /// Geometry primitives.
+    pub const geometry = @import("shapes");
+    /// Debug gizmos.
+    pub const gizmos = @import("gizmos");
+    /// Text rendering support.
+    pub const text = @import("text");
+};
+/// Scene graph and prefab functionality.
+pub const scene = struct {
+    /// Scene graph, transforms, and snapshots.
+    pub const graph = @import("scene");
+    /// Prefab authoring and instantiation.
+    pub const prefab = @import("prefab");
+};
 /// Asset loading and resource management.
 pub const assets = @import("assets");
-/// Scene data and serialization.
-pub const scene = @import("scene");
-/// Prefab support.
-pub const prefab = @import("prefab");
 /// Physics capability contracts.
 pub const physics = @import("physics");
-/// UI core contracts.
-pub const ui_core = @import("ui_core");
-/// UI markup frontend.
-pub const ui_markup = @import("ui_markup");
-/// UI widgets.
-pub const ui_widgets = @import("ui_widgets");
-/// Plume UI toolkit.
-pub const ui_plume = @import("ui_plume");
-/// Scripting host contracts.
-pub const scripting_host = @import("scripting_host");
-/// Lua scripting provider.
-pub const scripting_lua = @import("scripting_lua");
-/// Python scripting provider.
-pub const scripting_python = @import("scripting_python");
-/// Testing driver and capture APIs.
-pub const testing = @import("testing");
-/// File watcher adapter API.
-pub const file_watcher = @import("file_watcher");
-/// TOML format support.
-pub const toml_format = @import("toml_format");
-/// JSON format support.
-pub const json_format = @import("json_format");
-/// Input action and mapping APIs.
-pub const input = @import("input");
-/// Input haptics APIs.
-pub const input_haptics = @import("input_haptics");
-/// Camera components and systems.
-pub const camera = @import("camera");
-/// Application state management.
-pub const state = @import("state");
-/// Audio capability contracts.
+/// Backend-neutral audio contracts.
 pub const audio = @import("audio");
-/// 3D scene rendering components and extraction.
-pub const render_3d = @import("render_3d");
-/// Editor gizmo rendering support.
-pub const gizmos = @import("gizmos");
-/// 3D shapes and primitives.
-pub const shapes = @import("shapes");
-/// Development and diagnostics tools.
-pub const dev_tools = @import("dev_tools");
-/// Picking and hit testing.
-pub const picking = @import("picking");
-/// Remote development support.
+/// UI tree, widgets, and Plume toolkit.
+pub const ui = struct {
+    /// UI capability contracts.
+    pub const core = @import("ui_core");
+    /// Declarative markup frontend.
+    pub const markup = @import("ui_markup");
+    /// Standard widgets.
+    pub const widgets = @import("ui_widgets");
+    /// Plume toolkit.
+    pub const plume = @import("ui_plume");
+};
+/// Static and dynamic extension APIs.
+pub const plugins = struct {
+    /// Core module, service, resource, and lifecycle contracts.
+    pub const core = @import("engine");
+};
+/// Scripting host and language providers.
+pub const scripting = struct {
+    /// Language host contracts.
+    pub const host = @import("scripting_host");
+    /// Lua provider.
+    pub const lua = @import("scripting_lua");
+    /// Python provider.
+    pub const python = @import("scripting_python");
+};
+/// Diagnostics and structured logging.
+pub const diagnostics = struct {
+    /// Structured logging.
+    pub const logging = @import("log");
+    /// Runtime development diagnostics.
+    pub const tools = @import("dev_tools");
+};
+/// Serialization formats.
+pub const serialization = struct {
+    /// JSON adapters.
+    pub const json = @import("json_format");
+    /// TOML adapters.
+    pub const toml = @import("toml_format");
+};
+/// Interaction systems.
+pub const interaction = struct {
+    /// Pointer picking and hit testing.
+    pub const picking = @import("picking");
+};
+/// Test driver and visual capture utilities.
+pub const testing = @import("testing");
+/// Startup profiles and module composition.
+pub const bootstrap = @import("bootstrap_runtime");
+/// Remote development tools.
 pub const remote = @import("remote");
-/// Structured logging.
-pub const log = @import("log");
-/// Text rendering package.
-pub const text = @import("text");
-/// 2D rendering extraction.
-pub const render_2d = @import("render_2d");
-/// Prism rendering architecture.
-pub const prism = @import("prism");
-/// Helios indirect lighting support.
-pub const helios = @import("helios");
 
-/// Core application type, identical to `engine.App`.
-pub const App = engine.App;
-/// Core application configuration, identical to `engine.AppConfig`.
-pub const AppConfig = engine.AppConfig;
-/// ECS world type, identical to `engine.World`.
-pub const World = engine.World;
-/// Entity handle type, identical to `engine.EntityHandle`.
-pub const EntityHandle = engine.EntityHandle;
-/// Scheduler system context, identical to `engine.SystemContext`.
-pub const SystemContext = engine.SystemContext;
+/// Application type for custom compositions.
+pub const App = core.App;
+/// Application configuration.
+pub const AppConfig = core.AppConfig;
+/// ECS world type.
+pub const World = core.World;
+/// Entity handle type.
+pub const EntityHandle = core.EntityHandle;
+/// Scheduler system context.
+pub const SystemContext = core.SystemContext;
 
-test "headless facade aliases preserve core type identity" {
+test "integrated headless facade preserves core type identity" {
     const std = @import("std");
-    try std.testing.expect(App == engine.App);
-    try std.testing.expect(World == engine.World);
-    try std.testing.expect(EntityHandle == engine.EntityHandle);
+    try std.testing.expect(App == core.App);
+    try std.testing.expect(World == core.World);
+    try std.testing.expect(EntityHandle == core.EntityHandle);
 }

@@ -147,7 +147,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
 
     // Real-GPU conformance tests. Kept out of the default `test` step, which must run without a GPU.
     const gpu_test_mod = b.createModule(.{
-        .root_source_file = b.path("packages/graphics/wgpu/tests/all_gpu_tests.zig"),
+        .root_source_file = b.path("src/renderer/gpu/wgpu/tests/all_gpu_tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,

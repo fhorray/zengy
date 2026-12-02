@@ -4,11 +4,11 @@ const std = @import("std");
 const plugin_paths = @import("plugin_paths.zig");
 const hook_tracker = @import("hook_tracker.zig");
 const zengy = @import("zengy");
-const engine = zengy.engine;
-const scripting_host = zengy.scripting_host;
-const scripting_python = zengy.scripting_python;
-const scripting_lua = zengy.scripting_lua;
-const toml_format = zengy.toml_format;
+const engine = zengy.core;
+const scripting_host = zengy.scripting.host;
+const scripting_python = zengy.scripting.python;
+const scripting_lua = zengy.scripting.lua;
+const toml_format = zengy.serialization.toml;
 const physics = zengy.physics;
 
 const HeadlessScriptState = struct {

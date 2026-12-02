@@ -1,60 +1,46 @@
 ---
 name: zengy-architecture-and-packages
 description: >-
-  Architectural boundaries, module/capability/provider contracts, and package
-  layout rules for zengy. Use when adding or modifying core modules, official
-  packages under packages/, or capability interfaces.
+  Integrated engine domains, public SDK boundaries, optional package layout,
+  and dependency rules for zengy.
 ---
 
-# `zengy` Architecture & Package Layout
+# `zengy` Integrated Architecture
 
-## Non-Negotiable Architectural Rules
+## Breaking consolidation
 
-1. **Unidirectional dependency**: `src/core/` (`@import("engine")`) **never** imports anything from `packages/`. All higher-level features (windowing, GPU, physics, UI, scripting, rendering, assets, formats) live in `packages/` as optional modules.
-2. **Capabilities before implementations**: Core defines `App`, `World`, `Scheduler`, `EventBus`, `ResourceRegistry`, `ServiceRegistry`, and `ModuleGraph`. Contracts (`window`, `graphics`, `physics`, `scripting-host`, `ui-core`) define capabilities/vtables; concrete providers (`window-sdl3`, `graphics-wgpu`, `physics-jolt`, `physics-rapier`, `scripting-lua`, `scripting-python`) implement them without leaking backend types into core or game logic.
-3. **Agnostic & community-extensible by design**: `zengy` is backend- and workflow-agnostic. Every new feature must be architected so the community can extend, swap, or build on top of it—following the same pattern as `scripting-host` (plug in any language VM), `physics` (swap solvers), or `ui-core`/`ui-widgets` (author any UI frontend or editor kit). Expose clean capability contracts, registries, events, or C ABI extension points rather than hardcoding a single vendor, language, or workflow.
-4. **Headless-first**: Any game or test must run deterministically without a window or GPU when visual modules are omitted.
+On `refac/integrated-engine-architecture`, source compatibility with the former package namespaces and paths is not required. Do not add aliases, forwarding modules, wrappers, or duplicate implementations. Migrate first-party consumers to `@import("zengy")` and the canonical domain namespaces. Keep fundamental engine systems in `src/`; retain only the approved optional integrations in `packages/`:
 
-For new Zig applications, recommend `@import("zengy")` and `zengy.bootstrap.registerModules`
-with `.headless` or `.desktop`. The facade re-exports SDK namespaces; `@import("engine")`
-remains the low-level API for custom compositions. Do not describe SDK namespaces as packages
-that users must install one by one.
+- `physics/jolt`, `physics/rapier`
+- `scripting/lua`, `scripting/python`
+- `ui/markup`
+- `remote`
 
-## Layer Decision Procedure
+The architecture checker enforces these package roots. Do not create empty placeholder domains.
 
-1. Foundation required by the minimal headless engine → `src/core/`.
-2. Reusable capability or provider with application-independent semantics → `packages/`.
-3. Owns one application's UI, document state, workflow, selection or composition → that application under `apps/` (currently `apps/runtime`). An app directory is not a CLI-installable package.
-4. Automation for development, testing, installation or release → `tools/`.
-5. Only demonstrates an API → `examples/`; integration sandbox → `projects/`.
+## Domain boundaries
 
-Packages must never import `apps/`, `tools/`, `examples/` or tests. See `docs/adr/ADR-008-application-package-boundaries.md`; `tools/ci/check_architecture.py` enforces it.
+- `src/core/` owns engine lifecycle, ECS, scheduler, resources, events, and module composition.
+- `src/platform/` owns platform contracts, input, filesystem support, and SDL3 providers.
+- `src/renderer/` owns renderer contracts, camera, geometry, 2D/3D rendering, GPU abstractions/providers, and extensions.
+- Other reusable engine domains live under `src/` (`assets`, `physics`, `audio`, `scene`, `interaction`, `ui`, `scripting`, `diagnostics`, `serialization`, and `testing`).
+- `src/zengy.zig` is the public SDK facade; `src/engine.zig` is the lower-level composition API.
+- `apps/` owns application workflows; `tools/` owns developer automation; `examples/` demonstrate supported public usage; `plugins/` is reserved for community/gameplay extensions.
 
-Every public `b.addModule` module must have a class row (`sdk`, `installable`, `source`, `internal`) in the "Module classification" table of `packages/README.md`; `installable` rows must match an entry in `tools/cli/catalog.zig`. The catalog currently contains the independent `physics-jolt` and `physics-rapier` plugins. Core SDK namespace names/aliases are integrated in `zengy` and are not installable packages. Adding a package means updating the build, that table, and (if installable) the catalog; the guard enforces it.
+Core and all integrated engine domains must not depend on `packages/`, applications, tools, examples, tests, benchmarks, or projects. Optional packages may depend on public engine APIs and third-party libraries, but never on apps, tools, examples, or tests. Applications and tools do not import each other's sources.
 
-## Package Directory Layout vs Public Names
+## Public modules and extensibility
 
-Related packages are grouped under category subdirectories in `packages/`, while public CLI names remain flat and hyphenated:
+Keep the public build module set small: `zengy`, `engine`, and `zengy_testing`. Use private `createModule` instances for implementation boundaries, platform isolation, native dependencies, and compile profiles. Do not make each engine subsystem a public build module merely because it has its own source directory.
 
-- `physics`: `physics` (`packages/physics/core`), `physics-jolt` (`packages/physics/jolt`), `physics-rapier` (`packages/physics/rapier`)
-- `window`: `window` (`packages/window/core`), `window-sdl3` (`packages/window/sdl3`)
-- `graphics`: `graphics` (`packages/graphics/core`), `graphics-wgpu` (`packages/graphics/wgpu`)
-- `render`: `render-2d` (`packages/render/2d`), `render-3d` (`packages/render/3d`), `text` (`packages/render/text`)
-- `ui`: `ui-core` (`packages/ui/core`), `ui-markup` (`packages/ui/markup`)
-- `scripting`: `scripting-host` (`packages/scripting/host`), `scripting-lua` (`packages/scripting/lua`), `scripting-python` (`packages/scripting/python`)
-- `formats` / `tooling`: `formats/toml`, `formats/json`, `tooling/file-watcher`
-- Flat: `assets`, `scene`, `testing`, `default-plugins`, `sdl3`
+Built-in systems should compose through typed APIs and the existing ECS, scheduler, event, and resource infrastructure. Preserve the dynamic service registry only for genuine runtime provider or binary plugin discovery. Keep native plugin ABI compatibility unless a separately authorized ABI change is required. Avoid introducing another general-purpose registry or lifecycle manager.
 
-## Checklist When Adding a New Official Package
+For new public declarations, add concise English `///` comments. Preserve deterministic initialization, rollback, shutdown ordering, ownership, serialized identifiers, and headless operation.
 
-1. Create `packages/<category>/<name>/src/`, `tests/`, and `README.md`.
-2. Register the module and its test suite in `build.zig` (`addModuleTest` in the `test` step).
-3. Register its public name, entry file, and summary in `OFFICIAL_PACKAGES` and `packageDir()` inside `tools/cli/main.zig`.
-4. Document the package and its capability ID in `packages/README.md`.
-5. If the package requires external platform artifacts in a user's `build.zig` project, add a validated `zengy.toml` manifest (see `tools/cli/pkg_manifest.zig`).
+## Adding an optional integration
 
-## Keeping Package READMEs Up to Date
-
-Whenever you add, remove, or significantly change a package's public API, widgets, capability contracts, or embedded assets (e.g., fonts, icons, shaders), **update that package's `README.md`** (and `packages/README.md` if its summary changed) in English as part of the same task:
-- Keep each package `README.md` concise and accurate (only document symbols, files, and behaviors that actually exist in the current code).
-- Include any embedded asset licenses/attribution if new fonts or third-party assets were added.
+1. Confirm it is independently removable without disabling a fundamental engine capability.
+2. Put it under one of the approved optional integration roots and keep its dependencies one-way toward engine APIs.
+3. Update its standalone build/manifest and the official CLI catalog only when it is genuinely installable.
+4. Update the package README and tests for the public behavior it adds.
+5. Run `python tools/ci/check_architecture.py` after changes to paths or build wiring.

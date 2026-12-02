@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import convert_shaders as cs  # noqa: E402
 
 SRC = 'packages/graphics/sdlgpu/src/shaders'
-OUT = 'packages/render/3d/src/gpu/shaders'
+OUT = 'src/renderer/render_3d/gpu/shaders'
 SUFFIX = {'.vert': '_vs', '.frag': '_fs', '.comp': '_cs'}
 STAGE = {'.vert': 'vert', '.frag': 'frag', '.comp': 'comp'}
 DECL = re.compile(r'@group\((\d+)\)\s*@binding\((\d+)\)')

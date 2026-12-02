@@ -1,6 +1,6 @@
 # External Plugins & Local Compilation Workflow (`zengy`)
 
-`zengy` keeps its core and contract packages (`src/core/`, `packages/physics/core/`, `packages/graphics/core/`, `packages/window/core/`, `packages/scripting/host/`) strictly agnostic. Concrete backends (physics solvers, scripting runtimes, audio backends, renderers) live as **external plugins** compiled on the user's machine by `zig`.
+`zengy` keeps its core and contract packages (`src/core/`, `src/physics/`, `src/renderer/gpu/`, `src/platform/window/`, `src/scripting/`) strictly agnostic. Concrete backends (physics solvers, scripting runtimes, audio backends, renderers) live as **external plugins** compiled on the user's machine by `zig`.
 
 ## 1. Design Principles
 

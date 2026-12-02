@@ -5,8 +5,8 @@
 #
 # Steps:
 #   1. zig build -Doptimize=ReleaseSafe            (CLI + runtime; plugins are built in ReleaseSafe too)
-#   2. zengy add --fork=<root> <spec>             for each line of projects/<project>/plugins.txt
-#   3. zengy install                              reads projects/<project>/game.toml (second install path)
+#   2. zengy add --fork=<root> <spec>             for each line of tests/projects/<project>/plugins.txt
+#   3. zengy install                              reads tests/projects/<project>/game.toml (second install path)
 #   4. zengy-runtime --headless --ticks N         must print status ok and physics_backend true
 # Exit code 0 only if every step passes.
 set -eu
@@ -21,14 +21,14 @@ NOBUILD=${3:-}
 usage() {
     echo "Usage: sh project.sh <project> [ticks] [--nobuild]"
     echo "Projects:"
-    for d in "$ROOT"/projects/*/; do
+    for d in "$ROOT"/tests/projects/*/; do
         [ -f "$d/game.toml" ] && echo "  $(basename "$d")"
     done
     exit 1
 }
 
 [ -n "$NAME" ] || usage
-PROJ="$ROOT/projects/$NAME"
+PROJ="$ROOT/tests/projects/$NAME"
 [ -f "$PROJ/game.toml" ] || { echo "[test] '$NAME' is not a project (no game.toml in $PROJ)"; usage; }
 
 if [ "$NOBUILD" != "--nobuild" ]; then

@@ -4,7 +4,7 @@
 Checks, without modifying any file:
   * core (`src/core/`, `src/engine.zig`) does not import packages/apps/tools/examples through build wiring or relative paths;
   * the explicit SDK facade/bootstrap boundary (`src/zengy.zig`, `src/bootstrap/`) may compose packages, but not apps/tools/examples;
-  * packages do not depend on apps, tools, examples, projects, benchmarks or tests;
+  * packages do not depend on apps, tools, examples, benchmarks or tests;
   * apps and tools do not import each other's sources;
   * no production module dependency cycles, and no package/core module can reach a forbidden layer indirectly;
   * apps do not import other apps (`apps/<a>` never imports `apps/<b>`);
@@ -27,14 +27,14 @@ import re
 import sys
 import tempfile
 
-LAYERS = ["src", "sdk", "packages", "apps", "tools", "examples", "projects", "benchmarks", "tests"]
+LAYERS = ["src", "sdk", "packages", "apps", "tools", "examples", "benchmarks", "tests"]
 # layer -> layers it must not depend on in production code
 FORBIDDEN = {
-    "src": {"packages", "apps", "tools", "examples", "projects", "benchmarks", "tests"},
-    "sdk": {"apps", "tools", "examples", "projects", "benchmarks", "tests"},
-    "packages": {"apps", "tools", "examples", "projects", "benchmarks", "tests"},
-    "apps": {"tools", "examples", "projects", "benchmarks", "tests"},
-    "tools": {"apps", "examples", "projects", "benchmarks", "tests"},
+    "src": {"packages", "apps", "tools", "examples", "benchmarks", "tests"},
+    "sdk": {"apps", "tools", "examples", "benchmarks", "tests"},
+    "packages": {"apps", "tools", "examples", "benchmarks", "tests"},
+    "apps": {"tools", "examples", "benchmarks", "tests"},
+    "tools": {"apps", "examples", "benchmarks", "tests"},
 }
 
 
@@ -144,6 +144,41 @@ def check_sources(root, errors):
 
 
 SHIPPED_LAYERS = {"src", "packages", "apps", "third_party"}
+
+# Breaking consolidation policy: packages are reserved for these independently
+# distributable integrations. Their directory grouping is part of the repository
+# contract, so an accidentally restored engine subsystem fails CI immediately.
+ALLOWED_PACKAGE_ROOTS = {
+    "packages/physics/jolt",
+    "packages/physics/rapier",
+    "packages/scripting/lua",
+    "packages/scripting/python",
+    "packages/ui/markup",
+    "packages/remote",
+}
+
+
+def check_package_layout(root, errors):
+    policy = os.path.join(root, "AGENTS.md")
+    if not os.path.isfile(policy) or "Breaking Consolidation Directive" not in open(policy, encoding="utf-8").read():
+        return
+    packages = os.path.join(root, "packages")
+    if not os.path.isdir(packages):
+        return
+    for current, dirs, files in os.walk(packages):
+        rel = os.path.relpath(current, root).replace(os.sep, "/")
+        dirs[:] = [d for d in dirs if d not in {".zig-cache", "zig-out", "zig-pkg", "target"}]
+        if rel == "packages":
+            continue
+        inside_allowed_root = any(rel == allowed or rel.startswith(allowed + "/") for allowed in ALLOWED_PACKAGE_ROOTS)
+        ancestor_of_allowed_root = any(allowed.startswith(rel + "/") for allowed in ALLOWED_PACKAGE_ROOTS)
+        if not inside_allowed_root and not ancestor_of_allowed_root:
+            if files or dirs:
+                errors.append(f"packages/: obsolete or unapproved package directory '{rel}'")
+            dirs[:] = []
+            continue
+        if files and not inside_allowed_root:
+            errors.append(f"packages/: files are stored above an approved integration root in '{rel}'")
 
 
 def check_paths(root, mods, errors):
@@ -257,6 +292,7 @@ def check(root):
             errors.append("build: module dependency cycle: " + " -> ".join(cyc))
     check_sources(root, errors)
     check_catalog(root, errors)
+    check_package_layout(root, errors)
     return errors, notes
 
 

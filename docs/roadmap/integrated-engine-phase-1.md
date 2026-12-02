@@ -9,7 +9,7 @@ This records the Phase 1 source inventory and baseline for the transition descri
 - Work branch: `refac/integrated-engine-architecture`
 - Repository was clean before implementation.
 - Zig: `0.17.1`, matching `build.zig.zon` and `AGENTS.md`.
-- SDL3: provider is `packages/window/sdl3`; the bundled Windows runtime is pinned to 3.4.20 in `build.zig.zon` and `third_party/sdl3/zengy.toml`. Linux builds link the system SDL3; no system SDL3 version/library was present in this environment.
+- SDL3: provider is `src/platform/backends/sdl3`; the bundled Windows runtime is pinned to 3.4.20 in `build.zig.zon` and `third_party/sdl3/zengy.toml`. Linux builds link the system SDL3; no system SDL3 version/library was present in this environment.
 - wgpu-native: pinned SDK release is v27.0.4.1 in `tools/wgpu/install_wgpu.py`; the SDK root defaults to `.deps/wgpu-native`. The header was absent at baseline and the verified SDK was installed later for desktop source/build checks.
 - Other pinned native/dependency inputs: `z_toml` 0.4.1, `lookout` 0.7.4, `yyjson` commit `be9bd74`, Lua 5.4.7, and `zaudio` 0.11.0-dev with miniaudio, as declared in `build.zig.zon` and package manifests.
 - Baseline `zig build test --summary all` and `zig build run-headless` could not configure because Zig's package fetcher returned `HttpConnectionClosing` for the pinned `z_toml`, `lookout`, `yyjson`, `lua_c`, and `zaudio` dependencies. No baseline test or headless output was produced. This is an environment fetch failure, not a source diagnostic.
@@ -19,7 +19,7 @@ This records the Phase 1 source inventory and baseline for the transition descri
 
 `build/modules.zig` is already the single module graph used by examples, tools, apps, and tests. At the base revision it declared 43 `b.addModule` SDK/provider/source modules and 118 direct module imports. The package classification and CLI names are maintained in `packages/README.md` and `tools/cli/catalog.zig`; categories and capability IDs are listed in the package catalog.
 
-The default bundle in `packages/default-plugins/src/default_plugins.zig` registers 13 modules: window, graphics, UI core, assets, scene, scripting host, TOML, JSON, camera, input, input haptics, state, and audio. The visual 3D example instead registered six modules directly: SDL3 window, wgpu graphics, draw 2D, GPU 3D, camera, and 3D render. The headless ECS example imports only `engine` and runs a 1,000-entity simulation for ten frames.
+The default bundle in `src/bootstrap/default_modules.zig` registers the built-in modules: window, graphics, UI core, assets, scene, scripting host, TOML, JSON, camera, input, input haptics, state, and audio. The visual 3D example instead registered six modules directly: SDL3 window, wgpu graphics, draw 2D, GPU 3D, camera, and 3D render. The headless ECS example imports only `engine` and runs a 1,000-entity simulation for ten frames.
 
 At the base revision, a repository search found 328 explicit `registerModule` calls, 160 dynamic service lookup/provider/owner references, 102 resource insertions, and 29 direct `scheduler.addSystem` registrations across packages, apps, and examples. These counts are source indicators, not runtime performance measurements. Build target wiring and package owners are recorded in `build/modules.zig`, `build/examples.zig`, `build/apps.zig`, `build/tests.zig`, and the package READMEs.
 

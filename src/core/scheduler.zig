@@ -229,6 +229,16 @@ pub const Scheduler = struct {
         self.dirty[s_idx] = true;
     }
 
+    /// Returns whether a system with this identifier is registered in any stage.
+    pub fn hasSystem(self: *const Scheduler, name: []const u8) bool {
+        for (self.stages) |stage| {
+            for (stage.items) |system| {
+                if (std.mem.eql(u8, system.name, name)) return true;
+            }
+        }
+        return false;
+    }
+
     pub fn buildStageSchedule(self: *Scheduler, stage: Stage) !void {
         const s_idx = @intFromEnum(stage);
         const systems = self.stages[s_idx].items;

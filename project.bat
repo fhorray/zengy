@@ -1,10 +1,10 @@
 @echo off
-rem Sandbox helper: builds zengy, installs the plugins listed in projects\<project>\plugins.txt and runs
+rem Sandbox helper: builds zengy, installs the plugins listed in tests\projects\<project>\plugins.txt and runs
 rem the project headless.
 rem
 rem   project.bat <project> [ticks] [nobuild]
 rem
-rem   <project>  folder under projects\ that contains game.toml (e.g. jolt-test)
+rem   <project>  folder under tests\projects\ that contains game.toml (e.g. jolt-test)
 rem   ticks      headless fixed-update ticks (default 60)
 rem   nobuild    skip "zig build -Doptimize=ReleaseSafe" (use the last build)
 rem
@@ -20,7 +20,7 @@ set "TICKS=%~2"
 if "%TICKS%"=="" set "TICKS=60"
 
 if "%NAME%"=="" goto usage
-set "PROJ=%ROOT%\projects\%NAME%"
+set "PROJ=%ROOT%\tests\projects\%NAME%"
 if not exist "%PROJ%\game.toml" (
     echo [test] '%NAME%' is not a project ^(no game.toml in %PROJ%^).
     goto usage
@@ -65,5 +65,5 @@ exit /b 0
 :usage
 echo Usage: project.bat ^<project^> [ticks] [nobuild]
 echo Projects:
-for /d %%D in ("%ROOT%\projects\*") do if exist "%%D\game.toml" echo   %%~nxD
+for /d %%D in ("%ROOT%\tests\projects\*") do if exist "%%D\game.toml" echo   %%~nxD
 exit /b 1

@@ -11,21 +11,21 @@ modules, never modifying `src/core/`.
 
 ---
 
-## 1. Window & Input (`official.window` — `packages/window/core/src/window.zig`)
+## 1. Window & Input (`official.window` — `src/platform/window/window.zig`)
 
 - **Provides:** `engine.window/1` (`WindowService`), `engine.input/1` (`InputService`)
 - **Key APIs:**
   - `WindowService`: `createWindow(desc)`, `getSize(handle)`, `resize(handle, w, h)`, `requestClose(handle)`, `shouldClose(handle)`, `destroyWindow(handle)`.
   - `InputService`: `beginFrame()`, `injectMouseMove(x, y)`, `injectMouseButton(btn, down)`, `injectKey(code, down)`, `isMouseDown(btn)`, `wasMouseClicked(btn)`, `isKeyDown(code)`, `wasKeyPressed(code)`.
 
-## 2. Graphics Device (`official.graphics` — `packages/graphics/core/src/graphics.zig`)
+## 2. Graphics Device (`official.graphics` — `src/renderer/gpu/graphics.zig`)
 
 - **Requires:** `engine.window/1`
 - **Provides:** `engine.graphics.device/1` (`GraphicsDeviceService`)
 - **Behavior:** Automatically sets `app.scheduler.render_extract_enabled = true` while active.
 - **Key APIs:** `createSurface(window_handle, w, h)`, `resizeSurface(target, w, h)`, `beginFrame(target)`, `submitDrawCommands(target, cmds)`, `present(target)`, `setDeviceAvailable(bool)` (returns `error.DeviceUnavailable` when lost).
 
-## 3. Retained UI Core (`official.ui.core` — `packages/ui/core/src/ui_core.zig`)
+## 3. Retained UI Core (`official.ui.core` — `src/ui/ui_core.zig`)
 
 - **Requires:** `engine.graphics.device/1`
 - **Provides:** `engine.ui.tree/1` (`UiTree`)
@@ -40,7 +40,7 @@ modules, never modifying `src/core/`.
 - **HTML-like Markup (`official.ui.markup` — `packages/ui/markup/src/ui_markup.zig`):**
   `ui_markup.parseIntoTree(allocator, html_src, &ui_tree)` — compiles declarative markup into `UiTree` IR.
 
-## 5. Scripting Host Protocol (`official.script.host` — `packages/scripting/host/src/scripting_host.zig`)
+## 5. Scripting Host Protocol (`official.script.host` — `src/scripting/scripting_host.zig`)
 
 - **Provides:** `engine.script.host/1` (`ScriptingHost`)
 - **Key APIs:**
@@ -50,7 +50,7 @@ modules, never modifying `src/core/`.
   - `host.unloadScript(handle)` / `host.destroyRuntime(runtime_idx)` (automatically revokes owned `EventBus` subscriptions and invalidates handles).
 - Scripts interact with the engine safely through `ScriptEngineBridge` (`spawnEntity`, `isEntityAlive`, `postEvent`, `subscribeEvent`, `log`).
 
-## 6. Asset Service (`official.assets` — `packages/assets/src/assets.zig`)
+## 6. Asset Service (`official.assets` — `src/assets/assets.zig`)
 
 - **Provides:** `engine.assets/1` (`AssetService`)
 - **Key APIs:**
@@ -60,7 +60,7 @@ modules, never modifying `src/core/`.
   - `svc.unload(handle) bool` / `svc.unloadIfUnreferenced(handle)` (bumps generation, invalidating stale handles)
   - `svc.addDependency(parent, dep)` / `svc.dependentsOf(handle)` (dependency graph with cycle detection)
 
-## 7. Scene & Transform Graph (`official.scene` — `packages/scene/src/scene.zig`)
+## 7. Scene & Transform Graph (`official.scene` — `src/scene/scene.zig`)
 
 - **Provides:** `engine.scene.2d/1`
 - **Components:** `Transform2D`, `Parent`, `HierarchyLinks`, `LocalTransform2D`, `GlobalTransform2D`, `LocalTransform3D`, `GlobalTransform3D`
@@ -68,7 +68,7 @@ modules, never modifying `src/core/`.
 - **Graph APIs (`graph.zig`):** `reparent` (cycle rejection + `preserve_world`), `despawnNode` (`cascade`, `orphan`, `reparent_to_parent`), `rebuildLinks`.
 - **Serialization:** `SceneSnapshot.capture(allocator, &world)` and `snap.restore(&target_world)`.
 
-## 8. Prefabs & Cell Streaming (`official.prefab` — `packages/prefab/src/prefab.zig`)
+## 8. Prefabs & Cell Streaming (`official.prefab` — `src/scene/prefab/prefab.zig`)
 
 - **Provides:** `engine.prefab/1` (`PrefabLibrary`)
 - **Key APIs:**
@@ -79,11 +79,11 @@ modules, never modifying `src/core/`.
 
 ## 9. Camera & Input (SDK namespaces)
 
-- **`zengy.camera` (`packages/camera/src/camera.zig`):** `Camera`, `Projection`, `CameraPose`, `CameraService` driving `render-2d` and `render-3d` view/projection matrices.
-- **`zengy.input` (`packages/input/core/src/input.zig`):** canonical keyboard, mouse, pointer, and wheel state is exposed from the shared window `InputService`; `Gamepads` retain generic button inputs, with `InputMap` action bindings.
-- **`zengy.input.haptics` / `zengy.input.sdl3`:** haptic service and SDL3 provider for dual-motor rumble and adaptive triggers.
+- **`zengy.renderer.camera` (`src/renderer/camera/camera.zig`):** `Camera`, `Projection`, `CameraPose`, `CameraService` driving `render-2d` and `render-3d` view/projection matrices.
+- **`zengy.platform.input` (`src/platform/input/input.zig`):** canonical keyboard, mouse, pointer, and wheel state is exposed from the shared window `InputService`; `Gamepads` retain generic button inputs, with `InputMap` action bindings.
+- **`zengy.platform.haptics` / `zengy.platform.sdl3.input`:** haptic service and SDL3 provider for dual-motor rumble and adaptive triggers.
 
-## 10. 3D Renderer Foundation (`official.render.3d` — `packages/render/3d/src/render_3d.zig`)
+## 10. 3D Renderer Foundation (`official.render.3d` — `src/renderer/render_3d/render_3d.zig`)
 
 - **Requires:** `engine.graphics.device/1`
 - **Provides:** `engine.render.3d/1` (`Render3DService`)

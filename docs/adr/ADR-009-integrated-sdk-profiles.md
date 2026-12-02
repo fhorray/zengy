@@ -4,6 +4,9 @@
 - **Date:** 2026-12-02
 - **Related:** ADR-001, ADR-002, ADR-003, ADR-008-application-package-boundaries.md
 
+> **Superseded in part:** ADR-010 removes the former flat subsystem namespaces, public subsystem
+> build modules, and legacy CLI feature aliases under the authorized breaking consolidation.
+
 ## Context
 
 The engine had a stable minimal core and many separately wired SDK modules, but new

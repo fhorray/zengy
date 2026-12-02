@@ -71,10 +71,6 @@ pub fn main(init: std.process.Init) !void {
         for (catalog.OFFICIAL_PACKAGES) |pkg| {
             std.debug.print("  - {s:<18} {s}\n", .{ pkg.name, pkg.summary });
         }
-        std.debug.print("\nIntegrated SDK features (no zengy add required):\n", .{});
-        for (catalog.INTEGRATED_FEATURES) |feature| {
-            std.debug.print("  - {s:<18} {s}\n", .{ feature.name, feature.namespace });
-        }
         return;
     }
 

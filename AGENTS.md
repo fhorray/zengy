@@ -2,6 +2,14 @@
 
 `zengy` is a headless-first, modular 2D/3D game engine written in **Zig `0.17.1`** (pinned in `build.zig.zon`).
 
+## Breaking Consolidation Directive (active on `refac/integrated-engine-architecture`)
+
+- **Backward compatibility is intentionally not required** for old SDK namespace layout, package paths, or internal package boundaries.
+- **Do not add aliases, wrappers, forwarding modules, or duplicated implementations** to preserve the previous architecture.
+- **Migrate consumers to the new integrated structure** under `src/` (apps, examples, tests, benchmarks, tools, docs) instead of preserving legacy paths.
+- Keep `packages/` only for optional independently distributable integrations (currently targeted: physics-jolt, physics-rapier, scripting-lua, scripting-python, ui-markup, remote).
+- Preserve behavior, determinism, lifecycle ordering, and plugin ABI compatibility where applicable; breaking architecture is authorized, silent functional regressions are not.
+
 ## Core Architecture Rules
 
 - **Strict unidirectional dependency**: `src/core/` (`@import("engine")`) **never** imports anything from `packages/`, SDL, GPU drivers, UI, or scripting VMs.
@@ -12,7 +20,7 @@
 
 ## Repository Layers
 
-- `src/core/` low-level core SDK; `packages/` reusable SDK namespaces and providers; `apps/runtime/` the manifest-driven runtime; `tools/` developer automation (`cli`, `ci`); `examples/`, `projects/`, `benchmarks/`, `tests/` demos, integration sandboxes, perf and fixtures. The integrated `@import("zengy")` facade and `zengy.bootstrap` are the recommended path for new Zig apps; `@import("engine")` remains available for custom composition. See `docs/adr/ADR-008-application-package-boundaries.md`.
+- `src/` is the integrated engine; `packages/` contains optional integrations; `apps/runtime/` is the manifest-driven runtime; `tools/` contains developer automation (`cli`, `ci`); `examples/`, `benchmarks/`, and `tests/` contain demonstrations, performance workloads, fixtures, and integration sandboxes under `tests/projects/`. The integrated `@import("zengy")` facade and `zengy.bootstrap` are the recommended path for new Zig apps; `@import("engine")` remains available for custom composition. See `docs/adr/ADR-008-application-package-boundaries.md`.
 - **Forbidden reverse dependencies**: core never imports packages; packages never import `apps/`, `tools/`, `examples/` or tests; apps and tools never import each other's sources (launching an executable is fine). Application-specific UI, documents, selection and workflow stay in the application until a concrete reuse need exists; do not create a package just to split a file.
 - Run `python3 tools/ci/check_architecture.py` after moving files or changing module wiring in `build.zig`.
 
@@ -30,7 +38,7 @@
   - `zig build run-headless`
   - `zig build run-cli`, `zig build run-cli -Dcli-cmd=packages`, `zig build run-cli -Dcli-cmd=test-scenario`
   - `zig build -Dtarget=x86_64-windows -Doptimize=ReleaseSafe --summary all`
-  - Sandbox CLI/plugin tests: `project.bat <project>` (Windows) or `sh project.sh <project>` (macOS/Linux) under `projects/`.
+  - Sandbox CLI/plugin tests: `project.bat <project>` (Windows) or `sh project.sh <project>` (macOS/Linux); fixtures live under `tests/projects/`.
 
 ## Cross-Platform & Packaging Rules
 

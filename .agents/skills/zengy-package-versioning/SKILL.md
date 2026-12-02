@@ -18,7 +18,9 @@ When modifying an existing official package under `packages/`, adding a new pack
 - **MINOR (`0.x.0`)**:
   - Backwards-compatible additions to a package: new widgets, new fields with defaults on existing config/descriptor structs, new optional `DrawCommand` variants, or new `zengy.toml` metadata.
   - Note: Upgrading `ui-core` with `SizeSpec`/`Layer`/new `UiNode` fields with defaults is a **MINOR** bump (`0.1.0` -> `0.2.0`) while keeping `"engine.ui.tree/1"`.
-- **MAJOR (`x.0.0` or capability `/N` bump)**:
+- **Breaking changes before `1.0.0`**:
+  - Increment MINOR and reset PATCH (for example `0.2.0` -> `0.3.0`). A pre-1.0 engine version does not promise a stable public API.
+- **MAJOR (`x.0.0`) after `1.0.0` or capability `/N` bump**:
   - Breaking changes to public Zig APIs, removed/renamed symbols, changed `Service` struct memory layout without defaults, or breaking C ABI changes (`AE_ABI_MAJOR` in `include/engine_extension.h`).
   - Increment the capability major version suffix (e.g., `"engine.ui.tree/1"` -> `"engine.ui.tree/2"`) whenever a registered service struct layout or contract breaks binary/semantic compatibility for consumers.
 
@@ -28,7 +30,7 @@ Always derive the engine SemVer (`build.zig.zon` `.version`) and GitHub release 
 
 - **`fix:` / `perf:` / `refactor:` / `docs:`** -> Bump **PATCH** (`v0.1.8` -> `v0.1.9`).
 - **`feat:`** -> Bump **MINOR** (`v0.1.9` -> `v0.2.0`, resetting PATCH to `0`).
-- **`feat!:` / `fix!:` / `BREAKING CHANGE:`** -> Bump **MAJOR** (`v0.2.0` -> `v1.0.0`, resetting MINOR and PATCH to `0`).
+- **`feat!:` / `fix!:` / `BREAKING CHANGE:`** -> Before `1.0.0`, bump MINOR (`v0.2.0` -> `v0.3.0`); after `1.0.0`, bump MAJOR (`v1.0.0` -> `v2.0.0`).
 
 ### Commit vs. Push / Release Discipline
 

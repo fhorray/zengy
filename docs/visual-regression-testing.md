@@ -8,7 +8,7 @@ and compares it with golden images.
 
 ```sh
 zig build capture-check     # render the scenarios, compare with tests/golden/visual-pbr, exit non-zero on regression
-zig build capture-update    # render the scenarios and overwrite the goldens (review the diff before committing)
+zig build capture-update    # render the scenarios and refresh the local goldens
 ```
 
 Both need a GPU and a window (the demo runs a normal visual loop). Outputs go to `zig-out/capture/`:
@@ -24,6 +24,10 @@ Environment variables read by the demo: `ZENGY_CAPTURE_DIR` (enables capture mod
 (default `tests/golden/visual-pbr`), `ZENGY_CAPTURE_UPDATE=1` (write goldens instead of comparing),
 `ZENGY_CAPTURE_FILTER=<text>` (run only scenarios whose name contains the text; with `UPDATE=1` this regenerates just
 those goldens, so one golden can change without rewriting the rest).
+
+Golden images and their statistics are local test baselines and are ignored by Git. Generate a baseline on the
+machine and GPU used for the check with `capture-update`; `capture-check` requires that local baseline. CI builds
+the visual examples but does not run this hardware-specific capture comparison.
 
 ## What is checked
 
@@ -71,7 +75,7 @@ Open `<scenario>.diff.png` next to `<scenario>.png`, then the matching `.hdr.png
 
 ## Code map
 
-- `packages/testing/src/render_regression.zig` (`testing_sdk.render_regression`): PNG codec (8-bit RGB, zlib), HDR
+- `src/testing/render_regression.zig` (`testing_sdk.render_regression`): PNG codec (8-bit RGB, zlib), HDR
   statistics, speckle, contrast and high-frequency metrics, image comparison. Pure Zig and provider-agnostic; it works on
   `graphics.CaptureImage`, the capture contract type in `graphics`, so any graphics provider can feed it.
 - `graphics_wgpu.requestCapture` / `takeCapture`: read back `final`, `hdr`, or `ssao`.

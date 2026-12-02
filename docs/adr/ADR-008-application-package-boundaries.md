@@ -17,7 +17,7 @@ Ownership is decided by layer:
 | Packages | `packages/` | Optional, reusable capabilities and providers with application-independent semantics. |
 | Applications | `apps/` | Product-specific composition, lifecycle, policies and workflows (currently `apps/runtime`). |
 | Tools | `tools/` | Developer automation (`cli`, `ci`). |
-| Examples / projects / tests | `examples/`, `projects/`, `tests/` | Demonstrations, integration sandboxes and fixtures. |
+| Examples / tests | `examples/`, `tests/` | Demonstrations, integration sandboxes (`tests/projects/`) and fixtures. |
 
 Dependency direction: core imports nothing above it; packages may import core and other packages (acyclic) but never applications, tools, examples or tests; applications may import core and packages; tools may import core and packages. Launching an executable (the CLI starting `zengy-runtime`) is not a source dependency. `tools/ci/check_architecture.py` enforces these rules.
 
@@ -38,7 +38,7 @@ Concrete changes:
 - `tools/runtime` is now `apps/runtime/src`; the `zengy-runtime` binary is unchanged.
 
 ## Source archive policy
-`build.zig.zon` `.paths` ships the SDK and its applications: `build`, `include`, `src`, `packages`, `third_party`, `apps`. `examples/`, `tools/`, `benchmarks/`, `tests/` and `projects/` are development-only and are not in the archive, so steps that need them (`run-*`, `cli`, `run-bench`, golden image checks) work only in a full checkout; declaring them is harmless because the build graph is lazy. The architecture guard fails if a shipped module root lives in a directory missing from `.paths`.
+`build.zig.zon` `.paths` ships the SDK and its applications: `build`, `include`, `src`, `packages`, `third_party`, `apps`. `examples/`, `tools/`, `benchmarks/` and `tests/` are development-only and are not in the archive, so steps that need them (`run-*`, `cli`, `run-bench`, golden image checks) work only in a full checkout; declaring them is harmless because the build graph is lazy. The architecture guard fails if a shipped module root lives in a directory missing from `.paths`.
 
 ## Alternatives considered
 - Keep all tooling as packages: leaves reverse dependencies and ships product policy as public API.
