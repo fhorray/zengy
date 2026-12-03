@@ -1498,9 +1498,9 @@ test "CommandBuffer.apply rejects conflicting layouts before mutating the world"
     try cmds.commands.append(testing.allocator, .{ .set_raw = .{
         .entity = e,
         .type_id = engine.World.comptimeTypeId(Position),
-        .type_name = @typeName(Position),
-        .alignment = @alignOf(Position),
+        .descriptor = engine.World.componentDescriptor(Position),
         .bytes = &.{ 1, 2, 3 },
+        .only_if_missing = false,
     } });
     try testing.expectError(error.ComponentLayoutMismatch, cmds.apply(&world, &events));
     try testing.expect(!world.has(e, Position));
@@ -2065,6 +2065,21 @@ test "Scheduler.parallelBatches groups only conflict-free, unordered systems" {
         }
     }
     try testing.expectEqual(@as(usize, 6), flat);
+}
+
+test "Scheduler isolates observer-triggering systems from worker batches" {
+    var sched = engine.scheduler.Scheduler.init(testing.allocator);
+    defer sched.deinit();
+    const noop = struct {
+        fn run(_: *engine.SystemContext) !void {}
+    }.run;
+    try sched.addSystem(.{ .name = "trigger", .run = noop, .thread_affinity = .worker, .triggers_observers = true });
+    try sched.addSystem(.{ .name = "neighbor", .run = noop, .thread_affinity = .worker });
+    var plan = try sched.parallelBatches(.update);
+    defer plan.deinit();
+    try testing.expectEqual(@as(usize, 2), plan.batchCount());
+    try testing.expectEqual(@as(usize, 1), plan.batch(0).len);
+    try testing.expectEqual(@as(usize, 1), plan.batch(1).len);
 }
 
 test "World.setGuidNamespace partitions GUIDs and is rejected once entities exist" {

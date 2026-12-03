@@ -12,6 +12,21 @@ pub const Transform = struct {
     scale: [3]f32 = .{ 1, 1, 1 },
 };
 
+/// Exact affine world transform with three column basis vectors and a translation.
+pub const AffineTransform = struct {
+    basis: [3][3]f32 = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } },
+    translation: [3]f32 = .{ 0, 0, 0 },
+
+    /// Transforms a local-space point into world space.
+    pub fn transformPoint(self: AffineTransform, point: [3]f32) [3]f32 {
+        return .{
+            self.translation[0] + self.basis[0][0] * point[0] + self.basis[1][0] * point[1] + self.basis[2][0] * point[2],
+            self.translation[1] + self.basis[0][1] * point[0] + self.basis[1][1] * point[1] + self.basis[2][1] * point[2],
+            self.translation[2] + self.basis[0][2] * point[0] + self.basis[1][2] * point[1] + self.basis[2][2] * point[2],
+        };
+    }
+};
+
 /// Transform channel animated by a clip track.
 pub const Channel = enum { translation, rotation, scale };
 
@@ -80,6 +95,10 @@ pub const AnimationClip = struct {
         }
         const owned = try self.allocator.dupe(Keyframe, keyframes);
         errdefer self.allocator.free(owned);
+        if (channel == .rotation) for (owned) |*key| {
+            const normalized = normalizeQuatChecked(key.value.rotation) orelse return error.InvalidQuaternion;
+            key.value.rotation = normalized;
+        };
         try self.tracks.append(self.allocator, .{ .bone_index = bone_index, .channel = channel, .keyframes = owned });
     }
 
@@ -100,9 +119,9 @@ pub const AnimationClip = struct {
     /// Applies all tracks at `time_s` to the supplied pose. Untracked channels retain their values.
     pub fn sample(self: *const AnimationClip, time_s: f32, pose: []Transform) !void {
         if (!std.math.isFinite(time_s)) return error.InvalidSampleTime;
+        for (self.tracks.items) |track| if (track.bone_index >= pose.len) return error.BoneIndexOutOfRange;
         const time = std.math.clamp(time_s, 0, self.duration_s);
         for (self.tracks.items) |track| {
-            if (track.bone_index >= pose.len) return error.BoneIndexOutOfRange;
             const value = sampleTrack(track.keyframes, time);
             switch (value) {
                 .translation => |v| pose[track.bone_index].translation = v,
@@ -122,6 +141,16 @@ pub const AnimationPlayer = struct {
 
     /// Moves through a clip and appends every crossed event. Large loop advances are bounded.
     pub fn advance(self: *AnimationPlayer, clip: *const AnimationClip, delta_s: f32, allocator: std.mem.Allocator, out_events: *std.ArrayList(EmittedEvent)) !void {
+        var staged_player = self.*;
+        var staged_events: std.ArrayList(EmittedEvent) = .empty;
+        defer staged_events.deinit(allocator);
+        try staged_player.advanceInPlace(clip, delta_s, allocator, &staged_events);
+        try out_events.ensureUnusedCapacity(allocator, staged_events.items.len);
+        out_events.appendSliceAssumeCapacity(staged_events.items);
+        self.* = staged_player;
+    }
+
+    fn advanceInPlace(self: *AnimationPlayer, clip: *const AnimationClip, delta_s: f32, allocator: std.mem.Allocator, out_events: *std.ArrayList(EmittedEvent)) !void {
         if (!self.playing or !std.math.isFinite(delta_s) or delta_s <= 0 or !std.math.isFinite(self.speed) or self.speed == 0) return;
         if (clip.duration_s == 0) {
             if (self.mode == .once) self.playing = false;
@@ -202,11 +231,12 @@ pub const Skeleton = struct {
         for (self.bones, output) |bone, *target| target.* = bone.bind_local;
     }
 
-    /// Computes global transforms in parent-before-child order without allocating.
-    pub fn computeGlobalPose(self: *const Skeleton, local: []const Transform, output: []Transform) !void {
+    /// Computes exact global affine transforms in parent-before-child order without allocating.
+    pub fn computeGlobalPose(self: *const Skeleton, local: []const Transform, output: []AffineTransform) !void {
         if (local.len != self.bones.len or output.len != self.bones.len) return error.PoseSizeMismatch;
         for (self.bones, 0..) |bone, index| {
-            output[index] = if (bone.parent) |parent| compose(output[parent], local[index]) else local[index];
+            const local_affine = affineFromTransform(local[index]);
+            output[index] = if (bone.parent) |parent| composeAffine(output[parent], local_affine) else local_affine;
         }
     }
 };
@@ -227,8 +257,13 @@ pub fn blendPose(from: []const Transform, to: []const Transform, weight: f32, ou
 fn sampleTrack(frames: []const Keyframe, time_s: f32) Value {
     if (time_s <= frames[0].time_s) return frames[0].value;
     if (time_s >= frames[frames.len - 1].time_s) return frames[frames.len - 1].value;
-    var right: usize = 1;
-    while (right < frames.len and frames[right].time_s < time_s) : (right += 1) {}
+    var low: usize = 1;
+    var high = frames.len;
+    while (low < high) {
+        const mid = low + (high - low) / 2;
+        if (frames[mid].time_s < time_s) low = mid + 1 else high = mid;
+    }
+    const right = low;
     const left = right - 1;
     const alpha = (time_s - frames[left].time_s) / (frames[right].time_s - frames[left].time_s);
     return switch (frames[left].value) {
@@ -243,6 +278,17 @@ fn valueFinite(value: Value) bool {
         .translation, .scale => |v| finite3(v),
         .rotation => |v| finiteQuat(v),
     };
+}
+
+fn normalizeQuatChecked(q: Quat) ?Quat {
+    var length_squared: f32 = 0;
+    for (q) |component| {
+        if (!std.math.isFinite(component)) return null;
+        length_squared += component * component;
+    }
+    if (!std.math.isFinite(length_squared) or length_squared <= 1e-12) return null;
+    const inverse_length = 1.0 / @sqrt(length_squared);
+    return .{ q[0] * inverse_length, q[1] * inverse_length, q[2] * inverse_length, q[3] * inverse_length };
 }
 
 fn finite3(v: [3]f32) bool {
@@ -288,35 +334,34 @@ fn slerp(a_raw: Quat, b_raw: Quat, t: f32) Quat {
     return normalizeQuat(.{ a[0] * wa + b[0] * wb, a[1] * wa + b[1] * wb, a[2] * wa + b[2] * wb, a[3] * wa + b[3] * wb });
 }
 
-fn compose(parent: Transform, local: Transform) Transform {
-    const scaled = .{ local.translation[0] * parent.scale[0], local.translation[1] * parent.scale[1], local.translation[2] * parent.scale[2] };
-    const rotated = rotate(parent.rotation, scaled);
+fn affineFromTransform(transform: Transform) AffineTransform {
+    const q = normalizeQuat(transform.rotation);
+    const x = q[0];
+    const y = q[1];
+    const z = q[2];
+    const w = q[3];
+    const x2 = x + x;
+    const y2 = y + y;
+    const z2 = z + z;
     return .{
-        .translation = .{ parent.translation[0] + rotated[0], parent.translation[1] + rotated[1], parent.translation[2] + rotated[2] },
-        .rotation = multiplyQuat(parent.rotation, local.rotation),
-        .scale = .{ parent.scale[0] * local.scale[0], parent.scale[1] * local.scale[1], parent.scale[2] * local.scale[2] },
+        .basis = .{
+            .{ (1 - (y * y2 + z * z2)) * transform.scale[0], (x * y2 + w * z2) * transform.scale[0], (x * z2 - w * y2) * transform.scale[0] },
+            .{ (x * y2 - w * z2) * transform.scale[1], (1 - (x * x2 + z * z2)) * transform.scale[1], (y * z2 + w * x2) * transform.scale[1] },
+            .{ (x * z2 + w * y2) * transform.scale[2], (y * z2 - w * x2) * transform.scale[2], (1 - (x * x2 + y * y2)) * transform.scale[2] },
+        },
+        .translation = transform.translation,
     };
 }
 
-fn rotate(q_raw: Quat, v: [3]f32) [3]f32 {
-    const q = normalizeQuat(q_raw);
-    const u = [3]f32{ q[0], q[1], q[2] };
-    const uv = cross(u, v);
-    const uuv = cross(u, uv);
-    return .{ v[0] + 2 * (q[3] * uv[0] + uuv[0]), v[1] + 2 * (q[3] * uv[1] + uuv[1]), v[2] + 2 * (q[3] * uv[2] + uuv[2]) };
-}
-
-fn cross(a: [3]f32, b: [3]f32) [3]f32 {
-    return .{ a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
-}
-
-fn multiplyQuat(a: Quat, b: Quat) Quat {
-    return normalizeQuat(.{
-        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
-        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
-        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
-        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
-    });
+fn composeAffine(parent: AffineTransform, local: AffineTransform) AffineTransform {
+    var result = AffineTransform{};
+    for (0..3) |column| for (0..3) |row| {
+        result.basis[column][row] = parent.basis[0][row] * local.basis[column][0] +
+            parent.basis[1][row] * local.basis[column][1] +
+            parent.basis[2][row] * local.basis[column][2];
+    };
+    result.translation = parent.transformPoint(local.translation);
+    return result;
 }
 
 fn emitForward(clip: *const AnimationClip, from: f32, to: f32, allocator: std.mem.Allocator, output: *std.ArrayList(EmittedEvent)) !void {

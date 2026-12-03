@@ -229,8 +229,9 @@ pub const App = struct {
     /// Shuts down the application if still active and releases all owned subsystems.
     pub fn deinit(self: *App) void {
         if (self.state == .initialized or self.state == .running) {
-            self.shutdown();
+            self.shutdownInternal(true);
         }
+        self.world.destroyEntities();
         // Unload external C ABI plugins if shutdown() was not called (e.g. failed startup).
         self.deinitPluginHost();
         self.modules.deinit();
@@ -927,12 +928,18 @@ pub const App = struct {
 
     /// Executes `.shutdown` systems, drains remaining events, and stops modules in reverse order.
     pub fn shutdown(self: *App) void {
+        self.shutdownInternal(false);
+    }
+
+    fn shutdownInternal(self: *App, cleanup_world: bool) void {
         if (self.state == .stopped or self.state == .stopping or self.state == .initializing) return;
         self.state = .stopping;
 
         var ctx = self.makeSystemContext(0.0);
         self.scheduler.runStage(.shutdown, &ctx) catch {};
         _ = self.events.drain();
+
+        if (cleanup_world) self.world.destroyEntities();
 
         // Unload external C ABI plugins before stopping modules and unregistering their services.
         self.deinitPluginHost();

@@ -245,6 +245,47 @@ test "async asset import publishes on host and transfers artifact ownership" {
     try testing.expectEqual(assets.AssetRequestState.loaded, request.state());
 }
 
+test "discarding a completed async import releases its unclaimed artifact" {
+    const TextImporter = struct {
+        fn import(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {
+            return .{ .kind = try allocator.dupe(u8, "text/discarded"), .bytes = try allocator.dupe(u8, raw) };
+        }
+    };
+    var service = assets.AssetService.init(testing.allocator);
+    defer service.deinit();
+    try service.registerImporter(.{ .id = "discard", .extension = ".discard", .import_fn = TextImporter.import });
+    var pool = try engine.TaskPool.init(testing.allocator, testing.io, .{});
+    defer pool.deinit();
+    var request = try service.requestImport(&pool, "project://discard.discard", "owned bytes");
+    try testing.expectError(error.AssetImportAlreadyPending, service.requestImport(&pool, "project://discard.discard", "duplicate"));
+    try testing.expect(try pool.runOne());
+    request.deinit();
+    var retry = try service.requestImport(&pool, "project://discard.discard", "retry");
+    retry.deinit();
+}
+
+var owned_import_calls: u32 = 0;
+
+test "unregistering an importer waits for its owned tasks before callback unload" {
+    const OwnedImporter = struct {
+        fn import(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {
+            owned_import_calls += 1;
+            return .{ .kind = try allocator.dupe(u8, "owned"), .bytes = try allocator.dupe(u8, raw) };
+        }
+    };
+    owned_import_calls = 0;
+    var service = assets.AssetService.init(testing.allocator);
+    defer service.deinit();
+    try service.registerImporter(.{ .id = "owned", .extension = ".owned", .owner_id = 889, .import_fn = OwnedImporter.import });
+    var pool = try engine.TaskPool.init(testing.allocator, testing.io, .{});
+    defer pool.deinit();
+    var request = try service.requestImport(&pool, "project://task.owned", "data");
+    try testing.expectEqual(@as(usize, 1), service.unregisterImportersByOwner(889));
+    try testing.expectEqual(@as(u32, 0), owned_import_calls);
+    try testing.expectError(error.Canceled, request.complete());
+    request.deinit();
+}
+
 test "typed asset payloads decode once and refresh atomically on reload" {
     const NumberImporter = struct {
         fn import(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {

@@ -140,6 +140,8 @@ fn ObserverState(comptime T: type) type {
 pub const ObserverRegistry = struct {
     allocator: std.mem.Allocator,
     records: std.ArrayList(ObserverRecord) = .empty,
+    by_type: std.AutoHashMapUnmanaged(ObserverTypeId, std.ArrayListUnmanaged(ObserverId)) = .empty,
+    record_positions: std.AutoHashMapUnmanaged(ObserverId, usize) = .empty,
     next_id: ObserverId = 1,
     dispatch_depth: u32 = 0,
     closing: bool = false,
@@ -169,18 +171,33 @@ pub const ObserverRegistry = struct {
         if (self.closing) return error.ObserverRegistryClosed;
         const type_name = @typeName(T);
         const type_id = typeId(T);
-        for (self.records.items) |record| {
-            if (record.type_id == type_id and !std.mem.eql(u8, record.type_name, type_name)) {
-                return error.ObserverTypeIdCollision;
+        if (self.by_type.get(type_id)) |ids| {
+            if (ids.items.len > 0) {
+                const first_index = self.record_positions.get(ids.items[0]) orelse return error.ObserverIndexCorrupt;
+                if (!std.mem.eql(u8, self.records.items[first_index].type_name, type_name)) return error.ObserverTypeIdCollision;
             }
         }
         const id = self.next_id;
-        self.next_id = std.math.add(ObserverId, id, 1) catch return error.ObserverIdExhausted;
+        const next_id = std.math.add(ObserverId, id, 1) catch return error.ObserverIdExhausted;
+
+        try self.records.ensureUnusedCapacity(self.allocator, 1);
+        try self.record_positions.ensureUnusedCapacity(self.allocator, 1);
+        try self.by_type.ensureUnusedCapacity(self.allocator, 1);
+        const type_entry = try self.by_type.getOrPut(self.allocator, type_id);
+        const is_new_type = !type_entry.found_existing;
+        if (is_new_type) type_entry.value_ptr.* = .empty;
+        errdefer if (is_new_type) {
+            if (self.by_type.fetchRemove(type_id)) |removed| {
+                var values = removed.value;
+                values.deinit(self.allocator);
+            }
+        };
+        try type_entry.value_ptr.ensureUnusedCapacity(self.allocator, 1);
 
         const state = try self.allocator.create(ObserverState(T));
         errdefer self.allocator.destroy(state);
         state.* = .{ .callback = callback, .owner_id = owner_id, .user_data = user_data };
-        try self.records.append(self.allocator, .{
+        self.records.appendAssumeCapacity(.{
             .id = id,
             .owner_id = owner_id,
             .type_id = type_id,
@@ -189,22 +206,20 @@ pub const ObserverRegistry = struct {
             .invoke = ObserverState(T).invoke,
             .destroy = ObserverState(T).destroy,
         });
+        self.record_positions.putAssumeCapacity(id, self.records.items.len - 1);
+        self.by_type.getPtr(type_id).?.appendAssumeCapacity(id);
+        self.next_id = next_id;
         return id;
     }
 
     /// Removes one registration. Returns false for unknown or already removed IDs.
     pub fn unsubscribe(self: *ObserverRegistry, id: ObserverId) bool {
         if (self.closing) return false;
-        for (self.records.items, 0..) |*record, index| {
-            if (record.id != id or record.pending_remove) continue;
-            if (self.dispatch_depth > 0) {
-                record.pending_remove = true;
-            } else {
-                self.removeAt(index);
-            }
-            return true;
-        }
-        return false;
+        const index = self.record_positions.get(id) orelse return false;
+        const record = &self.records.items[index];
+        if (record.pending_remove) return false;
+        if (self.dispatch_depth > 0) record.pending_remove = true else self.removeAt(index);
+        return true;
     }
 
     /// Removes all registrations owned by `owner_id`. Owner zero is reserved for unowned observers.
@@ -249,13 +264,13 @@ pub const ObserverRegistry = struct {
         if (self.dispatch_depth == std.math.maxInt(u32)) return error.ObserverDispatchDepthOverflow;
         const type_name = @typeName(T);
         const type_id = typeId(T);
-        for (self.records.items) |record| {
-            if (record.type_id == type_id and !std.mem.eql(u8, record.type_name, type_name)) {
-                return error.ObserverTypeIdCollision;
-            }
+        const ids = self.by_type.get(type_id) orelse return @as(usize, 0);
+        if (ids.items.len > 0) {
+            const first_index = self.record_positions.get(ids.items[0]) orelse return error.ObserverIndexCorrupt;
+            if (!std.mem.eql(u8, self.records.items[first_index].type_name, type_name)) return error.ObserverTypeIdCollision;
         }
 
-        const visible_count = self.records.items.len;
+        const visible_count = ids.items.len;
         self.dispatch_depth += 1;
         defer {
             self.dispatch_depth -= 1;
@@ -270,10 +285,13 @@ pub const ObserverRegistry = struct {
 
         var called: usize = 0;
         var index: usize = 0;
-        while (index < visible_count and index < self.records.items.len) : (index += 1) {
+        while (index < visible_count) : (index += 1) {
             if (self.closing) break;
-            const record = self.records.items[index];
-            if (record.pending_remove or record.type_id != type_id) continue;
+            const live_ids = self.by_type.get(type_id) orelse break;
+            if (index >= live_ids.items.len) break;
+            const record_index = self.record_positions.get(live_ids.items[index]) orelse continue;
+            const record = self.records.items[record_index];
+            if (record.pending_remove) continue;
             if (!std.mem.eql(u8, record.type_name, type_name)) return error.ObserverTypeIdCollision;
             try record.invoke(record.state, self, record.id, event, runtime);
             called += 1;
@@ -288,6 +306,19 @@ pub const ObserverRegistry = struct {
 
     fn removeAt(self: *ObserverRegistry, index: usize) void {
         const record = self.records.orderedRemove(index);
+        _ = self.record_positions.remove(record.id);
+        for (self.records.items[index..], index..) |shifted, shifted_index| {
+            self.record_positions.getPtr(shifted.id).?.* = shifted_index;
+        }
+        const ids = self.by_type.getPtr(record.type_id).?;
+        var id_index: usize = 0;
+        while (id_index < ids.items.len and ids.items[id_index] != record.id) : (id_index += 1) {}
+        std.debug.assert(id_index < ids.items.len);
+        _ = ids.orderedRemove(id_index);
+        if (ids.items.len == 0) {
+            ids.deinit(self.allocator);
+            _ = self.by_type.remove(record.type_id);
+        }
         record.destroy(self.allocator, record.state);
     }
 
@@ -306,6 +337,10 @@ pub const ObserverRegistry = struct {
         if (self.storage_released) return;
         for (self.records.items) |record| record.destroy(self.allocator, record.state);
         self.records.deinit(self.allocator);
+        self.record_positions.deinit(self.allocator);
+        var lists = self.by_type.valueIterator();
+        while (lists.next()) |ids| ids.deinit(self.allocator);
+        self.by_type.deinit(self.allocator);
         self.storage_released = true;
     }
 };
@@ -438,6 +473,22 @@ pub fn MessageQueue(comptime T: type) type {
                     .future => self.next_sequence,
                 },
             };
+        }
+
+        /// Releases messages before `reader`'s cursor so a `drop_newest` queue can accept new
+        /// values. Call only after every consumer that needs those messages has advanced; slower
+        /// readers will observe the discarded sequence range through `missed_before`.
+        pub fn discardConsumed(self: *Self, reader_ptr: *const Reader) !usize {
+            if (reader_ptr.queue != self) return error.ReaderFromDifferentQueue;
+            if (self.len == 0) return 0;
+            const oldest = self.oldestSequence();
+            const consumed_until = @min(reader_ptr.next_sequence, self.next_sequence);
+            if (consumed_until <= oldest) return 0;
+            const available: usize = @intCast(consumed_until - oldest);
+            const discarded = @min(self.len, available);
+            if (self.slots.len != 0) self.head = (self.head + discarded) % self.slots.len;
+            self.len -= discarded;
+            return discarded;
         }
 
         /// Number of values retained now.

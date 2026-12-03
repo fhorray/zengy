@@ -22,15 +22,32 @@ pub const Aabb3 = struct {
     max: [3]f32,
 
     pub fn contains(self: Aabb3, point: [3]f32) bool {
-        inline for (0..3) |axis| if (point[axis] < self.min[axis] or point[axis] > self.max[axis]) return false;
+        inline for (0..3) |axis| {
+            if (!std.math.isFinite(point[axis]) or !std.math.isFinite(self.min[axis]) or !std.math.isFinite(self.max[axis])) return false;
+            if (self.min[axis] > self.max[axis] or point[axis] < self.min[axis] or point[axis] > self.max[axis]) return false;
+        }
         return true;
     }
 
     pub fn intersects(self: Aabb3, other: Aabb3) bool {
-        inline for (0..3) |axis| if (self.min[axis] > other.max[axis] or self.max[axis] < other.min[axis]) return false;
+        inline for (0..3) |axis| {
+            if (!std.math.isFinite(self.min[axis]) or !std.math.isFinite(self.max[axis]) or
+                !std.math.isFinite(other.min[axis]) or !std.math.isFinite(other.max[axis])) return false;
+            if (self.min[axis] > self.max[axis] or other.min[axis] > other.max[axis] or
+                self.min[axis] > other.max[axis] or self.max[axis] < other.min[axis]) return false;
+        }
         return true;
     }
 };
+
+test "Aabb3 rejects non-finite points and bounds" {
+    const finite = Aabb3{ .min = .{ -1, -1, -1 }, .max = .{ 1, 1, 1 } };
+    const nan = std.math.nan(f32);
+    try std.testing.expect(!finite.contains(.{ nan, 0, 0 }));
+    try std.testing.expect(!finite.intersects(.{ .min = .{ nan, 0, 0 }, .max = .{ 2, 2, 2 } }));
+    try std.testing.expect(finite.contains(.{ 0, 0, 0 }));
+    try std.testing.expect(!finite.intersects(.{ .min = .{ 2, 2, 2 }, .max = .{ 3, 3, 3 } }));
+}
 
 /// 2D ray whose direction need not be normalized; hit values are ray parameters `t`.
 pub const Ray2 = struct { origin: [2]f32, direction: [2]f32 };

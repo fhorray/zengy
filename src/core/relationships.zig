@@ -20,6 +20,8 @@ pub fn RelationshipSet(comptime Relation: type) type {
         pub const Edge = struct {
             source: EntityHandle,
             target: EntityHandle,
+            source_position: u32,
+            target_position: u32,
         };
 
         const Index = struct {
@@ -62,26 +64,13 @@ pub fn RelationshipSet(comptime Relation: type) type {
                 return self.entries.getPtr(key).?;
             }
 
-            fn removeIndex(self: *Index, entity: EntityHandle, edge_index: u32) void {
+            fn removeIndexAt(self: *Index, entity: EntityHandle, position: u32) ?u32 {
                 const indices = self.entries.getPtr(entity.toU64()).?;
-                for (indices.items, 0..) |index, i| {
-                    if (index == edge_index) {
-                        _ = indices.swapRemove(i);
-                        return;
-                    }
-                }
-                unreachable;
-            }
-
-            fn replaceIndex(self: *Index, entity: EntityHandle, old_index: u32, new_index: u32) void {
-                const indices = self.entries.getPtr(entity.toU64()).?;
-                for (indices.items) |*index| {
-                    if (index.* == old_index) {
-                        index.* = new_index;
-                        return;
-                    }
-                }
-                unreachable;
+                const slot: usize = position;
+                std.debug.assert(slot < indices.items.len);
+                const moved = if (slot + 1 < indices.items.len) indices.items[indices.items.len - 1] else null;
+                _ = indices.swapRemove(slot);
+                return moved;
             }
 
             fn removeEmpty(self: *Index, allocator: std.mem.Allocator, entity: EntityHandle) void {
@@ -197,9 +186,18 @@ pub fn RelationshipSet(comptime Relation: type) type {
             defer incoming_bucket.deinit(self.allocator);
 
             const edge_index: u32 = @intCast(self.edges.items.len);
-            self.edges.appendAssumeCapacity(.{ .source = source, .target = target });
-            self.outgoing.commitAssumeCapacity(source, &outgoing_bucket).appendAssumeCapacity(edge_index);
-            self.incoming.commitAssumeCapacity(target, &incoming_bucket).appendAssumeCapacity(edge_index);
+            const source_indices = self.outgoing.commitAssumeCapacity(source, &outgoing_bucket);
+            const target_indices = self.incoming.commitAssumeCapacity(target, &incoming_bucket);
+            const source_position: u32 = @intCast(source_indices.items.len);
+            const target_position: u32 = @intCast(target_indices.items.len);
+            self.edges.appendAssumeCapacity(.{
+                .source = source,
+                .target = target,
+                .source_position = source_position,
+                .target_position = target_position,
+            });
+            source_indices.appendAssumeCapacity(edge_index);
+            target_indices.appendAssumeCapacity(edge_index);
             return true;
         }
 
@@ -263,14 +261,18 @@ pub fn RelationshipSet(comptime Relation: type) type {
         fn removeAt(self: *Self, edge_index: u32) void {
             const removed_edge = self.edges.items[edge_index];
             const last_index: u32 = @intCast(self.edges.items.len - 1);
-            self.outgoing.removeIndex(removed_edge.source, edge_index);
-            self.incoming.removeIndex(removed_edge.target, edge_index);
+            if (self.outgoing.removeIndexAt(removed_edge.source, removed_edge.source_position)) |moved_index| {
+                self.edges.items[moved_index].source_position = removed_edge.source_position;
+            }
+            if (self.incoming.removeIndexAt(removed_edge.target, removed_edge.target_position)) |moved_index| {
+                self.edges.items[moved_index].target_position = removed_edge.target_position;
+            }
 
             if (edge_index != last_index) {
                 const moved = self.edges.items[last_index];
                 self.edges.items[edge_index] = moved;
-                self.outgoing.replaceIndex(moved.source, last_index, edge_index);
-                self.incoming.replaceIndex(moved.target, last_index, edge_index);
+                self.outgoing.entries.getPtr(moved.source.toU64()).?.items[moved.source_position] = edge_index;
+                self.incoming.entries.getPtr(moved.target.toU64()).?.items[moved.target_position] = edge_index;
             }
             _ = self.edges.pop();
             self.outgoing.removeEmpty(self.allocator, removed_edge.source);

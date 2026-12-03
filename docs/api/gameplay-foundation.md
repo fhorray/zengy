@@ -26,7 +26,7 @@ Phase 4 adds CPU-only gameplay building blocks that can be exercised in headless
 
 ## Animation foundation (Phase 5 start)
 
-`engine.animation` begins the CPU-only animation layer. `AnimationClip` owns sorted channel tracks and timeline events; `AnimationPlayer` advances once or looping playback at positive or negative speed and reports crossed events into caller-allocated storage. Track sampling clamps to clip bounds, interpolates translation and scale linearly, and uses normalized quaternion slerp for rotation. `Skeleton` validates parent-before-child ordering and computes local-to-global transforms; `blendPose` combines two local poses.
+`engine.animation` begins the CPU-only animation layer. `AnimationClip` owns sorted channel tracks and timeline events; `AnimationPlayer` advances once or looping playback at positive or negative speed and reports crossed events into caller-allocated storage. Track sampling clamps to clip bounds, interpolates translation and scale linearly, and uses normalized quaternion slerp for rotation. `Skeleton` validates parent-before-child ordering and computes exact local-to-global affine transforms, preserving shear produced by rotated nonuniform scales; `blendPose` combines two local TRS poses.
 
 This initial slice deliberately has no asset import, animation graph, root motion, skinning matrices, or renderer integration. It has no dependency on SDL, GPU, or window modules.
 

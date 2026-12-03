@@ -75,6 +75,7 @@ pub const FieldDescriptor = struct {
     name: []const u8,
     field_type: FieldType,
     offset: usize = 0,
+    default_value: ?FieldValue = null,
 };
 
 pub const SchemaId = u64;
@@ -544,6 +545,7 @@ pub const TypeRegistry = struct {
         var cursor: usize = 0;
         var max_align: usize = 1;
         for (input_fields, 0..) |f, i| {
+            if (f.default_value) |value| if (@as(FieldType, value) != f.field_type) return error.InvalidFieldDefault;
             const f_align = f.field_type.alignment();
             if (f_align > max_align) max_align = f_align;
             cursor = std.mem.alignForward(usize, cursor, f_align);
@@ -553,6 +555,7 @@ pub const TypeRegistry = struct {
                 .name = fname_copy,
                 .field_type = f.field_type,
                 .offset = cursor,
+                .default_value = f.default_value,
             };
             initialized_fields += 1;
             cursor += f.field_type.byteSize();
@@ -613,7 +616,8 @@ pub const TypeRegistry = struct {
             cursor = std.mem.alignForward(usize, cursor, alignment);
             const registered = existing.fields[index];
             if (registered.field_type != field.field_type or registered.offset != cursor or
-                !std.mem.eql(u8, registered.name, field.name)) return false;
+                !std.mem.eql(u8, registered.name, field.name) or
+                !std.meta.eql(registered.default_value, field.default_value)) return false;
             cursor += field.field_type.byteSize();
         }
         return existing.byte_size == std.mem.alignForward(usize, cursor, max_align);
@@ -910,6 +914,15 @@ pub const TypeRegistry = struct {
         return error.FieldNotFound;
     }
 
+    /// Initializes reflected component storage with declared field defaults and zeroes elsewhere.
+    pub fn initializeComponentBytes(schema: ComponentSchema, bytes: []u8) !void {
+        if (bytes.len < schema.byte_size) return error.BufferTooSmall;
+        @memset(bytes[0..schema.byte_size], 0);
+        for (schema.fields) |field| {
+            if (field.default_value) |value| try setField(schema, bytes, field.name, value);
+        }
+    }
+
     pub const WorldDeserializeOptions = struct {
         unknown_policy: enum { error_on_unknown, skip_unknown } = .error_on_unknown,
     };
@@ -946,11 +959,24 @@ pub const TypeRegistry = struct {
         defer alive_entities.deinit(allocator);
 
         if (opts.entities) |selected| {
-            for (selected, 0..) |entity, index| {
-                if (!world.isAlive(entity)) return error.InvalidEntityHandle;
-                for (selected[0..index]) |previous| {
-                    if (std.meta.eql(previous, entity)) return error.DuplicateEntity;
+            if (selected.len <= 16) {
+                for (selected, 0..) |entity, index| {
+                    if (!world.isAlive(entity)) return error.InvalidEntityHandle;
+                    for (selected[0..index]) |previous| {
+                        if (std.meta.eql(previous, entity)) return error.DuplicateEntity;
+                    }
                 }
+            } else {
+                var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+                defer seen.deinit(allocator);
+                try seen.ensureTotalCapacity(allocator, @intCast(selected.len));
+                for (selected) |entity| {
+                    if (!world.isAlive(entity)) return error.InvalidEntityHandle;
+                    const entry = try seen.getOrPut(allocator, entity.toU64());
+                    if (entry.found_existing) return error.DuplicateEntity;
+                }
+            }
+            for (selected) |entity| {
                 try alive_entities.append(allocator, entity);
             }
         } else {
@@ -1117,6 +1143,23 @@ test "schema registrations reject conflicting layouts and preserve the latest ve
     try testing.expectEqual(@as(usize, 1), registry.unregisterByOwner(19));
     try testing.expectEqual(@as(u32, 2), registry.getLatest("audit", "Value").?.version);
     try testing.expectEqual(v2.schema_id, registry.getByName("audit.Value").?.schema_id);
+}
+
+test "reflected component initialization applies validated field defaults" {
+    const testing = std.testing;
+    var registry = TypeRegistry.init(testing.allocator);
+    defer registry.deinit();
+    const schema = try registry.registerSchema("audit", "Defaults", 1, .blittable, &.{
+        .{ .name = "health", .field_type = .i32_t, .default_value = .{ .i32_t = 100 } },
+        .{ .name = "enabled", .field_type = .bool_t, .default_value = .{ .bool_t = true } },
+    });
+    var bytes: [8]u8 = undefined;
+    try TypeRegistry.initializeComponentBytes(schema, &bytes);
+    try testing.expectEqual(@as(i32, 100), (try TypeRegistry.getField(schema, &bytes, "health")).i32_t);
+    try testing.expect((try TypeRegistry.getField(schema, &bytes, "enabled")).bool_t);
+    try testing.expectError(error.InvalidFieldDefault, registry.registerSchema("audit", "Invalid", 1, .blittable, &.{
+        .{ .name = "health", .field_type = .i32_t, .default_value = .{ .u32_t = 100 } },
+    }));
 }
 
 test "migration key conflicts cannot silently replace existing callbacks" {

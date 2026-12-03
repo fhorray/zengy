@@ -138,6 +138,56 @@ test "substates defer while inactive and transition under the active parent" {
     try testing.expect(app.resources.getConst(state.SubStateMachine(GameState, ChildState)).?.justEntered(.attacking));
 }
 
+test "substate flush dependency works when registered before its parent state" {
+    const ChildState = enum { idle, active };
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try state.registerSubState(&app, GameState, ChildState, .playing, .idle);
+    try state.registerState(&app, GameState, .menu);
+    app.resources.get(state.StateMachine(GameState)).?.set(.playing);
+    try app.tick(1.0 / 60.0);
+    try testing.expect(app.resources.getConst(state.SubStateMachine(GameState, ChildState)).?.parent_active);
+}
+
+test "state callbacks form an ordered barrier before fixed and gameplay updates" {
+    const Trace = struct { values: [5]u8 = .{ 0, 0, 0, 0, 0 }, len: usize = 0 };
+    const Systems = struct {
+        fn record(ctx: *engine.SystemContext, value: u8) void {
+            const trace = ctx.resources.get(Trace).?;
+            trace.values[trace.len] = value;
+            trace.len += 1;
+        }
+        fn exited(ctx: *engine.SystemContext) !void {
+            record(ctx, 1);
+        }
+        fn transitioned(ctx: *engine.SystemContext) !void {
+            record(ctx, 2);
+        }
+        fn entered(ctx: *engine.SystemContext) !void {
+            record(ctx, 3);
+        }
+        fn fixed(ctx: *engine.SystemContext) !void {
+            record(ctx, 4);
+        }
+        fn gameplay(ctx: *engine.SystemContext) !void {
+            record(ctx, 5);
+        }
+    };
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try state.registerState(&app, GameState, .menu);
+    try app.resources.insert(Trace, .{});
+    try state.addOnExitSystem(&app, GameState, .menu, "test.barrier.exit", Systems.exited);
+    try state.addOnTransitionSystem(&app, GameState, .menu, .playing, "test.barrier.transition", Systems.transitioned);
+    try state.addOnEnterSystem(&app, GameState, .playing, "test.barrier.enter", Systems.entered);
+    try app.addSystem(.{ .name = "test.barrier.fixed", .stage = .fixed_update, .run = Systems.fixed });
+    try app.addSystem(.{ .name = "test.barrier.gameplay", .stage = .update, .run = Systems.gameplay });
+    app.resources.get(state.StateMachine(GameState)).?.set(.playing);
+    try app.tick(1.0 / 60.0);
+    const trace = app.resources.getConst(Trace).?;
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5 }, trace.values[0..trace.len]);
+}
+
 test "state entry cleanup defers entity despawn to the command barrier" {
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();

@@ -591,6 +591,12 @@ pub const InputPlayback = struct {
         self.frame_index = 0;
         self.initialized = false;
     }
+
+    /// Ends playback early and restores hardware gamepad polling on the next input update.
+    pub fn stopWithGamepads(self: *InputPlayback, gamepads: *Gamepads) void {
+        _ = self;
+        gamepads.replay_active = false;
+    }
 };
 
 /// `.pre_update` system that advances gamepad edges and polls the selected backend.

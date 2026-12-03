@@ -143,11 +143,11 @@ pub const RemoteInspectorService = struct {
         } else if (std.mem.eql(u8, method, "diagnostics.get_metrics")) {
             return handleMetrics(self, app, allocator, id_val);
         } else if (std.mem.eql(u8, method, "simulation.pause")) {
-            return handleSimulation(self.integration, app, allocator, id_val, .pause);
+            return handleSimulation(self, app, allocator, id_val, .pause);
         } else if (std.mem.eql(u8, method, "simulation.resume")) {
-            return handleSimulation(self.integration, app, allocator, id_val, .resume_simulation);
+            return handleSimulation(self, app, allocator, id_val, .resume_simulation);
         } else if (std.mem.eql(u8, method, "simulation.step")) {
-            return handleSimulation(self.integration, app, allocator, id_val, .step);
+            return handleSimulation(self, app, allocator, id_val, .step);
         }
 
         return writeError(allocator, id_val, -32601, "Method not found");
@@ -203,7 +203,7 @@ fn handleDespawn(service: *const RemoteInspectorService, app: *engine.App, alloc
     return writeResultOk(allocator, id_val);
 }
 
-fn parseComponentTarget(app: *engine.App, params: ?std.json.Value) ?struct { entity: engine.EntityHandle, type_id: engine.ComponentTypeId, byte_size: usize } {
+fn parseComponentTarget(app: *engine.App, params: ?std.json.Value) ?struct { entity: engine.EntityHandle, type_id: engine.ComponentTypeId, schema: engine.reflection.ComponentSchema } {
     const entity = parseEntityFromParams(params) orelse return null;
     const p = params orelse return null;
     if (p != .object) return null;
@@ -211,7 +211,7 @@ fn parseComponentTarget(app: *engine.App, params: ?std.json.Value) ?struct { ent
     if (schema_value != .string) return null;
     const schema_id = app.types.name_to_schema.get(schema_value.string) orelse return null;
     const schema = app.types.getById(schema_id) orelse return null;
-    return .{ .entity = entity, .type_id = schema.component_type_id, .byte_size = schema.byte_size };
+    return .{ .entity = entity, .type_id = schema.component_type_id, .schema = schema };
 }
 
 fn handleInsertComponent(service: *const RemoteInspectorService, app: *engine.App, allocator: std.mem.Allocator, id_val: std.json.Value, params: ?std.json.Value) ![]u8 {
@@ -219,9 +219,9 @@ fn handleInsertComponent(service: *const RemoteInspectorService, app: *engine.Ap
     const target = parseComponentTarget(app, params) orelse return writeError(allocator, id_val, -32602, "Invalid component params");
     if (!app.world.isAlive(target.entity)) return writeError(allocator, id_val, -32001, "Entity not alive");
     if (app.world.getRawConst(target.entity, target.type_id) != null) return writeError(allocator, id_val, -32004, "Component already present");
-    const bytes = try allocator.alloc(u8, target.byte_size);
+    const bytes = try allocator.alloc(u8, target.schema.byte_size);
     defer allocator.free(bytes);
-    @memset(bytes, 0);
+    try engine.TypeRegistry.initializeComponentBytes(target.schema, bytes);
     try app.world.setRaw(target.entity, target.type_id, bytes);
     return writeResultOk(allocator, id_val);
 }
@@ -367,7 +367,9 @@ fn handleMetrics(service: *const RemoteInspectorService, app: *engine.App, alloc
     return buf.toOwnedSlice(allocator);
 }
 
-fn handleSimulation(integration: ?RemoteIntegration, app: *engine.App, allocator: std.mem.Allocator, id_val: std.json.Value, action: SimulationAction) ![]u8 {
+fn handleSimulation(service: *const RemoteInspectorService, app: *engine.App, allocator: std.mem.Allocator, id_val: std.json.Value, action: SimulationAction) ![]u8 {
+    if (try checkWritable(service, allocator, id_val)) |response| return response;
+    const integration = service.integration;
     const hooks = integration orelse return writeError(allocator, id_val, -32030, "Simulation control is not configured");
     const callback = hooks.simulation_control orelse return writeError(allocator, id_val, -32030, "Simulation control is not configured");
     callback(hooks.context, app, action) catch return writeError(allocator, id_val, -32031, "Simulation control failed");

@@ -22,6 +22,8 @@ pub const ShutdownMode = enum { drain, cancel_pending };
 pub const Config = struct {
     worker_count: usize = 0,
     queue_capacity: usize = 1024,
+    /// Maximum queued, running, and completed tasks whose handles have not been released.
+    task_capacity: usize = 4096,
 };
 
 /// Task submission metadata.
@@ -60,6 +62,7 @@ const TaskBase = struct {
     priority: TaskPriority,
     group_id: u64,
     sequence: u64,
+    all_index: usize,
 };
 
 /// A unique typed handle. Release it after completion to reclaim its result storage; it is valid
@@ -144,17 +147,17 @@ pub fn TaskHandle(comptime Result: type) type {
                 return error.TaskNotComplete;
             }
             const base = self.base;
-            for (pool.all_tasks.items, 0..) |task, index| {
-                if (task == base) {
-                    _ = pool.all_tasks.swapRemove(index);
-                    pool.unlock();
-                    base.destroy_fn(base, pool.allocator);
-                    self.* = undefined;
-                    return;
-                }
+            const index = base.all_index;
+            if (index >= pool.all_tasks.items.len or pool.all_tasks.items[index] != base) {
+                pool.unlock();
+                return error.TaskAlreadyReleased;
             }
+            const last_index = pool.all_tasks.items.len - 1;
+            _ = pool.all_tasks.swapRemove(index);
+            if (index != last_index) pool.all_tasks.items[index].all_index = index;
             pool.unlock();
-            return error.TaskAlreadyReleased;
+            base.destroy_fn(base, pool.allocator);
+            self.* = undefined;
         }
     };
 }
@@ -181,6 +184,7 @@ pub const TaskPool = struct {
     /// Creates a bounded task service. Call `startWorkers` after storing the pool at a stable address.
     pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Config) !TaskPool {
         if (config.queue_capacity == 0) return error.InvalidQueueCapacity;
+        if (config.task_capacity == 0) return error.InvalidTaskCapacity;
         const pool = TaskPool{
             .allocator = allocator,
             .io = io,
@@ -248,6 +252,42 @@ pub const TaskPool = struct {
         }
         self.condition.broadcast(self.io);
         return count;
+    }
+
+    /// Cancels a group's queued/running tasks and waits until no callback in that group is active.
+    /// Call before unloading code that may be referenced by any task callback in the group.
+    pub fn cancelAndWaitGroup(self: *TaskPool, group: TaskGroup) usize {
+        if (group.id == 0) return 0;
+        self.lock();
+        var count: usize = 0;
+        for (self.all_tasks.items) |task| {
+            if (task.group_id != group.id or isTerminal(task.state)) continue;
+            task.cancel_requested.store(true, .release);
+            count += 1;
+        }
+        self.condition.broadcast(self.io);
+        if (self.config.worker_count > 0 and self.workers_started) {
+            while (self.groupHasUnfinishedLocked(group)) self.condition.waitUncancelable(self.io, &self.mutex);
+            self.unlock();
+            return count;
+        }
+        self.unlock();
+        while (true) {
+            self.lock();
+            const unfinished = self.groupHasUnfinishedLocked(group);
+            self.unlock();
+            if (!unfinished) break;
+            _ = self.runOne() catch false;
+            std.atomic.spinLoopHint();
+        }
+        return count;
+    }
+
+    fn groupHasUnfinishedLocked(self: *TaskPool, group: TaskGroup) bool {
+        for (self.all_tasks.items) |task| {
+            if (task.group_id == group.id and !isTerminal(task.state)) return true;
+        }
+        return false;
     }
 
     /// Adds typed work to the bounded queue. Supply `result_deinit` when results can own memory
@@ -336,6 +376,10 @@ pub const TaskPool = struct {
             self.unlock();
             return error.QueueFull;
         }
+        if (self.all_tasks.items.len >= self.config.task_capacity) {
+            self.unlock();
+            return error.TaskCapacityFull;
+        }
         if (self.next_sequence == std.math.maxInt(u64)) {
             self.unlock();
             return error.TaskSequenceExhausted;
@@ -354,6 +398,7 @@ pub const TaskPool = struct {
                 .priority = options.priority,
                 .group_id = options.group.id,
                 .sequence = self.next_sequence,
+                .all_index = self.all_tasks.items.len,
             },
             .context = context,
             .context_deinit = context_deinit,

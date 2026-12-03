@@ -167,6 +167,8 @@ pub const SystemDescriptor = struct {
     before: []const []const u8 = &.{},
     after: []const []const u8 = &.{},
     exclusive: bool = false,
+    /// Set when this system synchronously triggers observers and must stay on the host thread.
+    triggers_observers: bool = false,
     thread_affinity: ThreadAffinity = .main,
 };
 
@@ -184,6 +186,7 @@ const StoredSystem = struct {
     before: []const []const u8,
     after: []const []const u8,
     exclusive: bool,
+    triggers_observers: bool,
     thread_affinity: ThreadAffinity,
     enabled: bool = true,
     /// World tick at which this system last ran; drives `.added`/`.changed` query filters.
@@ -324,6 +327,7 @@ pub const Scheduler = struct {
             .before = before_copy,
             .after = after_copy,
             .exclusive = desc.exclusive,
+            .triggers_observers = desc.triggers_observers,
             .thread_affinity = desc.thread_affinity,
         });
         self.dirty[s_idx] = true;
@@ -436,6 +440,7 @@ pub const Scheduler = struct {
             .before = before_copy,
             .after = after_copy,
             .exclusive = desc.exclusive,
+            .triggers_observers = desc.triggers_observers,
             .thread_affinity = desc.thread_affinity,
             .enabled = true,
             .last_run_tick = 0,
@@ -625,7 +630,7 @@ pub const Scheduler = struct {
     }
 
     pub fn hasWriteConflict(a: SystemDescriptor, b: SystemDescriptor) bool {
-        if (a.exclusive or b.exclusive) return true;
+        if (a.exclusive or b.exclusive or a.triggers_observers or b.triggers_observers) return true;
         for (a.writes) |wa| {
             for (b.writes) |wb| {
                 if (std.mem.eql(u8, wa, wb)) return true;
@@ -684,6 +689,7 @@ pub const Scheduler = struct {
             .before = sys.before,
             .after = sys.after,
             .exclusive = sys.exclusive,
+            .triggers_observers = sys.triggers_observers,
             .thread_affinity = sys.thread_affinity,
         };
     }
@@ -796,7 +802,7 @@ pub const Scheduler = struct {
     }
 
     fn isParallelEligible(sys: StoredSystem) bool {
-        return sys.enabled and !sys.exclusive and (sys.thread_affinity == .worker or sys.thread_affinity == .any);
+        return sys.enabled and !sys.exclusive and !sys.triggers_observers and (sys.thread_affinity == .worker or sys.thread_affinity == .any);
     }
 
     fn advanceSkippedStage(self: *Scheduler, stage: Stage, tick: u64) void {

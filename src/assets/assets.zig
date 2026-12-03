@@ -105,6 +105,7 @@ pub const AssetRequest = struct {
         }
         const task_state = self.task.state();
         if (task_state == .queued or task_state == .running) return null;
+        defer self.service.finishImport(self.uri);
         const artifact = self.task.take() catch |err| {
             self.state_cache = if (task_state == .cancelled) .cancelled else .failed;
             try self.task.deinit();
@@ -127,9 +128,12 @@ pub const AssetRequest = struct {
             const current = self.task.state();
             if (current == .queued or current == .running) _ = self.task.cancel();
             self.task.wait() catch {};
-            if (self.task.state() != .taken) _ = self.task.take() catch {};
+            // Leave an unclaimed successful artifact in the task outcome. TaskHandle.deinit()
+            // invokes result_deinit for it; calling take() here would transfer ownership and
+            // immediately discard the buffers without releasing them.
             self.task.deinit() catch {};
         }
+        self.service.finishImport(self.uri);
         self.allocator.free(self.uri);
         self.* = undefined;
     }
@@ -169,6 +173,7 @@ pub fn TypedAssetHandle(comptime T: type) type {
 }
 
 const RetiredTyped = struct { value: *anyopaque, destroy: *const fn (std.mem.Allocator, *anyopaque) void };
+const OwnerTaskGroup = struct { pool: *engine.TaskPool, group: engine.TaskGroup };
 
 /// Optional asset registry, importer resolver, and artifact cache.
 pub const AssetService = struct {
@@ -179,6 +184,8 @@ pub const AssetService = struct {
     retired_allocs: std.ArrayList([]u8),
     retired_typed: std.ArrayList(RetiredTyped) = .empty,
     uri_to_index: std.StringHashMapUnmanaged(u32),
+    pending_imports: std.StringHashMapUnmanaged(void),
+    owner_task_groups: std.AutoHashMapUnmanaged(u64, OwnerTaskGroup),
 
     pub fn init(allocator: std.mem.Allocator) AssetService {
         return .{
@@ -188,6 +195,8 @@ pub const AssetService = struct {
             .free_indices = .empty,
             .retired_allocs = .empty,
             .uri_to_index = .empty,
+            .pending_imports = .empty,
+            .owner_task_groups = .empty,
         };
     }
 
@@ -221,6 +230,10 @@ pub const AssetService = struct {
         }
         self.importers.deinit(self.allocator);
         self.uri_to_index.deinit(self.allocator);
+        var pending = self.pending_imports.keyIterator();
+        while (pending.next()) |uri| self.allocator.free(uri.*);
+        self.pending_imports.deinit(self.allocator);
+        self.owner_task_groups.deinit(self.allocator);
     }
 
     /// Registers an importer for a file extension (e.g., `.png`, `.novaui`, `.json`).
@@ -252,6 +265,9 @@ pub const AssetService = struct {
             } else {
                 i += 1;
             }
+        }
+        if (self.owner_task_groups.fetchRemove(owner_id)) |entry| {
+            _ = entry.value.pool.cancelAndWaitGroup(entry.value.group);
         }
         return removed;
     }
@@ -291,21 +307,43 @@ pub const AssetService = struct {
         if (self.uri_to_index.get(uri)) |idx| {
             if (self.assets.items[idx].alive) return error.AssetAlreadyLoaded;
         }
+        if (self.pending_imports.contains(uri)) return error.AssetImportAlreadyPending;
         const importer = self.resolveImporter(uri) orelse return error.ImporterNotFound;
+        const group = if (importer.owner_id == 0) engine.TaskGroup.none else try self.taskGroupForOwner(pool, importer.owner_id);
         const request_uri = try self.allocator.dupe(u8, uri);
         errdefer self.allocator.free(request_uri);
         const context_uri = try self.allocator.dupe(u8, uri);
         errdefer self.allocator.free(context_uri);
         const context_source = try self.allocator.dupe(u8, raw_source);
         errdefer self.allocator.free(context_source);
+        const pending_uri = try self.allocator.dupe(u8, uri);
+        var pending_inserted = false;
+        errdefer if (!pending_inserted) self.allocator.free(pending_uri);
+        try self.pending_imports.put(self.allocator, pending_uri, {});
+        pending_inserted = true;
+        errdefer self.finishImport(uri);
         const context = AsyncImportContext{
             .allocator = self.allocator,
             .uri = context_uri,
             .source = context_source,
             .import_fn = importer.import_fn,
         };
-        const task = try pool.submitOwned(AssetArtifact, context, runAsyncImport, .{ .class = .io }, AsyncImportContext.deinit, destroyAsyncArtifact);
+        const task = try pool.submitOwned(AssetArtifact, context, runAsyncImport, .{ .class = .io, .group = group }, AsyncImportContext.deinit, destroyAsyncArtifact);
         return .{ .allocator = self.allocator, .service = self, .uri = request_uri, .source_hash = std.hash.Wyhash.hash(0, raw_source), .task = task };
+    }
+
+    fn taskGroupForOwner(self: *AssetService, pool: *engine.TaskPool, owner_id: u64) !engine.TaskGroup {
+        if (self.owner_task_groups.get(owner_id)) |registration| {
+            if (registration.pool != pool) return error.OwnerUsesDifferentTaskPool;
+            return registration.group;
+        }
+        const group = try pool.createGroup();
+        try self.owner_task_groups.put(self.allocator, owner_id, .{ .pool = pool, .group = group });
+        return group;
+    }
+
+    fn finishImport(self: *AssetService, uri: []const u8) void {
+        if (self.pending_imports.fetchRemove(uri)) |entry| self.allocator.free(entry.key);
     }
 
     /// Takes ownership of an imported artifact on both success and failure.

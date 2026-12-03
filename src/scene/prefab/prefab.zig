@@ -135,11 +135,11 @@ pub const Prefab = struct {
         }
         for (target.entities.items) |entity| {
             if (base.indexOf(entity.local_id)) |idx| {
-                if (!entityEqual(base.entities.items[idx], entity)) try changed.append(allocator, try allocator.dupe(u8, entity.local_id));
-            } else try added.append(allocator, try allocator.dupe(u8, entity.local_id));
+                if (!entityEqual(base.entities.items[idx], entity)) try appendOwnedId(allocator, &changed, entity.local_id);
+            } else try appendOwnedId(allocator, &added, entity.local_id);
         }
         for (base.entities.items) |entity| if (target.indexOf(entity.local_id) == null) {
-            try removed.append(allocator, try allocator.dupe(u8, entity.local_id));
+            try appendOwnedId(allocator, &removed, entity.local_id);
         };
         const added_slice = try added.toOwnedSlice(allocator);
         errdefer {
@@ -180,13 +180,56 @@ pub const Prefab = struct {
                 if (entityEqual(base_entity, merged.entities.items[li])) try merged.removeEntity(li);
             }
         }
+        try merged.validateHierarchy();
         return merged;
     }
 
+    fn appendOwnedId(allocator: std.mem.Allocator, list: *std.ArrayList([]u8), id: []const u8) !void {
+        const owned_id = try allocator.dupe(u8, id);
+        errdefer allocator.free(owned_id);
+        try list.append(allocator, owned_id);
+    }
+
+    fn validateHierarchy(self: *const Prefab) !void {
+        const allocator = self.arena.allocator();
+        var indices = std.StringHashMap(usize).init(allocator);
+        defer indices.deinit();
+        try indices.ensureTotalCapacity(self.entities.items.len);
+        for (self.entities.items, 0..) |entity, index| {
+            const entry = try indices.getOrPut(entity.local_id);
+            if (entry.found_existing) return error.DuplicateLocalId;
+            entry.value_ptr.* = index;
+        }
+
+        const marks = try allocator.alloc(u8, self.entities.items.len);
+        defer allocator.free(marks);
+        @memset(marks, 0);
+        for (self.entities.items, 0..) |_, start| {
+            var current: ?usize = start;
+            while (current) |index| {
+                if (marks[index] == 1) return error.ParentCycle;
+                if (marks[index] == 2) break;
+                marks[index] = 1;
+                const parent = self.entities.items[index].parent orelse {
+                    current = null;
+                    continue;
+                };
+                current = indices.get(parent) orelse return error.UnknownParent;
+            }
+            current = start;
+            while (current) |index| {
+                if (marks[index] == 2) break;
+                marks[index] = 2;
+                current = if (self.entities.items[index].parent) |parent| indices.get(parent) else null;
+            }
+        }
+    }
+
     fn copyEntityFrom(self: *Prefab, source: Entity) !void {
-        try self.addEntity(source.local_id, source.parent);
+        try self.addEntity(source.local_id, null);
         const a = self.arena.allocator();
         const target = &self.entities.items[self.entities.items.len - 1];
+        if (source.parent) |parent| target.parent = try a.dupe(u8, parent);
         for (source.components.items) |blob| try target.components.append(a, try a.dupe(u8, blob));
         if (source.nested) |nested| {
             const overrides = try a.dupe(Override, nested.overrides);
@@ -317,6 +360,50 @@ test "prefab diff and three way merge preserve local conflicts" {
     try testing.expect(merged.indexOf("local_only") != null);
     try testing.expect(merged.indexOf("remote_new") != null);
     try testing.expectEqual(@as(u8, 2), merged.entities.items[0].components.items[0][0]);
+}
+
+test "prefab diff frees copied IDs when list growth fails" {
+    const testing = std.testing;
+    var base = Prefab.init(testing.allocator);
+    defer base.deinit();
+    var target = Prefab.init(testing.allocator);
+    defer target.deinit();
+    try base.addEntity("unchanged", null);
+    try target.addEntity("added-a", null);
+    try target.addEntity("added-b", null);
+
+    var completed = false;
+    for (0..16) |fail_index| {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        const result = Prefab.diff(failing.allocator(), &base, &target);
+        if (result) |diff_value| {
+            var diff = diff_value;
+            diff.deinit();
+            completed = true;
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+    try testing.expect(completed);
+}
+
+test "three-way prefab merge rejects a hierarchy cycle introduced by separate edits" {
+    const testing = std.testing;
+    var base = Prefab.init(testing.allocator);
+    defer base.deinit();
+    try base.addEntity("a", null);
+    try base.addEntity("b", null);
+
+    var local = try base.clone(testing.allocator);
+    defer local.deinit();
+    local.entities.items[0].parent = try local.arena.allocator().dupe(u8, "b");
+
+    var remote = try base.clone(testing.allocator);
+    defer remote.deinit();
+    remote.entities.items[1].parent = try remote.arena.allocator().dupe(u8, "a");
+
+    try testing.expectError(error.ParentCycle, Prefab.mergeThreeWay(testing.allocator, &base, &local, &remote));
 }
 
 /// Handles created by `instantiate`, parallel to `Prefab.entities`.

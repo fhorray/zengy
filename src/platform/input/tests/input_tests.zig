@@ -207,4 +207,10 @@ test "input recording restores gamepad state without replacing the active backen
     try std.testing.expect(destination_gamepads.replay_active);
     try std.testing.expect(playback.stepWithGamepads(&destination, &destination_gamepads) == null);
     try std.testing.expect(!destination_gamepads.replay_active);
+    playback.rewind();
+    try std.testing.expect(playback.stepWithGamepads(&destination, &destination_gamepads) != null);
+    try std.testing.expect(destination_gamepads.replay_active);
+    playback.stopWithGamepads(&destination_gamepads);
+    try std.testing.expect(!destination_gamepads.replay_active);
+    try std.testing.expect(destination_gamepads.backend != null);
 }

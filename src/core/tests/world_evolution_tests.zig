@@ -71,6 +71,19 @@ test "component hooks report ordered lifecycle events and the expected value" {
     }
 }
 
+test "world destruction runs removal and despawn hooks for live components" {
+    hook_observation_count = 0;
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    const entity = try world.spawn();
+    try world.set(entity, HookedComponent, .{ .value = 44 });
+    world.deinit();
+
+    try testing.expectEqual(@as(usize, 4), hook_observation_count);
+    try testing.expectEqual(world_mod.ComponentHookKind.remove, hook_observations[2].kind);
+    try testing.expectEqual(world_mod.ComponentHookKind.despawn, hook_observations[3].kind);
+    try testing.expectEqual(@as(u32, 44), hook_observations[3].value);
+}
+
 test "raw component registration composes with typed hooks and command-buffer sets" {
     hook_observation_count = 0;
     var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
@@ -83,6 +96,24 @@ test "raw component registration composes with typed hooks and command-buffer se
     });
     try testing.expectEqual(tid, try world.registerComponent(HookedComponent));
 
+    var events = engine.EventBus.init(testing.allocator, 8, .drop_newest);
+    defer events.deinit();
+    var commands = engine.CommandBuffer.init(testing.allocator);
+    defer commands.deinit();
+    const entity = try world.spawn();
+    try commands.set(entity, HookedComponent, .{ .value = 13 });
+    try commands.apply(&world, &events);
+
+    try testing.expectEqual(@as(usize, 2), hook_observation_count);
+    try testing.expectEqual(world_mod.ComponentHookKind.add, hook_observations[0].kind);
+    try testing.expectEqual(world_mod.ComponentHookKind.insert, hook_observations[1].kind);
+    try testing.expectEqual(@as(u32, 13), world.getConst(entity, HookedComponent).?.value);
+}
+
+test "first deferred component registration installs its typed lifecycle hooks" {
+    hook_observation_count = 0;
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
     var events = engine.EventBus.init(testing.allocator, 8, .drop_newest);
     defer events.deinit();
     var commands = engine.CommandBuffer.init(testing.allocator);
@@ -131,6 +162,36 @@ test "required components insert recursively and preserve preexisting values" {
     try testing.expectEqual(@as(u32, 8), world.getConst(entity, RequiredStats).?.toughness);
     try testing.expectEqual(@as(u32, 6), world.getConst(entity, RequiredLabel).?.label);
     try testing.expectEqual(@as(u32, 9), world.getConst(entity, EquippedItem).?.charge);
+}
+
+test "deferred typed sets apply transitive required components without overwriting existing values" {
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    var events = engine.EventBus.init(testing.allocator, 8, .drop_newest);
+    defer events.deinit();
+    var commands = engine.CommandBuffer.init(testing.allocator);
+    defer commands.deinit();
+    const entity = try world.spawn();
+    try world.set(entity, RequiredStats, .{ .toughness = 91 });
+    try commands.set(entity, EquippedItem, .{ .charge = 12 });
+    try commands.apply(&world, &events);
+
+    try testing.expectEqual(@as(u32, 91), world.getConst(entity, RequiredStats).?.toughness);
+    try testing.expectEqual(@as(u32, 11), world.getConst(entity, RequiredLabel).?.label);
+    try testing.expectEqual(@as(u32, 12), world.getConst(entity, EquippedItem).?.charge);
+}
+
+test "raw writes to registered typed components preserve defaults and requirements" {
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    const entity = try world.spawn();
+    try world.set(entity, RequiredStats, .{ .toughness = 73 });
+    const item = EquippedItem{ .charge = 28 };
+    const type_id = try world.registerComponent(EquippedItem);
+    try world.setRaw(entity, type_id, std.mem.asBytes(&item));
+    try testing.expectEqual(@as(u32, 73), world.getConst(entity, RequiredStats).?.toughness);
+    try testing.expectEqual(@as(u32, 11), world.getConst(entity, RequiredLabel).?.label);
+    try testing.expectEqual(@as(u32, 28), world.getConst(entity, EquippedItem).?.charge);
 }
 
 const CycleA = struct {

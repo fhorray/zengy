@@ -23,8 +23,8 @@ const Command = union(enum) {
     set_raw: struct {
         entity: EntityHandle,
         type_id: ComponentTypeId,
-        type_name: []const u8,
-        alignment: usize,
+        descriptor: world_mod.ComponentDescriptor,
+        only_if_missing: bool,
         bytes: []const u8,
     },
     remove_raw: struct {
@@ -90,19 +90,40 @@ pub const CommandBuffer = struct {
     }
 
     pub fn set(self: *CommandBuffer, entity: EntityHandle, comptime T: type, value: T) !void {
+        const checkpoint = self.commands.items.len;
+        errdefer self.commands.items.len = checkpoint;
+        var stack: [64]ComponentTypeId = undefined;
+        try self.appendTyped(entity, T, value, true, &stack, 0);
+    }
+
+    fn appendTyped(
+        self: *CommandBuffer,
+        entity: EntityHandle,
+        comptime T: type,
+        value: T,
+        explicit: bool,
+        stack: *[64]ComponentTypeId,
+        depth: usize,
+    ) anyerror!void {
+        if (depth == stack.len) return error.RequiredComponentDepthExceeded;
+        const type_id = World.comptimeTypeId(T);
+        for (stack[0..depth]) |parent_id| if (parent_id == type_id) return error.RequiredComponentCycle;
+        stack[depth] = type_id;
+        if (@hasDecl(T, "required_components")) {
+            inline for (T.required_components) |Required| {
+                const required_value: Required = .{};
+                try self.appendTyped(entity, Required, required_value, false, stack, depth + 1);
+            }
+        }
         const scratch = self.arena.allocator();
         const bytes_copy = try scratch.dupe(u8, std.mem.asBytes(&value));
-        const name_copy = try scratch.dupe(u8, @typeName(T));
-
-        try self.commands.append(self.allocator, .{
-            .set_raw = .{
-                .entity = entity,
-                .type_id = World.comptimeTypeId(T),
-                .type_name = name_copy,
-                .alignment = @alignOf(T),
-                .bytes = bytes_copy,
-            },
-        });
+        try self.commands.append(self.allocator, .{ .set_raw = .{
+            .entity = entity,
+            .type_id = type_id,
+            .descriptor = World.componentDescriptor(T),
+            .only_if_missing = !explicit,
+            .bytes = bytes_copy,
+        } });
     }
 
     pub fn remove(self: *CommandBuffer, entity: EntityHandle, comptime T: type) !void {
@@ -145,7 +166,6 @@ pub const CommandBuffer = struct {
                 .despawn => |*e| e.* = rebase(e.*, base),
                 .set_raw => |*sr| {
                     sr.entity = rebase(sr.entity, base);
-                    sr.type_name = try scratch.dupe(u8, sr.type_name);
                     sr.bytes = try scratch.dupe(u8, sr.bytes);
                 },
                 .remove_raw => |*r| r.entity = rebase(r.entity, base),
@@ -188,21 +208,23 @@ pub const CommandBuffer = struct {
         for (self.commands.items) |cmd| {
             switch (cmd) {
                 .set_raw => |s| {
-                    if (!std.math.isPowerOfTwo(s.alignment)) return error.InvalidComponentAlignment;
-                    if (s.alignment > world_mod.max_component_alignment) return error.UnsupportedComponentAlignment;
+                    const descriptor = s.descriptor;
+                    if (!std.math.isPowerOfTwo(descriptor.alignment)) return error.InvalidComponentAlignment;
+                    if (descriptor.alignment > world_mod.max_component_alignment) return error.UnsupportedComponentAlignment;
+                    if (descriptor.size != s.bytes.len) return error.ComponentLayoutMismatch;
                     const gop = try seen.getOrPut(self.allocator, s.type_id);
                     if (gop.found_existing) {
                         const prev = gop.value_ptr.*;
-                        if (!std.mem.eql(u8, prev.name, s.type_name)) return error.ComponentNameCollision;
-                        if (prev.size != s.bytes.len or prev.alignment != s.alignment) return error.ComponentLayoutMismatch;
+                        if (!std.mem.eql(u8, prev.name, descriptor.name)) return error.ComponentNameCollision;
+                        if (prev.size != descriptor.size or prev.alignment != descriptor.alignment) return error.ComponentLayoutMismatch;
                     } else {
-                        gop.value_ptr.* = .{ .name = s.type_name, .size = s.bytes.len, .alignment = s.alignment };
+                        gop.value_ptr.* = .{ .name = descriptor.name, .size = descriptor.size, .alignment = descriptor.alignment };
                     }
                     if (world.pools.get(s.type_id)) |pool| {
-                        if (!std.mem.eql(u8, pool.name, s.type_name)) {
+                        if (!std.mem.eql(u8, pool.name, descriptor.name)) {
                             return error.ComponentNameCollision;
                         }
-                        if (pool.elem_size != s.bytes.len or pool.elem_align != s.alignment) {
+                        if (pool.elem_size != descriptor.size or pool.elem_align != descriptor.alignment) {
                             return error.ComponentLayoutMismatch;
                         }
                     }
@@ -224,11 +246,7 @@ pub const CommandBuffer = struct {
         var despawn_count: usize = 0;
         for (self.commands.items) |cmd| {
             switch (cmd) {
-                .set_raw => |s| _ = try world.registerComponentDesc(.{
-                    .name = s.type_name,
-                    .size = s.bytes.len,
-                    .alignment = s.alignment,
-                }),
+                .set_raw => |s| _ = try world.registerComponentDesc(s.descriptor),
                 .despawn => despawn_count += 1,
                 else => {},
             }
@@ -252,6 +270,7 @@ pub const CommandBuffer = struct {
                 .set_raw => |s| {
                     const target = resolveEntity(s.entity, spawned.items);
                     if (!world.isAlive(target)) continue;
+                    if (s.only_if_missing and world.hasRaw(target, s.type_id)) continue;
                     const gop = try needs.getOrPut(self.allocator, s.type_id);
                     if (!gop.found_existing) gop.value_ptr.* = .{ .extra = 0, .max_index = 0 };
                     gop.value_ptr.extra += 1;
@@ -273,7 +292,7 @@ pub const CommandBuffer = struct {
                 },
                 .set_raw => |s| {
                     const target = resolveEntity(s.entity, spawned.items);
-                    if (world.isAlive(target)) {
+                    if (world.isAlive(target) and !(s.only_if_missing and world.hasRaw(target, s.type_id))) {
                         try world.setRaw(target, s.type_id, s.bytes);
                     }
                 },

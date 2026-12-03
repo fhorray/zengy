@@ -23,7 +23,7 @@ test "RemoteInspectorService inspects live ECS, mutates fields, and reads profil
     try app.initialize();
 
     const schema = try app.types.registerSchema("game", "Health", 1, .blittable, &.{
-        .{ .name = "hp", .field_type = .f32_t },
+        .{ .name = "hp", .field_type = .f32_t, .default_value = .{ .f32_t = 25.0 } },
     });
     _ = try app.world.registerDynamicComponent("game.Health", schema.byte_size);
 
@@ -111,7 +111,7 @@ const TestIntegration = struct {
 
 fn setupHealth(app: *engine.App) !struct { schema: engine.reflection.ComponentSchema, entity: engine.EntityHandle } {
     const schema = try app.types.registerSchema("game", "Health", 1, .blittable, &.{
-        .{ .name = "hp", .field_type = .f32_t },
+        .{ .name = "hp", .field_type = .f32_t, .default_value = .{ .f32_t = 25.0 } },
     });
     _ = try app.world.registerDynamicComponent("game.Health", schema.byte_size);
     const e = try app.world.spawn();
@@ -288,7 +288,8 @@ test "world and scheduler mutations require explicit write access" {
     const inserted = try rem.handleRequest(&app, insert_req, testing.allocator);
     defer testing.allocator.free(inserted);
     try testing.expect(std.mem.indexOf(u8, inserted, "\"ok\":true") != null);
-    try testing.expect(app.world.getRaw(blank, dynamic.schema.component_type_id) != null);
+    const inserted_bytes = app.world.getRawConst(blank, dynamic.schema.component_type_id).?;
+    try testing.expectEqual(@as(f32, 25), (try engine.TypeRegistry.getField(dynamic.schema, inserted_bytes, "hp")).f32_t);
 
     const remove_req = try std.fmt.allocPrint(testing.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"world.remove_component\",\"params\":{{\"index\":{d},\"generation\":{d},\"schema\":\"game.Health\"}}}}", .{ blank.index, blank.generation });
     defer testing.allocator.free(remove_req);
@@ -309,6 +310,10 @@ test "simulation control requires a host hook and forwards actions" {
     try app.initialize();
     const rem = app.resources.get(remote.RemoteInspectorService).?;
     const request = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"simulation.step\"}";
+    const read_only = try rem.handleRequest(&app, request, testing.allocator);
+    defer testing.allocator.free(read_only);
+    try testing.expect(std.mem.indexOf(u8, read_only, "-32010") != null);
+    rem.setReadOnly(false);
     const unavailable = try rem.handleRequest(&app, request, testing.allocator);
     defer testing.allocator.free(unavailable);
     try testing.expect(std.mem.indexOf(u8, unavailable, "-32030") != null);
@@ -321,6 +326,12 @@ test "simulation control requires a host hook and forwards actions" {
         }
     };
     rem.setIntegration(.{ .context = &counter, .simulation_control = Control.invoke });
+    rem.setReadOnly(true);
+    const blocked = try rem.handleRequest(&app, request, testing.allocator);
+    defer testing.allocator.free(blocked);
+    try testing.expect(std.mem.indexOf(u8, blocked, "-32010") != null);
+    try testing.expectEqual(@as(u32, 0), counter);
+    rem.setReadOnly(false);
     const response = try rem.handleRequest(&app, request, testing.allocator);
     defer testing.allocator.free(response);
     try testing.expect(std.mem.indexOf(u8, response, "\"ok\":true") != null);

@@ -111,6 +111,25 @@ test "unconsumed owned results are destroyed with their task handle" {
     try task.deinit();
 }
 
+test "task capacity bounds retained results and handle release is reusable" {
+    var pool = try tasks.TaskPool.init(testing.allocator, testing.io, .{
+        .queue_capacity = 4,
+        .task_capacity = 2,
+    });
+    defer pool.deinit();
+    var first = try pool.submit(u32, @as(u32, 1), multiply, .{}, null);
+    var second = try pool.submit(u32, @as(u32, 2), multiply, .{}, null);
+    _ = try pool.runPending();
+    try testing.expectError(error.TaskCapacityFull, pool.submit(u32, @as(u32, 3), multiply, .{}, null));
+    try first.deinit();
+    var third = try pool.submit(u32, @as(u32, 3), multiply, .{}, null);
+    _ = try pool.runPending();
+    try testing.expectEqual(@as(u32, 6), try second.take());
+    try testing.expectEqual(@as(u32, 9), try third.take());
+    try second.deinit();
+    try third.deinit();
+}
+
 test "cancel-pending shutdown completes queued handles without running callbacks" {
     var pool = try tasks.TaskPool.init(testing.allocator, testing.io, .{ .queue_capacity = 2 });
     var task = try pool.submit(u32, @as(u32, 5), multiply, .{}, null);

@@ -162,6 +162,19 @@ test "drop-newest keeps accepted message sequences contiguous" {
     try testing.expectEqual(@as(u64, 1), queue.dropped_messages);
 }
 
+test "drop-newest queue can reclaim consumed messages and accept later publishes" {
+    var queue = try observers.MessageQueue(u32).init(testing.allocator, 2, .drop_newest);
+    defer queue.deinit();
+    try testing.expectEqual(observers.MessagePublishResult.queued, try queue.publish(1));
+    try testing.expectEqual(observers.MessagePublishResult.queued, try queue.publish(2));
+    var reader = queue.reader(.oldest);
+    try testing.expectEqual(@as(u32, 1), reader.next().?.value);
+    try testing.expectEqual(@as(u32, 2), reader.next().?.value);
+    try testing.expectEqual(@as(usize, 2), try queue.discardConsumed(&reader));
+    try testing.expectEqual(observers.MessagePublishResult.queued, try queue.publish(3));
+    try testing.expectEqual(@as(u32, 3), reader.next().?.value);
+}
+
 test "zero-capacity message queues deterministically drop every message" {
     inline for (.{ .drop_newest, .drop_oldest }) |policy| {
         var queue = try observers.MessageQueue(u32).init(testing.allocator, 0, policy);
@@ -277,7 +290,7 @@ fn triggerObserverFromWorker(ctx: *engine.SystemContext) !void {
 
 fn parallelObserverNeighbor(_: *engine.SystemContext) !void {}
 
-test "SystemContext rejects synchronous observers during parallel execution" {
+test "systems declaring synchronous observers stay off parallel workers" {
     forbidden_observer_calls = 0;
     var threaded = std.Io.Threaded.init(testing.allocator, .{ .async_limit = .limited(3) });
     defer threaded.deinit();
@@ -288,6 +301,7 @@ test "SystemContext rejects synchronous observers during parallel execution" {
         .name = "tests.observer.worker",
         .run = triggerObserverFromWorker,
         .thread_affinity = .worker,
+        .triggers_observers = true,
         .writes = &.{"tests.observer.trigger"},
     });
     try app.addSystem(.{
@@ -297,6 +311,6 @@ test "SystemContext rejects synchronous observers during parallel execution" {
         .reads = &.{"tests.observer.neighbor"},
     });
     app.scheduler.setParallel(threaded.io());
-    try testing.expectError(error.ObserverTriggerDuringParallelPhase, app.tick(1.0 / 60.0));
-    try testing.expectEqual(@as(u32, 0), forbidden_observer_calls);
+    try app.tick(1.0 / 60.0);
+    try testing.expectEqual(@as(u32, 1), forbidden_observer_calls);
 }

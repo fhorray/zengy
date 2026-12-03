@@ -65,14 +65,28 @@ pub fn StateMachine(comptime StateEnum: type) type {
     };
 }
 
-/// Adds a system that runs in `.update` during the frame immediately after `expected` is entered.
+/// Adds a transition-barrier system after the state flush and before fixed/gameplay updates.
 pub fn addOnEnterSystem(app: *engine.App, comptime StateEnum: type, comptime expected: StateEnum, name: []const u8, run: *const fn (ctx: *engine.SystemContext) anyerror!void) !void {
-    try app.addSystem(.{ .name = name, .stage = .update, .run = run, .run_if = justEntered(StateEnum, expected) });
+    try app.addSystem(.{
+        .name = name,
+        .sets = &.{"state.enter." ++ @typeName(StateEnum)},
+        .after_sets = &.{"state.transition." ++ @typeName(StateEnum)},
+        .stage = .pre_update,
+        .run = run,
+        .run_if = justEntered(StateEnum, expected),
+    });
 }
 
-/// Adds a system that runs in `.update` during the frame immediately after `expected` is exited.
+/// Adds a transition-barrier system after the state flush and before fixed/gameplay updates.
 pub fn addOnExitSystem(app: *engine.App, comptime StateEnum: type, comptime expected: StateEnum, name: []const u8, run: *const fn (ctx: *engine.SystemContext) anyerror!void) !void {
-    try app.addSystem(.{ .name = name, .stage = .update, .run = run, .run_if = justExited(StateEnum, expected) });
+    try app.addSystem(.{
+        .name = name,
+        .sets = &.{"state.exit." ++ @typeName(StateEnum)},
+        .after_sets = &.{"state.flush." ++ @typeName(StateEnum)},
+        .stage = .pre_update,
+        .run = run,
+        .run_if = justExited(StateEnum, expected),
+    });
 }
 
 /// Returns a run condition that is true only for the frame entering `expected`.
@@ -107,7 +121,14 @@ pub fn justTransitioned(comptime StateEnum: type, comptime from: StateEnum, comp
 
 /// Adds a system that runs once for the exact `from` to `to` transition.
 pub fn addOnTransitionSystem(app: *engine.App, comptime StateEnum: type, comptime from: StateEnum, comptime to: StateEnum, name: []const u8, run: *const fn (ctx: *engine.SystemContext) anyerror!void) !void {
-    try app.addSystem(.{ .name = name, .stage = .update, .run = run, .run_if = justTransitioned(StateEnum, from, to) });
+    try app.addSystem(.{
+        .name = name,
+        .sets = &.{"state.transition." ++ @typeName(StateEnum)},
+        .after_sets = &.{"state.exit." ++ @typeName(StateEnum)},
+        .stage = .pre_update,
+        .run = run,
+        .run_if = justTransitioned(StateEnum, from, to),
+    });
 }
 
 /// Component tag for entities that should despawn on entry to `expected`.
@@ -136,7 +157,14 @@ pub fn addDespawnOnEnterSystem(app: *engine.App, comptime StateEnum: type, compt
             while (query.next()) |row| try ctx.commands.despawn(row.entity);
         }
     }.execute;
-    try app.addSystem(.{ .name = name, .stage = .update, .run = run, .run_if = justEntered(StateEnum, expected) });
+    try app.addSystem(.{
+        .name = name,
+        .sets = &.{"state.enter." ++ @typeName(StateEnum)},
+        .after_sets = &.{"state.transition." ++ @typeName(StateEnum)},
+        .stage = .pre_update,
+        .run = run,
+        .run_if = justEntered(StateEnum, expected),
+    });
 }
 
 /// Adds a deferred despawn system for entities carrying `DespawnOnExit(StateEnum, expected)`.
@@ -149,7 +177,14 @@ pub fn addDespawnOnExitSystem(app: *engine.App, comptime StateEnum: type, compti
             while (query.next()) |row| try ctx.commands.despawn(row.entity);
         }
     }.execute;
-    try app.addSystem(.{ .name = name, .stage = .update, .run = run, .run_if = justExited(StateEnum, expected) });
+    try app.addSystem(.{
+        .name = name,
+        .sets = &.{"state.exit." ++ @typeName(StateEnum)},
+        .after_sets = &.{"state.flush." ++ @typeName(StateEnum)},
+        .stage = .pre_update,
+        .run = run,
+        .run_if = justExited(StateEnum, expected),
+    });
 }
 
 /// Independent typed child state that is active only under its selected parent state.
@@ -240,7 +275,12 @@ pub fn registerSubState(app: *engine.App, comptime ParentState: type, comptime C
             }
         }
     }.flush;
-    try app.addSystem(.{ .name = "state.sub.flush." ++ @typeName(ChildState), .stage = .pre_update, .run = run });
+    try app.addSystem(.{
+        .name = "state.sub.flush." ++ @typeName(ParentState) ++ "." ++ @typeName(ChildState),
+        .stage = .pre_update,
+        .after = &.{"state.flush." ++ @typeName(ParentState)},
+        .run = run,
+    });
 }
 
 /// Run condition for the frame in which a child state becomes active.
@@ -318,8 +358,33 @@ pub fn registerState(app: *engine.App, comptime StateEnum: type, initial: StateE
     }.run;
     try app.addSystem(.{
         .name = "state.flush." ++ @typeName(StateEnum),
+        .sets = &.{"state.flush." ++ @typeName(StateEnum)},
         .stage = .pre_update,
         .run = sys,
+    });
+    const barrier = struct {
+        fn run(_: *engine.SystemContext) !void {}
+    }.run;
+    try app.addSystem(.{
+        .name = "state.barrier.exit." ++ @typeName(StateEnum),
+        .sets = &.{"state.exit." ++ @typeName(StateEnum)},
+        .after_sets = &.{"state.flush." ++ @typeName(StateEnum)},
+        .stage = .pre_update,
+        .run = barrier,
+    });
+    try app.addSystem(.{
+        .name = "state.barrier.transition." ++ @typeName(StateEnum),
+        .sets = &.{"state.transition." ++ @typeName(StateEnum)},
+        .after_sets = &.{"state.exit." ++ @typeName(StateEnum)},
+        .stage = .pre_update,
+        .run = barrier,
+    });
+    try app.addSystem(.{
+        .name = "state.barrier.enter." ++ @typeName(StateEnum),
+        .sets = &.{"state.enter." ++ @typeName(StateEnum)},
+        .after_sets = &.{"state.transition." ++ @typeName(StateEnum)},
+        .stage = .pre_update,
+        .run = barrier,
     });
 }
 

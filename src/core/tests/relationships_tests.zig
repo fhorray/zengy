@@ -150,3 +150,20 @@ test "attaching validates existing endpoints and attached sets reject foreign ha
     try testing.expectError(error.InvalidEntity, set.connect(owner, foreign));
     try testing.expectEqual(@as(usize, 0), set.count());
 }
+
+test "large relationship groups remove all edges and repair swapped indexes" {
+    var relations = engine.RelationshipSet(OwnedBy).init(testing.allocator);
+    defer relations.deinit();
+    const source = engine.EntityHandle{ .index = 1, .generation = 1 };
+    const count: u32 = 4096;
+    for (0..count) |index| {
+        const target = engine.EntityHandle{ .index = @intCast(index + 2), .generation = 1 };
+        try testing.expect(try relations.connect(source, target));
+    }
+    try testing.expectEqual(@as(usize, count), relations.removeEntity(source));
+    try testing.expectEqual(@as(usize, 0), relations.count());
+    var incoming = relations.relatedTo(source);
+    var outgoing = relations.relatedFrom(.{ .index = count + 1, .generation = 1 });
+    try testing.expect(incoming.next() == null);
+    try testing.expect(outgoing.next() == null);
+}
