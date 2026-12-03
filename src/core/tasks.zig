@@ -65,6 +65,9 @@ const TaskBase = struct {
     all_index: usize,
 };
 
+const GroupPhase = enum { free, open, closing };
+const GroupSlot = struct { generation: u32 = 0, active_tasks: usize = 0, phase: GroupPhase = .free };
+
 /// A unique typed handle. Release it after completion to reclaim its result storage; it is valid
 /// until released or its pool is deinitialized. Do not copy handles that will be released.
 pub fn TaskHandle(comptime Result: type) type {
@@ -171,10 +174,10 @@ pub const TaskPool = struct {
     condition: std.Io.Condition = .init,
     queue: std.ArrayList(*TaskBase) = .empty,
     all_tasks: std.ArrayList(*TaskBase) = .empty,
-    closed_groups: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    group_slots: std.ArrayList(GroupSlot) = .empty,
+    free_group_slots: std.ArrayList(u32) = .empty,
     workers: std.Io.Group = .init,
     next_sequence: u64 = 1,
-    next_group_id: u64 = 1,
     accepting: bool = true,
     stopping: bool = false,
     shutdown_complete: bool = false,
@@ -183,6 +186,7 @@ pub const TaskPool = struct {
     workers_started: bool = false,
     dispatching: bool = false,
     in_flight: usize = 0,
+    manual_in_flight: usize = 0,
 
     /// Creates a bounded task service. Call `startWorkers` after storing the pool at a stable address.
     pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Config) !TaskPool {
@@ -215,7 +219,8 @@ pub const TaskPool = struct {
         for (self.all_tasks.items) |task| task.destroy_fn(task, self.allocator);
         self.queue.deinit(self.allocator);
         self.all_tasks.deinit(self.allocator);
-        self.closed_groups.deinit(self.allocator);
+        self.group_slots.deinit(self.allocator);
+        self.free_group_slots.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -223,13 +228,20 @@ pub const TaskPool = struct {
     pub fn createGroup(self: *TaskPool) !TaskGroup {
         self.lock();
         defer self.unlock();
-        if (self.next_group_id == std.math.maxInt(u64)) return error.TaskGroupIdExhausted;
-        // Reserve one closure slot for every group ever issued so cancelAndWaitGroup can close
-        // a group without allocating while it is synchronizing callbacks.
-        try self.closed_groups.ensureTotalCapacity(self.allocator, @intCast(self.next_group_id));
-        const group = TaskGroup{ .id = self.next_group_id };
-        self.next_group_id += 1;
-        return group;
+        if (self.free_group_slots.items.len != 0) {
+            const index = self.free_group_slots.pop().?;
+            const slot = &self.group_slots.items[index];
+            if (slot.generation == std.math.maxInt(u32)) return error.TaskGroupIdExhausted;
+            slot.generation += 1;
+            slot.phase = .open;
+            return .{ .id = packGroupId(index, slot.generation) };
+        }
+        if (self.group_slots.items.len >= std.math.maxInt(u32)) return error.TaskGroupIdExhausted;
+        try self.group_slots.ensureUnusedCapacity(self.allocator, 1);
+        try self.free_group_slots.ensureTotalCapacity(self.allocator, self.group_slots.items.len + 1);
+        const index: u32 = @intCast(self.group_slots.items.len);
+        self.group_slots.appendAssumeCapacity(.{ .generation = 1, .phase = .open });
+        return .{ .id = packGroupId(index, 1) };
     }
 
     /// Returns how many tasks are waiting in the bounded queue.
@@ -253,7 +265,7 @@ pub const TaskPool = struct {
             while (true) {
                 self.lock();
                 const queued = self.queue.items.len != 0;
-                const active = self.in_flight != 0 or self.dispatching;
+                const active = self.in_flight != 0 or self.manual_in_flight != 0 or self.dispatching;
                 self.unlock();
                 if (!queued and !active) return;
                 if (queued) {
@@ -265,7 +277,7 @@ pub const TaskPool = struct {
         }
         self.lock();
         defer self.unlock();
-        while (self.queue.items.len != 0 or self.in_flight != 0 or self.dispatching) {
+        while (self.queue.items.len != 0 or self.in_flight != 0 or self.manual_in_flight != 0 or self.dispatching) {
             self.condition.waitUncancelable(self.io, &self.mutex);
         }
     }
@@ -275,6 +287,7 @@ pub const TaskPool = struct {
         if (group.id == 0) return 0;
         self.lock();
         defer self.unlock();
+        if (!self.groupIsOpenLocked(group)) return 0;
         var count: usize = 0;
         for (self.all_tasks.items) |task| {
             if (task.group_id != group.id or isTerminal(task.state)) continue;
@@ -291,15 +304,28 @@ pub const TaskPool = struct {
     pub fn cancelAndWaitGroup(self: *TaskPool, group: TaskGroup) usize {
         if (group.id == 0) return 0;
         self.lock();
-        if (group.id >= self.next_group_id) {
+        const index = groupIndex(group.id);
+        if (index >= self.group_slots.items.len) {
             self.unlock();
             return 0;
         }
-        if (self.closed_groups.contains(group.id)) {
+        const slot = &self.group_slots.items[index];
+        if (slot.generation != groupGeneration(group.id)) {
             self.unlock();
             return 0;
         }
-        self.closed_groups.putAssumeCapacity(group.id, {});
+        if (slot.phase == .closing) {
+            while (index < self.group_slots.items.len and self.group_slots.items[index].generation == groupGeneration(group.id) and self.group_slots.items[index].phase == .closing) {
+                self.condition.waitUncancelable(self.io, &self.mutex);
+            }
+            self.unlock();
+            return 0;
+        }
+        if (slot.phase != .open) {
+            self.unlock();
+            return 0;
+        }
+        slot.phase = .closing;
         var count: usize = 0;
         for (self.all_tasks.items) |task| {
             if (task.group_id != group.id or isTerminal(task.state)) continue;
@@ -308,14 +334,16 @@ pub const TaskPool = struct {
         }
         self.condition.broadcast(self.io);
         if (self.config.worker_count > 0 and self.workers_started) {
-            while (self.groupHasUnfinishedLocked(group)) self.condition.waitUncancelable(self.io, &self.mutex);
+            while (self.groupActiveCountLocked(group) != 0) self.condition.waitUncancelable(self.io, &self.mutex);
+            self.releaseGroupSlotLocked(index);
             self.unlock();
             return count;
         }
         self.unlock();
         while (true) {
             self.lock();
-            const unfinished = self.groupHasUnfinishedLocked(group);
+            const unfinished = self.groupActiveCountLocked(group) != 0;
+            if (!unfinished) self.releaseGroupSlotLocked(index);
             self.unlock();
             if (!unfinished) break;
             _ = self.runOne() catch false;
@@ -324,11 +352,34 @@ pub const TaskPool = struct {
         return count;
     }
 
-    fn groupHasUnfinishedLocked(self: *TaskPool, group: TaskGroup) bool {
-        for (self.all_tasks.items) |task| {
-            if (task.group_id == group.id and !isTerminal(task.state)) return true;
+    fn groupIsOpenLocked(self: *TaskPool, group: TaskGroup) bool {
+        const index = groupIndex(group.id);
+        return group.id != 0 and index < self.group_slots.items.len and
+            self.group_slots.items[index].generation == groupGeneration(group.id) and self.group_slots.items[index].phase == .open;
+    }
+
+    fn groupActiveCountLocked(self: *TaskPool, group: TaskGroup) usize {
+        const index = groupIndex(group.id);
+        if (index >= self.group_slots.items.len or self.group_slots.items[index].generation != groupGeneration(group.id)) return 0;
+        return self.group_slots.items[index].active_tasks;
+    }
+
+    fn releaseGroupSlotLocked(self: *TaskPool, index: u32) void {
+        const slot = &self.group_slots.items[index];
+        slot.phase = .free;
+        self.free_group_slots.appendAssumeCapacity(index);
+        self.condition.broadcast(self.io);
+    }
+
+    fn finishGroupTaskLocked(self: *TaskPool, group_id: u64) void {
+        if (group_id == 0) return;
+        const index = groupIndex(group_id);
+        if (index >= self.group_slots.items.len) return;
+        const slot = &self.group_slots.items[index];
+        if (slot.generation == groupGeneration(group_id)) {
+            std.debug.assert(slot.active_tasks > 0);
+            slot.active_tasks -= 1;
         }
-        return false;
     }
 
     /// Adds typed work to the bounded queue. Supply `result_deinit` when results can own memory
@@ -413,13 +464,9 @@ pub const TaskPool = struct {
             self.unlock();
             return error.PoolShuttingDown;
         }
-        if (options.group.id != 0 and self.closed_groups.contains(options.group.id)) {
+        if (options.group.id != 0 and !self.groupIsOpenLocked(options.group)) {
             self.unlock();
             return error.TaskGroupClosed;
-        }
-        if (options.group.id >= self.next_group_id and options.group.id != 0) {
-            self.unlock();
-            return error.InvalidTaskGroup;
         }
         if (self.queue.items.len >= self.config.queue_capacity) {
             self.unlock();
@@ -465,6 +512,7 @@ pub const TaskPool = struct {
             return err;
         };
         self.siftUp(self.queue.items.len - 1);
+        if (options.group.id != 0) self.group_slots.items[groupIndex(options.group.id)].active_tasks += 1;
         self.next_sequence += 1;
         self.condition.signal(self.io);
         const handle = TaskHandle(Result){ .base = &job.base };
@@ -485,8 +533,14 @@ pub const TaskPool = struct {
             return false;
         };
         task.state = .running;
+        self.manual_in_flight += 1;
         self.unlock();
         task.run_fn(task);
+        self.lock();
+        self.manual_in_flight -= 1;
+        self.finishGroupTaskLocked(task.group_id);
+        self.condition.broadcast(self.io);
+        self.unlock();
         return true;
     }
 
@@ -525,6 +579,9 @@ pub const TaskPool = struct {
 
         if (self.config.worker_count == 0 or !self.workers_started) {
             while (try self.runOne()) {}
+            self.lock();
+            while (self.manual_in_flight != 0) self.condition.waitUncancelable(self.io, &self.mutex);
+            self.unlock();
         } else {
             self.dispatchAvailable();
             self.lock();
@@ -542,6 +599,7 @@ pub const TaskPool = struct {
         self.lock();
         std.debug.assert(self.in_flight > 0);
         self.in_flight -= 1;
+        self.finishGroupTaskLocked(task.group_id);
         self.condition.broadcast(self.io);
         self.unlock();
         self.dispatchAvailable();
@@ -625,4 +683,17 @@ fn TaskOutcome(comptime Result: type) type {
 
 fn isTerminal(state: TaskState) bool {
     return state == .succeeded or state == .failed or state == .cancelled or state == .taken;
+}
+
+fn packGroupId(index: u32, generation: u32) u64 {
+    return (@as(u64, generation) << 32) | (@as(u64, index) + 1);
+}
+
+fn groupIndex(id: u64) u32 {
+    const encoded = @as(u32, @truncate(id));
+    return if (encoded == 0) std.math.maxInt(u32) else encoded - 1;
+}
+
+fn groupGeneration(id: u64) u32 {
+    return @intCast(id >> 32);
 }

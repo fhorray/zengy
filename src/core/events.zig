@@ -217,6 +217,10 @@ pub const EventBus = struct {
     owns_storage: bool = true,
     prepared_posts: std.ArrayList(QueuedEvent) = .empty,
     prepared_allocator: ?std.mem.Allocator = null,
+    prepared_seen: usize = 0,
+    prepared_discarded: usize = 0,
+    prepared_skip_prefix: usize = 0,
+    prepared_retain_limit: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, max_queue_len: usize, overflow_policy: OverflowPolicy) EventBus {
         const cap = if (max_queue_len == 0) 1 else max_queue_len;
@@ -372,14 +376,27 @@ pub const EventBus = struct {
     /// Starts an invisible event batch and reserves storage so committing it cannot allocate.
     pub fn beginPreparedPosts(self: *EventBus, count: usize) !void {
         if (self.prepared_allocator != null) return error.PreparedEventBatchAlreadyOpen;
-        if (self.post_buffer) |buffer| try buffer.reservePosts(count);
-        try self.prepared_posts.ensureTotalCapacity(self.allocator, count);
+        const capacity = if (self.post_buffer) |buffer| buffer.capacity else self.queue.len;
+        const current_len = if (self.post_buffer) |buffer| buffer.len else self.queue_len;
+        const retained = if (self.overflow_policy == .drop_newest)
+            @min(count, capacity -| current_len)
+        else
+            @min(count, capacity);
+        if (self.post_buffer) |buffer| try buffer.reservePosts(retained);
+        try self.prepared_posts.ensureTotalCapacity(self.allocator, retained);
+        self.prepared_seen = 0;
+        self.prepared_discarded = count - retained;
+        self.prepared_skip_prefix = if (self.overflow_policy == .drop_oldest) count - retained else 0;
+        self.prepared_retain_limit = retained;
         self.prepared_allocator = if (self.post_buffer) |buffer| buffer.allocator else self.allocator;
     }
 
     /// Copies one event into the currently prepared batch.
     pub fn preparePost(self: *EventBus, envelope: EventEnvelope) !void {
         const allocator = self.prepared_allocator orelse return error.NoPreparedEventBatch;
+        const ordinal = self.prepared_seen;
+        self.prepared_seen += 1;
+        if (ordinal < self.prepared_skip_prefix or self.prepared_posts.items.len >= self.prepared_retain_limit) return;
         const event = try copyQueuedEvent(allocator, envelope);
         self.prepared_posts.appendAssumeCapacity(event);
     }
@@ -394,8 +411,21 @@ pub const EventBus = struct {
                 self.enqueueOwned(event);
             }
         }
+        if (self.prepared_discarded != 0) {
+            if (self.post_buffer) |buffer| {
+                buffer.total_posted += self.prepared_discarded;
+                buffer.dropped_events += self.prepared_discarded;
+            } else {
+                self.total_posted += self.prepared_discarded;
+                self.dropped_events += self.prepared_discarded;
+            }
+        }
         self.prepared_posts.clearRetainingCapacity();
         self.prepared_allocator = null;
+        self.prepared_seen = 0;
+        self.prepared_discarded = 0;
+        self.prepared_skip_prefix = 0;
+        self.prepared_retain_limit = 0;
     }
 
     /// Frees a prepared batch that was not committed.
@@ -404,6 +434,10 @@ pub const EventBus = struct {
         for (self.prepared_posts.items) |event| event.freeHeap(allocator);
         self.prepared_posts.clearRetainingCapacity();
         self.prepared_allocator = null;
+        self.prepared_seen = 0;
+        self.prepared_discarded = 0;
+        self.prepared_skip_prefix = 0;
+        self.prepared_retain_limit = 0;
     }
 
     fn enqueueOwned(self: *EventBus, ev: QueuedEvent) void {

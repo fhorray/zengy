@@ -1764,6 +1764,7 @@ pub fn Query(comptime spec: anytype) type {
                 _ = finishTaskHandles(handles.items, pool, group, true);
                 handles.clearRetainingCapacity();
             };
+            errdefer _ = pool.cancelAndWaitGroup(group);
 
             while (true) {
                 var chunk: std.ArrayList(Row) = .empty;
@@ -1813,6 +1814,7 @@ pub fn Query(comptime spec: anytype) type {
                 return task_err;
             }
             handles_finished = true;
+            _ = pool.cancelAndWaitGroup(group);
         }
 
         fn finishTaskHandles(
