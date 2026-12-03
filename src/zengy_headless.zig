@@ -115,6 +115,11 @@ pub const Clock = core.Clock;
 pub const ClockRegistry = core.ClockRegistry;
 pub const curves = core.curves;
 pub const spatial = core.spatial;
+pub const animation = core.animation;
+pub const AnimationClip = core.AnimationClip;
+pub const AnimationPlayer = core.AnimationPlayer;
+pub const Skeleton = core.Skeleton;
+pub const Transform = core.Transform;
 
 test "integrated headless facade preserves core type identity" {
     const std = @import("std");

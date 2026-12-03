@@ -34,6 +34,7 @@ pub const diagnostics = @import("core/diagnostics.zig");
 pub const time = @import("core/time.zig");
 pub const curves = @import("core/curves.zig");
 pub const spatial = @import("core/spatial.zig");
+pub const animation = @import("core/animation.zig");
 pub const abi = @import("core/abi.zig");
 
 pub const App = app.App;
@@ -58,6 +59,10 @@ pub const Timer = time.Timer;
 pub const TimerMode = time.TimerMode;
 pub const Stopwatch = time.Stopwatch;
 pub const Ease = curves.Ease;
+pub const AnimationClip = animation.AnimationClip;
+pub const AnimationPlayer = animation.AnimationPlayer;
+pub const Skeleton = animation.Skeleton;
+pub const Transform = animation.Transform;
 
 pub const CommandBuffer = commands.CommandBuffer;
 pub const EventBus = events.EventBus;

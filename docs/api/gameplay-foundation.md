@@ -24,10 +24,17 @@ Phase 4 adds CPU-only gameplay building blocks that can be exercised in headless
 
 `engine.spatial` provides 2D/3D AABBs, oriented boxes, planes and spheres, ray intersections, sphere/AABB overlap, and a deterministic `SpatialHash2D` broad phase. The hash bounds cells per item/query, returns unique candidates sorted by caller ID, and supports in-place item updates and removals. Existing 3D BVH ray queries remain in the renderer module; no duplicate tree structure was added without workload evidence.
 
+## Animation foundation (Phase 5 start)
+
+`engine.animation` begins the CPU-only animation layer. `AnimationClip` owns sorted channel tracks and timeline events; `AnimationPlayer` advances once or looping playback at positive or negative speed and reports crossed events into caller-allocated storage. Track sampling clamps to clip bounds, interpolates translation and scale linearly, and uses normalized quaternion slerp for rotation. `Skeleton` validates parent-before-child ordering and computes local-to-global transforms; `blendPose` combines two local poses.
+
+This initial slice deliberately has no asset import, animation graph, root motion, skinning matrices, or renderer integration. It has no dependency on SDL, GPU, or window modules.
+
 ## Completion checklist
 
 - [x] Advanced state lifecycle, guards, substates, computed-state conditions, and state-driven despawn.
 - [x] Independent virtual clock domains wired into frame and fixed ticks.
 - [x] Deterministic keyboard, pointer, text, modifier, and gamepad replay.
 - [x] CPU curves, splines, primitive bounds, ray queries, and 2D spatial hashing.
+- [x] Initial CPU animation clips, event playback, skeleton transforms, and pose blending.
 - [x] Headless tests wired into `zig build test`.

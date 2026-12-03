@@ -144,6 +144,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     }, null);
     addModuleTest(b, test_step, "src/core/curves.zig", target, optimize, false, &.{}, null);
     addModuleTest(b, test_step, "src/core/spatial.zig", target, optimize, false, &.{}, null);
+    addModuleTest(b, test_step, "src/core/tests/animation_tests.zig", target, optimize, false, &.{.{ .name = "engine", .mod = engine_mod }}, null);
     addModuleTest(b, test_step, "src/core/tests/observers_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
     }, null);
