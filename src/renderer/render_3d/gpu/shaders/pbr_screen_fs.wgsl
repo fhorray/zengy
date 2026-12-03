@@ -538,7 +538,8 @@ fn cascadeDepthGradient(light_clip: vec4<f32>) -> vec2<f32> {
     let depth_dx = dpdx(projected.z);
     let depth_dy = dpdy(projected.z);
     let determinant = uv_dx.x * uv_dy.y - uv_dy.x * uv_dx.y;
-    if (abs(determinant) < 0.00000001f) {
+    // Atlas UV derivatives can be tiny on nearby surfaces. Reject only nearly parallel axes.
+    if (abs(determinant) <= max(length(uv_dx) * length(uv_dy) * 0.00001f, 1e-20f)) {
         return vec2<f32>(0f);
     }
     return vec2<f32>(
