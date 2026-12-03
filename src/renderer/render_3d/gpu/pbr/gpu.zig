@@ -50,6 +50,7 @@ const sh = struct {
     const depth_of_field_fs = @embedFile("../shaders/depth_of_field_fs.wgsl");
     const pbr_screen_fs = @embedFile("../shaders/pbr_screen_fs.wgsl");
     const screen_transport_fs = @embedFile("../shaders/screen_transport_fs.wgsl");
+    const screen_transport_composite_fs = @embedFile("../shaders/screen_transport_composite_fs.wgsl");
     const hiz_reduce_cs = @embedFile("../shaders/hiz_reduce_cs.wgsl");
     const volumetric_fog_fs = @embedFile("../shaders/volumetric_fog_fs.wgsl");
     const volumetric_resolve_fs = @embedFile("../shaders/volumetric_resolve_fs.wgsl");
@@ -231,11 +232,14 @@ pub const Gpu = struct {
         pbr_reuse: gpu.RenderPipelineHandle,
         pbr_reuse_double_sided: gpu.RenderPipelineHandle,
         resolve: gpu.RenderPipelineHandle,
+        composite: gpu.RenderPipelineHandle,
         reduce: gpu.ComputePipelineHandle,
         l_resolve: gpu.BindGroupLayoutHandle,
+        l_composite: gpu.BindGroupLayoutHandle,
         l_reduce_depth: gpu.BindGroupLayoutHandle,
         l_reduce_bounds: gpu.BindGroupLayoutHandle,
         g_u_resolve: gpu.BindGroupHandle,
+        g_u_composite: gpu.BindGroupHandle,
         g_u_reduce: gpu.BindGroupHandle,
     };
 
@@ -633,9 +637,18 @@ pub const Gpu = struct {
             tex(3, .unfilterable, f), samp(35, .non_filtering, f),
             tex(4, .unfilterable, f), samp(36, .non_filtering, f),
             tex(5, .float, f),        samp(37, .filtering, f),
-            sbo(6, true, f),
+            sbo(6, true, f),          tex(7, .unfilterable, f),
+            tex(8, .unfilterable, f), tex(9, .unfilterable, f),
         });
         const l_u_resolve = try self.newLayout(&.{ubo(0, @sizeOf(screen_transport.Params), f)});
+        const l_composite = try self.newLayout(&.{
+            tex(0, .unfilterable, f),
+            tex(1, .unfilterable, f),
+            tex(2, .unfilterable, f),
+            tex(3, .depth, f),
+            tex(4, .unfilterable, f),
+        });
+        const l_u_composite = try self.newLayout(&.{ubo(0, @sizeOf(screen_transport.CompositeParams), f)});
         const l_reduce_depth = try self.newLayout(&.{ tex(0, .unfilterable, c), samp(32, .non_filtering, c) });
         const l_reduce_bounds = try self.newLayout(&.{sbo(0, false, c)});
         const l_u_reduce = try self.newLayout(&.{ubo(0, @sizeOf(screen_transport.ReduceParams), c)});
@@ -646,12 +659,23 @@ pub const Gpu = struct {
             .pbr_blend = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, true, false, true),
             .pbr_reuse = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, false, false, true, true),
             .pbr_reuse_double_sided = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, false, true, true),
-            .resolve = try self.fullscreen("screen transport", sh.screen_transport_fs, &.{ l_resolve, l_u_resolve }, hdr_format, .none),
+            .resolve = try self.newRender(.{
+                .label = "screen transport",
+                .layout = try self.newPipelineLayout(&.{ l_resolve, l_u_resolve }),
+                .shader = self.m_fullscreen_vs,
+                .fragment_shader = try self.newShader("screen transport fs", sh.screen_transport_fs),
+                .vertex_entry = "main",
+                .fragment_entry = "main",
+                .color_targets = &.{ .{ .format = hdr_format }, .{ .format = hdr_format }, .{ .format = hdr_format }, .{ .format = hdr_format } },
+            }),
+            .composite = try self.fullscreen("screen transport composite", sh.screen_transport_composite_fs, &.{ l_composite, l_u_composite }, hdr_format, .none),
             .reduce = try self.newCompute(.{ .label = "hiz reduce", .layout = reduce_pl, .shader = try self.newShader("hiz reduce", sh.hiz_reduce_cs), .entry = "main" }),
             .l_resolve = l_resolve,
+            .l_composite = l_composite,
             .l_reduce_depth = l_reduce_depth,
             .l_reduce_bounds = l_reduce_bounds,
             .g_u_resolve = try self.ringGroup(l_u_resolve, ring_buffer, @sizeOf(screen_transport.Params)),
+            .g_u_composite = try self.ringGroup(l_u_composite, ring_buffer, @sizeOf(screen_transport.CompositeParams)),
             .g_u_reduce = try self.ringGroup(l_u_reduce, ring_buffer, @sizeOf(screen_transport.ReduceParams)),
         };
         return &self.screen_gpu.?;

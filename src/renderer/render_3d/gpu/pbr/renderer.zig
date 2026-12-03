@@ -345,6 +345,12 @@ pub const PbrRenderer = struct {
         const self: *PbrRenderer = @ptrCast(@alignCast(ctx));
         if (submitted) {
             self.commitMotionHistory();
+            if (self.screen) |*screen| if (screen.pending_write) |write_idx| {
+                screen.history_read = write_idx;
+                screen.history_valid = true;
+                screen.pending_write = null;
+                screen.frame_index +%= 1;
+            };
             if (self.taa_pending_write) |write_idx| {
                 self.taa_history_read = write_idx;
                 self.taa_history_valid = true;
@@ -362,6 +368,10 @@ pub const PbrRenderer = struct {
         self.motion_history_valid = false;
         self.taa_history_valid = false;
         self.taa_pending_write = null;
+        if (self.screen) |*screen| {
+            screen.history_valid = false;
+            screen.pending_write = null;
+        }
         if (self.prism_service) |service| {
             if (self.prism_view) |view_id| {
                 if (service.views.getView(view_id)) |view| view.history_valid = false;
@@ -1130,7 +1140,7 @@ pub const PbrRenderer = struct {
                 self.screen_failed = true;
                 self.screen_on = false;
                 std.debug.print("[pbr] screen transport needs {d} colour bytes per sample; using the legacy indirect lighting\n", .{Gpu.screen_color_bytes});
-            } else if (self.ensureScreen(device, tex_w, tex_h)) |_| {
+            } else if (self.ensureScreen(device, tex_w, tex_h, st_cfg.half_resolution)) |_| {
                 _ = g.ensureScreen(ring.buffer) catch |err| {
                     self.screen_failed = true;
                     self.screen_on = false;
@@ -1685,7 +1695,7 @@ pub const PbrRenderer = struct {
         if (self.screen_on) {
             if (graph_execution) |*execution| try execution.executePass(.screen_transport);
             try self.screenResolve(input, g, hdr, depth_view, pre_gain);
-            scene = self.screen.?.resolved;
+            scene = self.screen.?.composite;
         }
 
         // 3.5 Volumetric fog and god rays: scattering is composited onto the HDR scene.
@@ -1973,25 +1983,41 @@ pub const PbrRenderer = struct {
     const ScreenState = struct {
         width: u32,
         height: u32,
+        trace_width: u32,
+        trace_height: u32,
+        half_resolution: bool,
         layout: screen_transport.Layout,
         bounds: gpu.BufferHandle,
         surface: Target,
         diffuse: Target,
         specular: Target,
         resolved: Target,
+        composite: Target,
+        guide: Target,
+        history: [2]Target,
+        ssr_history: [2]Target,
+        history_read: u8 = 0,
+        history_valid: bool = false,
+        pending_write: ?u8 = null,
+        frame_index: u32 = 0,
+        camera_key: u64 = 0,
+        ssgi_strength: f32 = 0,
+        ssr_strength: f32 = 0,
     };
 
     fn destroyScreen(self: *PbrRenderer, device: gpu.GpuDevice) void {
         if (self.screen) |s| {
             device.destroyBuffer(s.bounds);
-            for ([_]Target{ s.surface, s.diffuse, s.specular, s.resolved }) |t| self.destroyTarget(device, t);
+            for ([_]Target{ s.surface, s.diffuse, s.specular, s.resolved, s.composite, s.guide, s.history[0], s.history[1], s.ssr_history[0], s.ssr_history[1] }) |t| self.destroyTarget(device, t);
         }
         self.screen = null;
     }
 
     /// (Re)allocates the transport targets when the frame size changes; they exist only while a view uses them.
-    fn ensureScreen(self: *PbrRenderer, device: gpu.GpuDevice, w: u32, h: u32) !*ScreenState {
-        if (self.screen) |*s| if (s.width == w and s.height == h) return s;
+    fn ensureScreen(self: *PbrRenderer, device: gpu.GpuDevice, w: u32, h: u32, half_resolution: bool) !*ScreenState {
+        const trace_w = if (half_resolution) @max((w + 1) / 2, 1) else w;
+        const trace_h = if (half_resolution) @max((h + 1) / 2, 1) else h;
+        if (self.screen) |*s| if (s.width == w and s.height == h and s.half_resolution == half_resolution) return s;
         if (self.groups) |*groups| groups.clear();
         self.destroyScreen(device);
         const lay = try screen_transport.Layout.init(w, h);
@@ -2005,8 +2031,23 @@ pub const PbrRenderer = struct {
         errdefer self.destroyTarget(device, diffuse);
         const specular = try newTarget(device, w, h, hdr_format, "screen specular");
         errdefer self.destroyTarget(device, specular);
-        const resolved = try newTarget(device, w, h, hdr_format, "screen resolved");
-        self.screen = .{ .width = w, .height = h, .layout = lay, .bounds = bounds, .surface = surface, .diffuse = diffuse, .specular = specular, .resolved = resolved };
+        const resolved = try newTarget(device, trace_w, trace_h, hdr_format, "screen transport delta");
+        errdefer self.destroyTarget(device, resolved);
+        const composite = try newTarget(device, w, h, hdr_format, "screen transport composite");
+        errdefer self.destroyTarget(device, composite);
+        const guide = try newTarget(device, trace_w, trace_h, hdr_format, "screen transport guide");
+        errdefer self.destroyTarget(device, guide);
+        var history: [2]Target = undefined;
+        history[0] = try newTarget(device, trace_w, trace_h, hdr_format, "screen transport history 0");
+        errdefer self.destroyTarget(device, history[0]);
+        history[1] = try newTarget(device, trace_w, trace_h, hdr_format, "screen transport history 1");
+        errdefer self.destroyTarget(device, history[1]);
+        var ssr_history: [2]Target = undefined;
+        ssr_history[0] = try newTarget(device, trace_w, trace_h, hdr_format, "screen reflection history 0");
+        errdefer self.destroyTarget(device, ssr_history[0]);
+        ssr_history[1] = try newTarget(device, trace_w, trace_h, hdr_format, "screen reflection history 1");
+        errdefer self.destroyTarget(device, ssr_history[1]);
+        self.screen = .{ .width = w, .height = h, .trace_width = trace_w, .trace_height = trace_h, .half_resolution = half_resolution, .layout = lay, .bounds = bounds, .surface = surface, .diffuse = diffuse, .specular = specular, .resolved = resolved, .composite = composite, .guide = guide, .history = history, .ssr_history = ssr_history };
         return &self.screen.?;
     }
 
@@ -2038,7 +2079,10 @@ pub const PbrRenderer = struct {
             try rec.endComputePass();
         }
 
-        const res_group = try groups.get(frame_res.key(&.{ 0x5c03, frame_res.bits(hdr.view), frame_res.bits(depth_view), frame_res.bits(sc.surface.view), frame_res.bits(sc.diffuse.view), frame_res.bits(sc.specular.view), frame_res.bits(sc.bounds) }), .{ .layout = ex.l_resolve, .entries = &.{
+        const read_idx: usize = sc.history_read;
+        const write_idx: usize = 1 - read_idx;
+        const motion_view = self.motion_vectors.?.view;
+        const res_group = try groups.get(frame_res.key(&.{ 0x5c03, frame_res.bits(hdr.view), frame_res.bits(depth_view), frame_res.bits(sc.surface.view), frame_res.bits(sc.diffuse.view), frame_res.bits(sc.specular.view), frame_res.bits(sc.bounds), frame_res.bits(motion_view), frame_res.bits(sc.history[read_idx].view), frame_res.bits(sc.ssr_history[read_idx].view) }), .{ .layout = ex.l_resolve, .entries = &.{
             .{ .binding = 0, .resource = .{ .texture_view = hdr.view } },
             .{ .binding = 32, .resource = .{ .sampler = g.linear } },
             .{ .binding = 1, .resource = .{ .texture_view = depth_view } },
@@ -2052,6 +2096,9 @@ pub const PbrRenderer = struct {
             .{ .binding = 5, .resource = .{ .texture_view = g.brdf_lut.view } },
             .{ .binding = 37, .resource = .{ .sampler = g.linear } },
             .{ .binding = 6, .resource = .{ .buffer = .{ .buffer = sc.bounds } } },
+            .{ .binding = 7, .resource = .{ .texture_view = motion_view } },
+            .{ .binding = 8, .resource = .{ .texture_view = sc.history[read_idx].view } },
+            .{ .binding = 9, .resource = .{ .texture_view = sc.ssr_history[read_idx].view } },
         } });
         const cam = self.frame_data.camera_position;
         const params = screen_transport.Params{
@@ -2060,15 +2107,42 @@ pub const PbrRenderer = struct {
             .camera_gain = .{ cam[0], cam[1], cam[2], pre_gain },
             .controls = .{ clampOr(cfg.ssr_strength, 0, 1, 0), clampOr(cfg.ssgi_strength, 0, 1, 0), clampOr(cfg.max_distance, 0.5, 100, 20), clampOr(cfg.thickness, 0.02, 2, 0.15) },
             .levels = sc.layout.levels,
-            .budget = .{ sc.layout.count, std.math.clamp(cfg.max_iterations, 8, 128), std.math.clamp(cfg.diffuse_rays, 1, 4), 0 },
+            .budget = .{ sc.layout.count, std.math.clamp(cfg.max_iterations, 8, 128), std.math.clamp(cfg.diffuse_rays, 1, 4), sc.frame_index },
+            .temporal = .{ if (sc.history_valid and sc.camera_key == self.frame_data.camera_key and @abs(sc.ssgi_strength - cfg.ssgi_strength) < 0.001 and @abs(sc.ssr_strength - cfg.ssr_strength) < 0.001) 1 else 0, 0.95, 0.015, 0.05 },
+            .output_size = .{ sc.trace_width, sc.trace_height, sc.width, sc.height },
         };
-        const attachments = [_]gpu.ColorAttachment{.{ .target = .{ .view = sc.resolved.view }, .load = .clear }};
+        const attachments = [_]gpu.ColorAttachment{
+            .{ .target = .{ .view = sc.resolved.view }, .load = .clear },
+            .{ .target = .{ .view = sc.history[write_idx].view }, .load = .clear },
+            .{ .target = .{ .view = sc.ssr_history[write_idx].view }, .load = .clear },
+            .{ .target = .{ .view = sc.guide.view }, .load = .clear },
+        };
         try rec.beginRenderPass(.{ .label = "screen transport", .color_attachments = &attachments });
         try rec.setRenderPipeline(ex.resolve);
         try rec.setBindGroup(0, res_group, &.{});
         try rec.setBindGroup(1, ex.g_u_resolve, &.{try ring.pushValue(params)});
         try rec.draw(3, 1, 0, 0);
         try rec.endRenderPass();
+
+        const composite_group = try groups.get(frame_res.key(&.{ 0x5c04, frame_res.bits(hdr.view), frame_res.bits(sc.resolved.view), frame_res.bits(sc.guide.view), frame_res.bits(depth_view), frame_res.bits(sc.surface.view) }), .{ .layout = ex.l_composite, .entries = &.{
+            .{ .binding = 0, .resource = .{ .texture_view = hdr.view } },
+            .{ .binding = 1, .resource = .{ .texture_view = sc.resolved.view } },
+            .{ .binding = 2, .resource = .{ .texture_view = sc.guide.view } },
+            .{ .binding = 3, .resource = .{ .texture_view = depth_view } },
+            .{ .binding = 4, .resource = .{ .texture_view = sc.surface.view } },
+        } });
+        const composite_params = screen_transport.CompositeParams{ .trace_size = .{ sc.trace_width, sc.trace_height }, .source_size = .{ sc.width, sc.height } };
+        const composite_attachments = [_]gpu.ColorAttachment{.{ .target = .{ .view = sc.composite.view }, .load = .clear }};
+        try rec.beginRenderPass(.{ .label = "screen transport reconstruction", .color_attachments = &composite_attachments });
+        try rec.setRenderPipeline(ex.composite);
+        try rec.setBindGroup(0, composite_group, &.{});
+        try rec.setBindGroup(1, ex.g_u_composite, &.{try ring.pushValue(composite_params)});
+        try rec.draw(3, 1, 0, 0);
+        try rec.endRenderPass();
+        sc.pending_write = @intCast(write_idx);
+        sc.camera_key = self.frame_data.camera_key;
+        sc.ssgi_strength = cfg.ssgi_strength;
+        sc.ssr_strength = cfg.ssr_strength;
     }
 
     /// Clamps a user setting, mapping NaN/inf to `fallback`.

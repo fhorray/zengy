@@ -45,8 +45,8 @@ const PbrDemoState = struct {
     theme: *ui_plume.UiTheme,
     plume_root: usize,
     plume_visible: bool = true,
-    plume_toggles: [12]ui_plume.controls.toggles.ToggleVisualMeta = undefined,
-    plume_sliders: [8]ui_plume.controls.inputs.SliderVisualMeta = undefined,
+    plume_toggles: [15]ui_plume.controls.toggles.ToggleVisualMeta = undefined,
+    plume_sliders: [11]ui_plume.controls.inputs.SliderVisualMeta = undefined,
     tonemap_buttons: [5]ui_plume.controls.button.ButtonStyleMeta = undefined,
     sky_buttons: [4]ui_plume.controls.button.ButtonStyleMeta = undefined,
     camera_buttons: [2]ui_plume.controls.button.ButtonStyleMeta = undefined,
@@ -111,6 +111,10 @@ const Scenario = struct {
     depth_of_field: bool = false,
     continuous_motion: bool = false,
     continuous_camera_motion: bool = false,
+    ssr_strength: f32 = 0,
+    ssgi_strength: f32 = 0,
+    diffuse_rays: u32 = 1,
+    screen_half_res: bool = false,
     sky_preset: u8 = 0,
     /// Render with `RenderQuality.reuse_depth_prepass`.
     reuse_depth: bool = false,
@@ -216,6 +220,13 @@ const SCENARIOS = [_]Scenario{
     .{ .name = "gallery_physical_atmosphere", .pose = .sky, .physical_sky = true, .sky_preset = 2, .sliced_ibl = true, .fog = false },
     .{ .name = "gallery_motion_blur", .motion_blur = true, .continuous_camera_motion = true, .fog = false },
     .{ .name = "gallery_depth_of_field", .depth_of_field = true, .fog = false },
+    // Phase 04: compare screen-space transport against its own baseline, then verify temporal reprojection after motion and a cut.
+    .{ .name = "gallery_hybrid_ssr", .ssr_strength = 0.9, .fog = false },
+    .{ .name = "gallery_hybrid_ssgi", .ssgi_strength = 0.45, .diffuse_rays = 1, .fog = false },
+    .{ .name = "gallery_hybrid_ssgi_half", .ssgi_strength = 0.45, .diffuse_rays = 1, .screen_half_res = true, .max_delta = 44, .max_fraction = 0.0001, .golden_of = "gallery_hybrid_ssgi", .fog = false },
+    .{ .name = "gallery_hybrid_ssr_half", .ssr_strength = 0.9, .screen_half_res = true, .max_delta = 120, .max_fraction = 0.0025, .golden_of = "gallery_hybrid_ssr", .fog = false },
+    .{ .name = "gallery_hybrid_ssgi_motion", .ssgi_strength = 0.45, .diffuse_rays = 1, .shake = true, .stability = true, .max_delta = 32, .max_fraction = 0.0003, .max_stability_delta = 32, .max_stability_fraction = 0.002, .golden_of = "gallery_hybrid_ssgi", .fog = false },
+    .{ .name = "gallery_hybrid_ssgi_cut", .ssgi_strength = 0.45, .diffuse_rays = 1, .cut = true, .fog = false },
     // Phase 5: shadow scalability. Prioritisation and the cache must not change the picture; adaptive tiles change
     // it only slightly; normal offset and PCSS change it on purpose and own goldens.
     .{ .name = "gallery_shadow_prioritize", .shadow_prioritize = true, .golden_of = "gallery_default" },
@@ -557,6 +568,21 @@ fn addPbrSlider(st: *PbrDemoState, index: usize, label: []const u8, tag: []const
     st.plume_sliders[index] = try ui_plume.controls.inputs.slider(st.tree, st.widget_manager, st.theme, st.plume_root, .{ .value = value, .min = min, .max = max, .step = step, .precision = precision, .tag = tag });
 }
 
+fn setPbrToggle(st: *PbrDemoState, index: usize, checked: bool) void {
+    const meta = st.plume_toggles[index];
+    if (st.tree.resolveId(meta.root)) |node| st.tree.nodes.items[node].checked = checked;
+    if (st.widget_manager.findByNode(meta.root)) |widget| {
+        if (widget.behavior == .checkbox) widget.behavior.checkbox.checked = checked;
+    }
+}
+
+fn setPbrSliderValue(st: *PbrDemoState, index: usize, value: f64) void {
+    const meta = st.plume_sliders[index];
+    if (st.widget_manager.findByNode(meta.root)) |widget| {
+        if (widget.behavior == .slider) widget.behavior.slider.value = value;
+    }
+}
+
 fn createPbrControlPanel(st: *PbrDemoState) !void {
     st.plume_root = try st.tree.createNode(null, .{
         .id = "pbr-render-controls",
@@ -617,6 +643,9 @@ fn createPbrControlPanel(st: *PbrDemoState) !void {
     try addPbrToggle(st, 9, "Depth of field", "depth_of_field", (st.app.world.get(st.cam_entity, render_3d.pbr.PostProcessSettings) orelse unreachable).depth_of_field.enabled);
     try addPbrToggle(st, 10, "Volumetric room", "volumetric_room", st.in_vol_room);
     try addPbrToggle(st, 11, "Vignette", "vignette", (st.app.world.get(st.cam_entity, render_3d.pbr.PostProcessSettings) orelse unreachable).vignette.enabled);
+    try addPbrToggle(st, 12, "Screen-space reflections", "ssr", (st.app.world.get(st.cam_entity, render_3d.pbr.PostProcessSettings) orelse unreachable).quality.screen_transport.ssr_strength > 0);
+    try addPbrToggle(st, 13, "Screen-space GI", "ssgi", (st.app.world.get(st.cam_entity, render_3d.pbr.PostProcessSettings) orelse unreachable).quality.screen_transport.ssgi_strength > 0);
+    try addPbrToggle(st, 14, "Half-resolution transport", "screen_half_res", (st.app.world.get(st.cam_entity, render_3d.pbr.PostProcessSettings) orelse unreachable).quality.screen_transport.half_resolution);
 
     try addPbrLabel(st.tree, st.plume_root, "Atmosphere", 1.8);
     try addPbrSlider(st, 0, "Atmosphere thickness", "atmosphere_thickness", 1, 0, 2, 0.05, 2);
@@ -629,6 +658,10 @@ fn createPbrControlPanel(st: *PbrDemoState) !void {
     try addPbrLabel(st.tree, st.plume_root, "Depth of field", 1.8);
     try addPbrSlider(st, 6, "Focus distance (m)", "focus_distance", 8, 0.5, 30, 0.5, 1);
     try addPbrSlider(st, 7, "F-stop", "f_stop", 2.8, 1, 16, 0.1, 1);
+    try addPbrLabel(st.tree, st.plume_root, "Hybrid light transport", 1.8);
+    try addPbrSlider(st, 8, "SSR strength", "ssr_strength", 0, 0, 1, 0.05, 2);
+    try addPbrSlider(st, 9, "SSGI strength", "ssgi_strength", 0, 0, 1, 0.05, 2);
+    try addPbrSlider(st, 10, "Diffuse rays per pixel", "diffuse_rays", 1, 1, 4, 1, 0);
     st.tree.layoutTree(1280, 720);
 }
 
@@ -695,6 +728,10 @@ fn applyScenario(
     pp.bloom.enabled = sc.bloom;
     pp.motion_blur = .{ .enabled = sc.motion_blur, .shutter_angle = 180.0, .max_radius_pixels = 20.0, .sample_count = 8 };
     pp.depth_of_field = .{ .enabled = sc.depth_of_field, .focus_distance_m = 7.0, .focal_length_mm = 50.0, .f_stop = 2.8, .max_radius_pixels = 10.0, .sample_count = 12 };
+    pp.quality.screen_transport.ssr_strength = sc.ssr_strength;
+    pp.quality.screen_transport.ssgi_strength = sc.ssgi_strength;
+    pp.quality.screen_transport.diffuse_rays = sc.diffuse_rays;
+    pp.quality.screen_transport.half_resolution = sc.screen_half_res;
     pp.anti_aliasing = if (sc.aa) .fxaa else .none;
     pp.quality.reuse_depth_prepass = sc.reuse_depth;
     pp.quality.ibl_rebuild_budget = if (sc.sliced_ibl) .sliced else .unlimited;
@@ -1045,6 +1082,11 @@ fn updatePbrDemo(ctx: *engine.SystemContext) !void {
                         }
                     },
                     11 => pp.vignette.enabled = value,
+                    12 => setPbrSliderValue(st, 8, if (value) @max(pp.quality.screen_transport.ssr_strength, 0.85) else 0),
+                    13 => {
+                        setPbrSliderValue(st, 9, if (value) @max(pp.quality.screen_transport.ssgi_strength, 0.45) else 0);
+                    },
+                    14 => pp.quality.screen_transport.half_resolution = value,
                     else => {},
                 }
             }
@@ -1070,6 +1112,15 @@ fn updatePbrDemo(ctx: *engine.SystemContext) !void {
                     5 => pp.motion_blur.max_radius_pixels = value,
                     6 => pp.depth_of_field.focus_distance_m = value,
                     7 => pp.depth_of_field.f_stop = value,
+                    8 => {
+                        pp.quality.screen_transport.ssr_strength = value;
+                        setPbrToggle(st, 12, value > 0.001);
+                    },
+                    9 => {
+                        pp.quality.screen_transport.ssgi_strength = value;
+                        setPbrToggle(st, 13, value > 0.001);
+                    },
+                    10 => pp.quality.screen_transport.diffuse_rays = @intFromFloat(@round(std.math.clamp(value, 1, 4))),
                     else => {},
                 }
             }

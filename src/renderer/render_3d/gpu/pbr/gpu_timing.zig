@@ -9,7 +9,7 @@ const graphics = @import("graphics");
 const gpu = graphics.gpu;
 
 /// Pass groups reported to the profiler. A consumer maps them by name onto its own category enum.
-pub const Category = enum { shadow, ssao, volumetric, forward_plus, bloom, postfx, taa, motion_blur, depth_of_field };
+pub const Category = enum { shadow, ssao, volumetric, forward_plus, bloom, postfx, taa, motion_blur, depth_of_field, screen_transport };
 
 /// Receives one completed frame of GPU timings. `frame_ns` is the wall-clock frame interval.
 pub const Sink = struct {
@@ -32,8 +32,8 @@ fn classify(label: []const u8) ?Span {
         .{ .prefix = "hdri sky", .span = .{ .name = "Forward+", .category = .forward_plus } },
         .{ .prefix = "pbr lit", .span = .{ .name = "Forward+", .category = .forward_plus } },
         .{ .prefix = "helios gpu gi", .span = .{ .name = "Helios GPU GI", .category = .forward_plus } },
-        .{ .prefix = "hiz", .span = .{ .name = "Screen transport", .category = .forward_plus } },
-        .{ .prefix = "screen transport", .span = .{ .name = "Screen transport", .category = .forward_plus } },
+        .{ .prefix = "hiz", .span = .{ .name = "Screen transport", .category = .screen_transport } },
+        .{ .prefix = "screen transport", .span = .{ .name = "Screen transport", .category = .screen_transport } },
         .{ .prefix = "volumetric", .span = .{ .name = "Volumetric", .category = .volumetric } },
         .{ .prefix = "froxel", .span = .{ .name = "Volumetric", .category = .volumetric } },
         .{ .prefix = "taa", .span = .{ .name = "TAA", .category = .taa } },
@@ -221,6 +221,8 @@ test "pass labels map to profiler entries" {
     try std.testing.expectEqualStrings("Shadow", classify("local shadow atlas").?.name);
     try std.testing.expectEqualStrings("SSAO", classify("ssao blur").?.name);
     try std.testing.expectEqualStrings("Forward+", classify("pbr lit").?.name);
+    try std.testing.expectEqualStrings("Screen transport", classify("hiz reduce").?.name);
+    try std.testing.expectEqual(Category.screen_transport, classify("screen transport").?.category);
     try std.testing.expectEqualStrings("Volumetric", classify("froxel integrate").?.name);
     try std.testing.expectEqual(Category.taa, classify("taa resolve").?.category);
     try std.testing.expect(classify("clear") == null);

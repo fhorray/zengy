@@ -10,6 +10,8 @@ struct ScreenParams {
     controls: vec4<f32>,
     levels: array<vec4<u32>, 16>,
     budget: vec4<u32>,
+    temporal: vec4<f32>,
+    output_size: vec4<u32>,
 }
 
 struct Hit {
@@ -19,12 +21,18 @@ struct Hit {
 
 struct FragmentOutput {
     @location(0) frag_color: vec4<f32>,
+    @location(1) history_color: vec4<f32>,
+    @location(2) reflection_history_color: vec4<f32>,
+    @location(3) guide_color: vec4<f32>,
 }
 
 const PI: f32 = 3.1415927f;
 
 var<private> v_ndc_1: vec2<f32>;
 var<private> frag_color: vec4<f32>;
+var<private> history_color: vec4<f32>;
+var<private> reflection_history_color: vec4<f32>;
+var<private> guide_color: vec4<f32>;
 @group(0) @binding(0) 
 var zengy_u_hdr_image: texture_2d<f32>;
 @group(0) @binding(32) 
@@ -51,6 +59,12 @@ var zengy_u_brdf_image: texture_2d<f32>;
 var zengy_u_brdf_sampler: sampler;
 @group(0) @binding(6) 
 var<storage> global: DepthBounds;
+@group(0) @binding(7)
+var zengy_u_motion_image: texture_2d<f32>;
+@group(0) @binding(8)
+var zengy_u_history_image: texture_2d<f32>;
+@group(0) @binding(9)
+var zengy_u_ssr_history_image: texture_2d<f32>;
 @group(1) @binding(0) 
 var<uniform> global_1: ScreenParams;
 var<private> gl_FragCoord_1: vec4<f32>;
@@ -157,6 +171,26 @@ fn safeNormalize(v_16: vec3<f32>) -> vec3<f32> {
     let _e32 = v_17;
     let _e33 = v_17;
     return (_e31 * inverseSqrt(max(dot(_e32, _e33), 0.000000000001f)));
+}
+
+fn sampleVisibleGgx(view: vec3<f32>, normal: vec3<f32>, alpha: f32, xi: vec2<f32>) -> vec3<f32> {
+    let helper = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(normal.y) > 0.99);
+    let tangent = safeNormalize(cross(helper, normal));
+    let bitangent = cross(normal, tangent);
+    let local_view = vec3(dot(view, tangent), dot(view, bitangent), max(dot(view, normal), 0.001));
+    let stretched = safeNormalize(vec3(alpha * local_view.x, alpha * local_view.y, local_view.z));
+    let lensq = stretched.x * stretched.x + stretched.y * stretched.y;
+    let t1 = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(-stretched.y, stretched.x, 0.0) * inverseSqrt(max(lensq, 0.000001)), lensq > 0.000001);
+    let t2 = cross(stretched, t1);
+    let radius = sqrt(clamp(xi.x, 0.0, 0.999999));
+    let phi = 2.0 * PI * fract(xi.y);
+    let p1 = radius * cos(phi);
+    var p2 = radius * sin(phi);
+    let blend = 0.5 * (1.0 + stretched.z);
+    p2 = (1.0 - blend) * sqrt(max(0.0, 1.0 - p1 * p1)) + blend * p2;
+    let nh = t1 * p1 + t2 * p2 + stretched * sqrt(max(0.0, 1.0 - p1 * p1 - p2 * p2));
+    let local_h = safeNormalize(vec3(alpha * nh.x, alpha * nh.y, max(0.0, nh.z)));
+    return safeNormalize(tangent * local_h.x + bitangent * local_h.y + normal * local_h.z);
 }
 
 fn worldAt(uv: vec2<f32>, d: f32) -> vec3<f32> {
@@ -530,6 +564,8 @@ fn main_1() {
     var oldSpec: vec4<f32>;
     var oldDiff: vec4<f32>;
     var delta: vec3<f32> = vec3(0f);
+    var ssr_delta: vec3<f32> = vec3(0f);
+    var ssgi_delta: vec3<f32> = vec3(0f);
     var hit: Hit;
     var brdf: vec2<f32>;
     var fss: vec3<f32>;
@@ -548,9 +584,14 @@ fn main_1() {
     var hit_1: Hit;
     var diffuse: vec3<f32>;
     var result: vec3<f32>;
+    var accumulated_ssgi: vec3<f32>;
+    var accumulated_ssr: vec3<f32>;
+    var ssr_confidence: f32 = 0.0;
 
     let _e30 = gl_FragCoord_1;
-    px = vec2<i32>(_e30.xy);
+    let trace_px = vec2<i32>(_e30.xy);
+    let trace_uv = (vec2<f32>(trace_px) + vec2(0.5)) / vec2<f32>(global_1.output_size.xy);
+    px = clamp(vec2<i32>(trace_uv * vec2<f32>(global_1.levels[0].yz)), vec2<i32>(0), vec2<i32>(global_1.levels[0].yz) - vec2<i32>(1));
     let _e34 = px;
     let _e36 = textureLoad(zengy_u_hdr_image, _e34, 0i);
     hdr = _e36.xyz;
@@ -567,6 +608,9 @@ fn main_1() {
         {
             let _e61 = hdr;
             frag_color = vec4<f32>(_e61.x, _e61.y, _e61.z, 1f);
+            history_color = vec4<f32>(0.0, 0.0, 0.0, depth_1);
+            reflection_history_color = vec4<f32>(0.0, 0.0, 0.0, depth_1);
+            guide_color = vec4<f32>(surface_1.xy, depth_1, 0.0);
             return;
         }
     }
@@ -584,7 +628,7 @@ fn main_1() {
     albedo = _e85;
     let _e87 = px;
     let _e94 = global_1.levels[0];
-    uv_2 = ((vec2<f32>(_e87) + vec2(0.5f)) / vec2<f32>(_e94.yz));
+    uv_2 = trace_uv;
     let _e99 = uv_2;
     let _e100 = depth_1;
     let _e101 = worldAt(_e99, _e100);
@@ -627,11 +671,16 @@ fn main_1() {
             let _e178 = origin_2;
             let _e179 = V;
             let _e181 = N;
-            let _e183 = traceRay(_e178, reflect(-(_e179), _e181));
+            let frame_seed = f32(global_1.budget.w);
+            let xi = vec2(fract(hash(vec2<f32>(px) + vec2(frame_seed, frame_seed * 0.7548777))), fract(hash(vec2<f32>(px) + vec2(frame_seed * 1.3247 + 17.0, frame_seed + 3.0))));
+            let micro_normal = sampleVisibleGgx(_e179, _e181, max(rough * rough, 0.002), xi);
+            let reflected_direction = reflect(-_e179, micro_normal);
+            let _e183 = traceRay(_e178, reflected_direction);
             hit = _e183;
             let _e185 = hit;
             if (_e185.confidence > 0f) {
                 {
+                    ssr_confidence = _e185.confidence;
                     let _e189 = nv;
                     let _e190 = rough;
                     let _e193 = textureSampleLevel(zengy_u_brdf_image, zengy_u_brdf_sampler, vec2<f32>(_e189, _e190), 0f);
@@ -657,14 +706,19 @@ fn main_1() {
                     let _e247 = textureSampleLevel(zengy_u_hdr_image, zengy_u_hdr_sampler, _e244.uv, 0f);
                     let _e249 = factor;
                     let _e251 = oldSpec;
-                    reflected = ((_e247.xyz * _e249) * _e251.w);
-                    let _e255 = delta;
+                    let l_dot_n = max(dot(reflected_direction, N), 0.0);
+                    let v_dot_h = max(dot(V, micro_normal), 0.0);
+                    let fresnel_ray = F0_ + (vec3(1.0) - F0_) * pow(1.0 - v_dot_h, 5.0);
+                    let alpha = max(rough * rough, 0.002);
+                    let g1_l = (2.0 * l_dot_n) / max(l_dot_n + sqrt(alpha * alpha + (1.0 - alpha * alpha) * l_dot_n * l_dot_n), 0.001);
+                    reflected = _e247.xyz * fresnel_ray * g1_l * _e251.w;
+                    let _e255 = ssr_delta;
                     let _e256 = reflected;
                     let _e257 = oldSpec;
                     let _e260 = hit;
                     let _e262 = global_1.controls;
                     let _e268 = rough;
-                    delta = (_e255 + ((_e256 - _e257.xyz) * ((_e260.confidence * _e262.x) * (1f - smoothstep(0.15f, 0.65f, _e268)))));
+                    ssr_delta = (_e255 + ((_e256 - _e257.xyz) * ((_e260.confidence * _e262.x) * (1f - smoothstep(0.15f, 0.65f, _e268)))));
                 }
             }
         }
@@ -699,7 +753,7 @@ fn main_1() {
                     let _e330 = rays;
                     r = sqrt(((f32(_e326) + 0.5f) / f32(_e330)));
                     let _e338 = px;
-                    let _e340 = hash(vec2<f32>(_e338));
+                    let _e340 = hash(vec2<f32>(_e338) + vec2<f32>(f32(global_1.budget.w) * 0.7548777, f32(global_1.budget.w) * 1.3247));
                     let _e341 = j;
                     angle = (6.2831855f * fract((_e340 + (f32(_e341) * 0.618034f))));
                     let _e349 = tangent;
@@ -721,19 +775,23 @@ fn main_1() {
                     if (_e377.confidence > 0f) {
                         {
                             let _e381 = hit_1;
-                            let _e384 = textureSampleLevel(zengy_u_hdr_image, zengy_u_hdr_sampler, _e381.uv, 0f);
+                            let hit_px = clamp(vec2<i32>(_e381.uv * vec2<f32>(global_1.levels[0].yz)), vec2<i32>(0), vec2<i32>(global_1.levels[0].yz) - vec2<i32>(1));
+                            let hit_hdr = textureLoad(zengy_u_hdr_image, hit_px, 0);
+                            let hit_diffuse = textureLoad(zengy_u_diffuse_image, hit_px, 0);
+                            let hit_specular = textureLoad(zengy_u_specular_image, hit_px, 0);
+                            let source_radiance = max(hit_hdr.xyz - hit_diffuse.xyz - hit_specular.xyz, vec3(0.0));
                             let _e387 = F;
                             let _e392 = metal;
                             let _e395 = albedo;
                             let _e397 = oldDiff;
-                            diffuse = ((((_e384.xyz * (vec3(1f) - _e387)) * (1f - _e392)) * _e395) * _e397.w);
-                            let _e401 = delta;
+                            diffuse = (((source_radiance * (vec3(1f) - _e387)) * (1f - _e392)) * _e395) * _e397.w;
+                            let _e401 = ssgi_delta;
                             let _e402 = diffuse;
                             let _e403 = oldDiff;
                             let _e406 = global_1.controls;
                             let _e408 = hit_1;
                             let _e411 = rays;
-                            delta = (_e401 + ((_e402 - _e403.xyz) * ((_e406.y * _e408.confidence) / f32(_e411))));
+                            ssgi_delta = (_e401 + ((_e402 - _e403.xyz) * ((_e406.y * _e408.confidence) / f32(_e411))));
                         }
                     }
                 }
@@ -744,9 +802,37 @@ fn main_1() {
             }
         }
     }
-    let _e416 = hdr;
-    let _e417 = delta;
-    result = max((_e416 + _e417), vec3(0f));
+    accumulated_ssgi = ssgi_delta;
+    accumulated_ssr = ssr_delta;
+    var history_motion_valid = false;
+    var history_previous_px = vec2<i32>(0);
+    if (global_1.temporal.x > 0.5) {
+        let motion = textureLoad(zengy_u_motion_image, px, 0);
+        let previous_uv = uv_2 - motion.xy;
+        let previous_size = vec2<i32>(global_1.output_size.xy);
+        if (motion.z > 0.5 && all(previous_uv >= vec2(0.0)) && all(previous_uv < vec2(1.0))) {
+            let previous_px = clamp(vec2<i32>(previous_uv * vec2<f32>(previous_size)), vec2<i32>(0), previous_size - vec2<i32>(1));
+            history_previous_px = previous_px;
+            let previous_history = textureLoad(zengy_u_history_image, previous_px, 0);
+            let depth_tolerance = global_1.temporal.z * max(depth_1, 0.1);
+            if (abs(previous_history.w - depth_1) <= depth_tolerance) {
+                history_motion_valid = true;
+                let clamp_extent = max(abs(ssgi_delta) * 3.0, vec3(global_1.temporal.w));
+                let clamped_history = clamp(previous_history.xyz, ssgi_delta - clamp_extent, ssgi_delta + clamp_extent);
+                accumulated_ssgi = mix(ssgi_delta, clamped_history, clamp(global_1.temporal.y, 0.0, 0.97));
+            }
+        }
+    }
+    if (history_motion_valid && ssr_confidence > 0.03) {
+        let previous_reflection = textureLoad(zengy_u_ssr_history_image, history_previous_px, 0);
+        let clamp_extent = max(abs(ssr_delta) * 2.0, vec3(0.08));
+        let clamped_reflection = clamp(previous_reflection.xyz, ssr_delta - clamp_extent, ssr_delta + clamp_extent);
+        accumulated_ssr = mix(ssr_delta, clamped_reflection, 0.88);
+    }
+    result = max(accumulated_ssr + accumulated_ssgi, vec3(0f));
+    history_color = vec4<f32>(accumulated_ssgi, depth_1);
+    reflection_history_color = vec4<f32>(accumulated_ssr, ssr_confidence);
+    guide_color = vec4<f32>(surface_1.xy, depth_1, 1.0);
     let _e424 = result;
     let _e425 = zy_isnan_2(_e424);
     let _e427 = result;
@@ -767,5 +853,5 @@ fn main(@location(0) v_ndc: vec2<f32>, @builtin(position) gl_FragCoord: vec4<f32
     gl_FragCoord_1 = gl_FragCoord;
     main_1();
     let _e49 = frag_color;
-    return FragmentOutput(_e49);
+    return FragmentOutput(_e49, history_color, reflection_history_color, guide_color);
 }

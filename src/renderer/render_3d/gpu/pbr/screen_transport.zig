@@ -12,13 +12,18 @@ pub const Params = extern struct {
     controls: [4]f32,
     levels: [16][4]u32,
     budget: [4]u32,
+    temporal: [4]f32,
+    output_size: [4]u32,
 };
+
+/// Dimensions supplied to the full-resolution edge-aware transport reconstruction pass.
+pub const CompositeParams = extern struct { trace_size: [2]u32, source_size: [2]u32 };
 
 /// Uniform block of `hiz_reduce_cs.wgsl` (`ReduceParams`).
 pub const ReduceParams = extern struct { src: [4]u32, dst: [4]u32 };
 
 comptime {
-    if (@sizeOf(Params) != 432 or @sizeOf(ReduceParams) != 32) @compileError("Screen transport ABI mismatch");
+    if (@sizeOf(Params) != 464 or @sizeOf(CompositeParams) != 16 or @sizeOf(ReduceParams) != 32) @compileError("Screen transport ABI mismatch");
 }
 
 /// Memory layout of the Hi-Z pyramid inside the bounds buffer: level 0 is full resolution, each next level halves
