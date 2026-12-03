@@ -35,19 +35,20 @@ fn main(@location(0) v_ndc: vec2<f32>, @builtin(position) position: vec4<f32>) -
 
     let uv = position.xy / vec2<f32>(params.source_size);
     let low_position = uv * vec2<f32>(params.trace_size) - vec2(0.5);
-    let base = vec2<i32>(floor(low_position));
+    let base = vec2<i32>(round(low_position));
     let normal = decodeNormal(surface.xy);
     var delta = vec3(0.0);
     var weight_sum = 0.0;
-    for (var y = 0; y <= 1; y += 1) {
-        for (var x = 0; x <= 1; x += 1) {
+    for (var y = -1; y <= 1; y += 1) {
+        for (var x = -1; x <= 1; x += 1) {
             let trace_px = clamp(base + vec2<i32>(x, y), vec2<i32>(0), vec2<i32>(params.trace_size) - vec2<i32>(1));
             let guide = textureLoad(guide_image, trace_px, 0);
             let low_delta = textureLoad(delta_image, trace_px, 0).xyz;
             let guide_normal = decodeNormal(guide.xy);
             let depth_weight = exp(-abs(guide.z - depth) * 256.0);
             let normal_weight = pow(max(dot(normal, guide_normal), 0.0), 16.0);
-            let spatial = 1.0 / (1.0 + dot(vec2<f32>(trace_px) + vec2(0.5) - low_position, vec2<f32>(trace_px) + vec2(0.5) - low_position));
+            let offset = vec2<f32>(trace_px) + vec2(0.5) - low_position;
+            let spatial = exp(-0.5 * dot(offset, offset));
             let weight = depth_weight * normal_weight * spatial;
             delta += low_delta * weight;
             weight_sum += weight;

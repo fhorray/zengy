@@ -516,9 +516,11 @@ pub const ScreenTransportSettings = struct {
     max_distance: f32 = 20.0,
     thickness: f32 = 0.15,
     max_iterations: u32 = 48,
-    diffuse_rays: u32 = 1,
+    diffuse_rays: u32 = 4,
     /// Trace and temporally accumulate screen-space transport at half output resolution, then reconstruct at full resolution.
     half_resolution: bool = false,
+    /// GGX reflection rays per pixel. Higher counts reduce SSR grain at additional GPU cost.
+    specular_rays: u32 = 4,
 };
 
 pub const RenderQuality = struct {

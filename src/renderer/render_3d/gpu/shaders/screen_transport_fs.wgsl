@@ -10,6 +10,7 @@ struct ScreenParams {
     controls: vec4<f32>,
     levels: array<vec4<u32>, 16>,
     budget: vec4<u32>,
+    frame: vec4<u32>,
     temporal: vec4<f32>,
     output_size: vec4<u32>,
 }
@@ -668,58 +669,38 @@ fn main_1() {
     let _e174 = rough;
     if ((_e170.x > 0f) && (_e174 < 0.65f)) {
         {
-            let _e178 = origin_2;
-            let _e179 = V;
-            let _e181 = N;
-            let frame_seed = f32(global_1.budget.w);
-            let xi = vec2(fract(hash(vec2<f32>(px) + vec2(frame_seed, frame_seed * 0.7548777))), fract(hash(vec2<f32>(px) + vec2(frame_seed * 1.3247 + 17.0, frame_seed + 3.0))));
-            let micro_normal = sampleVisibleGgx(_e179, _e181, max(rough * rough, 0.002), xi);
-            let reflected_direction = reflect(-_e179, micro_normal);
-            let _e183 = traceRay(_e178, reflected_direction);
-            hit = _e183;
-            let _e185 = hit;
-            if (_e185.confidence > 0f) {
-                {
-                    ssr_confidence = _e185.confidence;
-                    let _e189 = nv;
-                    let _e190 = rough;
-                    let _e193 = textureSampleLevel(zengy_u_brdf_image, zengy_u_brdf_sampler, vec2<f32>(_e189, _e190), 0f);
-                    brdf = _e193.xy;
-                    let _e196 = F0_;
-                    let _e197 = brdf;
-                    let _e200 = brdf;
-                    fss = ((_e196 * _e197.x) + vec3(_e200.y));
-                    let _e206 = brdf;
-                    let _e209 = brdf;
-                    ems = clamp(((1f - _e206.x) - _e209.y), 0f, 1f);
-                    let _e216 = F0_;
-                    let _e218 = F0_;
-                    favg = (_e216 + ((vec3(1f) - _e218) / vec3(21f)));
-                    let _e226 = fss;
-                    let _e227 = ems;
-                    let _e228 = fss;
-                    let _e230 = favg;
-                    let _e235 = ems;
-                    let _e236 = favg;
-                    factor = (_e226 + (((_e227 * _e228) * _e230) / max(vec3(0.0001f), (vec3(1f) - (_e235 * _e236)))));
-                    let _e244 = hit;
-                    let _e247 = textureSampleLevel(zengy_u_hdr_image, zengy_u_hdr_sampler, _e244.uv, 0f);
-                    let _e249 = factor;
-                    let _e251 = oldSpec;
+            // Stable, world-space-seeded GGX samples reduce spatial grain without introducing frame-to-frame sparkle.
+            let sample_key = vec2(dot(pos, vec3(127.1, 311.7, 74.7)), dot(pos, vec3(269.5, 183.3, 246.1)));
+            let sample_count = clamp(global_1.budget.w, 1u, 8u);
+            let sample_weight = 1.0 / f32(sample_count);
+            var sample_index = 0u;
+            loop {
+                if (sample_index >= sample_count) { break; }
+                let sequence = f32(sample_index);
+                let xi = vec2(
+                    fract(hash(sample_key + vec2(sequence * 17.0, sequence * 7.0))),
+                    fract(hash(sample_key + vec2(17.0 + sequence * 11.0, 3.0 + sequence * 19.0))),
+                );
+                let micro_normal = sampleVisibleGgx(V, N, max(rough * rough, 0.002), xi);
+                let reflected_direction = reflect(-V, micro_normal);
+                hit = traceRay(origin_2, reflected_direction);
+                if (hit.confidence > 0.0) {
+                    ssr_confidence += hit.confidence * sample_weight;
+                    brdf = textureSampleLevel(zengy_u_brdf_image, zengy_u_brdf_sampler, vec2<f32>(nv, rough), 0.0).xy;
+                    fss = F0_ * brdf.x + vec3(brdf.y);
+                    ems = clamp(1.0 - brdf.x - brdf.y, 0.0, 1.0);
+                    favg = F0_ + (vec3(1.0) - F0_) / 21.0;
+                    factor = fss + (ems * fss * favg) / max(vec3(0.0001), vec3(1.0) - ems * favg);
+                    let reflected_color = textureSampleLevel(zengy_u_hdr_image, zengy_u_hdr_sampler, hit.uv, 0.0).xyz;
                     let l_dot_n = max(dot(reflected_direction, N), 0.0);
                     let v_dot_h = max(dot(V, micro_normal), 0.0);
                     let fresnel_ray = F0_ + (vec3(1.0) - F0_) * pow(1.0 - v_dot_h, 5.0);
                     let alpha = max(rough * rough, 0.002);
                     let g1_l = (2.0 * l_dot_n) / max(l_dot_n + sqrt(alpha * alpha + (1.0 - alpha * alpha) * l_dot_n * l_dot_n), 0.001);
-                    reflected = _e247.xyz * fresnel_ray * g1_l * _e251.w;
-                    let _e255 = ssr_delta;
-                    let _e256 = reflected;
-                    let _e257 = oldSpec;
-                    let _e260 = hit;
-                    let _e262 = global_1.controls;
-                    let _e268 = rough;
-                    ssr_delta = (_e255 + ((_e256 - _e257.xyz) * ((_e260.confidence * _e262.x) * (1f - smoothstep(0.15f, 0.65f, _e268)))));
+                    reflected = reflected_color * fresnel_ray * g1_l * oldSpec.w;
+                    ssr_delta += (reflected - oldSpec.xyz) * (hit.confidence * sample_weight * global_1.controls.x * (1.0 - smoothstep(0.15, 0.65, rough)));
                 }
+                sample_index += 1u;
             }
         }
     }
@@ -753,7 +734,7 @@ fn main_1() {
                     let _e330 = rays;
                     r = sqrt(((f32(_e326) + 0.5f) / f32(_e330)));
                     let _e338 = px;
-                    let _e340 = hash(vec2<f32>(_e338) + vec2<f32>(f32(global_1.budget.w) * 0.7548777, f32(global_1.budget.w) * 1.3247));
+                    let _e340 = hash(vec2<f32>(_e338) + vec2<f32>(f32(global_1.frame.x) * 0.7548777, f32(global_1.frame.x) * 1.3247));
                     let _e341 = j;
                     angle = (6.2831855f * fract((_e340 + (f32(_e341) * 0.618034f))));
                     let _e349 = tangent;
@@ -827,7 +808,8 @@ fn main_1() {
         let previous_reflection = textureLoad(zengy_u_ssr_history_image, history_previous_px, 0);
         let clamp_extent = max(abs(ssr_delta) * 2.0, vec3(0.08));
         let clamped_reflection = clamp(previous_reflection.xyz, ssr_delta - clamp_extent, ssr_delta + clamp_extent);
-        accumulated_ssr = mix(ssr_delta, clamped_reflection, 0.88);
+        // SSR samples are surface-stable; keep enough history to hide subpixel motion without lagging camera motion.
+        accumulated_ssr = mix(ssr_delta, clamped_reflection, 0.65);
     }
     result = max(accumulated_ssr + accumulated_ssgi, vec3(0f));
     history_color = vec4<f32>(accumulated_ssgi, depth_1);

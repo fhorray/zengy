@@ -46,7 +46,7 @@ const PbrDemoState = struct {
     plume_root: usize,
     plume_visible: bool = true,
     plume_toggles: [15]ui_plume.controls.toggles.ToggleVisualMeta = undefined,
-    plume_sliders: [11]ui_plume.controls.inputs.SliderVisualMeta = undefined,
+    plume_sliders: [12]ui_plume.controls.inputs.SliderVisualMeta = undefined,
     tonemap_buttons: [5]ui_plume.controls.button.ButtonStyleMeta = undefined,
     sky_buttons: [4]ui_plume.controls.button.ButtonStyleMeta = undefined,
     camera_buttons: [2]ui_plume.controls.button.ButtonStyleMeta = undefined,
@@ -114,6 +114,7 @@ const Scenario = struct {
     ssr_strength: f32 = 0,
     ssgi_strength: f32 = 0,
     diffuse_rays: u32 = 1,
+    specular_rays: u32 = 4,
     screen_half_res: bool = false,
     sky_preset: u8 = 0,
     /// Render with `RenderQuality.reuse_depth_prepass`.
@@ -222,11 +223,13 @@ const SCENARIOS = [_]Scenario{
     .{ .name = "gallery_depth_of_field", .depth_of_field = true, .fog = false },
     // Phase 04: compare screen-space transport against its own baseline, then verify temporal reprojection after motion and a cut.
     .{ .name = "gallery_hybrid_ssr", .ssr_strength = 0.9, .fog = false },
+    .{ .name = "closeup_hybrid_ssr_camera_settle", .pose = .closeup, .ssr_strength = 0.9, .specular_rays = 8, .shake = true, .stability = true, .max_stability_fraction = 0.002, .max_stability_delta = 32, .fog = false },
     .{ .name = "gallery_hybrid_ssgi", .ssgi_strength = 0.45, .diffuse_rays = 1, .fog = false },
     .{ .name = "gallery_hybrid_ssgi_half", .ssgi_strength = 0.45, .diffuse_rays = 1, .screen_half_res = true, .max_delta = 44, .max_fraction = 0.0001, .golden_of = "gallery_hybrid_ssgi", .fog = false },
     .{ .name = "gallery_hybrid_ssr_half", .ssr_strength = 0.9, .screen_half_res = true, .max_delta = 120, .max_fraction = 0.0025, .golden_of = "gallery_hybrid_ssr", .fog = false },
     .{ .name = "gallery_hybrid_ssgi_motion", .ssgi_strength = 0.45, .diffuse_rays = 1, .shake = true, .stability = true, .max_delta = 32, .max_fraction = 0.0003, .max_stability_delta = 32, .max_stability_fraction = 0.002, .golden_of = "gallery_hybrid_ssgi", .fog = false },
     .{ .name = "gallery_hybrid_ssgi_cut", .ssgi_strength = 0.45, .diffuse_rays = 1, .cut = true, .fog = false },
+    .{ .name = "gallery_hybrid_ssgi_night_motion", .sky_preset = 3, .ssgi_strength = 0.45, .diffuse_rays = 4, .screen_half_res = true, .continuous_camera_motion = true, .fog = false },
     // Phase 5: shadow scalability. Prioritisation and the cache must not change the picture; adaptive tiles change
     // it only slightly; normal offset and PCSS change it on purpose and own goldens.
     .{ .name = "gallery_shadow_prioritize", .shadow_prioritize = true, .golden_of = "gallery_default" },
@@ -604,7 +607,7 @@ fn createPbrControlPanel(st: *PbrDemoState) !void {
         },
     });
     try addPbrLabel(st.tree, st.plume_root, "Rendering Controls", 2.4);
-    try addPbrLabel(st.tree, st.plume_root, "F1 hides · hold RMB and WASD/QE to fly · scroll", 1.35);
+    try addPbrLabel(st.tree, st.plume_root, "F1 hides · scroll this panel · hold RMB + WASD/QE to fly", 1.35);
 
     const camera_row = try st.tree.createNode(st.plume_root, .{ .id = "", .kind = .panel, .style = .{ .direction = .row, .gap = 4, .padding = 0, .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 } } });
     st.camera_buttons[0] = try ui_plume.controls.button.button(st.tree, st.widget_manager, st.theme, camera_row, .{ .label = "Effect test view", .width_spec = .{ .grow = 1 }, .tag = "effect_view" });
@@ -661,7 +664,8 @@ fn createPbrControlPanel(st: *PbrDemoState) !void {
     try addPbrLabel(st.tree, st.plume_root, "Hybrid light transport", 1.8);
     try addPbrSlider(st, 8, "SSR strength", "ssr_strength", 0, 0, 1, 0.05, 2);
     try addPbrSlider(st, 9, "SSGI strength", "ssgi_strength", 0, 0, 1, 0.05, 2);
-    try addPbrSlider(st, 10, "Diffuse rays per pixel", "diffuse_rays", 1, 1, 4, 1, 0);
+    try addPbrSlider(st, 10, "Diffuse rays per pixel", "diffuse_rays", 4, 1, 4, 1, 0);
+    try addPbrSlider(st, 11, "Specular rays per pixel", "specular_rays", 4, 1, 8, 1, 0);
     st.tree.layoutTree(1280, 720);
 }
 
@@ -731,6 +735,7 @@ fn applyScenario(
     pp.quality.screen_transport.ssr_strength = sc.ssr_strength;
     pp.quality.screen_transport.ssgi_strength = sc.ssgi_strength;
     pp.quality.screen_transport.diffuse_rays = sc.diffuse_rays;
+    pp.quality.screen_transport.specular_rays = sc.specular_rays;
     pp.quality.screen_transport.half_resolution = sc.screen_half_res;
     pp.anti_aliasing = if (sc.aa) .fxaa else .none;
     pp.quality.reuse_depth_prepass = sc.reuse_depth;
@@ -1082,9 +1087,29 @@ fn updatePbrDemo(ctx: *engine.SystemContext) !void {
                         }
                     },
                     11 => pp.vignette.enabled = value,
-                    12 => setPbrSliderValue(st, 8, if (value) @max(pp.quality.screen_transport.ssr_strength, 0.85) else 0),
+                    12 => {
+                        const strength = &pp.quality.screen_transport.ssr_strength;
+                        if (value and strength.* <= 0.001) {
+                            strength.* = 0.85;
+                            setPbrSliderValue(st, 8, strength.*);
+                        } else if (!value and strength.* > 0.001) {
+                            strength.* = 0;
+                            setPbrSliderValue(st, 8, 0);
+                        }
+                    },
                     13 => {
-                        setPbrSliderValue(st, 9, if (value) @max(pp.quality.screen_transport.ssgi_strength, 0.45) else 0);
+                        const transport = &pp.quality.screen_transport;
+                        if (value and transport.ssgi_strength <= 0.001) {
+                            transport.ssgi_strength = 0.45;
+                            setPbrSliderValue(st, 9, transport.ssgi_strength);
+                            if (transport.diffuse_rays <= 1) {
+                                transport.diffuse_rays = 4;
+                                setPbrSliderValue(st, 10, 4);
+                            }
+                        } else if (!value and transport.ssgi_strength > 0.001) {
+                            transport.ssgi_strength = 0;
+                            setPbrSliderValue(st, 9, 0);
+                        }
                     },
                     14 => pp.quality.screen_transport.half_resolution = value,
                     else => {},
@@ -1121,6 +1146,7 @@ fn updatePbrDemo(ctx: *engine.SystemContext) !void {
                         setPbrToggle(st, 13, value > 0.001);
                     },
                     10 => pp.quality.screen_transport.diffuse_rays = @intFromFloat(@round(std.math.clamp(value, 1, 4))),
+                    11 => pp.quality.screen_transport.specular_rays = @intFromFloat(@round(std.math.clamp(value, 1, 8))),
                     else => {},
                 }
             }
@@ -1232,7 +1258,7 @@ pub fn main(init: std.process.Init) !void {
     try app.world.set(cam_e, camera.Camera, .{ .order = 0 });
     try app.world.set(cam_e, camera.Projection, .{ .perspective = .{ .fov_rad = std.math.pi / 3.0, .near = 0.25, .far = 200.0 } });
     try app.world.set(cam_e, camera.CameraPose, camera.CameraPose.lookAt(.{ 0, 2.6, 10.0 }, .{ 0, 2.6, 0 }, .{ 0, 1, 0 }));
-    try app.world.set(cam_e, camera.FreeCamera, .{ .walk_speed = 7.0, .run_speed = 16.0 });
+    try app.world.set(cam_e, camera.FreeCamera, .{ .walk_speed = 7.0, .run_speed = 16.0, .scroll_factor = 0.0 });
     try app.world.set(cam_e, camera.FreeCameraState, .{});
     try app.world.set(cam_e, render_3d.pbr.PostProcessSettings, .{
         .auto_exposure = .{ .enabled = true, .min_ev100 = -2.0, .max_ev100 = 3.0, .speed_brighten = 1.5, .speed_darken = 3.0 },

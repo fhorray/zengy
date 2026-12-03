@@ -2107,7 +2107,8 @@ pub const PbrRenderer = struct {
             .camera_gain = .{ cam[0], cam[1], cam[2], pre_gain },
             .controls = .{ clampOr(cfg.ssr_strength, 0, 1, 0), clampOr(cfg.ssgi_strength, 0, 1, 0), clampOr(cfg.max_distance, 0.5, 100, 20), clampOr(cfg.thickness, 0.02, 2, 0.15) },
             .levels = sc.layout.levels,
-            .budget = .{ sc.layout.count, std.math.clamp(cfg.max_iterations, 8, 128), std.math.clamp(cfg.diffuse_rays, 1, 4), sc.frame_index },
+            .budget = .{ sc.layout.count, std.math.clamp(cfg.max_iterations, 8, 128), std.math.clamp(cfg.diffuse_rays, 1, 4), std.math.clamp(cfg.specular_rays, 1, 8) },
+            .frame = .{ sc.frame_index, 0, 0, 0 },
             .temporal = .{ if (sc.history_valid and sc.camera_key == self.frame_data.camera_key and @abs(sc.ssgi_strength - cfg.ssgi_strength) < 0.001 and @abs(sc.ssr_strength - cfg.ssr_strength) < 0.001) 1 else 0, 0.95, 0.015, 0.05 },
             .output_size = .{ sc.trace_width, sc.trace_height, sc.width, sc.height },
         };
