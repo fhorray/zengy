@@ -25,7 +25,7 @@ pub const cooked = @import("cooked.zig");
 pub const streaming = @import("streaming.zig");
 
 /// Errors returned by `Prefab` construction.
-pub const PrefabError = error{ DuplicateLocalId, UnknownParent, UnknownEntity };
+pub const PrefabError = error{ DuplicateLocalId, UnknownParent, UnknownEntity, ParentCycle };
 
 /// Overrides one field of one component on one prefab entity at instantiation time.
 pub const Override = struct {
@@ -198,11 +198,12 @@ pub const Prefab = struct {
         try list.append(allocator, owned_id);
     }
 
-    fn validateHierarchy(self: *const Prefab) !void {
+    /// Validates that local IDs are unique and every parent reference resolves without cycles.
+    pub fn validateHierarchy(self: *Prefab) !void {
         const allocator = self.arena.allocator();
         var indices = std.StringHashMap(usize).init(allocator);
         defer indices.deinit();
-        try indices.ensureTotalCapacity(self.entities.items.len);
+        try indices.ensureTotalCapacity(@intCast(self.entities.items.len));
         for (self.entities.items, 0..) |entity, index| {
             const entry = try indices.getOrPut(entity.local_id);
             if (entry.found_existing) return error.DuplicateLocalId;

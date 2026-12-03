@@ -36,7 +36,7 @@ fn putStr(out: *std.ArrayList(u8), a: std.mem.Allocator, s: []const u8) !void {
 }
 
 fn putValue(out: *std.ArrayList(u8), a: std.mem.Allocator, v: FieldValue) !void {
-    try out.append(a, @intFromEnum(@as(FieldType, v)));
+    try out.append(a, @backingInt(@as(FieldType, v)));
     switch (v) {
         .bool_t => |x| try out.append(a, if (x) 1 else 0),
         .i32_t => |x| try putU32(out, a, @bitCast(x)),
@@ -166,22 +166,18 @@ pub fn load(allocator: std.mem.Allocator, bytes: []const u8) LoadError!prefab_mo
 
     var pf = prefab_mod.Prefab.init(allocator);
     errdefer pf.deinit();
-    var ids: std.ArrayList([]const u8) = .empty;
-    defer ids.deinit(allocator);
+    const parent_indices = try allocator.alloc(u32, count);
+    defer allocator.free(parent_indices);
 
     var i: u32 = 0;
     while (i < count) : (i += 1) {
         const local_id = try r.str();
-        const parent_idx = try r.u32_();
-        const parent: ?[]const u8 = if (parent_idx == no_parent) null else blk: {
-            if (parent_idx >= ids.items.len) return error.CorruptPrefab; // parents precede children
-            break :blk ids.items[parent_idx];
-        };
+        parent_indices[i] = try r.u32_();
         const comp_count = try r.u32_();
         const a = pf.arena.allocator();
-        try pf.addEntity(local_id, parent);
+        // Parent indices can point forward. Register all IDs first, then resolve hierarchy below.
+        try pf.addEntity(local_id, null);
         const ent = &pf.entities.items[pf.entities.items.len - 1];
-        try ids.append(allocator, ent.local_id);
         var c: u32 = 0;
         while (c < comp_count) : (c += 1) {
             const blob = try r.str();
@@ -204,5 +200,14 @@ pub fn load(allocator: std.mem.Allocator, bytes: []const u8) LoadError!prefab_mo
         }
     }
     if (r.pos != body.len) return error.CorruptPrefab;
+
+    const a = pf.arena.allocator();
+    for (parent_indices, 0..) |parent_idx, entity_idx| {
+        if (parent_idx == no_parent) continue;
+        if (parent_idx >= count) return error.CorruptPrefab;
+        const parent_id = pf.entities.items[parent_idx].local_id;
+        pf.entities.items[entity_idx].parent = try a.dupe(u8, parent_id);
+    }
+    try pf.validateHierarchy();
     return pf;
 }

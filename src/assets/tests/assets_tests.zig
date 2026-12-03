@@ -327,6 +327,38 @@ test "finished owner imports release their TaskPool reference before pool destru
     try testing.expectEqual(@as(usize, 1), service.unregisterImportersByOwner(811));
 }
 
+test "old asset requests cannot release a re-registered owner's task group" {
+    const Importer = struct {
+        fn import(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {
+            owned_import_calls += 1;
+            return .{ .kind = try allocator.dupe(u8, "owner-reload"), .bytes = try allocator.dupe(u8, raw) };
+        }
+    };
+    owned_import_calls = 0;
+    var service = assets.AssetService.init(testing.allocator);
+    defer service.deinit();
+    const descriptor = assets.ImporterDescriptor{
+        .id = "owner-reload",
+        .extension = ".reload",
+        .owner_id = 812,
+        .import_fn = Importer.import,
+    };
+    try service.registerImporter(descriptor);
+    var pool = try engine.TaskPool.init(testing.allocator, testing.io, .{});
+    defer pool.deinit();
+
+    var old = try service.requestImport(&pool, "project://old.reload", "old");
+    try testing.expectEqual(@as(usize, 1), service.unregisterImportersByOwner(812));
+    try service.registerImporter(descriptor);
+    var current = try service.requestImport(&pool, "project://current.reload", "current");
+    old.deinit();
+
+    try testing.expectEqual(@as(usize, 1), service.unregisterImportersByOwner(812));
+    try testing.expectError(error.Canceled, current.complete());
+    try testing.expectEqual(@as(u32, 0), owned_import_calls);
+    current.deinit();
+}
+
 test "typed asset payloads decode once and refresh atomically on reload" {
     const NumberImporter = struct {
         fn import(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {

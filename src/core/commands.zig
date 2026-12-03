@@ -262,7 +262,7 @@ pub const CommandBuffer = struct {
             if (cmd == .spawn_empty) spawned.appendAssumeCapacity(try world.spawn());
         }
 
-        const Need = struct { extra: usize, max_index: u32 };
+        const Need = struct { extra: usize, max_index: u32, removals: usize };
         var needs: std.AutoHashMapUnmanaged(ComponentTypeId, Need) = .empty;
         defer needs.deinit(self.allocator);
         for (self.commands.items) |cmd| {
@@ -272,16 +272,53 @@ pub const CommandBuffer = struct {
                     if (!world.isAlive(target)) continue;
                     if (s.only_if_missing and world.hasRaw(target, s.type_id)) continue;
                     const gop = try needs.getOrPut(self.allocator, s.type_id);
-                    if (!gop.found_existing) gop.value_ptr.* = .{ .extra = 0, .max_index = 0 };
+                    if (!gop.found_existing) gop.value_ptr.* = .{ .extra = 0, .max_index = 0, .removals = 0 };
                     gop.value_ptr.extra += 1;
                     gop.value_ptr.max_index = @max(gop.value_ptr.max_index, target.index);
+                },
+                .remove_raw => |r| {
+                    const target = resolveEntity(r.entity, spawned.items);
+                    if (!world.isAlive(target) or world.pools.get(r.type_id) == null) continue;
+                    const gop = try needs.getOrPut(self.allocator, r.type_id);
+                    if (!gop.found_existing) gop.value_ptr.* = .{ .extra = 0, .max_index = 0, .removals = 0 };
+                    gop.value_ptr.removals += 1;
                 },
                 else => {},
             }
         }
         var need_it = needs.iterator();
         while (need_it.next()) |entry| {
-            try world.reserveComponentSlots(entry.key_ptr.*, entry.value_ptr.extra, entry.value_ptr.max_index);
+            if (entry.value_ptr.extra > 0) {
+                try world.reserveComponentSlots(entry.key_ptr.*, entry.value_ptr.extra, entry.value_ptr.max_index);
+            }
+            if (entry.value_ptr.removals > 0) {
+                const despawns = try std.math.add(usize, despawn_count, self.pending_spawns);
+                const total = try std.math.add(usize, entry.value_ptr.removals, despawns);
+                try world.reserveRemovalRecords(entry.key_ptr.*, total);
+            }
+        }
+
+        var event_count: usize = 0;
+        for (self.commands.items) |cmd| {
+            if (cmd == .emit_event) event_count += 1;
+        }
+        try events.beginPreparedPosts(event_count);
+        var prepared_events_pending = true;
+        defer if (prepared_events_pending) events.discardPreparedPosts();
+        for (self.commands.items) |cmd| {
+            if (cmd == .emit_event) {
+                const e = cmd.emit_event;
+                const resolved_raw = if (e.entity_handle != 0)
+                    resolveEntity(EntityHandle.fromU64(e.entity_handle), spawned.items).toU64()
+                else
+                    0;
+                try events.preparePost(.{
+                    .name = e.name,
+                    .payload = e.payload,
+                    .world_id = e.world_id,
+                    .entity_handle = resolved_raw,
+                });
+            }
         }
 
         for (self.commands.items) |cmd| {
@@ -305,19 +342,10 @@ pub const CommandBuffer = struct {
                         _ = try world.removeRaw(target, r.type_id);
                     }
                 },
-                .emit_event => |e| {
-                    const resolved_raw = if (e.entity_handle != 0)
-                        resolveEntity(EntityHandle.fromU64(e.entity_handle), spawned.items).toU64()
-                    else
-                        0;
-                    try events.post(.{
-                        .name = e.name,
-                        .payload = e.payload,
-                        .world_id = e.world_id,
-                        .entity_handle = resolved_raw,
-                    });
-                },
+                .emit_event => {}, // staged and allocated during preflight above
             }
         }
+        events.commitPreparedPosts();
+        prepared_events_pending = false;
     }
 };

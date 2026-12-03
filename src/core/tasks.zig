@@ -171,6 +171,7 @@ pub const TaskPool = struct {
     condition: std.Io.Condition = .init,
     queue: std.ArrayList(*TaskBase) = .empty,
     all_tasks: std.ArrayList(*TaskBase) = .empty,
+    closed_groups: std.AutoHashMapUnmanaged(u64, void) = .empty,
     workers: std.Io.Group = .init,
     next_sequence: u64 = 1,
     next_group_id: u64 = 1,
@@ -214,6 +215,7 @@ pub const TaskPool = struct {
         for (self.all_tasks.items) |task| task.destroy_fn(task, self.allocator);
         self.queue.deinit(self.allocator);
         self.all_tasks.deinit(self.allocator);
+        self.closed_groups.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -222,6 +224,9 @@ pub const TaskPool = struct {
         self.lock();
         defer self.unlock();
         if (self.next_group_id == std.math.maxInt(u64)) return error.TaskGroupIdExhausted;
+        // Reserve one closure slot for every group ever issued so cancelAndWaitGroup can close
+        // a group without allocating while it is synchronizing callbacks.
+        try self.closed_groups.ensureTotalCapacity(self.allocator, @intCast(self.next_group_id));
         const group = TaskGroup{ .id = self.next_group_id };
         self.next_group_id += 1;
         return group;
@@ -239,6 +244,30 @@ pub const TaskPool = struct {
         self.lock();
         defer self.unlock();
         return self.in_flight;
+    }
+
+    /// Waits until the pool has no queued, dispatched, or dispatching work. A zero-worker pool
+    /// drives queued tasks on the calling thread, like `TaskHandle.wait()`.
+    pub fn waitIdle(self: *TaskPool) !void {
+        if (self.config.worker_count == 0 or !self.workers_started) {
+            while (true) {
+                self.lock();
+                const queued = self.queue.items.len != 0;
+                const active = self.in_flight != 0 or self.dispatching;
+                self.unlock();
+                if (!queued and !active) return;
+                if (queued) {
+                    _ = try self.runOne();
+                } else {
+                    std.atomic.spinLoopHint();
+                }
+            }
+        }
+        self.lock();
+        defer self.unlock();
+        while (self.queue.items.len != 0 or self.in_flight != 0 or self.dispatching) {
+            self.condition.waitUncancelable(self.io, &self.mutex);
+        }
     }
 
     /// Requests cancellation for every queued or running task in a group.
@@ -262,6 +291,15 @@ pub const TaskPool = struct {
     pub fn cancelAndWaitGroup(self: *TaskPool, group: TaskGroup) usize {
         if (group.id == 0) return 0;
         self.lock();
+        if (group.id >= self.next_group_id) {
+            self.unlock();
+            return 0;
+        }
+        if (self.closed_groups.contains(group.id)) {
+            self.unlock();
+            return 0;
+        }
+        self.closed_groups.putAssumeCapacity(group.id, {});
         var count: usize = 0;
         for (self.all_tasks.items) |task| {
             if (task.group_id != group.id or isTerminal(task.state)) continue;
@@ -374,6 +412,14 @@ pub const TaskPool = struct {
         if (!self.accepting) {
             self.unlock();
             return error.PoolShuttingDown;
+        }
+        if (options.group.id != 0 and self.closed_groups.contains(options.group.id)) {
+            self.unlock();
+            return error.TaskGroupClosed;
+        }
+        if (options.group.id >= self.next_group_id and options.group.id != 0) {
+            self.unlock();
+            return error.InvalidTaskGroup;
         }
         if (self.queue.items.len >= self.config.queue_capacity) {
             self.unlock();

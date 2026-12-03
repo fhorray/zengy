@@ -392,6 +392,7 @@ pub const World = struct {
     generations: std.ArrayList(u32),
     alive_flags: std.ArrayList(bool),
     free_indices: std.ArrayList(u32),
+    free_list_rebuild_needed: bool = false,
     guids: std.ArrayList(EntityGuid),
     next_guid: u128,
     pools: std.AutoHashMapUnmanaged(ComponentTypeId, *ComponentPool),
@@ -468,8 +469,8 @@ pub const World = struct {
     }
 
     /// Runs removal/despawn hooks for every live entity while its services are still available.
-    /// Removes all entity components and returns their slots to the free list while retaining the
-    /// registered component pools until `deinit`.
+    /// Removes all entity components and retains registered pools. If bookkeeping allocation
+    /// fails, slot reuse is rebuilt on the next spawn after the allocator becomes available.
     pub fn destroyEntities(self: *World) void {
         std.debug.assert(@atomicLoad(u32, &self.active_queries, .acquire) == 0);
         std.debug.assert(!@atomicLoad(bool, &self.parallel_phase, .acquire));
@@ -490,6 +491,8 @@ pub const World = struct {
     }
 
     fn destroyEntitiesWithoutAllocations(self: *World) void {
+        self.free_indices.clearRetainingCapacity();
+        self.free_list_rebuild_needed = true;
         for (self.alive_flags.items, 0..) |alive, index| {
             if (!alive) continue;
             const entity = EntityHandle{ .index = @intCast(index), .generation = self.generations.items[index] };
@@ -793,6 +796,13 @@ pub const World = struct {
         }
     }
 
+    /// Reserves removal history for `additional` individual component removals.
+    pub fn reserveRemovalRecords(self: *World, tid: ComponentTypeId, additional: usize) !void {
+        try self.checkMutable();
+        const pool = self.pools.get(tid) orelse return;
+        if (pool.tracked) try pool.removed_log.ensureUnusedCapacity(self.allocator, additional);
+    }
+
     /// Iterator over entities whose tracked component `T` was removed (or whose entity was
     /// despawned) after the current query threshold. Yields stale handles: use them as ids only.
     pub const RemovedIterator = struct {
@@ -841,6 +851,7 @@ pub const World = struct {
 
     pub fn spawn(self: *World) !EntityHandle {
         try self.checkMutable();
+        try self.rebuildFreeIndicesIfNeeded();
 
         if (self.free_indices.pop()) |idx| {
             const guid = self.next_guid;
@@ -1039,6 +1050,7 @@ pub const World = struct {
     }
 
     fn reserveSpawnCapacity(self: *World, count: usize) !usize {
+        try self.rebuildFreeIndicesIfNeeded();
         _ = std.math.add(usize, self.entity_count, count) catch return error.EntityCapacityExceeded;
         _ = std.math.add(u128, self.next_guid, count) catch return error.EntityGuidOverflow;
         const reused = @min(count, self.free_indices.items.len);
@@ -1054,6 +1066,20 @@ pub const World = struct {
         }
         try self.free_indices.ensureUnusedCapacity(self.allocator, count);
         return new_slots;
+    }
+
+    fn rebuildFreeIndicesIfNeeded(self: *World) !void {
+        if (!self.free_list_rebuild_needed) return;
+        var dead_count: usize = 0;
+        for (self.alive_flags.items) |alive| {
+            if (!alive) dead_count += 1;
+        }
+        try self.free_indices.ensureTotalCapacity(self.allocator, dead_count);
+        self.free_indices.clearRetainingCapacity();
+        for (self.alive_flags.items, 0..) |alive, index| {
+            if (!alive) self.free_indices.appendAssumeCapacity(@intCast(index));
+        }
+        self.free_list_rebuild_needed = false;
     }
 
     fn maxSpawnIndex(self: *const World, count: usize, reused: usize, new_slots: usize) u32 {

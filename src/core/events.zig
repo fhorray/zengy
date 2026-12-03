@@ -146,6 +146,42 @@ pub const EventPostBuffer = struct {
         self.head = 0;
     }
 
+    fn reservePosts(self: *EventPostBuffer, additional: usize) !void {
+        if (self.capacity == 0) return;
+        const retained = @min(additional, self.capacity - self.len);
+        const desired = self.len + retained;
+        if (desired <= self.storage.len) return;
+        const replacement = try self.allocator.alloc(QueuedEvent, desired);
+        errdefer self.allocator.free(replacement);
+        for (0..self.len) |offset| {
+            replacement[offset] = self.storage[(self.head + offset) % self.storage.len];
+        }
+        if (self.storage.len > 0) self.allocator.free(self.storage);
+        self.storage = replacement;
+        self.head = 0;
+    }
+
+    fn postOwned(self: *EventPostBuffer, event: QueuedEvent) void {
+        if (self.capacity == 0 or (self.len >= self.capacity and self.overflow_policy == .drop_newest)) {
+            self.total_posted += 1;
+            self.dropped_events += 1;
+            event.freeHeap(self.allocator);
+            return;
+        }
+        if (self.len >= self.capacity) {
+            self.storage[self.head].freeHeap(self.allocator);
+            self.storage[self.head] = event;
+            self.head = (self.head + 1) % self.storage.len;
+            self.dropped_events += 1;
+            self.total_posted += 1;
+            return;
+        }
+        const tail = (self.head + self.len) % self.storage.len;
+        self.storage[tail] = event;
+        self.len += 1;
+        self.total_posted += 1;
+    }
+
     fn post(self: *EventPostBuffer, envelope: EventEnvelope) !void {
         if (self.len >= self.capacity and self.overflow_policy == .drop_newest) {
             self.total_posted += 1;
@@ -159,19 +195,8 @@ pub const EventPostBuffer = struct {
         }
         const event = try copyQueuedEvent(self.allocator, envelope);
         errdefer event.freeHeap(self.allocator);
-        if (self.len >= self.capacity) {
-            self.storage[self.head].freeHeap(self.allocator);
-            self.storage[self.head] = event;
-            self.head = (self.head + 1) % self.storage.len;
-            self.dropped_events += 1;
-            self.total_posted += 1;
-            return;
-        }
-        try self.ensureSlot();
-        const tail = (self.head + self.len) % self.storage.len;
-        self.storage[tail] = event;
-        self.len += 1;
-        self.total_posted += 1;
+        if (self.len < self.capacity) try self.ensureSlot();
+        self.postOwned(event);
     }
 };
 
@@ -190,6 +215,8 @@ pub const EventBus = struct {
     total_drained: u64,
     post_buffer: ?*EventPostBuffer = null,
     owns_storage: bool = true,
+    prepared_posts: std.ArrayList(QueuedEvent) = .empty,
+    prepared_allocator: ?std.mem.Allocator = null,
 
     pub fn init(allocator: std.mem.Allocator, max_queue_len: usize, overflow_policy: OverflowPolicy) EventBus {
         const cap = if (max_queue_len == 0) 1 else max_queue_len;
@@ -233,6 +260,8 @@ pub const EventBus = struct {
     }
 
     pub fn deinit(self: *EventBus) void {
+        self.discardPreparedPosts();
+        self.prepared_posts.deinit(self.allocator);
         if (!self.owns_storage) return;
         for (0..self.queue_len) |i| {
             const idx = (self.queue_head + i) % self.queue.len;
@@ -338,6 +367,43 @@ pub const EventBus = struct {
         }
         const ev = try copyQueuedEvent(self.allocator, envelope);
         self.enqueueOwned(ev);
+    }
+
+    /// Starts an invisible event batch and reserves storage so committing it cannot allocate.
+    pub fn beginPreparedPosts(self: *EventBus, count: usize) !void {
+        if (self.prepared_allocator != null) return error.PreparedEventBatchAlreadyOpen;
+        if (self.post_buffer) |buffer| try buffer.reservePosts(count);
+        try self.prepared_posts.ensureTotalCapacity(self.allocator, count);
+        self.prepared_allocator = if (self.post_buffer) |buffer| buffer.allocator else self.allocator;
+    }
+
+    /// Copies one event into the currently prepared batch.
+    pub fn preparePost(self: *EventBus, envelope: EventEnvelope) !void {
+        const allocator = self.prepared_allocator orelse return error.NoPreparedEventBatch;
+        const event = try copyQueuedEvent(allocator, envelope);
+        self.prepared_posts.appendAssumeCapacity(event);
+    }
+
+    /// Publishes every event in the prepared batch without allocating.
+    pub fn commitPreparedPosts(self: *EventBus) void {
+        std.debug.assert(self.prepared_allocator != null);
+        for (self.prepared_posts.items) |event| {
+            if (self.post_buffer) |buffer| {
+                buffer.postOwned(event);
+            } else {
+                self.enqueueOwned(event);
+            }
+        }
+        self.prepared_posts.clearRetainingCapacity();
+        self.prepared_allocator = null;
+    }
+
+    /// Frees a prepared batch that was not committed.
+    pub fn discardPreparedPosts(self: *EventBus) void {
+        const allocator = self.prepared_allocator orelse return;
+        for (self.prepared_posts.items) |event| event.freeHeap(allocator);
+        self.prepared_posts.clearRetainingCapacity();
+        self.prepared_allocator = null;
     }
 
     fn enqueueOwned(self: *EventBus, ev: QueuedEvent) void {

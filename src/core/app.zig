@@ -279,6 +279,9 @@ pub const App = struct {
 
     fn deinitPluginHostBeforeModuleRollback(raw_app: *anyopaque) void {
         const app: *App = @ptrCast(@alignCast(raw_app));
+        // ModuleRegistry invokes this while every module service is still active, before its
+        // failing module's rollback hook or any already-built module's stop hook.
+        app.world.destroyEntities();
         app.deinitPluginHost();
     }
 

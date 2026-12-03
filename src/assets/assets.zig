@@ -80,7 +80,7 @@ pub const AssetRequest = struct {
     state_cache: ?AssetRequestState = null,
     result_handle: ?AssetHandle = null,
     pending_token: u64,
-    owner_id: u64 = 0,
+    owner_identity: ?OwnerTaskIdentity = null,
     pending_owned: bool = true,
 
     /// Returns the request state without waiting for worker completion.
@@ -144,7 +144,7 @@ pub const AssetRequest = struct {
     fn finishPending(self: *AssetRequest) void {
         if (!self.pending_owned) return;
         self.service.finishImport(self.uri, self.pending_token);
-        if (self.owner_id != 0) self.service.releaseOwnerTask(self.owner_id);
+        if (self.owner_identity) |identity| self.service.releaseOwnerTask(identity);
         self.pending_owned = false;
     }
 };
@@ -183,7 +183,17 @@ pub fn TypedAssetHandle(comptime T: type) type {
 }
 
 const RetiredTyped = struct { value: *anyopaque, destroy: *const fn (std.mem.Allocator, *anyopaque) void };
-const OwnerTaskGroup = struct { pool: *engine.TaskPool, group: engine.TaskGroup, active_requests: usize = 0 };
+const OwnerTaskIdentity = struct {
+    owner_id: u64,
+    group: engine.TaskGroup,
+    generation: u64,
+};
+const OwnerTaskGroup = struct {
+    pool: *engine.TaskPool,
+    group: engine.TaskGroup,
+    generation: u64,
+    active_requests: usize = 0,
+};
 
 /// Optional asset registry, importer resolver, and artifact cache.
 pub const AssetService = struct {
@@ -196,6 +206,7 @@ pub const AssetService = struct {
     uri_to_index: std.StringHashMapUnmanaged(u32),
     pending_imports: std.StringHashMapUnmanaged(u64),
     next_request_token: u64 = 1,
+    next_owner_generation: u64 = 1,
     owner_task_groups: std.AutoHashMapUnmanaged(u64, OwnerTaskGroup),
 
     pub fn init(allocator: std.mem.Allocator) AssetService {
@@ -322,8 +333,9 @@ pub const AssetService = struct {
         if (self.pending_imports.contains(uri)) return error.AssetImportAlreadyPending;
         const importer = self.resolveImporter(uri) orelse return error.ImporterNotFound;
         const owner_id = importer.owner_id;
-        const group = if (owner_id == 0) engine.TaskGroup.none else try self.taskGroupForOwner(pool, owner_id);
-        errdefer if (owner_id != 0) self.removeIdleOwnerTaskGroup(owner_id, group);
+        const owner_identity = if (owner_id == 0) null else try self.taskGroupForOwner(pool, owner_id);
+        const group = if (owner_identity) |identity| identity.group else engine.TaskGroup.none;
+        errdefer if (owner_identity) |identity| self.removeIdleOwnerTaskGroup(identity);
         const request_uri = try self.allocator.dupe(u8, uri);
         errdefer self.allocator.free(request_uri);
         const context_uri = try self.allocator.dupe(u8, uri);
@@ -345,31 +357,38 @@ pub const AssetService = struct {
             .import_fn = importer.import_fn,
         };
         const task = try pool.submitOwned(AssetArtifact, context, runAsyncImport, .{ .class = .io, .group = group }, AsyncImportContext.deinit, destroyAsyncArtifact);
-        if (owner_id != 0) self.owner_task_groups.getPtr(owner_id).?.active_requests += 1;
-        return .{ .allocator = self.allocator, .service = self, .uri = request_uri, .source_hash = std.hash.Wyhash.hash(0, raw_source), .task = task, .pending_token = token, .owner_id = owner_id };
+        if (owner_identity) |identity| self.owner_task_groups.getPtr(identity.owner_id).?.active_requests += 1;
+        return .{ .allocator = self.allocator, .service = self, .uri = request_uri, .source_hash = std.hash.Wyhash.hash(0, raw_source), .task = task, .pending_token = token, .owner_identity = owner_identity };
     }
 
-    fn taskGroupForOwner(self: *AssetService, pool: *engine.TaskPool, owner_id: u64) !engine.TaskGroup {
+    fn taskGroupForOwner(self: *AssetService, pool: *engine.TaskPool, owner_id: u64) !OwnerTaskIdentity {
         if (self.owner_task_groups.get(owner_id)) |registration| {
             if (registration.pool != pool) return error.OwnerUsesDifferentTaskPool;
-            return registration.group;
+            return .{ .owner_id = owner_id, .group = registration.group, .generation = registration.generation };
         }
         const group = try pool.createGroup();
-        try self.owner_task_groups.put(self.allocator, owner_id, .{ .pool = pool, .group = group });
-        return group;
+        const generation = self.next_owner_generation;
+        self.next_owner_generation = std.math.add(u64, generation, 1) catch return error.OwnerGenerationExhausted;
+        try self.owner_task_groups.put(self.allocator, owner_id, .{ .pool = pool, .group = group, .generation = generation });
+        return .{ .owner_id = owner_id, .group = group, .generation = generation };
     }
 
-    fn removeIdleOwnerTaskGroup(self: *AssetService, owner_id: u64, group: engine.TaskGroup) void {
-        const registration = self.owner_task_groups.get(owner_id) orelse return;
-        if (registration.group.id != group.id or registration.active_requests != 0) return;
-        _ = self.owner_task_groups.remove(owner_id);
+    fn removeIdleOwnerTaskGroup(self: *AssetService, identity: OwnerTaskIdentity) void {
+        const registration = self.owner_task_groups.get(identity.owner_id) orelse return;
+        if (!sameOwnerTaskIdentity(registration, identity) or registration.active_requests != 0) return;
+        _ = self.owner_task_groups.remove(identity.owner_id);
     }
 
-    fn releaseOwnerTask(self: *AssetService, owner_id: u64) void {
-        const registration = self.owner_task_groups.getPtr(owner_id) orelse return;
+    fn releaseOwnerTask(self: *AssetService, identity: OwnerTaskIdentity) void {
+        const registration = self.owner_task_groups.getPtr(identity.owner_id) orelse return;
+        if (!sameOwnerTaskIdentity(registration.*, identity)) return;
         std.debug.assert(registration.active_requests > 0);
         registration.active_requests -= 1;
-        if (registration.active_requests == 0) _ = self.owner_task_groups.remove(owner_id);
+        if (registration.active_requests == 0) _ = self.owner_task_groups.remove(identity.owner_id);
+    }
+
+    fn sameOwnerTaskIdentity(registration: OwnerTaskGroup, identity: OwnerTaskIdentity) bool {
+        return registration.group.id == identity.group.id and registration.generation == identity.generation;
     }
 
     fn finishImport(self: *AssetService, uri: []const u8, token: u64) void {

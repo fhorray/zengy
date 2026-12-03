@@ -405,6 +405,56 @@ test "cooked binary round-trips prefabs (nested + overrides) and rejects corrupt
     try testing.expectError(error.CorruptPrefab, prefab.cooked.load(testing.allocator, "not a prefab at all, definitely"));
 }
 
+test "merged prefab cooks, loads, and instantiates when parent follows child" {
+    var types = engine.TypeRegistry.init(testing.allocator);
+    defer types.deinit();
+    var base = prefab.Prefab.init(testing.allocator);
+    defer base.deinit();
+    try base.addEntity("child", null);
+    try base.addEntity("parent", null);
+
+    var local = try base.clone(testing.allocator);
+    defer local.deinit();
+    var remote = try base.clone(testing.allocator);
+    defer remote.deinit();
+    remote.entities.items[0].parent = try remote.arena.allocator().dupe(u8, "parent");
+
+    var merged = try prefab.Prefab.mergeThreeWay(testing.allocator, &base, &local, &remote);
+    defer merged.deinit();
+    try testing.expectEqualStrings("child", merged.entities.items[0].local_id);
+    try testing.expectEqualStrings("parent", merged.entities.items[0].parent.?);
+
+    const bytes = try prefab.cooked.cook(testing.allocator, &merged);
+    defer testing.allocator.free(bytes);
+    var loaded = try prefab.cooked.load(testing.allocator, bytes);
+    defer loaded.deinit();
+    try testing.expectEqualStrings("parent", loaded.entities.items[0].parent.?);
+
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    link_count = 0;
+    var instance = try prefab.instantiate(testing.allocator, &world, &types, &loaded, .{ .link = recordLink });
+    defer instance.deinit();
+    const child = instance.find(&loaded, "child").?;
+    const parent = instance.find(&loaded, "parent").?;
+    try testing.expectEqual(@as(usize, 1), link_count);
+    try testing.expectEqual(child, links[0].child);
+    try testing.expectEqual(parent, links[0].parent);
+}
+
+test "cooked load rejects cyclic parent indices" {
+    var cycle = prefab.Prefab.init(testing.allocator);
+    defer cycle.deinit();
+    try cycle.addEntity("a", null);
+    try cycle.addEntity("b", null);
+    cycle.entities.items[0].parent = try cycle.arena.allocator().dupe(u8, "b");
+    cycle.entities.items[1].parent = try cycle.arena.allocator().dupe(u8, "a");
+
+    const bytes = try prefab.cooked.cook(testing.allocator, &cycle);
+    defer testing.allocator.free(bytes);
+    try testing.expectError(error.ParentCycle, prefab.cooked.load(testing.allocator, bytes));
+}
+
 test "streaming: budgeted commit, duplicate/cancel handling, atomic failure, unload" {
     var types = engine.TypeRegistry.init(testing.allocator);
     defer types.deinit();

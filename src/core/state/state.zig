@@ -119,6 +119,15 @@ pub fn justTransitioned(comptime StateEnum: type, comptime from: StateEnum, comp
     }.check;
 }
 
+fn hasTransition(comptime StateEnum: type) engine.RunConditionFn {
+    return struct {
+        fn check(ctx: *const engine.SystemContext) bool {
+            const sm = ctx.resources.getConst(StateMachine(StateEnum)) orelse return false;
+            return sm.changed_this_frame;
+        }
+    }.check;
+}
+
 /// Adds a system that runs once for the exact `from` to `to` transition.
 pub fn addOnTransitionSystem(app: *engine.App, comptime StateEnum: type, comptime from: StateEnum, comptime to: StateEnum, name: []const u8, run: *const fn (ctx: *engine.SystemContext) anyerror!void) !void {
     try app.addSystem(.{
@@ -398,6 +407,7 @@ pub fn registerState(app: *engine.App, comptime StateEnum: type, initial: StateE
         .stage = .pre_update,
         .run = barrier,
         .exclusive = true,
+        .run_if = hasTransition(StateEnum),
     });
     try app.addSystem(.{
         .name = "state.barrier.transition." ++ @typeName(StateEnum),
@@ -406,6 +416,7 @@ pub fn registerState(app: *engine.App, comptime StateEnum: type, initial: StateE
         .stage = .pre_update,
         .run = barrier,
         .exclusive = true,
+        .run_if = hasTransition(StateEnum),
     });
     try app.addSystem(.{
         .name = "state.barrier.enter." ++ @typeName(StateEnum),
@@ -414,6 +425,7 @@ pub fn registerState(app: *engine.App, comptime StateEnum: type, initial: StateE
         .stage = .pre_update,
         .run = barrier,
         .exclusive = true,
+        .run_if = hasTransition(StateEnum),
     });
 }
 

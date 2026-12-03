@@ -225,6 +225,47 @@ test "state lifecycle callbacks observe structural commands from the prior phase
     try testing.expect(visibility.enter_saw_despawn);
 }
 
+test "state barriers do not flush unrelated pre-update commands without a transition" {
+    const Observation = struct {
+        entity: ?engine.EntityHandle = null,
+        alive_during_pre_update: bool = false,
+    };
+    const Systems = struct {
+        fn queue(ctx: *engine.SystemContext) !void {
+            try ctx.commands.despawn(ctx.resources.get(Observation).?.entity.?);
+        }
+        fn observe(ctx: *engine.SystemContext) !void {
+            const observation = ctx.resources.get(Observation).?;
+            observation.alive_during_pre_update = ctx.world.isAlive(observation.entity.?);
+        }
+    };
+
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try state.registerState(&app, GameState, .menu);
+    try app.resources.insert(Observation, .{});
+    try app.addSystem(.{
+        .name = "test.state.external_command",
+        .stage = .pre_update,
+        .after_sets = &.{"state.flush." ++ @typeName(GameState)},
+        .run = Systems.queue,
+    });
+    try app.addSystem(.{
+        .name = "test.state.external_observer",
+        .stage = .pre_update,
+        .after = &.{"test.state.external_command"},
+        .after_sets = &.{"state.enter.flush." ++ @typeName(GameState)},
+        .run = Systems.observe,
+    });
+    const entity = try app.world.spawn();
+    app.resources.get(Observation).?.entity = entity;
+
+    try app.tick(1.0 / 60.0);
+
+    try testing.expect(app.resources.getConst(Observation).?.alive_during_pre_update);
+    try testing.expect(!app.world.isAlive(entity));
+}
+
 test "state entry cleanup defers entity despawn to the command barrier" {
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();

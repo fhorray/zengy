@@ -140,6 +140,19 @@ test "cancel-pending shutdown completes queued handles without running callbacks
     pool.deinit();
 }
 
+test "cancelAndWaitGroup permanently closes a group to future submissions" {
+    var pool = try tasks.TaskPool.init(testing.allocator, testing.io, .{ .queue_capacity = 4 });
+    defer pool.deinit();
+    const group = try pool.createGroup();
+    var task = try pool.submit(u32, @as(u32, 5), multiply, .{ .group = group }, null);
+
+    try testing.expectEqual(@as(usize, 1), pool.cancelAndWaitGroup(group));
+    try testing.expectError(error.Canceled, task.take());
+    try task.deinit();
+    try testing.expectError(error.TaskGroupClosed, pool.submit(u32, @as(u32, 6), multiply, .{ .group = group }, null));
+    try testing.expectEqual(@as(usize, 0), pool.cancelAndWaitGroup(group));
+}
+
 test "allocation failure while enqueuing a task leaves the pool usable" {
     var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
     var pool = try tasks.TaskPool.init(failing.allocator(), testing.io, .{ .queue_capacity = 2 });
@@ -283,6 +296,7 @@ test "parallel query joins submitted chunks when a later chunk allocation fails"
 
     var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 2 });
     try testing.expectError(error.OutOfMemory, query.parIter(&pool, failing.allocator(), 4, {}, incrementCount));
+    try pool.waitIdle();
     try testing.expectEqual(@as(usize, 0), pool.inFlightCount());
     query.deinit();
     try pool.shutdown(.drain);

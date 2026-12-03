@@ -45,6 +45,23 @@ test "destroyEntities removes pool rows and invalidates old handles" {
     try testing.expect(replacement_query.next() == null);
 }
 
+test "World rebuilds reusable entity slots after allocation-free destruction fallback" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = std.math.maxInt(usize) });
+    var world = engine.World.init(failing.allocator(), .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    const original = try world.spawn();
+    try world.set(original, Position, .{ .x = 4 });
+
+    failing.fail_index = failing.alloc_index;
+    world.destroyEntities();
+    try testing.expect(!world.isAlive(original));
+
+    failing.fail_index = std.math.maxInt(usize);
+    const reused = try world.spawn();
+    try testing.expectEqual(original.index, reused.index);
+    try testing.expect(reused.generation != original.generation);
+}
+
 test "App.run and App.shutdown execute component hooks before stopping" {
     shutdown_hook_count.store(0, .release);
     var ran = engine.App.init(testing.allocator, .{ .max_frames = 1 });
@@ -645,6 +662,111 @@ test "Phase 2: ModuleRegistry topological order, rollback, and reverse teardown"
         try testing.expectError(error.SimulatedInitFailure, app.initialize());
         try testing.expectEqualStrings("FDf", Trace.slice());
         try testing.expect(!app.resources.contains(ModFail.PartialResource));
+    }
+}
+
+test "App destroys entities before module rollback and startup-failure teardown" {
+    const Trace = struct {
+        var hook_count: u32 = 0;
+        events: [8]u8 = undefined,
+        len: usize = 0,
+        fn push(self: *@This(), event: u8) void {
+            self.events[self.len] = event;
+            self.len += 1;
+        }
+        fn expect(self: *@This(), expected: []const u8) !void {
+            try testing.expectEqualSlices(u8, expected, self.events[0..self.len]);
+        }
+    };
+    const Component = struct {
+        pub fn onDespawn(_: *engine.world.ComponentHookContext) void {
+            Trace.hook_count += 1;
+        }
+    };
+    const seedEntity = struct {
+        fn run(app: *engine.App) !void {
+            const entity = try app.world.spawn();
+            try app.world.set(entity, Component, .{});
+        }
+    }.run;
+    const StartupFailure = struct {
+        fn run(_: *engine.SystemContext) !void {
+            return error.StartupFailed;
+        }
+    };
+
+    // A build failure invokes the failing module's rollback only after entity hooks.
+    {
+        Trace.hook_count = 0;
+        var app = engine.App.init(testing.allocator, .{});
+        defer app.deinit();
+        try app.resources.insert(Trace, .{});
+        const FailingBuild = struct {
+            fn build(raw: *anyopaque) !void {
+                const app_ptr: *engine.App = @ptrCast(@alignCast(raw));
+                try seedEntity(app_ptr);
+                return error.BuildFailed;
+            }
+            fn rollback(raw: *anyopaque) void {
+                const app_ptr: *engine.App = @ptrCast(@alignCast(raw));
+                const trace_ptr = app_ptr.resources.get(Trace).?;
+                trace_ptr.push(if (Trace.hook_count > 0) 'H' else '!');
+                trace_ptr.push('R');
+            }
+        };
+        try app.registerModule(.{ .descriptor = .{ .id = "failing.build", .version = "1" }, .build = FailingBuild.build, .rollback = FailingBuild.rollback });
+        try testing.expectError(error.BuildFailed, app.initialize());
+        try app.resources.get(Trace).?.expect("HR");
+    }
+
+    // A start failure invokes module stop only after entity hooks.
+    {
+        Trace.hook_count = 0;
+        var app = engine.App.init(testing.allocator, .{});
+        defer app.deinit();
+        try app.resources.insert(Trace, .{});
+        const FailingStart = struct {
+            fn build(raw: *anyopaque) !void {
+                const app_ptr: *engine.App = @ptrCast(@alignCast(raw));
+                try seedEntity(app_ptr);
+            }
+            fn start(_: *anyopaque) !void {
+                return error.StartFailed;
+            }
+            fn stop(raw: *anyopaque) void {
+                const app_ptr: *engine.App = @ptrCast(@alignCast(raw));
+                const trace_ptr = app_ptr.resources.get(Trace).?;
+                trace_ptr.push(if (Trace.hook_count > 0) 'H' else '!');
+                trace_ptr.push('S');
+            }
+        };
+        try app.registerModule(.{ .descriptor = .{ .id = "failing.start", .version = "1" }, .build = FailingStart.build, .start = FailingStart.start, .stop = FailingStart.stop });
+        try testing.expectError(error.StartFailed, app.initialize());
+        try app.resources.get(Trace).?.expect("HS");
+    }
+
+    // A startup stage failure runs App's errdefers before stopping started modules.
+    {
+        Trace.hook_count = 0;
+        var app = engine.App.init(testing.allocator, .{});
+        defer app.deinit();
+        try app.resources.insert(Trace, .{});
+        const Started = struct {
+            fn build(raw: *anyopaque) !void {
+                const app_ptr: *engine.App = @ptrCast(@alignCast(raw));
+                try seedEntity(app_ptr);
+            }
+            fn stop(raw: *anyopaque) void {
+                const app_ptr: *engine.App = @ptrCast(@alignCast(raw));
+                const trace_ptr = app_ptr.resources.get(Trace).?;
+                trace_ptr.push(if (Trace.hook_count > 0) 'H' else '!');
+                trace_ptr.push('S');
+            }
+        };
+        try app.registerModule(.{ .descriptor = .{ .id = "started", .version = "1" }, .build = Started.build, .stop = Started.stop });
+        try app.addSystem(.{ .name = "fail.startup", .stage = .startup, .run = StartupFailure.run });
+        try testing.expectError(error.StartupFailed, app.initialize());
+        try app.resources.get(Trace).?.expect("HS");
     }
 }
 
@@ -1869,6 +1991,54 @@ test "CommandBuffer.apply is atomic with respect to allocation failure" {
         }
     }
     try testing.expect(saw_failure and saw_success);
+}
+
+test "CommandBuffer preflights tracked component removals before writing sets" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = std.math.maxInt(usize) });
+    var world = engine.World.init(failing.allocator(), .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    const entity = try world.spawn();
+    try world.set(entity, Position, .{ .x = 2 });
+    try world.set(entity, Velocity, .{ .x = 7 });
+    try world.enableChangeTracking(Velocity);
+    try world.reserveComponentSlots(engine.world.World.comptimeTypeId(Position), 2, entity.index);
+
+    var commands = engine.CommandBuffer.init(testing.allocator);
+    defer commands.deinit();
+    var events = engine.EventBus.init(testing.allocator, 8, .drop_oldest);
+    defer events.deinit();
+    try commands.set(entity, Position, .{ .x = 99 });
+    try commands.remove(entity, Velocity);
+
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, commands.apply(&world, &events));
+    try testing.expectEqual(@as(f32, 2), world.getConst(entity, Position).?.x);
+    try testing.expect(world.has(entity, Velocity));
+}
+
+test "CommandBuffer prepares heap-backed events before mutating the World" {
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    const entity = try world.spawn();
+    try world.set(entity, Position, .{ .x = 3 });
+
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = std.math.maxInt(usize) });
+    var events = engine.EventBus.init(failing.allocator(), 8, .drop_oldest);
+    defer events.deinit();
+    var commands = engine.CommandBuffer.init(testing.allocator);
+    defer commands.deinit();
+    var long_name: [70]u8 = undefined;
+    var long_payload: [140]u8 = undefined;
+    @memset(&long_name, 'n');
+    @memset(&long_payload, 'p');
+    try commands.set(entity, Position, .{ .x = 44 });
+    try commands.emit(.{ .name = &long_name, .payload = &long_payload });
+
+    // The prepared event list and name copy succeed; its payload allocation fails.
+    failing.fail_index = failing.alloc_index + 2;
+    try testing.expectError(error.OutOfMemory, commands.apply(&world, &events));
+    try testing.expectEqual(@as(f32, 3), world.getConst(entity, Position).?.x);
+    try testing.expectEqual(@as(usize, 0), events.queue_len);
 }
 
 var res_destroy_log: [4]u8 = undefined;
