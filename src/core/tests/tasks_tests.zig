@@ -153,6 +153,144 @@ test "cancelAndWaitGroup permanently closes a group to future submissions" {
     try testing.expectEqual(@as(usize, 0), pool.cancelAndWaitGroup(group));
 }
 
+test "task group slots are reused and group handles stay pool-local" {
+    var pool = try tasks.TaskPool.init(testing.allocator, testing.io, .{});
+    defer pool.deinit();
+    var other_pool = try tasks.TaskPool.init(testing.allocator, testing.io, .{});
+    defer other_pool.deinit();
+
+    const first = try pool.createGroup();
+    try testing.expectEqual(@as(usize, 0), other_pool.cancelAndWaitGroup(first));
+    try testing.expectError(error.TaskGroupClosed, other_pool.submit(void, {}, doNothing, .{ .group = first }, null));
+    try testing.expectEqual(@as(usize, 0), pool.cancelAndWaitGroup(first));
+
+    for (0..1_000_000) |_| {
+        const group = try pool.createGroup();
+        _ = pool.cancelAndWaitGroup(group);
+    }
+    try testing.expectEqual(@as(usize, 1), pool.group_slots.items.len);
+    try testing.expectEqual(@as(usize, 1), pool.free_group_slots.items.len);
+}
+
+test "concurrent cancelAndWaitGroup callers both join the group" {
+    const Gate = struct {
+        started: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+
+        fn block(self: *@This(), _: tasks.CancellationToken, _: std.Io) anyerror!void {
+            self.started.store(true, .release);
+            while (!self.release.load(.acquire)) std.atomic.spinLoopHint();
+        }
+    };
+    const CancelCall = struct {
+        pool: *tasks.TaskPool,
+        group: tasks.TaskGroup,
+        entered: *std.atomic.Value(bool),
+        done: *std.atomic.Value(bool),
+        count: *std.atomic.Value(usize),
+
+        fn run(ctx: @This()) void {
+            ctx.entered.store(true, .release);
+            ctx.count.store(ctx.pool.cancelAndWaitGroup(ctx.group), .release);
+            ctx.done.store(true, .release);
+        }
+    };
+
+    var threaded = std.Io.Threaded.init(testing.allocator, .{ .async_limit = .limited(1) });
+    defer threaded.deinit();
+    var pool = try tasks.TaskPool.init(testing.allocator, threaded.io(), .{ .worker_count = 1, .queue_capacity = 2 });
+    errdefer pool.deinit();
+    try pool.startWorkers();
+    const group = try pool.createGroup();
+    var gate = Gate{};
+    var task = try pool.submit(void, &gate, Gate.block, .{ .group = group }, null);
+    while (!gate.started.load(.acquire)) std.atomic.spinLoopHint();
+
+    var entered = [_]std.atomic.Value(bool){ .init(false), .init(false) };
+    var done = [_]std.atomic.Value(bool){ .init(false), .init(false) };
+    var counts = [_]std.atomic.Value(usize){ .init(0), .init(0) };
+    var threads: [2]std.Thread = undefined;
+    for (0..2) |i| {
+        threads[i] = try std.Thread.spawn(.{}, CancelCall.run, .{CancelCall{
+            .pool = &pool,
+            .group = group,
+            .entered = &entered[i],
+            .done = &done[i],
+            .count = &counts[i],
+        }});
+    }
+    while (!entered[0].load(.acquire) or !entered[1].load(.acquire)) std.atomic.spinLoopHint();
+    for (0..1000) |_| std.Thread.yield() catch {};
+    try testing.expect(!done[0].load(.acquire));
+    try testing.expect(!done[1].load(.acquire));
+
+    gate.release.store(true, .release);
+    for (&threads) |thread| thread.join();
+    try testing.expectEqual(@as(usize, 1), counts[0].load(.acquire) + counts[1].load(.acquire));
+    try task.wait();
+    _ = task.take() catch {};
+    try task.deinit();
+    try pool.shutdown(.drain);
+    pool.deinit();
+}
+
+test "manual TaskHandle.wait joins work executed by another thread" {
+    const Gate = struct {
+        started: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+
+        fn block(self: *@This(), _: tasks.CancellationToken, _: std.Io) anyerror!void {
+            self.started.store(true, .release);
+            while (!self.release.load(.acquire)) std.atomic.spinLoopHint();
+        }
+    };
+    const Runner = struct {
+        pool: *tasks.TaskPool,
+        fn run(ctx: @This()) void {
+            _ = ctx.pool.runOne() catch unreachable;
+        }
+    };
+    const Waiter = struct {
+        handle: tasks.TaskHandle(void),
+        entered: *std.atomic.Value(bool),
+        done: *std.atomic.Value(bool),
+        failed: *std.atomic.Value(bool),
+
+        fn run(ctx: @This()) void {
+            ctx.entered.store(true, .release);
+            ctx.handle.wait() catch ctx.failed.store(true, .release);
+            ctx.done.store(true, .release);
+        }
+    };
+
+    var pool = try tasks.TaskPool.init(testing.allocator, testing.io, .{});
+    defer pool.deinit();
+    var gate = Gate{};
+    var task = try pool.submit(void, &gate, Gate.block, .{}, null);
+    const runner = try std.Thread.spawn(.{}, Runner.run, .{Runner{ .pool = &pool }});
+    while (!gate.started.load(.acquire)) std.atomic.spinLoopHint();
+
+    var entered = std.atomic.Value(bool).init(false);
+    var done = std.atomic.Value(bool).init(false);
+    var failed = std.atomic.Value(bool).init(false);
+    const waiter = try std.Thread.spawn(.{}, Waiter.run, .{Waiter{
+        .handle = task,
+        .entered = &entered,
+        .done = &done,
+        .failed = &failed,
+    }});
+    while (!entered.load(.acquire)) std.atomic.spinLoopHint();
+    for (0..1000) |_| std.Thread.yield() catch {};
+    try testing.expect(!done.load(.acquire));
+
+    gate.release.store(true, .release);
+    runner.join();
+    waiter.join();
+    try testing.expect(!failed.load(.acquire));
+    try testing.expect(done.load(.acquire));
+    try task.deinit();
+}
+
 test "allocation failure while enqueuing a task leaves the pool usable" {
     var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
     var pool = try tasks.TaskPool.init(failing.allocator(), testing.io, .{ .queue_capacity = 2 });

@@ -33,11 +33,16 @@ pub const SubmitOptions = struct {
     group: TaskGroup = .none,
 };
 
-/// Opaque group identifier used to cancel related tasks together.
+/// Opaque group identifier used to cancel related tasks together in its creating pool.
 pub const TaskGroup = struct {
     id: u64 = 0,
+    pool_id: u64 = 0,
 
-    /// The default group does not participate in group cancellation.
+    fn belongsTo(self: TaskGroup, pool: *const TaskPool) bool {
+        return self.pool_id != 0 and self.pool_id == pool.pool_id;
+    }
+
+    /// The default group does not participate in group cancellation or pool ownership checks.
     pub const none: TaskGroup = .{};
 };
 
@@ -130,9 +135,19 @@ pub fn TaskHandle(comptime Result: type) type {
                     pool.lock();
                     const done = isTerminal(self.base.state);
                     const has_pending = pool.queue.items.len != 0;
+                    const another_executor_active = pool.manual_in_flight != 0;
+                    if (!done and !has_pending and another_executor_active) {
+                        while (!isTerminal(self.base.state) and pool.queue.items.len == 0 and pool.manual_in_flight != 0) {
+                            pool.condition.waitUncancelable(pool.io, &pool.mutex);
+                        }
+                    }
+                    const now_done = isTerminal(self.base.state);
+                    const now_has_pending = pool.queue.items.len != 0;
+                    const now_active = pool.manual_in_flight != 0;
                     pool.unlock();
-                    if (done) return;
-                    if (!has_pending) return error.PoolStopped;
+                    if (done or now_done) return;
+                    if (!has_pending and !now_has_pending and !now_active) return error.PoolStopped;
+                    if (!now_has_pending) continue;
                     _ = try pool.runOne();
                 }
             }
@@ -167,6 +182,7 @@ pub fn TaskHandle(comptime Result: type) type {
 
 /// Global bounded task pool shared by compute and I/O work.
 pub const TaskPool = struct {
+    pool_id: u64,
     allocator: std.mem.Allocator,
     io: std.Io,
     config: Config,
@@ -193,6 +209,7 @@ pub const TaskPool = struct {
         if (config.queue_capacity == 0) return error.InvalidQueueCapacity;
         if (config.task_capacity == 0) return error.InvalidTaskCapacity;
         const pool = TaskPool{
+            .pool_id = try allocatePoolId(),
             .allocator = allocator,
             .io = io,
             .config = config,
@@ -234,14 +251,14 @@ pub const TaskPool = struct {
             if (slot.generation == std.math.maxInt(u32)) return error.TaskGroupIdExhausted;
             slot.generation += 1;
             slot.phase = .open;
-            return .{ .id = packGroupId(index, slot.generation) };
+            return .{ .id = packGroupId(index, slot.generation), .pool_id = self.pool_id };
         }
         if (self.group_slots.items.len >= std.math.maxInt(u32)) return error.TaskGroupIdExhausted;
         try self.group_slots.ensureUnusedCapacity(self.allocator, 1);
         try self.free_group_slots.ensureTotalCapacity(self.allocator, self.group_slots.items.len + 1);
         const index: u32 = @intCast(self.group_slots.items.len);
         self.group_slots.appendAssumeCapacity(.{ .generation = 1, .phase = .open });
-        return .{ .id = packGroupId(index, 1) };
+        return .{ .id = packGroupId(index, 1), .pool_id = self.pool_id };
     }
 
     /// Returns how many tasks are waiting in the bounded queue.
@@ -285,6 +302,7 @@ pub const TaskPool = struct {
     /// Requests cancellation for every queued or running task in a group.
     pub fn cancelGroup(self: *TaskPool, group: TaskGroup) usize {
         if (group.id == 0) return 0;
+        if (!group.belongsTo(self)) return 0;
         self.lock();
         defer self.unlock();
         if (!self.groupIsOpenLocked(group)) return 0;
@@ -303,6 +321,7 @@ pub const TaskPool = struct {
     /// or result destructors, which run when each handle is deinitialized.
     pub fn cancelAndWaitGroup(self: *TaskPool, group: TaskGroup) usize {
         if (group.id == 0) return 0;
+        if (!group.belongsTo(self)) return 0;
         self.lock();
         const index = groupIndex(group.id);
         if (index >= self.group_slots.items.len) {
@@ -354,7 +373,7 @@ pub const TaskPool = struct {
 
     fn groupIsOpenLocked(self: *TaskPool, group: TaskGroup) bool {
         const index = groupIndex(group.id);
-        return group.id != 0 and index < self.group_slots.items.len and
+        return group.id != 0 and group.belongsTo(self) and index < self.group_slots.items.len and
             self.group_slots.items[index].generation == groupGeneration(group.id) and self.group_slots.items[index].phase == .open;
     }
 
@@ -532,13 +551,14 @@ pub const TaskPool = struct {
             self.unlock();
             return false;
         };
+        const group_id = task.group_id;
         task.state = .running;
         self.manual_in_flight += 1;
         self.unlock();
         task.run_fn(task);
         self.lock();
         self.manual_in_flight -= 1;
-        self.finishGroupTaskLocked(task.group_id);
+        self.finishGroupTaskLocked(group_id);
         self.condition.broadcast(self.io);
         self.unlock();
         return true;
@@ -595,11 +615,12 @@ pub const TaskPool = struct {
     }
 
     fn executeTask(self: *TaskPool, task: *TaskBase) void {
+        const group_id = task.group_id;
         task.run_fn(task);
         self.lock();
         std.debug.assert(self.in_flight > 0);
         self.in_flight -= 1;
-        self.finishGroupTaskLocked(task.group_id);
+        self.finishGroupTaskLocked(group_id);
         self.condition.broadcast(self.io);
         self.unlock();
         self.dispatchAvailable();
@@ -696,4 +717,18 @@ fn groupIndex(id: u64) u32 {
 
 fn groupGeneration(id: u64) u32 {
     return @intCast(id >> 32);
+}
+
+var next_pool_id: std.atomic.Value(u64) = .init(1);
+
+fn allocatePoolId() error{TaskPoolIdExhausted}!u64 {
+    var id = next_pool_id.load(.acquire);
+    while (id != std.math.maxInt(u64)) {
+        if (next_pool_id.cmpxchgWeak(id, id + 1, .acq_rel, .acquire)) |observed| {
+            id = observed;
+            continue;
+        }
+        return id;
+    }
+    return error.TaskPoolIdExhausted;
 }

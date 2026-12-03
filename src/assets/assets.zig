@@ -231,7 +231,12 @@ pub const AssetService = struct {
         self.retired_typed.clearRetainingCapacity();
     }
 
+    /// Releases assets and owner task groups after all `AssetRequest` values have been deinitialized.
     pub fn deinit(self: *AssetService) void {
+        var owner_groups = self.owner_task_groups.valueIterator();
+        while (owner_groups.next()) |registration| {
+            _ = registration.pool.cancelAndWaitGroup(registration.group);
+        }
         self.collectGarbage();
         self.retired_allocs.deinit(self.allocator);
         self.retired_typed.deinit(self.allocator);
@@ -367,6 +372,7 @@ pub const AssetService = struct {
             return .{ .owner_id = owner_id, .group = registration.group, .generation = registration.generation };
         }
         const group = try pool.createGroup();
+        errdefer _ = pool.cancelAndWaitGroup(group);
         const generation = self.next_owner_generation;
         self.next_owner_generation = std.math.add(u64, generation, 1) catch return error.OwnerGenerationExhausted;
         try self.owner_task_groups.put(self.allocator, owner_id, .{ .pool = pool, .group = group, .generation = generation });
@@ -376,7 +382,9 @@ pub const AssetService = struct {
     fn removeIdleOwnerTaskGroup(self: *AssetService, identity: OwnerTaskIdentity) void {
         const registration = self.owner_task_groups.get(identity.owner_id) orelse return;
         if (!sameOwnerTaskIdentity(registration, identity) or registration.active_requests != 0) return;
-        _ = self.owner_task_groups.remove(identity.owner_id);
+        if (self.owner_task_groups.fetchRemove(identity.owner_id)) |entry| {
+            _ = entry.value.pool.cancelAndWaitGroup(entry.value.group);
+        }
     }
 
     fn releaseOwnerTask(self: *AssetService, identity: OwnerTaskIdentity) void {
@@ -384,11 +392,16 @@ pub const AssetService = struct {
         if (!sameOwnerTaskIdentity(registration.*, identity)) return;
         std.debug.assert(registration.active_requests > 0);
         registration.active_requests -= 1;
-        if (registration.active_requests == 0) _ = self.owner_task_groups.remove(identity.owner_id);
+        if (registration.active_requests == 0) {
+            if (self.owner_task_groups.fetchRemove(identity.owner_id)) |entry| {
+                _ = entry.value.pool.cancelAndWaitGroup(entry.value.group);
+            }
+        }
     }
 
     fn sameOwnerTaskIdentity(registration: OwnerTaskGroup, identity: OwnerTaskIdentity) bool {
-        return registration.group.id == identity.group.id and registration.generation == identity.generation;
+        return registration.group.id == identity.group.id and
+            registration.group.pool_id == identity.group.pool_id and registration.generation == identity.generation;
     }
 
     fn finishImport(self: *AssetService, uri: []const u8, token: u64) void {

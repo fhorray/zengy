@@ -327,6 +327,57 @@ test "finished owner imports release their TaskPool reference before pool destru
     try testing.expectEqual(@as(usize, 1), service.unregisterImportersByOwner(811));
 }
 
+test "completed owner imports recycle TaskPool groups" {
+    const Importer = struct {
+        fn import(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {
+            return .{ .kind = try allocator.dupe(u8, "owner-reuse"), .bytes = try allocator.dupe(u8, raw) };
+        }
+    };
+    var service = assets.AssetService.init(testing.allocator);
+    defer service.deinit();
+    try service.registerImporter(.{ .id = "owner-reuse", .extension = ".reuse", .owner_id = 813, .import_fn = Importer.import });
+    var pool = try engine.TaskPool.init(testing.allocator, testing.io, .{});
+    defer pool.deinit();
+
+    for (0..1000) |index| {
+        var uri_buffer: [64]u8 = undefined;
+        const uri = try std.fmt.bufPrint(&uri_buffer, "project://{d}.reuse", .{index});
+        var request = try service.requestImport(&pool, uri, "payload");
+        try testing.expect(try pool.runOne());
+        _ = try request.complete();
+        request.deinit();
+    }
+
+    try testing.expectEqual(@as(usize, 1), pool.group_slots.items.len);
+    try testing.expectEqual(@as(usize, 1), pool.free_group_slots.items.len);
+}
+
+test "owner task group allocation failure recycles the created group" {
+    const Importer = struct {
+        fn import(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {
+            return .{ .kind = try allocator.dupe(u8, "owner-oom"), .bytes = try allocator.dupe(u8, raw) };
+        }
+    };
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var service = assets.AssetService.init(failing.allocator());
+    defer service.deinit();
+    try service.registerImporter(.{ .id = "owner-oom", .extension = ".oom", .owner_id = 814, .import_fn = Importer.import });
+    var pool = try engine.TaskPool.init(testing.allocator, testing.io, .{});
+    defer pool.deinit();
+
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, service.requestImport(&pool, "project://failure.oom", "payload"));
+    try testing.expectEqual(@as(usize, 1), pool.group_slots.items.len);
+    try testing.expectEqual(@as(usize, 1), pool.free_group_slots.items.len);
+
+    failing.fail_index = std.math.maxInt(usize);
+    var request = try service.requestImport(&pool, "project://recovered.oom", "payload");
+    try testing.expect(try pool.runOne());
+    _ = try request.complete();
+    request.deinit();
+    try testing.expectEqual(@as(usize, 1), pool.group_slots.items.len);
+}
+
 test "old asset requests cannot release a re-registered owner's task group" {
     const Importer = struct {
         fn import(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {
