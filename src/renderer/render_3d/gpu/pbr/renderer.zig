@@ -1938,7 +1938,8 @@ pub const PbrRenderer = struct {
                 .params = .{ pp.ssao.radius, pp.ssao.bias, pp.ssao.intensity, if (pp.ssao.enabled) 1.0 else 0.0 },
                 .sun_view_dir = .{ sun_view[0], sun_view[1], sun_view[2], pp.contact_shadows.length },
                 .contact_params = .{ pp.contact_shadows.opacity, pp.contact_shadows.thickness, @floatFromInt(pp.contact_shadows.sample_count), if (pp.contact_shadows.enabled) 1.0 else 0.0 },
-                .fade_range = .{ pp.contact_shadows.distance_fade * 0.5, pp.contact_shadows.distance_fade, if (pp.ssao.horizon_based) 1.0 else 0.0, 0 },
+                .fade_range = .{ pp.contact_shadows.distance_fade * 0.5, pp.contact_shadows.distance_fade, 0, 0 },
+                .ao_fade_range = .{ pp.ssao.fade_start, pp.ssao.fade_end, if (pp.ssao.horizon_based) 1.0 else 0.0, 0 },
             };
             const ssao_group = try groups.get(frame_res.key(&.{ 0x55a0, frame_res.bits(depth_view) }), .{ .layout = g.l_ssao, .entries = &.{
                 .{ .binding = 0, .resource = .{ .texture_view = depth_view } },

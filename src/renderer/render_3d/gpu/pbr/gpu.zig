@@ -496,8 +496,8 @@ pub const Gpu = struct {
 
         // --- fullscreen chain
         self.l_sky = try self.newLayout(&.{ tex(0, .float, f), samp(32, .filtering, f) });
-        self.l_ssao = try self.newLayout(&.{ tex(0, .unfilterable, f), samp(32, .non_filtering, f) });
-        self.l_ssao_blur = try self.newLayout(&.{ tex(0, .float, f), samp(32, .filtering, f), tex(1, .unfilterable, f), samp(33, .non_filtering, f) });
+        self.l_ssao = try self.newLayout(&.{ tex(0, .depth, f), samp(32, .non_filtering, f) });
+        self.l_ssao_blur = try self.newLayout(&.{ tex(0, .float, f), samp(32, .filtering, f), tex(1, .depth, f), samp(33, .non_filtering, f) });
         self.l_float1 = try self.newLayout(&.{ tex(0, .float, f), samp(32, .filtering, f) });
         self.l_post = try self.newLayout(&.{ tex(0, .float, f), samp(32, .filtering, f), tex(1, .float, f), samp(33, .filtering, f), tex(2, .unfilterable, f), samp(34, .non_filtering, f) });
         self.l_u_sky = try self.newLayout(&.{ubo(0, @sizeOf(layout.SkyUniforms), f)});

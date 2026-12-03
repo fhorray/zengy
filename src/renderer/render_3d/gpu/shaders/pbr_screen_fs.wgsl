@@ -99,6 +99,7 @@ var<private> v_world_pos_1: vec3<f32>;
 var<private> v_world_normal_1: vec3<f32>;
 var<private> v_uv_1: vec2<f32>;
 var<private> v_light_pos_4: array<vec4<f32>, 4>;
+var<private> csm_depth_gradient: array<vec2<f32>, 4>;
 @group(0) @binding(0) 
 var zengy_u_base_color_tex_image: texture_2d<f32>;
 @group(0) @binding(32) 
@@ -528,6 +529,24 @@ fn ign(p: vec2<f32>) -> f32 {
     return fract((52.982918f * fract(dot(_e112, vec2<f32>(0.06711056f, 0.00583715f)))));
 }
 
+fn cascadeDepthGradient(light_clip: vec4<f32>) -> vec2<f32> {
+    let projected = light_clip.xyz / max(light_clip.w, 0.0001f);
+    let local_uv = vec2<f32>(projected.x * 0.5f + 0.5f, 0.5f - projected.y * 0.5f);
+    let atlas_uv = local_uv * 0.5f;
+    let uv_dx = dpdx(atlas_uv);
+    let uv_dy = dpdy(atlas_uv);
+    let depth_dx = dpdx(projected.z);
+    let depth_dy = dpdy(projected.z);
+    let determinant = uv_dx.x * uv_dy.y - uv_dy.x * uv_dx.y;
+    if (abs(determinant) < 0.00000001f) {
+        return vec2<f32>(0f);
+    }
+    return vec2<f32>(
+        (depth_dx * uv_dy.y - depth_dy * uv_dx.y) / determinant,
+        (uv_dx.x * depth_dy - uv_dy.x * depth_dx) / determinant,
+    );
+}
+
 fn vogelDisk(idx: i32, count: i32, phi: f32) -> vec2<f32> {
     var idx_1: i32;
     var count_1: i32;
@@ -684,7 +703,8 @@ fn sampleCascadePCF(c_idx: i32, N_6: vec3<f32>, L_2: vec3<f32>, rot: f32, view_d
                     let _e336 = r_2;
                     let _e337 = proj;
                     let _e339 = bias;
-                    if (_e336 < (_e337.z - _e339)) {
+                    let receiver_reference = _e337.z + dot(csm_depth_gradient[c_idx_1], suv - uv_2) - _e339;
+                    if (_e336 < receiver_reference) {
                         {
                             let _e342 = blocker_sum;
                             let _e343 = r_2;
@@ -740,7 +760,8 @@ fn sampleCascadePCF(c_idx: i32, N_6: vec3<f32>, L_2: vec3<f32>, rot: f32, view_d
             let _e403 = suv_1;
             let _e404 = proj;
             let _e406 = bias;
-            let _e410 = vec3<f32>(_e403.x, _e403.y, (_e404.z - _e406));
+            let receiver_reference = _e404.z + dot(csm_depth_gradient[c_idx_1], suv_1 - uv_2) - _e406;
+            let _e410 = vec3<f32>(_e403.x, _e403.y, receiver_reference);
             let _e413 = textureSampleCompareLevel(zengy_u_shadow_tex_image, zengy_u_shadow_tex_sampler, _e410.xy, _e410.z);
             shadow = (_e402 + _e413);
         }
@@ -3083,6 +3104,10 @@ fn main(@location(0) v_world_pos: vec3<f32>, @location(1) v_world_normal: vec3<f
     v_light_pos_4[1] = v_light_pos_1;
     v_light_pos_4[2] = v_light_pos_2;
     v_light_pos_4[3] = v_light_pos_3;
+    csm_depth_gradient[0] = cascadeDepthGradient(v_light_pos_4[0]);
+    csm_depth_gradient[1] = cascadeDepthGradient(v_light_pos_4[1]);
+    csm_depth_gradient[2] = cascadeDepthGradient(v_light_pos_4[2]);
+    csm_depth_gradient[3] = cascadeDepthGradient(v_light_pos_4[3]);
     gl_FragCoord_1 = gl_FragCoord;
     gl_FrontFacing_1 = gl_FrontFacing;
     main_1();

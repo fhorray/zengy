@@ -30,6 +30,13 @@ fn dot(a: Vec3, b: Vec3) f32 {
     return a.x * b.x + a.y * b.y + a.z * b.z;
 }
 
+/// Returns whether a sampled reflection is finite and lies above its surface.
+pub fn validReflectionSample(direction: [3]f32, normal: [3]f32) bool {
+    for (direction) |component| if (!std.math.isFinite(component)) return false;
+    for (normal) |component| if (!std.math.isFinite(component)) return false;
+    return direction[0] * normal[0] + direction[1] * normal[1] + direction[2] * normal[2] > 0.0;
+}
+
 fn radicalInverseVdc(bits_in: u32) f32 {
     var bits = bits_in;
     bits = (bits << 16) | (bits >> 16);
@@ -119,4 +126,25 @@ pub fn whiteFurnaceReflectance(roughness_in: f32, ndotv_in: f32, sample_count: u
     }
 
     return @floatCast(sum / @as(f64, @floatFromInt(sample_count)));
+}
+
+/// Integrates the double-Fresnel transmission of a white layered diffuse lobe.
+pub fn layeredDiffuseWhiteFurnaceReflectance(f0_in: f32, ndotv_in: f32, metallic_in: f32, sample_count: u32) f32 {
+    if (sample_count == 0) return 0.0;
+    const f0 = std.math.clamp(f0_in, 0.0, 1.0);
+    const ndotv = std.math.clamp(ndotv_in, 0.0, 1.0);
+    const metallic = std.math.clamp(metallic_in, 0.0, 1.0);
+    const fresnel_v = f0 + (1.0 - f0) * std.math.pow(f32, 1.0 - ndotv, 5.0);
+    var transmission_in_sum: f64 = 0.0;
+    for (0..sample_count) |i| {
+        const index: u32 = @intCast(i);
+        const xi = (@as(f32, @floatFromInt(index)) + 0.5) / @as(f32, @floatFromInt(sample_count));
+        // Cosine-weighted hemisphere sampling turns the Lambertian integral into a mean.
+        const ndotl = @sqrt(@max(1.0 - xi, 0.0));
+        const fresnel_l = f0 + (1.0 - f0) * std.math.pow(f32, 1.0 - ndotl, 5.0);
+        transmission_in_sum += @as(f64, 1.0 - fresnel_l);
+    }
+    const mean_transmission_in = transmission_in_sum / @as(f64, @floatFromInt(sample_count));
+    const transmission_out = 1.0 - fresnel_v;
+    return @floatCast(@as(f64, 1.0 - metallic) * @as(f64, transmission_out) * mean_transmission_in);
 }

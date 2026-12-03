@@ -6,6 +6,7 @@ struct SsaoParams {
     sun_view_dir: vec4<f32>,
     contact_params: vec4<f32>,
     fade_range: vec4<f32>,
+    ao_fade_range: vec4<f32>,
 }
 
 struct FragmentOutput {
@@ -14,7 +15,7 @@ struct FragmentOutput {
 
 var<private> v_ndc_1: vec2<f32>;
 @group(0) @binding(0) 
-var zengy_u_depth_image: texture_2d<f32>;
+var zengy_u_depth_image: texture_depth_2d;
 @group(0) @binding(32) 
 var zengy_u_depth_sampler: sampler;
 @group(1) @binding(0) 
@@ -40,6 +41,23 @@ fn reconstructViewPos(uv: vec2<f32>, depth: f32) -> vec3<f32> {
     let _e40 = vp;
     let _e42 = vp;
     return (_e40.xyz / vec3(max(_e42.w, 0.00001f)));
+}
+
+fn depthPixel(uv: vec2<f32>) -> vec2<i32> {
+    let dimensions = vec2<i32>(textureDimensions(zengy_u_depth_image, 0));
+    return clamp(vec2<i32>(uv * vec2<f32>(dimensions)), vec2<i32>(0), dimensions - vec2<i32>(1));
+}
+
+fn sampleDepth(uv: vec2<f32>) -> f32 {
+    return textureLoad(zengy_u_depth_image, depthPixel(uv), 0);
+}
+
+fn reconstructDepthSample(uv: vec2<f32>) -> vec3<f32> {
+    let dimensions = vec2<f32>(textureDimensions(zengy_u_depth_image, 0));
+    let pixel = depthPixel(uv);
+    let sample_uv = (vec2<f32>(pixel) + vec2<f32>(0.5)) / dimensions;
+    let depth = textureLoad(zengy_u_depth_image, pixel, 0);
+    return reconstructViewPos(sample_uv, depth);
 }
 
 fn hash12_(p: vec2<f32>) -> f32 {
@@ -81,6 +99,7 @@ fn main_1() {
     var local_4: vec3<f32>;
     var N: vec3<f32>;
     var dist_fade: f32;
+    var contact_dist_fade: f32;
     var ao: f32 = 1f;
     var radius: f32;
     var bias: f32;
@@ -139,8 +158,8 @@ fn main_1() {
     let _e34 = v_ndc_1;
     uv_2 = vec2<f32>(((_e27.x * 0.5f) + 0.5f), (0.5f - (_e34.y * 0.5f)));
     let _e41 = uv_2;
-    let _e42 = textureSample(zengy_u_depth_image, zengy_u_depth_sampler, _e41);
-    d = _e42.x;
+    let _e42 = sampleDepth(_e41);
+    d = _e42;
     let _e45 = d;
     if (_e45 >= 0.9999f) {
         {
@@ -150,7 +169,7 @@ fn main_1() {
     }
     let _e50 = uv_2;
     let _e51 = d;
-    let _e52 = reconstructViewPos(_e50, _e51);
+    let _e52 = reconstructDepthSample(_e50);
     pos = _e52;
     let _e56 = textureDimensions(zengy_u_depth_image, 0i);
     texel = (vec2(1f) / vec2<f32>(vec2<i32>(_e56)));
@@ -167,36 +186,36 @@ fn main_1() {
     let _e109 = texel;
     ly = clamp((_e107 - vec2<f32>(0f, _e109.y)), vec2(0f), vec2(1f));
     let _e122 = ux;
-    let _e123 = textureSample(zengy_u_depth_image, zengy_u_depth_sampler, _e122);
-    dr = _e123.x;
+    let _e123 = sampleDepth(_e122);
+    dr = _e123;
     let _e126 = lx;
-    let _e127 = textureSample(zengy_u_depth_image, zengy_u_depth_sampler, _e126);
-    dl = _e127.x;
+    let _e127 = sampleDepth(_e126);
+    dl = _e127;
     let _e130 = uy;
-    let _e131 = textureSample(zengy_u_depth_image, zengy_u_depth_sampler, _e130);
-    dd = _e131.x;
+    let _e131 = sampleDepth(_e130);
+    dd = _e131;
     let _e134 = ly;
-    let _e135 = textureSample(zengy_u_depth_image, zengy_u_depth_sampler, _e134);
-    du = _e135.x;
+    let _e135 = sampleDepth(_e134);
+    du = _e135;
     let _e138 = ux;
     let _e139 = dr;
-    let _e140 = reconstructViewPos(_e138, _e139);
+    let _e140 = reconstructDepthSample(_e138);
     let _e141 = pos;
     right = (_e140 - _e141);
     let _e144 = pos;
     let _e145 = lx;
     let _e146 = dl;
-    let _e147 = reconstructViewPos(_e145, _e146);
+    let _e147 = reconstructDepthSample(_e145);
     left = (_e144 - _e147);
     let _e150 = uy;
     let _e151 = dd;
-    let _e152 = reconstructViewPos(_e150, _e151);
+    let _e152 = reconstructDepthSample(_e150);
     let _e153 = pos;
     down = (_e152 - _e153);
     let _e156 = pos;
     let _e157 = ly;
     let _e158 = du;
-    let _e159 = reconstructViewPos(_e157, _e158);
+    let _e159 = reconstructDepthSample(_e157);
     up = (_e156 - _e159);
     let _e162 = right;
     let _e163 = right;
@@ -276,9 +295,9 @@ fn main_1() {
         let _e277 = N;
         N = -(_e277);
     }
-    let _e280 = global.fade_range;
-    let _e284 = global.fade_range;
-    let _e286 = global.fade_range;
+    let _e280 = global.ao_fade_range;
+    let _e284 = global.ao_fade_range;
+    let _e286 = global.ao_fade_range;
     let _e293 = pos;
     dist_fade = (1f - smoothstep(max(_e280.x, 0f), max(_e284.y, (max(_e286.x, 0f) + 0.001f)), abs(_e293.z)));
     let _e301 = global.params;
@@ -293,7 +312,7 @@ fn main_1() {
             let _e328 = gl_FragCoord_1;
             let _e330 = hash12_(_e328.xy);
             rot = (_e330 * 6.2831855f);
-            let _e334 = global.fade_range;
+            let _e334 = global.ao_fade_range;
             if (_e334.z > 0.5f) {
                 {
                     let _e342 = global.proj[0][0];
@@ -332,15 +351,15 @@ fn main_1() {
                                         continue;
                                     }
                                     let _e417 = suv;
-                                    let _e418 = textureSample(zengy_u_depth_image, zengy_u_depth_sampler, _e417);
-                                    sd = _e418.x;
+                                    let _e418 = sampleDepth(_e417);
+                                    sd = _e418;
                                     let _e421 = sd;
                                     if (_e421 >= 0.9999f) {
                                         continue;
                                     }
                                     let _e424 = suv;
                                     let _e425 = sd;
-                                    let _e426 = reconstructViewPos(_e424, _e425);
+                                    let _e426 = reconstructDepthSample(_e424);
                                     let _e427 = pos;
                                     delta = (_e426 - _e427);
                                     let _e430 = delta;
@@ -434,15 +453,15 @@ fn main_1() {
                             continue;
                         }
                         let _e587 = suv_1;
-                        let _e588 = textureSample(zengy_u_depth_image, zengy_u_depth_sampler, _e587);
-                        sd_1 = _e588.x;
+                        let _e588 = sampleDepth(_e587);
+                        sd_1 = _e588;
                         let _e591 = sd_1;
                         if (_e591 >= 0.9999f) {
                             continue;
                         }
                         let _e594 = suv_1;
                         let _e595 = sd_1;
-                        let _e596 = reconstructViewPos(_e594, _e595);
+                        let _e596 = reconstructDepthSample(_e594);
                         sample_vp = _e596;
                         let _e600 = radius;
                         let _e601 = pos;
@@ -473,8 +492,10 @@ fn main_1() {
             ao = clamp((1f - (((_e628 / 12f) * _e631.z) * _e634)), 0.05f, 1f);
         }
     }
+    let contact_fade = global.fade_range;
+    contact_dist_fade = 1f - smoothstep(max(contact_fade.x, 0f), max(contact_fade.y, max(contact_fade.x, 0f) + 0.001f), abs(pos.z));
     let _e642 = global.contact_params;
-    let _e646 = dist_fade;
+    let _e646 = contact_dist_fade;
     if ((_e642.w > 0.5f) && (_e646 > 0.01f)) {
         {
             let _e650 = global.sun_view_dir;
@@ -535,15 +556,15 @@ fn main_1() {
                                 break;
                             }
                             let _e778 = ruv;
-                            let _e779 = textureSample(zengy_u_depth_image, zengy_u_depth_sampler, _e778);
-                            rd = _e779.x;
+                            let _e779 = sampleDepth(_e778);
+                            rd = _e779;
                             let _e782 = rd;
                             if (_e782 >= 0.9999f) {
                                 continue;
                             }
                             let _e785 = ruv;
                             let _e786 = rd;
-                            let _e787 = reconstructViewPos(_e785, _e786);
+                            let _e787 = reconstructDepthSample(_e785);
                             rvp = _e787;
                             let _e789 = rvp;
                             let _e791 = rp;
@@ -569,7 +590,7 @@ fn main_1() {
                     fade_n = smoothstep(0.08f, 0.28f, _e808);
                     let _e812 = occ_c;
                     let _e813 = global.contact_params;
-                    let _e816 = dist_fade;
+                    let _e816 = contact_dist_fade;
                     let _e818 = fade_n;
                     contact = (1f - (((_e812 * _e813.x) * _e816) * _e818));
                 }

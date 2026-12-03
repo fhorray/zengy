@@ -55,6 +55,28 @@ test "correlated GGX white furnace stays within the energy bound" {
     try testing.expectApproxEqAbs(@as(f32, 0.3069), render_3d.brdf_math.whiteFurnaceReflectance(1.0, 1.0, sample_count), 0.015);
 }
 
+test "layered diffuse white furnace accounts for both Fresnel crossings" {
+    const sample_count = 16_384;
+    for ([_]f32{ 0.0, 0.04, 0.2, 0.8, 1.0 }) |f0| {
+        for ([_]f32{ 0.05, 0.25, 0.5, 0.75, 1.0 }) |ndotv| {
+            const reflectance = render_3d.brdf_math.layeredDiffuseWhiteFurnaceReflectance(f0, ndotv, 0.0, sample_count);
+            try testing.expect(std.math.isFinite(reflectance));
+            try testing.expect(reflectance >= 0.0 and reflectance <= 1.0);
+        }
+    }
+    try testing.expectEqual(@as(f32, 0.0), render_3d.brdf_math.layeredDiffuseWhiteFurnaceReflectance(0.04, 1.0, 1.0, sample_count));
+    try testing.expectEqual(@as(f32, 0.0), render_3d.brdf_math.layeredDiffuseWhiteFurnaceReflectance(1.0, 0.5, 0.0, sample_count));
+    try testing.expect(render_3d.brdf_math.layeredDiffuseWhiteFurnaceReflectance(0.04, 0.05, 0.0, sample_count) <
+        render_3d.brdf_math.layeredDiffuseWhiteFurnaceReflectance(0.04, 1.0, 0.0, sample_count));
+}
+
+test "GGX reflection samples below the surface or with non-finite values are rejected" {
+    try testing.expect(render_3d.brdf_math.validReflectionSample(.{ 0, 1, 0 }, .{ 0, 1, 0 }));
+    try testing.expect(!render_3d.brdf_math.validReflectionSample(.{ 0, -0.01, 1 }, .{ 0, 1, 0 }));
+    try testing.expect(!render_3d.brdf_math.validReflectionSample(.{ std.math.nan(f32), 1, 0 }, .{ 0, 1, 0 }));
+    try testing.expect(!render_3d.brdf_math.validReflectionSample(.{ 0, 1, 0 }, .{ 0, std.math.inf(f32), 0 }));
+}
+
 test "Render3DService extracts meshes during render_extract when camera is active" {
     var app = engine.App.init(testing.allocator, .{ .max_frames = 1 });
     defer app.deinit();

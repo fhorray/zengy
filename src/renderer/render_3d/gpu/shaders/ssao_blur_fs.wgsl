@@ -13,7 +13,7 @@ var zengy_u_ssao_image: texture_2d<f32>;
 @group(0) @binding(32) 
 var zengy_u_ssao_sampler: sampler;
 @group(0) @binding(1) 
-var zengy_u_depth_image: texture_2d<f32>;
+var zengy_u_depth_image: texture_depth_2d;
 @group(0) @binding(33) 
 var zengy_u_depth_sampler: sampler;
 @group(1) @binding(0) 
@@ -46,6 +46,7 @@ fn main_1() {
     var ss: vec2<i32>;
     var max_texel: vec2<i32>;
     var centre: vec2<i32>;
+    var low_position: vec2<f32>;
     var sum: vec2<f32> = vec2(0f);
     var wsum: f32 = 0f;
     var y: i32 = -1i;
@@ -55,8 +56,8 @@ fn main_1() {
     var suv: vec2<f32>;
     var lin_s: f32;
     var rel: f32;
-    var local: f32;
     var spatial_w: f32;
+    var spatial_offset: vec2<f32>;
     var w: f32;
 
     let _e8 = v_ndc_1;
@@ -64,7 +65,7 @@ fn main_1() {
     uv = vec2<f32>(((_e8.x * 0.5f) + 0.5f), (0.5f - (_e15.y * 0.5f)));
     let _e22 = uv;
     let _e23 = textureSample(zengy_u_depth_image, zengy_u_depth_sampler, _e22);
-    d_c = _e23.x;
+    d_c = _e23;
     let _e26 = d_c;
     if (_e26 >= 0.9999f) {
         {
@@ -83,6 +84,7 @@ fn main_1() {
     let _e44 = ss;
     let _e50 = max_texel;
     centre = clamp(vec2<i32>((_e43 * vec2<f32>(_e44))), vec2(0i), _e50);
+    low_position = (uv * vec2<f32>(ss)) - vec2<f32>(0.5f);
     loop {
         let _e61 = y;
         if !((_e61 <= 1i)) {
@@ -109,21 +111,15 @@ fn main_1() {
                     suv = ((vec2<f32>(_e93) + vec2(0.5f)) / vec2<f32>(_e98));
                     let _e102 = suv;
                     let _e103 = textureSample(zengy_u_depth_image, zengy_u_depth_sampler, _e102);
-                    let _e105 = linearDepth(_e103.x);
+                    let _e105 = linearDepth(_e103);
                     lin_s = _e105;
                     let _e107 = lin_s;
                     let _e108 = lin_c;
                     let _e111 = lin_c;
                     rel = (abs((_e107 - _e108)) / max(_e111, 0.1f));
-                    let _e116 = x;
-                    let _e119 = y;
-                    if ((_e116 == 0i) && (_e119 == 0i)) {
-                        local = 1.5f;
-                    } else {
-                        local = 1f;
-                    }
-                    let _e126 = local;
-                    spatial_w = _e126;
+                    let sample_position = vec2<f32>(t);
+                    spatial_offset = sample_position - low_position;
+                    spatial_w = exp(-dot(spatial_offset, spatial_offset) * 0.5f);
                     let _e128 = spatial_w;
                     let _e129 = rel;
                     let _e131 = rel;

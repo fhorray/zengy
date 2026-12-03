@@ -431,6 +431,10 @@ pub const SsaoSettings = struct {
     radius: f32 = 0.5,
     intensity: f32 = 1.0,
     bias: f32 = 0.025,
+    /// View-space distance at which ambient occlusion starts fading out.
+    fade_start: f32 = 60.0,
+    /// View-space distance at which ambient occlusion is fully faded out.
+    fade_end: f32 = 120.0,
 };
 
 /// Screen-space ray-marched contact shadow settings.

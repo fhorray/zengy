@@ -76,6 +76,7 @@ pub const SsaoParams = extern struct {
     sun_view_dir: [4]f32,
     contact_params: [4]f32,
     fade_range: [4]f32,
+    ao_fade_range: [4]f32,
 };
 
 /// Uniforms for `ssao_blur.frag`; layout must match its std140 block.

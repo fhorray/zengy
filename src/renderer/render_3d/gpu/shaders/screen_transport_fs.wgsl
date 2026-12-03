@@ -194,6 +194,15 @@ fn sampleVisibleGgx(view: vec3<f32>, normal: vec3<f32>, alpha: f32, xi: vec2<f32
     return safeNormalize(tangent * local_h.x + bitangent * local_h.y + normal * local_h.z);
 }
 
+fn validReflectionSample(direction: vec3<f32>, normal: vec3<f32>) -> bool {
+    if (any(zy_isnan_2(direction)) || any(zy_isinf_2(direction)) ||
+        any(zy_isnan_2(normal)) || any(zy_isinf_2(normal)))
+    {
+        return false;
+    }
+    return dot(direction, normal) > 0.0;
+}
+
 fn worldAt(uv: vec2<f32>, d: f32) -> vec3<f32> {
     var uv_1: vec2<f32>;
     var d_1: f32;
@@ -704,17 +713,19 @@ fn main_1() {
                 );
                 let micro_normal = sampleVisibleGgx(V, N, max(rough * rough, 0.002), xi);
                 let reflected_direction = reflect(-V, micro_normal);
-                hit = traceRay(origin_2, reflected_direction);
-                if (hit.confidence > 0.0) {
-                    ssr_confidence += hit.confidence * sample_weight;
-                    let reflected_color = textureSampleLevel(zengy_u_hdr_image, zengy_u_hdr_sampler, hit.uv, 0.0).xyz;
-                    let l_dot_n = max(dot(reflected_direction, N), 0.0);
-                    let v_dot_h = max(dot(V, micro_normal), 0.0);
-                    let fresnel_ray = F0_ + (vec3(1.0) - F0_) * pow(1.0 - v_dot_h, 5.0);
-                    let alpha = max(rough * rough, 0.002);
-                    let geometry = correlatedSmithOverG1(nv, l_dot_n, alpha * alpha);
-                    reflected = reflected_color * fresnel_ray * geometry * oldSpec.w;
-                    ssr_delta += (reflected - oldSpec.xyz) * (hit.confidence * sample_weight * global_1.controls.x * (1.0 - smoothstep(0.15, 0.65, rough)));
+                if (validReflectionSample(reflected_direction, N)) {
+                    hit = traceRay(origin_2, reflected_direction);
+                    if (hit.confidence > 0.0) {
+                        ssr_confidence += hit.confidence * sample_weight;
+                        let reflected_color = textureSampleLevel(zengy_u_hdr_image, zengy_u_hdr_sampler, hit.uv, 0.0).xyz;
+                        let l_dot_n = max(dot(reflected_direction, N), 0.0);
+                        let v_dot_h = max(dot(V, micro_normal), 0.0);
+                        let fresnel_ray = F0_ + (vec3(1.0) - F0_) * pow(1.0 - v_dot_h, 5.0);
+                        let alpha = max(rough * rough, 0.002);
+                        let geometry = correlatedSmithOverG1(nv, l_dot_n, alpha * alpha);
+                        reflected = reflected_color * fresnel_ray * geometry * oldSpec.w;
+                        ssr_delta += (reflected - oldSpec.xyz) * (hit.confidence * sample_weight * global_1.controls.x * (1.0 - smoothstep(0.15, 0.65, rough)));
+                    }
                 }
                 sample_index += 1u;
             }
