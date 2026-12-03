@@ -778,6 +778,41 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const run_visual_pbr_step = b.step("run-visual-pbr", "Open the Visual PBR, Shadows, AutoExposure & Tonemapping demo");
     run_visual_pbr_step.dependOn(&run_visual_pbr.step);
 
+    // Procedural city rendering workload with static infrastructure and moving traffic.
+    const visual_city_mod = b.createModule(.{
+        .root_source_file = b.path("examples/visual-city/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    visual_city_mod.addImport("engine", engine_mod);
+    visual_city_mod.addImport("zengy", mods.zengy_mod);
+    visual_city_mod.addImport("window", window_mod);
+    visual_city_mod.addImport("window_sdl3", window_sdl3_mod);
+    visual_city_mod.addImport("graphics", graphics_mod);
+    visual_city_mod.addImport("graphics_wgpu", graphics_wgpu_mod);
+    visual_city_mod.addImport("gpu_3d", gpu_3d_mod);
+    visual_city_mod.addImport("input", input_mod);
+    visual_city_mod.addImport("camera", camera_mod);
+    visual_city_mod.addImport("render_3d", render_3d_mod);
+    visual_city_mod.addImport("draw_2d", draw_2d_mod);
+    visual_city_mod.addImport("ui_core", ui_core_mod);
+    visual_city_mod.addImport("ui_widgets", ui_widgets_mod);
+    visual_city_mod.addImport("ui_plume", ui_plume_mod);
+
+    const visual_city_exe = b.addExecutable(.{
+        .name = "visual-city",
+        .root_module = visual_city_mod,
+    });
+    if (wgpu_missing) |fail| visual_city_exe.step.dependOn(&fail.step) else b.installArtifact(visual_city_exe);
+
+    const run_visual_city = b.addSystemCommand(&.{"zig-out/bin/visual-city.exe"});
+    run_visual_city.setCwd(b.path("."));
+    run_visual_city.step.dependOn(b.getInstallStep());
+    if (wgpu_missing) |fail| run_visual_city.step.dependOn(&fail.step);
+    const run_visual_city_step = b.step("run-visual-city", "Open the procedural city rendering workload");
+    run_visual_city_step.dependOn(&run_visual_city.step);
+
     // Visual 3D Gizmos Showcase. Run with `zig build run-visual-gizmos`.
     const visual_gizmos_mod = b.createModule(.{
         .root_source_file = b.path("examples/visual-gizmos/main.zig"),
@@ -855,7 +890,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
 
     // Builds and installs only the examples already running on wgpu (plus runtime DLLs), without the SDL GPU ones.
     const wgpu_examples_step = b.step("build-wgpu-examples", "Install the examples that run on the wgpu stack");
-    for ([_]*std.Build.Step.Compile{ visual_gpu_exe, visual_2d_exe, visual_plume_exe, visual_ui_exe, visual_pg_exe, visual_py_exe, visual_3d_exe, visual_camera_exe, visual_gamepad_exe, visual_audio_exe, visual_gizmos_exe, visual_pbr_exe, visual_prism_exe }) |exe| {
+    for ([_]*std.Build.Step.Compile{ visual_gpu_exe, visual_2d_exe, visual_plume_exe, visual_ui_exe, visual_pg_exe, visual_py_exe, visual_3d_exe, visual_camera_exe, visual_gamepad_exe, visual_audio_exe, visual_gizmos_exe, visual_pbr_exe, visual_city_exe, visual_prism_exe }) |exe| {
         wgpu_examples_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
     }
     if (wgpu_present and target.result.os.tag == .windows) {
