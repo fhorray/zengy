@@ -293,7 +293,10 @@ pub const CommandBuffer = struct {
                 .set_raw => |s| {
                     const target = resolveEntity(s.entity, spawned.items);
                     if (world.isAlive(target) and !(s.only_if_missing and world.hasRaw(target, s.type_id))) {
-                        try world.setRaw(target, s.type_id, s.bytes);
+                        // Required components were expanded by `set()` before this buffer was
+                        // committed, and component capacity was reserved above. Bypass the typed
+                        // setter here so the commit does not build another fallible write plan.
+                        try world.setRawPrepared(target, s.type_id, s.bytes);
                     }
                 },
                 .remove_raw => |r| {

@@ -176,6 +176,8 @@ pub const TaskPool = struct {
     next_group_id: u64 = 1,
     accepting: bool = true,
     stopping: bool = false,
+    shutdown_complete: bool = false,
+    shutdown_error: ?anyerror = null,
     cancel_pending: bool = false,
     workers_started: bool = false,
     dispatching: bool = false,
@@ -254,8 +256,9 @@ pub const TaskPool = struct {
         return count;
     }
 
-    /// Cancels a group's queued/running tasks and waits until no callback in that group is active.
-    /// Call before unloading code that may be referenced by any task callback in the group.
+    /// Cancels a group's queued/running tasks and waits until no task callback in that group is active.
+    /// Handles remain caller-owned; release them before unloading code referenced by task context
+    /// or result destructors, which run when each handle is deinitialized.
     pub fn cancelAndWaitGroup(self: *TaskPool, group: TaskGroup) usize {
         if (group.id == 0) return 0;
         self.lock();
@@ -452,7 +455,10 @@ pub const TaskPool = struct {
     pub fn shutdown(self: *TaskPool, mode: ShutdownMode) !void {
         self.lock();
         if (self.stopping) {
+            while (!self.shutdown_complete) self.condition.waitUncancelable(self.io, &self.mutex);
+            const prior_error = self.shutdown_error;
             self.unlock();
+            if (prior_error) |err| return err;
             return;
         }
         self.accepting = false;
@@ -464,6 +470,13 @@ pub const TaskPool = struct {
         self.condition.broadcast(self.io);
         self.unlock();
 
+        defer {
+            self.lock();
+            self.shutdown_complete = true;
+            self.condition.broadcast(self.io);
+            self.unlock();
+        }
+
         if (self.config.worker_count == 0 or !self.workers_started) {
             while (try self.runOne()) {}
         } else {
@@ -471,7 +484,10 @@ pub const TaskPool = struct {
             self.lock();
             while (self.dispatching) self.condition.waitUncancelable(self.io, &self.mutex);
             self.unlock();
-            self.workers.await(self.io) catch return error.WorkersCancelled;
+            self.workers.await(self.io) catch {
+                self.shutdown_error = error.WorkersCancelled;
+                return error.WorkersCancelled;
+            };
         }
     }
 

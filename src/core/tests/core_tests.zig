@@ -13,6 +13,57 @@ const engine = @import("engine");
 
 const Position = struct { x: f32 = 0, y: f32 = 0 };
 const Velocity = struct { x: f32 = 0, y: f32 = 0 };
+var shutdown_hook_count: std.atomic.Value(u32) = .init(0);
+const ShutdownHookComponent = struct {
+    pub fn onDespawn(_: *engine.world.ComponentHookContext) void {
+        _ = shutdown_hook_count.fetchAdd(1, .acq_rel);
+    }
+};
+
+test "destroyEntities removes pool rows and invalidates old handles" {
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+
+    const old = try world.spawn();
+    try world.set(old, Position, .{ .x = 3 });
+    world.destroyEntities();
+    try testing.expect(!world.isAlive(old));
+
+    var query = try world.query(.{ .read = .{Position} });
+    defer query.deinit();
+    try testing.expect(query.next() == null);
+    query.deinit();
+
+    const replacement = try world.spawn();
+    try testing.expect(replacement.index == old.index);
+    try testing.expect(replacement.generation != old.generation);
+    try world.set(replacement, Position, .{ .x = 7 });
+    var replacement_query = try world.query(.{ .read = .{Position} });
+    defer replacement_query.deinit();
+    const row = replacement_query.next() orelse return error.TestExpectedEqual;
+    try testing.expectEqual(replacement, row.entity);
+    try testing.expect(replacement_query.next() == null);
+}
+
+test "App.run and App.shutdown execute component hooks before stopping" {
+    shutdown_hook_count.store(0, .release);
+    var ran = engine.App.init(testing.allocator, .{ .max_frames = 1 });
+    defer ran.deinit();
+    const run_entity = try ran.world.spawn();
+    try ran.world.set(run_entity, ShutdownHookComponent, .{});
+    try ran.run();
+    try testing.expectEqual(@as(u32, 1), shutdown_hook_count.load(.acquire));
+    try testing.expect(!ran.world.isAlive(run_entity));
+
+    var stopped = engine.App.init(testing.allocator, .{});
+    defer stopped.deinit();
+    try stopped.initialize();
+    const shutdown_entity = try stopped.world.spawn();
+    try stopped.world.set(shutdown_entity, ShutdownHookComponent, .{});
+    stopped.shutdown();
+    try testing.expectEqual(@as(u32, 2), shutdown_hook_count.load(.acquire));
+    try testing.expect(!stopped.world.isAlive(shutdown_entity));
+}
 
 fn moveSystem(ctx: *engine.SystemContext) !void {
     const dt = ctx.fixedDeltaSeconds();
@@ -311,14 +362,17 @@ test "Phase 1: Headless App with 1000 entities and movement system" {
         try app.world.set(e, Velocity, .{ .x = 60.0, .y = 120.0 });
     }
 
-    try app.run();
+    for (0..5) |_| try app.tick(1.0 / 60.0);
 
-    try testing.expectEqual(engine.AppState.stopped, app.state);
+    try testing.expectEqual(engine.AppState.running, app.state);
     try testing.expectEqual(@as(u64, 5), app.diagnostics.frame_count);
 
     const p0 = app.world.getConst(entities[0], Position).?;
     try testing.expectApproxEqAbs(@as(f32, 5.0), p0.x, 0.01);
     try testing.expectApproxEqAbs(@as(f32, 10.0), p0.y, 0.01);
+    app.shutdown();
+    try testing.expectEqual(@as(usize, 0), app.world.entity_count);
+    try testing.expectEqual(engine.AppState.stopped, app.state);
 }
 
 test "Phase 1: EntityHandle generational invalidation" {

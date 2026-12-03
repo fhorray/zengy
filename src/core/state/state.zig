@@ -70,7 +70,7 @@ pub fn addOnEnterSystem(app: *engine.App, comptime StateEnum: type, comptime exp
     try app.addSystem(.{
         .name = name,
         .sets = &.{"state.enter." ++ @typeName(StateEnum)},
-        .after_sets = &.{"state.transition." ++ @typeName(StateEnum)},
+        .after_sets = &.{"state.transition.flush." ++ @typeName(StateEnum)},
         .stage = .pre_update,
         .run = run,
         .run_if = justEntered(StateEnum, expected),
@@ -124,7 +124,7 @@ pub fn addOnTransitionSystem(app: *engine.App, comptime StateEnum: type, comptim
     try app.addSystem(.{
         .name = name,
         .sets = &.{"state.transition." ++ @typeName(StateEnum)},
-        .after_sets = &.{"state.exit." ++ @typeName(StateEnum)},
+        .after_sets = &.{"state.exit.flush." ++ @typeName(StateEnum)},
         .stage = .pre_update,
         .run = run,
         .run_if = justTransitioned(StateEnum, from, to),
@@ -160,7 +160,7 @@ pub fn addDespawnOnEnterSystem(app: *engine.App, comptime StateEnum: type, compt
     try app.addSystem(.{
         .name = name,
         .sets = &.{"state.enter." ++ @typeName(StateEnum)},
-        .after_sets = &.{"state.transition." ++ @typeName(StateEnum)},
+        .after_sets = &.{"state.transition.flush." ++ @typeName(StateEnum)},
         .stage = .pre_update,
         .run = run,
         .run_if = justEntered(StateEnum, expected),
@@ -363,28 +363,57 @@ pub fn registerState(app: *engine.App, comptime StateEnum: type, initial: StateE
         .run = sys,
     });
     const barrier = struct {
+        fn run(ctx: *engine.SystemContext) !void {
+            // Make structural changes from the preceding lifecycle phase visible to the next.
+            try ctx.commands.apply(ctx.world, ctx.events);
+        }
+    }.run;
+    const phase_marker = struct {
         fn run(_: *engine.SystemContext) !void {}
     }.run;
+    // Keep each callback set present even when the application registers no callback for it;
+    // the following flush can then express a valid schedule dependency in every configuration.
     try app.addSystem(.{
-        .name = "state.barrier.exit." ++ @typeName(StateEnum),
+        .name = "state.marker.exit." ++ @typeName(StateEnum),
         .sets = &.{"state.exit." ++ @typeName(StateEnum)},
-        .after_sets = &.{"state.flush." ++ @typeName(StateEnum)},
         .stage = .pre_update,
-        .run = barrier,
+        .run = phase_marker,
     });
     try app.addSystem(.{
-        .name = "state.barrier.transition." ++ @typeName(StateEnum),
+        .name = "state.marker.transition." ++ @typeName(StateEnum),
         .sets = &.{"state.transition." ++ @typeName(StateEnum)},
+        .stage = .pre_update,
+        .run = phase_marker,
+    });
+    try app.addSystem(.{
+        .name = "state.marker.enter." ++ @typeName(StateEnum),
+        .sets = &.{"state.enter." ++ @typeName(StateEnum)},
+        .stage = .pre_update,
+        .run = phase_marker,
+    });
+    try app.addSystem(.{
+        .name = "state.barrier.exit." ++ @typeName(StateEnum),
+        .sets = &.{"state.exit.flush." ++ @typeName(StateEnum)},
         .after_sets = &.{"state.exit." ++ @typeName(StateEnum)},
         .stage = .pre_update,
         .run = barrier,
+        .exclusive = true,
+    });
+    try app.addSystem(.{
+        .name = "state.barrier.transition." ++ @typeName(StateEnum),
+        .sets = &.{"state.transition.flush." ++ @typeName(StateEnum)},
+        .after_sets = &.{ "state.transition." ++ @typeName(StateEnum), "state.exit.flush." ++ @typeName(StateEnum) },
+        .stage = .pre_update,
+        .run = barrier,
+        .exclusive = true,
     });
     try app.addSystem(.{
         .name = "state.barrier.enter." ++ @typeName(StateEnum),
-        .sets = &.{"state.enter." ++ @typeName(StateEnum)},
-        .after_sets = &.{"state.transition." ++ @typeName(StateEnum)},
+        .sets = &.{"state.enter.flush." ++ @typeName(StateEnum)},
+        .after_sets = &.{ "state.enter." ++ @typeName(StateEnum), "state.transition.flush." ++ @typeName(StateEnum) },
         .stage = .pre_update,
         .run = barrier,
+        .exclusive = true,
     });
 }
 

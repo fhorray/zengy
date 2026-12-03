@@ -172,6 +172,41 @@ test "worker pool completes tasks and drains safely on shutdown" {
     pool.deinit();
 }
 
+test "concurrent TaskPool shutdown callers wait for the active shutdown" {
+    const Gate = struct {
+        started: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+        fn block(self: *@This(), _: tasks.CancellationToken, _: std.Io) anyerror!void {
+            self.started.store(true, .release);
+            while (!self.release.load(.acquire)) std.atomic.spinLoopHint();
+        }
+    };
+    const Stop = struct {
+        fn run(pool: *tasks.TaskPool) void {
+            pool.shutdown(.drain) catch unreachable;
+        }
+    };
+
+    var threaded = std.Io.Threaded.init(testing.allocator, .{ .async_limit = .limited(1) });
+    defer threaded.deinit();
+    var pool = try tasks.TaskPool.init(testing.allocator, threaded.io(), .{ .worker_count = 1, .queue_capacity = 4 });
+    errdefer pool.deinit();
+    try pool.startWorkers();
+    var gate = Gate{};
+    var task = try pool.submit(void, &gate, Gate.block, .{}, null);
+    while (!gate.started.load(.acquire)) std.atomic.spinLoopHint();
+
+    const first = try std.Thread.spawn(.{}, Stop.run, .{&pool});
+    const second = try std.Thread.spawn(.{}, Stop.run, .{&pool});
+    gate.release.store(true, .release);
+    first.join();
+    second.join();
+    try task.wait();
+    _ = try task.take();
+    try task.deinit();
+    pool.deinit();
+}
+
 test "group cancellation reaches a running worker cooperatively" {
     var threaded = std.Io.Threaded.init(testing.allocator, .{ .async_limit = .limited(1) });
     defer threaded.deinit();
@@ -212,7 +247,11 @@ test "parallel query partitions rows across bounded workers" {
     }
     var query = try world.query(.{ .write = .{Count} });
     defer query.deinit();
-    try query.parIter(&pool, testing.allocator, 11, {}, incrementCount);
+    // The task pool uses testing.allocator; batch row slices use an independent arena.
+    // Batch destruction must return memory to the allocator that created it.
+    var row_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer row_arena.deinit();
+    try query.parIter(&pool, row_arena.allocator(), 11, {}, incrementCount);
     query.deinit();
     var check = try world.query(.{ .read = .{Count} });
     defer check.deinit();
@@ -222,6 +261,30 @@ test "parallel query partitions rows across bounded workers" {
         count += 1;
     }
     try testing.expectEqual(@as(usize, 257), count);
+    try pool.shutdown(.drain);
+    pool.deinit();
+}
+
+test "parallel query joins submitted chunks when a later chunk allocation fails" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{ .async_limit = .limited(2) });
+    defer threaded.deinit();
+    var pool = try tasks.TaskPool.init(testing.allocator, threaded.io(), .{ .worker_count = 2, .queue_capacity = 8 });
+    errdefer pool.deinit();
+    try pool.startWorkers();
+
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    for (0..32) |_| {
+        const entity = try world.spawn();
+        try world.set(entity, Count, .{});
+    }
+    var query = try world.query(.{ .write = .{Count} });
+    defer query.deinit();
+
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 2 });
+    try testing.expectError(error.OutOfMemory, query.parIter(&pool, failing.allocator(), 4, {}, incrementCount));
+    try testing.expectEqual(@as(usize, 0), pool.inFlightCount());
+    query.deinit();
     try pool.shutdown(.drain);
     pool.deinit();
 }

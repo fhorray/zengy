@@ -79,6 +79,9 @@ pub const AssetRequest = struct {
     task: engine.TaskHandle(AssetArtifact),
     state_cache: ?AssetRequestState = null,
     result_handle: ?AssetHandle = null,
+    pending_token: u64,
+    owner_id: u64 = 0,
+    pending_owned: bool = true,
 
     /// Returns the request state without waiting for worker completion.
     pub fn state(self: *const AssetRequest) AssetRequestState {
@@ -105,7 +108,7 @@ pub const AssetRequest = struct {
         }
         const task_state = self.task.state();
         if (task_state == .queued or task_state == .running) return null;
-        defer self.service.finishImport(self.uri);
+        defer self.finishPending();
         const artifact = self.task.take() catch |err| {
             self.state_cache = if (task_state == .cancelled) .cancelled else .failed;
             try self.task.deinit();
@@ -133,9 +136,16 @@ pub const AssetRequest = struct {
             // immediately discard the buffers without releasing them.
             self.task.deinit() catch {};
         }
-        self.service.finishImport(self.uri);
+        self.finishPending();
         self.allocator.free(self.uri);
         self.* = undefined;
+    }
+
+    fn finishPending(self: *AssetRequest) void {
+        if (!self.pending_owned) return;
+        self.service.finishImport(self.uri, self.pending_token);
+        if (self.owner_id != 0) self.service.releaseOwnerTask(self.owner_id);
+        self.pending_owned = false;
     }
 };
 
@@ -173,7 +183,7 @@ pub fn TypedAssetHandle(comptime T: type) type {
 }
 
 const RetiredTyped = struct { value: *anyopaque, destroy: *const fn (std.mem.Allocator, *anyopaque) void };
-const OwnerTaskGroup = struct { pool: *engine.TaskPool, group: engine.TaskGroup };
+const OwnerTaskGroup = struct { pool: *engine.TaskPool, group: engine.TaskGroup, active_requests: usize = 0 };
 
 /// Optional asset registry, importer resolver, and artifact cache.
 pub const AssetService = struct {
@@ -184,7 +194,8 @@ pub const AssetService = struct {
     retired_allocs: std.ArrayList([]u8),
     retired_typed: std.ArrayList(RetiredTyped) = .empty,
     uri_to_index: std.StringHashMapUnmanaged(u32),
-    pending_imports: std.StringHashMapUnmanaged(void),
+    pending_imports: std.StringHashMapUnmanaged(u64),
+    next_request_token: u64 = 1,
     owner_task_groups: std.AutoHashMapUnmanaged(u64, OwnerTaskGroup),
 
     pub fn init(allocator: std.mem.Allocator) AssetService {
@@ -253,6 +264,7 @@ pub const AssetService = struct {
     }
 
     /// Unregisters all importers owned by `owner_id` (safe module/plugin unload).
+    /// Keep this service and each request's task pool alive until its `AssetRequest` is deinitialized.
     pub fn unregisterImportersByOwner(self: *AssetService, owner_id: u64) usize {
         var removed: usize = 0;
         var i: usize = 0;
@@ -309,7 +321,9 @@ pub const AssetService = struct {
         }
         if (self.pending_imports.contains(uri)) return error.AssetImportAlreadyPending;
         const importer = self.resolveImporter(uri) orelse return error.ImporterNotFound;
-        const group = if (importer.owner_id == 0) engine.TaskGroup.none else try self.taskGroupForOwner(pool, importer.owner_id);
+        const owner_id = importer.owner_id;
+        const group = if (owner_id == 0) engine.TaskGroup.none else try self.taskGroupForOwner(pool, owner_id);
+        errdefer if (owner_id != 0) self.removeIdleOwnerTaskGroup(owner_id, group);
         const request_uri = try self.allocator.dupe(u8, uri);
         errdefer self.allocator.free(request_uri);
         const context_uri = try self.allocator.dupe(u8, uri);
@@ -319,9 +333,11 @@ pub const AssetService = struct {
         const pending_uri = try self.allocator.dupe(u8, uri);
         var pending_inserted = false;
         errdefer if (!pending_inserted) self.allocator.free(pending_uri);
-        try self.pending_imports.put(self.allocator, pending_uri, {});
+        const token = self.next_request_token;
+        self.next_request_token = std.math.add(u64, token, 1) catch return error.RequestTokenExhausted;
+        try self.pending_imports.put(self.allocator, pending_uri, token);
         pending_inserted = true;
-        errdefer self.finishImport(uri);
+        errdefer self.finishImport(uri, token);
         const context = AsyncImportContext{
             .allocator = self.allocator,
             .uri = context_uri,
@@ -329,7 +345,8 @@ pub const AssetService = struct {
             .import_fn = importer.import_fn,
         };
         const task = try pool.submitOwned(AssetArtifact, context, runAsyncImport, .{ .class = .io, .group = group }, AsyncImportContext.deinit, destroyAsyncArtifact);
-        return .{ .allocator = self.allocator, .service = self, .uri = request_uri, .source_hash = std.hash.Wyhash.hash(0, raw_source), .task = task };
+        if (owner_id != 0) self.owner_task_groups.getPtr(owner_id).?.active_requests += 1;
+        return .{ .allocator = self.allocator, .service = self, .uri = request_uri, .source_hash = std.hash.Wyhash.hash(0, raw_source), .task = task, .pending_token = token, .owner_id = owner_id };
     }
 
     fn taskGroupForOwner(self: *AssetService, pool: *engine.TaskPool, owner_id: u64) !engine.TaskGroup {
@@ -342,7 +359,21 @@ pub const AssetService = struct {
         return group;
     }
 
-    fn finishImport(self: *AssetService, uri: []const u8) void {
+    fn removeIdleOwnerTaskGroup(self: *AssetService, owner_id: u64, group: engine.TaskGroup) void {
+        const registration = self.owner_task_groups.get(owner_id) orelse return;
+        if (registration.group.id != group.id or registration.active_requests != 0) return;
+        _ = self.owner_task_groups.remove(owner_id);
+    }
+
+    fn releaseOwnerTask(self: *AssetService, owner_id: u64) void {
+        const registration = self.owner_task_groups.getPtr(owner_id) orelse return;
+        std.debug.assert(registration.active_requests > 0);
+        registration.active_requests -= 1;
+        if (registration.active_requests == 0) _ = self.owner_task_groups.remove(owner_id);
+    }
+
+    fn finishImport(self: *AssetService, uri: []const u8, token: u64) void {
+        if (self.pending_imports.get(uri) != token) return;
         if (self.pending_imports.fetchRemove(uri)) |entry| self.allocator.free(entry.key);
     }
 

@@ -101,8 +101,16 @@ pub const Prefab = struct {
         errdefer copy.deinit();
         const a = copy.arena.allocator();
         for (self.entities.items) |entity| {
-            try copy.addEntity(entity.local_id, entity.parent);
-            const target = &copy.entities.items[copy.entities.items.len - 1];
+            // Register every ID before wiring parents so valid hierarchies do not depend on
+            // storage order (for example, after a merge reparents an earlier row under a later one).
+            try copy.addEntity(entity.local_id, null);
+        }
+        for (self.entities.items, 0..) |entity, index| {
+            const target = &copy.entities.items[index];
+            if (entity.parent) |parent| {
+                if (copy.indexOf(parent) == null) return error.UnknownParent;
+                target.parent = try a.dupe(u8, parent);
+            }
             for (entity.components.items) |blob| try target.components.append(a, try a.dupe(u8, blob));
             if (entity.nested) |nested| {
                 const overrides = try a.dupe(Override, nested.overrides);
@@ -404,6 +412,28 @@ test "three-way prefab merge rejects a hierarchy cycle introduced by separate ed
     remote.entities.items[1].parent = try remote.arena.allocator().dupe(u8, "a");
 
     try testing.expectError(error.ParentCycle, Prefab.mergeThreeWay(testing.allocator, &base, &local, &remote));
+}
+
+test "merged prefab with a parent stored after its child can be cloned" {
+    const testing = std.testing;
+    var base = Prefab.init(testing.allocator);
+    defer base.deinit();
+    try base.addEntity("child", null);
+    try base.addEntity("parent", null);
+
+    var local = try base.clone(testing.allocator);
+    defer local.deinit();
+    var remote = try base.clone(testing.allocator);
+    defer remote.deinit();
+    remote.entities.items[0].parent = try remote.arena.allocator().dupe(u8, "parent");
+
+    var merged = try Prefab.mergeThreeWay(testing.allocator, &base, &local, &remote);
+    defer merged.deinit();
+    try testing.expectEqualStrings("parent", merged.entities.items[0].parent.?);
+
+    var cloned = try merged.clone(testing.allocator);
+    defer cloned.deinit();
+    try testing.expectEqualStrings("parent", cloned.entities.items[0].parent.?);
 }
 
 /// Handles created by `instantiate`, parallel to `Prefab.entities`.

@@ -264,6 +264,28 @@ test "discarding a completed async import releases its unclaimed artifact" {
     retry.deinit();
 }
 
+test "completed old request cannot clear a newer pending import for the same URI" {
+    const Importer = struct {
+        fn import(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {
+            if (std.mem.eql(u8, raw, "bad")) return error.InvalidSource;
+            return .{ .kind = try allocator.dupe(u8, "test"), .bytes = try allocator.dupe(u8, raw) };
+        }
+    };
+    var service = assets.AssetService.init(testing.allocator);
+    defer service.deinit();
+    try service.registerImporter(.{ .id = "generation", .extension = ".gen", .import_fn = Importer.import });
+    var pool = try engine.TaskPool.init(testing.allocator, testing.io, .{});
+    defer pool.deinit();
+
+    var old = try service.requestImport(&pool, "project://same.gen", "bad");
+    try testing.expect(try pool.runOne());
+    try testing.expectError(error.InvalidSource, old.complete());
+    var newer = try service.requestImport(&pool, "project://same.gen", "good");
+    old.deinit();
+    try testing.expectError(error.AssetImportAlreadyPending, service.requestImport(&pool, "project://same.gen", "third"));
+    newer.deinit();
+}
+
 var owned_import_calls: u32 = 0;
 
 test "unregistering an importer waits for its owned tasks before callback unload" {
@@ -284,6 +306,25 @@ test "unregistering an importer waits for its owned tasks before callback unload
     try testing.expectEqual(@as(u32, 0), owned_import_calls);
     try testing.expectError(error.Canceled, request.complete());
     request.deinit();
+}
+
+test "finished owner imports release their TaskPool reference before pool destruction" {
+    const Importer = struct {
+        fn import(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {
+            return .{ .kind = try allocator.dupe(u8, "owner"), .bytes = try allocator.dupe(u8, raw) };
+        }
+    };
+    var service = assets.AssetService.init(testing.allocator);
+    defer service.deinit();
+    try service.registerImporter(.{ .id = "owner-lifetime", .extension = ".own", .owner_id = 811, .import_fn = Importer.import });
+    var pool = try engine.TaskPool.init(testing.allocator, testing.io, .{});
+    var request = try service.requestImport(&pool, "project://done.own", "payload");
+    try testing.expect(try pool.runOne());
+    _ = try request.complete();
+    request.deinit();
+    pool.deinit();
+
+    try testing.expectEqual(@as(usize, 1), service.unregisterImportersByOwner(811));
 }
 
 test "typed asset payloads decode once and refresh atomically on reload" {

@@ -188,6 +188,43 @@ test "state callbacks form an ordered barrier before fixed and gameplay updates"
     try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5 }, trace.values[0..trace.len]);
 }
 
+test "state lifecycle callbacks observe structural commands from the prior phase" {
+    const Visibility = struct {
+        entity: ?engine.EntityHandle = null,
+        transition_saw_despawn: bool = false,
+        enter_saw_despawn: bool = false,
+    };
+    const Systems = struct {
+        fn exited(ctx: *engine.SystemContext) !void {
+            try ctx.commands.despawn(ctx.resources.get(Visibility).?.entity.?);
+        }
+        fn transitioned(ctx: *engine.SystemContext) !void {
+            const visibility = ctx.resources.get(Visibility).?;
+            visibility.transition_saw_despawn = !ctx.world.isAlive(visibility.entity.?);
+        }
+        fn entered(ctx: *engine.SystemContext) !void {
+            const visibility = ctx.resources.get(Visibility).?;
+            visibility.enter_saw_despawn = !ctx.world.isAlive(visibility.entity.?);
+        }
+    };
+
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try state.registerState(&app, GameState, .menu);
+    try app.resources.insert(Visibility, .{});
+    try state.addOnExitSystem(&app, GameState, .menu, "test.structural.exit", Systems.exited);
+    try state.addOnTransitionSystem(&app, GameState, .menu, .playing, "test.structural.transition", Systems.transitioned);
+    try state.addOnEnterSystem(&app, GameState, .playing, "test.structural.enter", Systems.entered);
+    app.resources.get(Visibility).?.entity = try app.world.spawn();
+    app.resources.get(state.StateMachine(GameState)).?.set(.playing);
+
+    try app.tick(1.0 / 60.0);
+
+    const visibility = app.resources.getConst(Visibility).?;
+    try testing.expect(visibility.transition_saw_despawn);
+    try testing.expect(visibility.enter_saw_despawn);
+}
+
 test "state entry cleanup defers entity despawn to the command barrier" {
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();

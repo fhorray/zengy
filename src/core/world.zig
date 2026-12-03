@@ -468,17 +468,31 @@ pub const World = struct {
     }
 
     /// Runs removal/despawn hooks for every live entity while its services are still available.
-    /// The world retains registered pool storage until `deinit`, but no entities remain alive.
+    /// Removes all entity components and returns their slots to the free list while retaining the
+    /// registered component pools until `deinit`.
     pub fn destroyEntities(self: *World) void {
         std.debug.assert(@atomicLoad(u32, &self.active_queries, .acquire) == 0);
         std.debug.assert(!@atomicLoad(bool, &self.parallel_phase, .acquire));
         std.debug.assert(self.despawn_observer_dispatch_depth == 0);
+        // Make each subsequent despawn allocation-free. This API is used for terminal cleanup
+        // and cannot report allocation failure, so preserve the invariant or fail loudly.
+        self.reserveDespawns(self.entity_count) catch {
+            // `destroyEntities` cannot report allocation failure. Keep the world structurally
+            // valid even when a failing allocator prevents removal-log/free-list growth.
+            self.destroyEntitiesWithoutAllocations();
+            return;
+        };
         for (self.alive_flags.items, 0..) |alive, index| {
             if (!alive) continue;
-            const entity = EntityHandle{
-                .index = @intCast(index),
-                .generation = self.generations.items[index],
-            };
+            const entity = EntityHandle{ .index = @intCast(index), .generation = self.generations.items[index] };
+            _ = self.despawn(entity) catch unreachable;
+        }
+    }
+
+    fn destroyEntitiesWithoutAllocations(self: *World) void {
+        for (self.alive_flags.items, 0..) |alive, index| {
+            if (!alive) continue;
+            const entity = EntityHandle{ .index = @intCast(index), .generation = self.generations.items[index] };
             const row = self.membershipRow(entity.index);
             for (row, 0..) |word, word_index| {
                 var bits = word;
@@ -486,14 +500,26 @@ pub const World = struct {
                     const bit = @ctz(bits);
                     bits &= bits - 1;
                     const pool = self.pool_list.items[word_index * 64 + bit];
-                    const bytes = pool.getBytes(entity).?;
-                    pool.invokeHook(self, entity, .remove, bytes);
-                    pool.invokeHook(self, entity, .despawn, bytes);
+                    if (pool.getBytes(entity)) |bytes| {
+                        pool.invokeHook(self, entity, .remove, bytes);
+                        pool.invokeHook(self, entity, .despawn, bytes);
+                    }
                 }
             }
             self.notifyDespawnObservers(entity);
+            for (row, 0..) |*word, word_index| {
+                var bits = word.*;
+                while (bits != 0) {
+                    const bit = @ctz(bits);
+                    bits &= bits - 1;
+                    _ = self.pool_list.items[word_index * 64 + bit].removeWithoutLog(entity);
+                }
+                word.* = 0;
+            }
             self.alive_flags.items[index] = false;
-            @memset(self.membershipRow(entity.index), 0);
+            var low = (self.generations.items[index] +% 1) & 0x00FF_FFFF;
+            if (low == 0) low = 1;
+            self.generations.items[index] = self.gen_tag | low;
             self.entity_count -= 1;
         }
     }
@@ -1076,6 +1102,15 @@ pub const World = struct {
         try self.storeBytesWithHooks(entity, pool, bytes);
     }
 
+    /// Applies a raw write after a caller has expanded requirements and reserved storage.
+    /// Used by CommandBuffer's preflighted commit path to keep application allocation-free.
+    pub fn setRawPrepared(self: *World, entity: EntityHandle, tid: ComponentTypeId, bytes: []const u8) !void {
+        try self.checkMutable();
+        if (!self.isAlive(entity)) return error.InvalidEntity;
+        const pool = self.pools.get(tid) orelse return error.ComponentNotRegistered;
+        try self.storeBytesWithHooks(entity, pool, bytes);
+    }
+
     pub fn get(self: *World, entity: EntityHandle, comptime T: type) ?*T {
         return self.getAtTick(entity, T, self.tick);
     }
@@ -1635,7 +1670,8 @@ pub fn Query(comptime spec: anytype) type {
         }
 
         /// Resolves explicit entities without advancing the query iterator. Output rows retain the
-        /// input order. Duplicate handles are rejected to prevent aliased mutable rows.
+        /// input order. Duplicate handles are rejected to prevent aliased mutable rows. Concurrent
+        /// calls require this World's allocator to support concurrent allocations.
         pub fn getMany(self: *Self, entities: []const EntityHandle, out_rows: []Row) GetManyError!void {
             if (!self.active) return error.InactiveQuery;
             if (total_terms == 0 and any_of_types.len == 0) return error.NoRequiredComponents;
@@ -1682,6 +1718,7 @@ pub fn Query(comptime spec: anytype) type {
             const group = try pool.createGroup();
             const Batch = struct {
                 rows: []Row,
+                rows_allocator: std.mem.Allocator,
                 context: @TypeOf(context),
                 callback: *const fn (@TypeOf(context), Row) anyerror!void,
 
@@ -1692,9 +1729,14 @@ pub fn Query(comptime spec: anytype) type {
                     }
                 }
 
-                fn deinit(a: std.mem.Allocator, batch: *@This()) void {
-                    a.free(batch.rows);
+                fn deinit(_: std.mem.Allocator, batch: *@This()) void {
+                    batch.rows_allocator.free(batch.rows);
                 }
+            };
+            var handles_finished = false;
+            errdefer if (!handles_finished) {
+                _ = finishTaskHandles(handles.items, pool, group, true);
+                handles.clearRetainingCapacity();
             };
 
             while (true) {
@@ -1710,10 +1752,11 @@ pub fn Query(comptime spec: anytype) type {
                 var context_owned = true;
                 errdefer if (context_owned) allocator.free(owned_rows);
                 while (context_owned) {
-                    const batch = Batch{ .rows = owned_rows, .context = context, .callback = callback };
+                    const batch = Batch{ .rows = owned_rows, .rows_allocator = allocator, .context = context, .callback = callback };
                     const handle = pool.submitOwned(void, batch, Batch.execute, .{ .group = group }, Batch.deinit, null) catch |err| {
                         if ((err == error.QueueFull or err == error.TaskCapacityFull) and handles.items.len > 0) {
                             if (finishTaskHandles(handles.items, pool, group, false)) |task_err| {
+                                handles_finished = true;
                                 allocator.free(owned_rows);
                                 context_owned = false;
                                 return task_err;
@@ -1725,17 +1768,25 @@ pub fn Query(comptime spec: anytype) type {
                         context_owned = false;
                         _ = pool.cancelGroup(group);
                         _ = finishTaskHandles(handles.items, pool, group, true);
+                        handles_finished = true;
                         return err;
                     };
                     context_owned = false;
                     handles.appendAssumeCapacity(handle);
                 }
                 if (handles.items.len >= in_flight_limit) {
-                    if (finishTaskHandles(handles.items, pool, group, false)) |task_err| return task_err;
+                    if (finishTaskHandles(handles.items, pool, group, false)) |task_err| {
+                        handles_finished = true;
+                        return task_err;
+                    }
                     handles.clearRetainingCapacity();
                 }
             }
-            if (finishTaskHandles(handles.items, pool, group, false)) |task_err| return task_err;
+            if (finishTaskHandles(handles.items, pool, group, false)) |task_err| {
+                handles_finished = true;
+                return task_err;
+            }
+            handles_finished = true;
         }
 
         fn finishTaskHandles(

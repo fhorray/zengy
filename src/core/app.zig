@@ -777,6 +777,9 @@ pub const App = struct {
         errdefer self.modules.stopAll(self);
         // Dynamic plugins may depend on services or resources owned by modules being stopped.
         errdefer self.deinitPluginHost();
+        // Startup/build callbacks may have created entities. Their destruction hooks must run
+        // while plugin/module services are still registered, including rollback after startup.
+        errdefer self.world.destroyEntities();
 
         for (self.pending_system_overrides.items) |pending| {
             switch (pending.operation) {
@@ -848,7 +851,7 @@ pub const App = struct {
         }
     }
 
-    /// Advances the application by exactly one `.fixed_update` tick deterministically.
+    /// Runs `.pre_update` state barriers, then advances exactly one `.fixed_update` tick.
     pub fn tickFixed(self: *App) !void {
         if (self.state == .created or self.state == .configured) {
             try self.initialize();
@@ -866,6 +869,7 @@ pub const App = struct {
             clocks.setFixedDelta(@floatCast(self.scheduler.fixed_dt));
         }
         var ctx = self.makeSystemContext(@floatCast(self.scheduler.fixed_dt));
+        try self.scheduler.runStage(.pre_update, &ctx);
         try self.scheduler.stepFixedTick(&ctx);
         self.diagnostics.frame_count += 1;
     }
@@ -926,9 +930,9 @@ pub const App = struct {
         self.should_quit = true;
     }
 
-    /// Executes `.shutdown` systems, drains remaining events, and stops modules in reverse order.
+    /// Executes `.shutdown` systems, destroys entities, drains events, and stops modules in reverse order.
     pub fn shutdown(self: *App) void {
-        self.shutdownInternal(false);
+        self.shutdownInternal(true);
     }
 
     fn shutdownInternal(self: *App, cleanup_world: bool) void {

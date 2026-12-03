@@ -21,7 +21,7 @@ test "Transform2D parent-child propagation and SceneSnapshot restore" {
     try app.world.set(child, scene.Transform2D, .{ .x = 25, .y = -10 });
     try app.world.set(child, scene.Parent, .{ .entity = parent });
 
-    try app.run();
+    try app.tick(1.0 / 60.0);
 
     const ct = app.world.getConst(child, scene.Transform2D).?;
     try testing.expectApproxEqAbs(@as(f32, 125.0), ct.world_x, 0.001);
@@ -82,7 +82,7 @@ test "Transform2D propagates parent rotation + scale and breaks Parent cycles sa
     try app.world.set(a, scene.Parent, .{ .entity = b });
     try app.world.set(b, scene.Parent, .{ .entity = a });
 
-    try app.run();
+    try app.tick(1.0 / 60.0);
 
     const ct = app.world.getConst(c, scene.Transform2D).?;
     try testing.expectApproxEqAbs(@as(f32, 10.0), ct.world_x, 0.001);
@@ -120,7 +120,7 @@ test "Transform2D propagation resolves deep chains once and keeps cycle descenda
     try app.world.set(b, scene.Parent, .{ .entity = a });
     try app.world.set(c, scene.Parent, .{ .entity = a });
 
-    try app.run();
+    try app.tick(1.0 / 60.0);
 
     try testing.expectApproxEqAbs(@as(f32, depth), app.world.getConst(prev, scene.Transform2D).?.world_x, 0.001);
     try testing.expectApproxEqAbs(@as(f32, 10), app.world.getConst(a, scene.Transform2D).?.world_x, 0.001);
@@ -162,7 +162,7 @@ test "SceneGraph reparent maintains child lists, rejects cycles, and preserves w
     try testing.expect(graph.parentOf(w, b) == null);
 
     // preserve_world: c has world x = 100+1+3 = 104; moving it under b (root at x=2) keeps 104.
-    try app.run();
+    try app.tick(1.0 / 60.0);
     try testing.expectApproxEqAbs(@as(f32, 104), w.getConst(c, scene.Transform2D).?.world_x, 0.001);
     try graph.reparent(w, c, b, .{ .preserve_world = true });
     try testing.expectApproxEqAbs(@as(f32, 102), w.getConst(c, scene.Transform2D).?.x, 0.001);
@@ -183,7 +183,7 @@ test "SceneGraph despawn policies" {
     try graph.reparent(w, mid, root, .{});
     try graph.reparent(w, leaf1, mid, .{});
     try graph.reparent(w, leaf2, mid, .{});
-    try app.run();
+    try app.tick(1.0 / 60.0);
 
     try graph.despawnNode(w, mid, .reparent_to_parent);
     try testing.expect(!w.isAlive(mid));
