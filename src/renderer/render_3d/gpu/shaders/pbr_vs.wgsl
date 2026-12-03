@@ -3,6 +3,7 @@ struct PbrVertUniforms {
     model: mat4x4<f32>,
     normal_matrix: mat4x4<f32>,
     mvp: mat4x4<f32>,
+    prev_mvp: mat4x4<f32>,
     light_vp: array<mat4x4<f32>, 4>,
     shadow_offset: vec4<f32>,
     cascade_texel: vec4<f32>,
@@ -18,6 +19,8 @@ struct VertexOutput {
     @location(4) v_light_pos_1: vec4<f32>,
     @location(5) v_light_pos_2: vec4<f32>,
     @location(6) v_light_pos_3: vec4<f32>,
+    @location(7) v_prev_clip_pos: vec4<f32>,
+    @location(8) v_curr_clip_pos: vec4<f32>,
 }
 
 var<private> in_pos_1: vec3<f32>;
@@ -30,6 +33,7 @@ var<private> v_world_pos: vec3<f32>;
 var<private> v_world_normal: vec3<f32>;
 var<private> v_uv: vec2<f32>;
 var<private> v_light_pos: array<vec4<f32>, 4>;
+var<private> v_prev_clip_pos: vec4<f32>;
 
 fn main_1() {
     var wp: vec4<f32>;
@@ -82,6 +86,9 @@ fn main_1() {
     let _e99 = global.mvp;
     let _e100 = in_pos_1;
     gl_Position = (_e99 * vec4<f32>(_e100.x, _e100.y, _e100.z, 1f));
+    let _prev_mvp = global.prev_mvp;
+    let _prev_pos = in_pos_1;
+    v_prev_clip_pos = (_prev_mvp * vec4<f32>(_prev_pos.x, _prev_pos.y, _prev_pos.z, 1f));
     return;
 }
 
@@ -99,5 +106,7 @@ fn main(@location(0) in_pos: vec3<f32>, @location(1) in_normal: vec3<f32>, @loca
     let _e47 = v_light_pos[1];
     let _e49 = v_light_pos[2];
     let _e51 = v_light_pos[3];
-    return VertexOutput(_e36, _e38, _e40, _e42, _e45, _e47, _e49, _e51);
+    let _e53 = v_prev_clip_pos;
+    let _e54 = v_prev_clip_pos;
+    return VertexOutput(_e36, _e38, _e40, _e42, _e45, _e47, _e49, _e51, _e54, _e36);
 }

@@ -96,6 +96,8 @@ const Scenario = struct {
     shadows: bool = true,
     bloom: bool = true,
     aa: bool = true,
+    /// Use Prism's temporal anti-aliasing for this scenario.
+    taa: bool = false,
     sky_preset: u8 = 0,
     /// Render with `RenderQuality.reuse_depth_prepass`.
     reuse_depth: bool = false,
@@ -122,6 +124,9 @@ const Scenario = struct {
     /// Share of pixels allowed to differ from the golden. Near-black scenes whose reference is a different scenario
     /// (`golden_of`) differ faintly almost everywhere, so they use a wider share together with a `max_delta` gate.
     max_fraction: f64 = MAX_DIFF_FRACTION,
+    /// Allowed fraction and channel delta for consecutive captures of a temporal scenario.
+    max_stability_fraction: f64 = MAX_FLICKER_FRACTION,
+    max_stability_delta: u8 = 255,
     /// Half-resolution volumetric march.
     vol_half: bool = false,
     /// Alternate between two distant poses every frame, so the capture frame is a camera cut for the temporal fog.
@@ -192,6 +197,8 @@ const SCENARIOS = [_]Scenario{
     .{ .name = "vol_room_temporal", .pose = .vol_room, .temporal = true, .stability = true, .max_delta = 16, .golden_of = "vol_room_default" },
     .{ .name = "gallery_temporal_shake", .temporal = true, .shake = true, .max_delta = 16, .golden_of = "gallery_default" },
     .{ .name = "gallery_temporal", .temporal = true, .stability = true, .max_delta = 16, .golden_of = "gallery_default" },
+    // Stage 02: move the camera through the gallery, settle, then compare a stable TAA frame with its golden.
+    .{ .name = "gallery_taa_camera_motion", .taa = true, .fog = false, .shake = true, .stability = true, .max_stability_fraction = 0.02, .max_stability_delta = 160 },
     // Phase 5: shadow scalability. Prioritisation and the cache must not change the picture; adaptive tiles change
     // it only slightly; normal offset and PCSS change it on purpose and own goldens.
     .{ .name = "gallery_shadow_prioritize", .shadow_prioritize = true, .golden_of = "gallery_default" },
@@ -586,6 +593,20 @@ fn applyScenario(
     if (sc.sun_lux > 0) sun.illuminance_lux = sc.sun_lux;
 }
 
+/// Applies a capture scenario's AA mode to the live Prism view and clears history when the mode changes.
+fn applyCaptureAntiAliasing(ctx: *engine.SystemContext, taa: bool) void {
+    const service = ctx.resources.get(zengy.renderer.prism.PrismService) orelse return;
+    const mode: zengy.renderer.prism.AntiAliasingMode = if (taa) .taa else .fxaa;
+    service.views.default_settings.anti_aliasing = mode;
+    for (service.views.slots.items) |*slot| {
+        const view = if (slot.*) |*state| state else continue;
+        if (view.settings.anti_aliasing == mode) continue;
+        view.settings.anti_aliasing = mode;
+        service.views.invalidateHistory(view.id);
+        service.history.resetView(view.id);
+    }
+}
+
 /// Advances the capture state machine by one frame. A capture requested in frame N is recorded while frame N
 /// renders and is available at the start of frame N + 1.
 fn stepCapture(
@@ -613,6 +634,7 @@ fn stepCapture(
         .warmup => {
             if (!cr.applied) {
                 applyScenario(sc, cam_pose, pp, sun, fog, ctx.resources.get(render_3d.pbr.SkyEnvironment));
+                applyCaptureAntiAliasing(ctx, sc.taa);
                 resetFreeCamera(ctx, st);
                 if (ctx.resources.get(render_3d.pbr.SkyEnvironment)) |sky_env| {
                     sky_env.hdri_pixels = if (sc.hdri_swap) st.hdri_alt else st.hdri_main;
@@ -711,12 +733,13 @@ fn stepCapture(
             defer img.deinit(cr.allocator);
             const second = try capture.displayToRgb8(cr.allocator, img);
             defer cr.allocator.free(second);
+            if (sc.taa) try cr.writePng(cr.out_dir, sc.name, ".stable.png", img.width, img.height, second);
             if (cr.final_rgb) |first| {
                 const diff = try capture.compareRgb8(first, second, PIXEL_THRESHOLD);
                 const frac = diff.differingFraction();
                 std.debug.print("[capture] {s}: frame-to-frame {d:.4}% pixels differ (max delta {d})\n", .{ sc.name, frac * 100.0, diff.max_delta });
-                if (frac > MAX_FLICKER_FRACTION) {
-                    cr.fail(sc.name, "{d:.3}% of pixels change between consecutive frames (limit {d:.3}%)", .{ frac * 100.0, MAX_FLICKER_FRACTION * 100.0 });
+                if (frac > sc.max_stability_fraction or diff.max_delta > sc.max_stability_delta) {
+                    cr.fail(sc.name, "{d:.3}% of pixels change between consecutive frames (limit {d:.3}%, max delta {d})", .{ frac * 100.0, sc.max_stability_fraction * 100.0, diff.max_delta });
                 }
             }
             _ = wgpu.requestCapture(st.app, .hdr);

@@ -76,6 +76,7 @@ pub const ForwardPlusGraphOptions = struct {
     enable_ssao: bool = true,
     enable_screen_transport: bool = false,
     enable_volumetric: bool = false,
+    enable_taa: bool = false,
     enable_auto_exposure: bool = true,
     enable_bloom: bool = true,
 };
@@ -265,17 +266,27 @@ const FWD_ACC_WITH_SHADOW_SSAO = [_]pass_graph.PassResourceAccess{
     .{ .resource = 8, .usage = .read },
     .{ .resource = 2, .usage = .read },
     .{ .resource = 3, .usage = .read_write },
+    .{ .resource = 9, .usage = .write, .load_op = .clear },
 };
 const FWD_ACC_NO_AUX = [_]pass_graph.PassResourceAccess{
     .{ .resource = 0, .usage = .read },
     .{ .resource = 7, .usage = .read },
     .{ .resource = 8, .usage = .read },
     .{ .resource = 3, .usage = .read_write },
+    .{ .resource = 1, .usage = .write, .load_op = .clear },
+    .{ .resource = 9, .usage = .write, .load_op = .clear },
 };
 const DYNAMIC_GI_ACC = [_]pass_graph.PassResourceAccess{.{ .resource = 8, .usage = .write, .load_op = .clear }};
 const SKY_ACC = [_]pass_graph.PassResourceAccess{.{ .resource = 3, .usage = .write, .load_op = .clear }};
 const VOL_ACC = [_]pass_graph.PassResourceAccess{
     .{ .resource = 3, .usage = .read_write },
+};
+const TAA_ACC = [_]pass_graph.PassResourceAccess{
+    .{ .resource = 1, .usage = .read },
+    .{ .resource = 3, .usage = .read_write },
+    .{ .resource = 9, .usage = .read },
+    .{ .resource = 10, .usage = .read_write },
+    .{ .resource = 11, .usage = .read_write },
 };
 const SCREEN_ACC = [_]pass_graph.PassResourceAccess{
     .{ .resource = 3, .usage = .read_write },
@@ -300,7 +311,7 @@ const POSTFX_ACC_NO_BLOOM = [_]pass_graph.PassResourceAccess{
     .{ .resource = 5, .usage = .write, .load_op = .dont_care },
 };
 
-/// Builds the canonical Prism Forward+ pass graph (`Shadow -> SSAO -> Forward+ -> Volumetric -> Bloom -> PostFX`).
+/// Builds the canonical Prism Forward+ pass graph, with optional temporal resolve before exposure and post effects.
 pub fn buildDefaultForwardPlusGraph(allocator: std.mem.Allocator, opts: ForwardPlusGraphOptions) !PassGraph {
     var g = PassGraph.init(allocator);
     errdefer g.deinit();
@@ -314,6 +325,9 @@ pub fn buildDefaultForwardPlusGraph(allocator: std.mem.Allocator, opts: ForwardP
     _ = try g.declareResource(.{ .name = "exposure", .external_initial_state = !opts.enable_auto_exposure });
     _ = try g.declareResource(.{ .name = "local_shadow_atlas", .external_initial_state = !opts.enable_local_shadows });
     _ = try g.declareResource(.{ .name = "dynamic_gi", .external_initial_state = !opts.enable_dynamic_gi });
+    _ = try g.declareResource(.{ .name = "motion_vectors" });
+    _ = try g.declareResource(.{ .name = "taa_color_history", .persistent = true, .external_initial_state = true });
+    _ = try g.declareResource(.{ .name = "taa_depth_history", .persistent = true, .external_initial_state = true });
 
     _ = try g.addPass(.{ .name = "Shadow", .kind = .shadows, .scope = .light, .enabled = opts.enable_shadows, .accesses = &SHADOW_ACC });
     _ = try g.addPass(.{ .name = "Local Shadows", .kind = .local_shadows, .scope = .light, .enabled = opts.enable_local_shadows, .accesses = &LOCAL_SHADOW_ACC });
@@ -335,6 +349,7 @@ pub fn buildDefaultForwardPlusGraph(allocator: std.mem.Allocator, opts: ForwardP
         .accesses = &SCREEN_ACC,
     });
     _ = try g.addPass(.{ .name = "Volumetric", .kind = .volumetric, .scope = .view, .enabled = opts.enable_volumetric, .accesses = &VOL_ACC });
+    _ = try g.addPass(.{ .name = "Temporal Resolve", .kind = .temporal_resolve, .scope = .view, .enabled = opts.enable_taa, .accesses = &TAA_ACC });
     _ = try g.addPass(.{
         .name = "Auto Exposure",
         .kind = .auto_exposure,

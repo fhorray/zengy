@@ -233,6 +233,7 @@ test "Phase 1 PBR: MaterialRegistry, lights, SkyEnvironment, PostProcessSettings
         fn submit(
             raw: *anyopaque,
             _: u64,
+            _: u64,
             _: [16]f32,
             _: [16]f32,
             mat: render_3d.pbr.StandardMaterial,

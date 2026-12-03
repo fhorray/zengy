@@ -417,7 +417,7 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
             else
                 .{};
             if (be.setDrawLayers) |set_layers| set_layers(be.ctx, draw.layers);
-            try be.submitLitMesh(be.ctx, draw.mesh_asset, draw.model_matrix.m, draw.mvp_matrix.m, mat, draw.color);
+            try be.submitLitMesh(be.ctx, @bitCast(draw.entity), draw.mesh_asset, draw.model_matrix.m, draw.mvp_matrix.m, mat, draw.color);
         }
         if (be.submitShadowCaster) |submit_sc| {
             for (svc.shadow_casters.items) |sc| {

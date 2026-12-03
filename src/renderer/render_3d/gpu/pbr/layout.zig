@@ -23,6 +23,7 @@ pub const PbrVertUniforms = extern struct {
     model: [16]f32,
     normal_matrix: [16]f32,
     mvp: [16]f32,
+    prev_mvp: [16]f32,
     light_vp: [4][16]f32,
     /// x = normal-offset strength in shadow texels (0 = off).
     shadow_offset: [4]f32 = .{ 0, 0, 0, 0 },
@@ -141,7 +142,7 @@ pub const GpuReflectionProbe = extern struct {
     half_blend: [4]f32 = .{ 1, 1, 1, 1 },
     sky_box: [4]f32 = .{ 0, 0, 0, 1 },
     ground_pad: [4]f32 = .{ 0, 0, 0, 0 },
-    environment_info: [4]f32 = .{0,0,0,0},
+    environment_info: [4]f32 = .{ 0, 0, 0, 0 },
 };
 
 pub const ClusterLightsBuffer = extern struct {
@@ -194,6 +195,11 @@ pub const PostFxParams = extern struct {
     local_exposure: [4]f32,
 };
 
+/// Uniforms for `taa_resolve_fs.wgsl`.
+pub const TaaParams = extern struct {
+    dimensions_blend_history: [4]f32,
+};
+
 pub const DrawOrderEntry = struct {
     index: u32,
     depth: f32,
@@ -215,8 +221,10 @@ pub fn drawOrderLess(_: void, a: DrawOrderEntry, b: DrawOrderEntry) bool {
 }
 
 pub const QueuedPbrDraw = struct {
+    entity_key: u64,
     mesh_asset: u64,
     model_matrix: [16]f32,
+    prev_model_matrix: [16]f32,
     mvp_matrix: [16]f32,
     material: pbr.StandardMaterial,
     tint: [4]f32,
@@ -242,7 +250,6 @@ pub const ShadowDrawKind = enum {
     /// Depth prepass for SSAO and contact shadows: uses the camera MVP, skips transparent materials.
     depth_prepass,
 };
-
 
 /// Uniforms for `froxel_integrate.frag`.
 pub const FroxelIntegrateParams = extern struct { inv_view_proj: [16]f32, cam_max: [4]f32, dimensions: [4]f32 };

@@ -597,23 +597,25 @@ comptime {
     if (@sizeOf(DynamicGiProbe) != 208 or @sizeOf(DynamicGiGrid) != 13344) @compileError("Dynamic GI GPU layout mismatch");
 }
 
-pub const GpuGiNode=extern struct {aabb_min:[3]f32,left_or_first:u32,aabb_max:[3]f32,prim_count:u32};
-pub const GpuGiTriangle=extern struct {v0:[3]f32,material:u32,v1:[3]f32,mask:u32,v2:[3]f32,pad:u32=0};
-pub const GpuGiMaterial=extern struct {albedo_metal:[4]f32,emissive_rough:[4]f32};
-comptime {if(@sizeOf(GpuGiNode)!=32 or @sizeOf(GpuGiTriangle)!=48 or @sizeOf(GpuGiMaterial)!=32)@compileError("GPU GI geometry ABI mismatch");}
+pub const GpuGiNode = extern struct { aabb_min: [3]f32, left_or_first: u32, aabb_max: [3]f32, prim_count: u32 };
+pub const GpuGiTriangle = extern struct { v0: [3]f32, material: u32, v1: [3]f32, mask: u32, v2: [3]f32, pad: u32 = 0 };
+pub const GpuGiMaterial = extern struct { albedo_metal: [4]f32, emissive_rough: [4]f32 };
+comptime {
+    if (@sizeOf(GpuGiNode) != 32 or @sizeOf(GpuGiTriangle) != 48 or @sizeOf(GpuGiMaterial) != 32) @compileError("GPU GI geometry ABI mismatch");
+}
 /// Borrowed read-only geometry snapshot. Producer must retain slices through render recording.
-pub const GpuGiInput=struct {
-    enabled:bool=false,
-    geometry_revision:u64=0,
-    grid_epoch:u64=0,
-    nodes:[]const GpuGiNode=&.{},
-    triangles:[]const GpuGiTriangle=&.{},
-    materials:[]const GpuGiMaterial=&.{},
-    rays_per_probe:u32=32,
-    probes_per_frame:u32=2,
+pub const GpuGiInput = struct {
+    enabled: bool = false,
+    geometry_revision: u64 = 0,
+    grid_epoch: u64 = 0,
+    nodes: []const GpuGiNode = &.{},
+    triangles: []const GpuGiTriangle = &.{},
+    materials: []const GpuGiMaterial = &.{},
+    rays_per_probe: u32 = 32,
+    probes_per_frame: u32 = 2,
 };
 pub const ExtractedPbrFrame = struct {
-    gpu_gi:GpuGiInput=.{},
+    gpu_gi: GpuGiInput = .{},
     dynamic_gi: DynamicGiGrid = .{},
     camera_key: u64 = 0,
     camera_position: [3]f32 = .{ 0, 0, 0 },
@@ -654,6 +656,7 @@ pub const PbrBackendVTable = struct {
     beginPbrFrame: *const fn (ctx: *anyopaque, frame: *const ExtractedPbrFrame) anyerror!void,
     submitLitMesh: *const fn (
         ctx: *anyopaque,
+        entity_key: u64,
         mesh_asset: u64,
         model_matrix: [16]f32,
         mvp_matrix: [16]f32,

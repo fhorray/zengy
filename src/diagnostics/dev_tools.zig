@@ -28,6 +28,7 @@ pub const PassCategory = enum(u8) {
     gizmos = 6,
     ui = 7,
     other = 8,
+    taa = 9,
 };
 
 /// Single pass timing entry for one frame.
@@ -70,7 +71,7 @@ pub const FrameProfilerService = struct {
     history_head: usize = 0,
     history_len: usize = 0,
     ema_total_ms: f64 = 0.0,
-    ema_by_category: [9]f64 = @splat(0.0),
+    ema_by_category: [@typeInfo(PassCategory).@"enum".field_names.len]f64 = @splat(0.0),
 
     /// Starts a new profiling frame at `now_ns`.
     pub fn beginFrame(self: *FrameProfilerService, now_ns: u64) void {
@@ -84,7 +85,7 @@ pub const FrameProfilerService = struct {
     pub fn recordPass(self: *FrameProfilerService, name: []const u8, category: PassCategory, duration_ns: u64) void {
         if (!self.enabled or self.current_pass_count >= MAX_PASSES) return;
         const ms = @as(f64, @floatFromInt(duration_ns)) / 1_000_000.0;
-        const cat_idx = @intFromEnum(category);
+        const cat_idx = @backingInt(category);
         const prev_ema = self.ema_by_category[cat_idx];
         const next_ema = if (self.frame_counter == 0 or prev_ema == 0.0) ms else (prev_ema * 0.9 + ms * 0.1);
         self.ema_by_category[cat_idx] = next_ema;
@@ -148,7 +149,7 @@ pub const FrameProfilerService = struct {
 
     /// Returns the smoothed duration (ms) for a specific `PassCategory`.
     pub fn passMs(self: *const FrameProfilerService, category: PassCategory) f64 {
-        return self.ema_by_category[@intFromEnum(category)];
+        return self.ema_by_category[@backingInt(category)];
     }
 
     /// Clears recorded pass history and counters.

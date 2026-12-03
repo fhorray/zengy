@@ -100,8 +100,8 @@ fn startModule(raw_app: *anyopaque) !void {
         }
     }
     // The PBR renderer consumes Prism's compiled schedule at each live recording group. Capabilities describe what
-    // the renderer really does: hybrid lighting runs through GPU GI, compute is always available on wgpu, and no
-    // hardware ray tracing or TAA is exposed.
+    // the renderer really does: hybrid lighting runs through GPU GI, compute is always available on wgpu, and TAA
+    // runs without hardware ray tracing.
     if (app.resources.get(prism.PrismService)) |psvc| {
         if (app.resources.get(PbrRenderer)) |pbr| {
             pbr.setPrismService(psvc);
@@ -110,7 +110,7 @@ fn startModule(raw_app: *anyopaque) !void {
                 .capabilities = .{
                     .supports_hybrid_lighting = true,
                     .supports_ray_tracing = false,
-                    .supports_taa = false,
+                    .supports_taa = true,
                     .supports_compute = true,
                     .max_resolution_scale = 2.0,
                 },

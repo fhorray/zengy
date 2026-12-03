@@ -106,6 +106,7 @@ test "PassGraph compiles Forward+ schedule via RecordingBackend and rejects inva
         .enable_dynamic_gi = true,
         .enable_screen_transport = true,
         .enable_volumetric = true,
+        .enable_taa = true,
         .enable_bloom = true,
     });
     defer graph.deinit();
@@ -113,7 +114,7 @@ test "PassGraph compiles Forward+ schedule via RecordingBackend and rejects inva
     try svc.executeGraphForView(view, &graph);
     try testing.expectEqual(@as(u64, 1), rec.frames_begun);
     try testing.expectEqual(@as(u64, 1), rec.frames_ended);
-    try testing.expectEqual(@as(usize, 11), rec.recorded_passes.items.len);
+    try testing.expectEqual(@as(usize, 12), rec.recorded_passes.items.len);
     try testing.expectEqualStrings("Shadow", rec.recorded_passes.items[0].pass_name);
     try testing.expectEqual(prism.PassKind.shadows, rec.recorded_passes.items[0].pass_kind);
     try testing.expectEqualStrings("Local Shadows", rec.recorded_passes.items[1].pass_name);
@@ -124,9 +125,11 @@ test "PassGraph compiles Forward+ schedule via RecordingBackend and rejects inva
     try testing.expectEqualStrings("Forward+", rec.recorded_passes.items[5].pass_name);
     try testing.expectEqualStrings("Screen Transport", rec.recorded_passes.items[6].pass_name);
     try testing.expectEqualStrings("Volumetric", rec.recorded_passes.items[7].pass_name);
-    try testing.expectEqualStrings("Auto Exposure", rec.recorded_passes.items[8].pass_name);
-    try testing.expectEqualStrings("Bloom", rec.recorded_passes.items[9].pass_name);
-    try testing.expectEqualStrings("PostFX", rec.recorded_passes.items[10].pass_name);
+    try testing.expectEqualStrings("Temporal Resolve", rec.recorded_passes.items[8].pass_name);
+    try testing.expectEqual(prism.PassKind.temporal_resolve, rec.recorded_passes.items[8].pass_kind);
+    try testing.expectEqualStrings("Auto Exposure", rec.recorded_passes.items[9].pass_name);
+    try testing.expectEqualStrings("Bloom", rec.recorded_passes.items[10].pass_name);
+    try testing.expectEqualStrings("PostFX", rec.recorded_passes.items[11].pass_name);
 
     var ordered = try svc.beginGraphForView(view, &graph);
     try testing.expectError(error.UnexpectedPassKind, ordered.executePass(.post_process));
@@ -304,15 +307,19 @@ test "Stage 03 coordinates, Halton jitter, motion vectors, odd-dim Hi-Z pyramid,
     var thm = prism.TemporalHistoryManager.init(testing.allocator);
     defer thm.deinit();
     const vid = prism.RenderViewId{ .index = 0, .generation = 1 };
-    const s1 = try thm.updateView(vid, 1280, 720, id_m, .{ 0, 0, 0 }, .{ 0, 0 }, 1.0, false);
+    const s1 = try thm.updateView(vid, 1280, 720, id_m, .{ 0, 0, 0 }, .{ 0, 0, -1 }, .{ 0, 0 }, 1.0, false);
     try testing.expect(s1.cut_detected);
-    const s2 = try thm.updateView(vid, 1280, 720, id_m, .{ 0.1, 0, 0 }, .{ 0, 0 }, 1.0, false);
+    const s2 = try thm.updateView(vid, 1280, 720, id_m, .{ 0.1, 0, 0 }, .{ 0, 0, -1 }, .{ 0, 0 }, 1.0, false);
     try testing.expect(!s2.cut_detected);
     try testing.expectEqual(@as(u64, 2), s2.valid_frames);
     // Teleport > camera_cut_distance resets history
-    const s3 = try thm.updateView(vid, 1280, 720, id_m, .{ 25.0, 0, 0 }, .{ 0, 0 }, 1.0, false);
+    const s3 = try thm.updateView(vid, 1280, 720, id_m, .{ 25.0, 0, 0 }, .{ 0, 0, -1 }, .{ 0, 0 }, 1.0, false);
     try testing.expect(s3.cut_detected);
     try testing.expectEqual(@as(u64, 1), s3.valid_frames);
+    // A large turn in place is also a cut, even though the camera did not translate.
+    const s4 = try thm.updateView(vid, 1280, 720, id_m, .{ 25.0, 0, 0 }, .{ 1, 0, 0 }, .{ 0, 0 }, 1.0, false);
+    try testing.expect(s4.cut_detected);
+    try testing.expectEqual(@as(u64, 1), s4.valid_frames);
 }
 
 test "Stage 04 shadows (PSSM cascades, texel snapping, PCSS, local atlas, cache) and Stage 05 photometry" {

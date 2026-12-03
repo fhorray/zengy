@@ -9,7 +9,7 @@ const graphics = @import("graphics");
 const gpu = graphics.gpu;
 
 /// Pass groups reported to the profiler. A consumer maps them by name onto its own category enum.
-pub const Category = enum { shadow, ssao, volumetric, forward_plus, bloom, postfx };
+pub const Category = enum { shadow, ssao, volumetric, forward_plus, bloom, postfx, taa };
 
 /// Receives one completed frame of GPU timings. `frame_ns` is the wall-clock frame interval.
 pub const Sink = struct {
@@ -36,6 +36,7 @@ fn classify(label: []const u8) ?Span {
         .{ .prefix = "screen transport", .span = .{ .name = "Screen transport", .category = .forward_plus } },
         .{ .prefix = "volumetric", .span = .{ .name = "Volumetric", .category = .volumetric } },
         .{ .prefix = "froxel", .span = .{ .name = "Volumetric", .category = .volumetric } },
+        .{ .prefix = "taa", .span = .{ .name = "TAA", .category = .taa } },
         .{ .prefix = "bloom", .span = .{ .name = "Bloom", .category = .bloom } },
         .{ .prefix = "exposure", .span = .{ .name = "AutoExposure", .category = .postfx } },
         .{ .prefix = "postfx", .span = .{ .name = "PostFX", .category = .postfx } },
@@ -219,5 +220,6 @@ test "pass labels map to profiler entries" {
     try std.testing.expectEqualStrings("SSAO", classify("ssao blur").?.name);
     try std.testing.expectEqualStrings("Forward+", classify("pbr lit").?.name);
     try std.testing.expectEqualStrings("Volumetric", classify("froxel integrate").?.name);
+    try std.testing.expectEqual(Category.taa, classify("taa resolve").?.category);
     try std.testing.expect(classify("clear") == null);
 }

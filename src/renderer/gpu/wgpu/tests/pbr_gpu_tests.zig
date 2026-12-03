@@ -159,7 +159,7 @@ test "lit cube: sun-facing top is brighter than the side and the sky shows behin
     const backend = f.renderer.vtable();
     try backend.beginPbrFrame(backend.ctx, &data);
     const model = math3d.Mat4.identity();
-    try backend.submitLitMesh(backend.ctx, @bitCast(mesh), model.m, data.view_proj, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.6 }, .{ 1, 1, 1, 1 });
+    try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), model.m, data.view_proj, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.6 }, .{ 1, 1, 1, 1 });
 
     const pixels = try f.renderFrame(160, 160, .rgba8_unorm);
     defer std.testing.allocator.free(pixels);
@@ -244,6 +244,45 @@ fn readExposure(f: *Fixture) !f32 {
     var raw: [256]u8 = undefined;
     try f.g.readBufferBlocking(staging, 0, &raw);
     return @bitCast(raw[0..4].*);
+}
+
+test "TAA resolves GPU motion vectors with a per-view history" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var service = prism.PrismService.init(std.testing.allocator);
+    defer service.deinit();
+    service.views.default_settings.anti_aliasing = .taa;
+    f.renderer.setPrismService(&service);
+    defer f.renderer.clearPrismService(&service);
+
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    var data = sceneFrame(.{ 0, 2.5, 6.0 }, 1.0);
+    data.directional_lights = &sun;
+    data.post_process.bloom.enabled = false;
+    data.post_process.tonemap_mode = .neutral;
+
+    const backend = f.renderer.vtable();
+    var last_pixels: ?[]u8 = null;
+    defer if (last_pixels) |pixels| std.testing.allocator.free(pixels);
+    for (0..3) |frame_index| {
+        try backend.beginPbrFrame(backend.ctx, &data);
+        var model = math3d.Mat4.identity();
+        model.m[12] = @as(f32, @floatFromInt(frame_index)) * 0.03;
+        const mvp = math3d.Mat4.mul(.{ .m = data.view_proj }, model);
+        try backend.submitLitMesh(backend.ctx, 0x7472616e736c6174, @bitCast(mesh), model.m, mvp.m, .{ .base_color = .{ 0.75, 0.35, 0.12, 1 }, .roughness = 0.45 }, .{ 1, 1, 1, 1 });
+        const pixels = try f.renderFrame(96, 96, .rgba8_unorm);
+        if (last_pixels) |previous| {
+            var changed: usize = 0;
+            for (pixels, previous) |current, old| if (current != old) {
+                changed += 1;
+            };
+            try std.testing.expect(changed > 0);
+            std.testing.allocator.free(previous);
+        }
+        last_pixels = pixels;
+    }
 }
 
 test "auto exposure stores a higher EV100 for a brighter scene" {
@@ -357,8 +396,8 @@ test "screen transport traces the Hi-Z pyramid and changes indirect lighting" {
         try backend.beginPbrFrame(backend.ctx, data);
         const floor_mvp = math3d.Mat4.mul(math3d.Mat4{ .m = data.view_proj }, floor_model);
         const box_mvp = math3d.Mat4.mul(math3d.Mat4{ .m = data.view_proj }, box_model);
-        try backend.submitLitMesh(backend.ctx, @bitCast(mesh), floor_model.m, floor_mvp.m, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.05 }, .{ 1, 1, 1, 1 });
-        try backend.submitLitMesh(backend.ctx, @bitCast(mesh), box_model.m, box_mvp.m, .{ .base_color = .{ 0.9, 0.2, 0.1, 1 }, .roughness = 0.6, .emissive = .{ 2, 0.4, 0.2, 1 } }, .{ 1, 1, 1, 1 });
+        try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), floor_model.m, floor_mvp.m, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.05 }, .{ 1, 1, 1, 1 });
+        try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), box_model.m, box_mvp.m, .{ .base_color = .{ 0.9, 0.2, 0.1, 1 }, .roughness = 0.6, .emissive = .{ 2, 0.4, 0.2, 1 } }, .{ 1, 1, 1, 1 });
         results[i] = try f.renderFrame(96, 96, .rgba8_unorm);
     }
     defer for (results) |r| std.testing.allocator.free(r);
@@ -410,7 +449,7 @@ test "gpu pass timings arrive asynchronously through the sink" {
     const model = math3d.Mat4.identity();
     for (0..8) |_| {
         try backend.beginPbrFrame(backend.ctx, &data);
-        try backend.submitLitMesh(backend.ctx, @bitCast(mesh), model.m, data.view_proj, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 } }, .{ 1, 1, 1, 1 });
+        try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), model.m, data.view_proj, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 } }, .{ 1, 1, 1, 1 });
         std.testing.allocator.free(try f.renderFrame(64, 64, .rgba8_unorm));
     }
     std.debug.print("\n[pbr] gpu timing: frames={d} forward+={d}ns shadow={}\n", .{ collector.frames, collector.forward_ns, collector.shadow_seen });
@@ -439,7 +478,7 @@ test "shadow draw reservation follows the passes that really run" {
         const z: f32 = @as(f32, @floatFromInt(i / 30)) - 10.0;
         const model = math3d.Mat4.translation(x, 0, z);
         const mvp = math3d.Mat4.mul(math3d.Mat4{ .m = data.view_proj }, model);
-        try backend.submitLitMesh(backend.ctx, @bitCast(mesh), model.m, mvp.m, .{ .base_color = .{ 0.7, 0.7, 0.7, 1 } }, .{ 1, 1, 1, 1 });
+        try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), model.m, mvp.m, .{ .base_color = .{ 0.7, 0.7, 0.7, 1 } }, .{ 1, 1, 1, 1 });
     }
     std.testing.allocator.free(try f.renderFrame(64, 64, .rgba8_unorm));
 
@@ -461,7 +500,7 @@ test "shadow draw reservation follows the passes that really run" {
     for (0..40) |i| {
         const model = math3d.Mat4.translation(@as(f32, @floatFromInt(i)) - 20.0, 0, 0);
         const mvp = math3d.Mat4.mul(math3d.Mat4{ .m = busy.view_proj }, model);
-        try backend.submitLitMesh(backend.ctx, @bitCast(mesh), model.m, mvp.m, .{ .base_color = .{ 0.7, 0.7, 0.7, 1 }, .alpha_mode = .mask, .alpha_cutoff = 0.5 }, .{ 1, 1, 1, 1 });
+        try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), model.m, mvp.m, .{ .base_color = .{ 0.7, 0.7, 0.7, 1 }, .alpha_mode = .mask, .alpha_cutoff = 0.5 }, .{ 1, 1, 1, 1 });
     }
     std.testing.allocator.free(try f.renderFrame(64, 64, .rgba8_unorm)); // would fail with ShadowDrawBudgetExceeded
 }
@@ -490,7 +529,7 @@ test "volumetric history ignores distant casters and resets for casters that sha
             for ([_]f32{ near_x, far_x }, 0..) |x, i| {
                 const model = math3d.Mat4.translation(x, 0, if (i == 0) 0 else -2000);
                 const mvp = math3d.Mat4.mul(math3d.Mat4{ .m = d.view_proj }, model);
-                try be.submitLitMesh(be.ctx, @bitCast(m), model.m, mvp.m, .{ .base_color = .{ 0.7, 0.7, 0.7, 1 } }, .{ 1, 1, 1, 1 });
+                try be.submitLitMesh(be.ctx, @bitCast(m), @bitCast(m), model.m, mvp.m, .{ .base_color = .{ 0.7, 0.7, 0.7, 1 } }, .{ 1, 1, 1, 1 });
             }
             std.testing.allocator.free(try fx.renderFrame(64, 64, .rgba8_unorm));
             return fx.renderer.vol_light_key;
@@ -556,7 +595,7 @@ test "bind group cache reaches a steady state: no groups are created after the f
     const model = math3d.Mat4.identity();
     for (0..6) |_| {
         try backend.beginPbrFrame(backend.ctx, &data);
-        try backend.submitLitMesh(backend.ctx, @bitCast(mesh), model.m, data.view_proj, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 } }, .{ 1, 1, 1, 1 });
+        try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), model.m, data.view_proj, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 } }, .{ 1, 1, 1, 1 });
         std.testing.allocator.free(try f.renderFrame(96, 96, .rgba8_unorm));
     }
     const s = f.renderer.bindGroupStats();

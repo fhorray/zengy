@@ -45,6 +45,7 @@ const sh = struct {
     const bloom_down_fs = @embedFile("../shaders/bloom_downsample_fs.wgsl");
     const bloom_up_fs = @embedFile("../shaders/bloom_upsample_fs.wgsl");
     const postfx_fs = @embedFile("../shaders/postfx_fs.wgsl");
+    const taa_resolve_fs = @embedFile("../shaders/taa_resolve_fs.wgsl");
     const pbr_screen_fs = @embedFile("../shaders/pbr_screen_fs.wgsl");
     const screen_transport_fs = @embedFile("../shaders/screen_transport_fs.wgsl");
     const hiz_reduce_cs = @embedFile("../shaders/hiz_reduce_cs.wgsl");
@@ -204,6 +205,9 @@ pub const Gpu = struct {
     /// Automatic exposure compute pipelines, created on first use.
     exposure_gpu: ?Exposure = null,
 
+    /// TAA resolve pipeline, created on first use.
+    taa_gpu: ?Taa = null,
+
     // Post-process pipeline depends on the frame target format.
     postfx_pl: gpu.PipelineLayoutHandle = undefined,
     m_postfx_fs: gpu.ShaderModuleHandle = undefined,
@@ -212,8 +216,8 @@ pub const Gpu = struct {
 
     pub const Image = struct { texture: gpu.TextureHandle, view: gpu.TextureViewHandle };
 
-    /// Colour bytes per sample of the transport lit pass: HDR (8) + surface rgba32f (16) + diffuse (8) + specular (8).
-    pub const screen_color_bytes: u32 = 40;
+    /// Colour bytes per sample of the transport lit pass, including HDR motion vectors.
+    pub const screen_color_bytes: u32 = 48;
 
     /// Lit-pass variants that also write the screen-transport metadata, plus the Hi-Z reduce and resolve passes.
     pub const Screen = struct {
@@ -260,6 +264,13 @@ pub const Gpu = struct {
         /// Dynamic-offset uniform groups over the renderer's uniform ring (group 2).
         g_hist_uniform: gpu.BindGroupHandle,
         g_adapt_uniform: gpu.BindGroupHandle,
+    };
+
+    /// TAA resolve pipeline and its frame-uniform bind group.
+    pub const Taa = struct {
+        resolve: gpu.RenderPipelineHandle,
+        l_resolve: gpu.BindGroupLayoutHandle,
+        g_u_resolve: gpu.BindGroupHandle,
     };
 
     pub fn init(allocator: std.mem.Allocator, device: gpu.GpuDevice) !*Gpu {
@@ -514,7 +525,8 @@ pub const Gpu = struct {
     /// `transport` adds the three screen-transport metadata targets (never blended: a blended draw rewrites them as "no data").
     fn pbrPipeline(self: *Gpu, pl: gpu.PipelineLayoutHandle, vs: gpu.ShaderModuleHandle, fs: gpu.ShaderModuleHandle, double_sided: bool, alpha_blend: bool, depth_equal_ok: bool, transport: bool) !gpu.RenderPipelineHandle {
         const hdr_target: gpu.ColorTargetState = .{ .format = hdr_format, .blend = if (alpha_blend) gpu.BlendState.alpha_blend else null };
-        const targets = [_]gpu.ColorTargetState{ hdr_target, .{ .format = .rgba32_float }, .{ .format = hdr_format }, .{ .format = hdr_format } };
+        const targets = [_]gpu.ColorTargetState{ hdr_target, .{ .format = .rgba16_float }, .{ .format = .rgba32_float }, .{ .format = hdr_format }, .{ .format = hdr_format } };
+        const transport_targets = [_]gpu.ColorTargetState{ hdr_target, .{ .format = .rgba32_float }, .{ .format = hdr_format }, .{ .format = hdr_format }, .{ .format = .rgba16_float } };
         return self.newRender(.{
             .label = "pbr",
             .layout = pl,
@@ -523,7 +535,7 @@ pub const Gpu = struct {
             .vertex_entry = "main",
             .fragment_entry = "main",
             .vertex_buffers = &mesh_vertex_buffers,
-            .color_targets = if (transport) &targets else targets[0..1],
+            .color_targets = if (transport) &transport_targets else targets[0..2],
             // Blended surfaces test depth but do not write it.
             .depth_stencil = .{ .format = depth_format, .depth_write = !alpha_blend, .depth_compare = if (depth_equal_ok) .less_equal else .less },
             .cull_mode = if (double_sided) .none else .back,
@@ -582,10 +594,10 @@ pub const Gpu = struct {
         try self.device.writeBuffer(self.histogram, 0, &zeros);
     }
 
-    /// True when the adapter can hold the four colour attachments of the transport lit pass.
+    /// True when the adapter can hold the five colour attachments of the transport lit pass.
     pub fn supportsScreenTransport(self: *const Gpu) bool {
         const limits = self.device.capabilities().limits;
-        return limits.max_color_attachments >= 4 and limits.max_color_attachment_bytes_per_sample >= screen_color_bytes;
+        return limits.max_color_attachments >= 5 and limits.max_color_attachment_bytes_per_sample >= screen_color_bytes;
     }
 
     /// Builds the screen-transport pipelines the first time a view enables SSR/SSGI.
@@ -702,6 +714,39 @@ pub const Gpu = struct {
             .g_adapt_uniform = try self.newBindGroup(.{ .layout = l_u_adapt, .entries = &.{.{ .binding = 0, .resource = .{ .buffer = .{ .buffer = ring_buffer, .size = @sizeOf(layout.AdaptParams) } } }} }),
         };
         return &self.exposure_gpu.?;
+    }
+
+    /// Builds the TAA resolve pipeline on first use.
+    pub fn ensureTaa(self: *Gpu, ring_buffer: gpu.BufferHandle) !*const Taa {
+        if (self.taa_gpu) |*taa| return taa;
+        const checkpoint = self.tracked.items.len;
+        errdefer self.rollbackTracked(checkpoint);
+        const f = frag;
+        const l_resolve = try self.newLayout(&.{
+            tex(0, .float, f),       samp(32, .filtering, f),
+            tex(1, .float, f),       samp(33, .filtering, f),
+            tex(2, .float, f),       samp(34, .filtering, f),
+            tex(3, .depth, f),       tex(4, .float, f),
+            samp(35, .filtering, f),
+        });
+        const l_u_resolve = try self.newLayout(&.{ubo(0, @sizeOf(layout.TaaParams), f)});
+        const resolve_pl = try self.newPipelineLayout(&.{ l_resolve, l_u_resolve });
+        const fs = try self.newShader("taa resolve", sh.taa_resolve_fs);
+        const resolve = try self.newRender(.{
+            .label = "taa resolve",
+            .layout = resolve_pl,
+            .shader = self.m_fullscreen_vs,
+            .fragment_shader = fs,
+            .vertex_entry = "main",
+            .fragment_entry = "main",
+            .color_targets = &.{ .{ .format = hdr_format }, .{ .format = hdr_format } },
+        });
+        self.taa_gpu = .{
+            .resolve = resolve,
+            .l_resolve = l_resolve,
+            .g_u_resolve = try self.ringGroup(l_u_resolve, ring_buffer, @sizeOf(layout.TaaParams)),
+        };
+        return &self.taa_gpu.?;
     }
 
     /// Returns the post-process pipeline for `format`, rebuilding it if the target format changed.

@@ -1215,6 +1215,7 @@ fn updatePrismShowcase(ctx: *engine.SystemContext) !void {
         vh,
         cam.computed.clip_from_world,
         cam_pose.position,
+        cam_pose.forward,
         jitter.ndc,
         1.0,
         force_cut,

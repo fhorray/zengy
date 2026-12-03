@@ -99,6 +99,14 @@ pub const PbrRenderer = struct {
 
     // Targets.
     hdr: ?Target = null,
+    motion_vectors: ?Target = null,
+    taa_color: [2]?Target = @splat(null),
+    taa_depth: [2]?Target = @splat(null),
+    taa_history_read: u8 = 0,
+    taa_history_valid: bool = false,
+    taa_pending_write: ?u8 = null,
+    taa_prev_view_proj: [16]f32 = @splat(0),
+    taa_was_enabled: bool = false,
     ssao: ?Target = null,
     ssao_blur: ?Target = null,
     bloom: [layout.BLOOM_MIPS]?Target = @splat(null),
@@ -201,6 +209,10 @@ pub const PbrRenderer = struct {
 
     /// True once this renderer drew the frame; the unlit mesh pass then stays out of the way.
     rendered_this_frame: bool = false,
+    model_history: std.AutoHashMapUnmanaged(u64, [16]f32) = .empty,
+    motion_history_valid: bool = false,
+    previous_camera_key: u64 = 0,
+    previous_view_proj: [16]f32 = @splat(0),
 
     const DrawBuffer = struct {
         buffer: ?gpu.BufferHandle = null,
@@ -229,6 +241,7 @@ pub const PbrRenderer = struct {
         self.spot_lights_copy.deinit(a);
         self.rect_lights_copy.deinit(a);
         self.reflection_probes_copy.deinit(a);
+        self.model_history.deinit(a);
         self.cluster_scratch.deinit(a);
         self.draw_order.deinit(a);
         self.vs_scratch.deinit(a);
@@ -324,6 +337,12 @@ pub const PbrRenderer = struct {
     fn frameResultThunk(ctx: *anyopaque, submitted: bool) void {
         const self: *PbrRenderer = @ptrCast(@alignCast(ctx));
         if (submitted) {
+            self.commitMotionHistory();
+            if (self.taa_pending_write) |write_idx| {
+                self.taa_history_read = write_idx;
+                self.taa_history_valid = true;
+            }
+            self.taa_pending_write = null;
             if (self.timing) |*t| t.last_recorded = null;
             return;
         }
@@ -333,9 +352,13 @@ pub const PbrRenderer = struct {
     fn invalidateRecordedFrame(self: *PbrRenderer) void {
         self.exposure_history_valid = false;
         self.vol_history_valid = false;
+        self.motion_history_valid = false;
+        self.taa_history_valid = false;
+        self.taa_pending_write = null;
         if (self.prism_service) |service| {
             if (self.prism_view) |view_id| {
                 if (service.views.getView(view_id)) |view| view.history_valid = false;
+                service.history.resetView(view_id);
             }
         }
         self.gi.valid = false;
@@ -402,17 +425,38 @@ pub const PbrRenderer = struct {
         self.frame_active = true;
     }
 
-    fn submitLitMesh(raw: *anyopaque, mesh_asset: u64, model_matrix: [16]f32, mvp_matrix: [16]f32, material: pbr.StandardMaterial, tint: [4]f32) anyerror!void {
+    fn submitLitMesh(raw: *anyopaque, entity_key: u64, mesh_asset: u64, model_matrix: [16]f32, mvp_matrix: [16]f32, material: pbr.StandardMaterial, tint: [4]f32) anyerror!void {
         const self: *PbrRenderer = @ptrCast(@alignCast(raw));
+        const prev_model = if (self.motion_history_valid and self.previous_camera_key == self.frame_data.camera_key)
+            self.model_history.get(entity_key) orelse model_matrix
+        else
+            model_matrix;
         try self.queued_draws.append(self.allocator, .{
+            .entity_key = entity_key,
             .mesh_asset = mesh_asset,
             .model_matrix = model_matrix,
+            .prev_model_matrix = prev_model,
             .mvp_matrix = mvp_matrix,
             .material = material,
             .tint = tint,
             .layers = self.pending_layers,
         });
         self.pending_layers = pbr.DEFAULT_LAYER;
+    }
+
+    fn commitMotionHistory(self: *PbrRenderer) void {
+        if (!self.rendered_this_frame) return;
+        self.model_history.clearRetainingCapacity();
+        for (self.queued_draws.items) |draw| {
+            self.model_history.put(self.allocator, draw.entity_key, draw.model_matrix) catch {
+                self.model_history.clearRetainingCapacity();
+                self.motion_history_valid = false;
+                return;
+            };
+        }
+        self.previous_camera_key = self.frame_data.camera_key;
+        self.previous_view_proj = self.frame_data.view_proj;
+        self.motion_history_valid = true;
     }
 
     fn setDrawLayers(raw: *anyopaque, layers: u32) void {
@@ -487,10 +531,18 @@ pub const PbrRenderer = struct {
 
     fn destroyTargets(self: *PbrRenderer, device: gpu.GpuDevice) void {
         if (self.hdr) |t| self.destroyTarget(device, t);
+        if (self.motion_vectors) |t| self.destroyTarget(device, t);
         if (self.ssao) |t| self.destroyTarget(device, t);
         if (self.ssao_blur) |t| self.destroyTarget(device, t);
         for (self.bloom) |b| if (b) |t| self.destroyTarget(device, t);
         self.hdr = null;
+        self.motion_vectors = null;
+        for (self.taa_color) |target| if (target) |t| self.destroyTarget(device, t);
+        for (self.taa_depth) |target| if (target) |t| self.destroyTarget(device, t);
+        self.taa_color = @splat(null);
+        self.taa_depth = @splat(null);
+        self.taa_history_valid = false;
+        self.taa_pending_write = null;
         self.ssao = null;
         self.ssao_blur = null;
         self.bloom = @splat(null);
@@ -517,6 +569,8 @@ pub const PbrRenderer = struct {
         if (self.groups) |*groups| groups.clear();
         const hdr = try newTarget(device, w, h, hdr_format, "pbr hdr");
         errdefer self.destroyTarget(device, hdr);
+        const motion_vectors = try newTarget(device, w, h, .rgba16_float, "pbr motion vectors");
+        errdefer self.destroyTarget(device, motion_vectors);
         const ssao = try newTarget(device, @max(w / 2, 1), @max(h / 2, 1), ao_format, "pbr ssao");
         errdefer self.destroyTarget(device, ssao);
         const blur = try newTarget(device, w, h, ao_format, "pbr ssao blur");
@@ -534,9 +588,34 @@ pub const PbrRenderer = struct {
         }
         self.destroyTargets(device);
         self.hdr = hdr;
+        self.motion_vectors = motion_vectors;
+        self.motion_history_valid = false;
+        self.model_history.clearRetainingCapacity();
         self.ssao = ssao;
         self.ssao_blur = blur;
         self.bloom = bloom;
+    }
+
+    fn ensureTaaTargets(self: *PbrRenderer, device: gpu.GpuDevice, w: u32, h: u32) !void {
+        if (self.taa_color[0]) |first| {
+            if (first.width == w and first.height == h) return;
+        }
+        var colors: [2]?Target = @splat(null);
+        var depths: [2]?Target = @splat(null);
+        errdefer {
+            for (colors) |target| if (target) |t| self.destroyTarget(device, t);
+            for (depths) |target| if (target) |t| self.destroyTarget(device, t);
+        }
+        for (0..2) |i| {
+            colors[i] = try newTarget(device, w, h, hdr_format, "taa color history");
+            depths[i] = try newTarget(device, w, h, hdr_format, "taa depth history");
+        }
+        for (self.taa_color) |target| if (target) |t| self.destroyTarget(device, t);
+        for (self.taa_depth) |target| if (target) |t| self.destroyTarget(device, t);
+        self.taa_color = colors;
+        self.taa_depth = depths;
+        self.taa_history_read = 0;
+        self.taa_history_valid = false;
     }
 
     // --------------------------------------------------------------------------------------------
@@ -844,7 +923,7 @@ pub const PbrRenderer = struct {
             }
             const mvp: [16]f32 = switch (kind) {
                 .light => math3d.Mat4.mul(light_vp, .{ .m = qm.model_matrix }).m,
-                .depth_prepass => qm.mvp_matrix,
+                .depth_prepass => math3d.Mat4.mul(.{ .m = self.frame_data.view_proj }, .{ .m = qm.model_matrix }).m,
             };
             const offset = try pushSlot(&self.shadow_scratch, self.allocator, sl, std.mem.asBytes(&mvp));
             try rec.setBindGroup(1, self.shadow_group(), &.{offset});
@@ -922,6 +1001,43 @@ pub const PbrRenderer = struct {
         const tex_w = input.target.width;
         const tex_h = input.target.height;
         try self.ensureTargets(device, tex_w, tex_h);
+        var taa_enabled = false;
+        if (prism_frame) |active| {
+            const effective = try self.prism_service.?.resolveView(active.view_id);
+            taa_enabled = effective.anti_aliasing == .taa;
+        }
+        if (taa_enabled) {
+            try self.ensureTaaTargets(device, tex_w, tex_h);
+            const active = prism_frame.?;
+            const jitter = prism.coordinates.haltonJitter(active.epoch, tex_w, tex_h);
+            self.frame_data.proj_matrix = prism.coordinates.applyProjectionJitter(self.frame_data.proj_matrix, jitter.ndc);
+            self.frame_data.view_proj = math3d.Mat4.mul(.{ .m = self.frame_data.proj_matrix }, .{ .m = self.frame_data.view_matrix }).m;
+            const view = self.prism_service.?.views.getView(active.view_id).?;
+            const force_reset = !view.history_valid or self.previous_camera_key != self.frame_data.camera_key;
+            const temporal_state = try self.prism_service.?.history.updateView(
+                active.view_id,
+                tex_w,
+                tex_h,
+                self.frame_data.view_proj,
+                self.frame_data.camera_position,
+                self.frame_data.camera_forward,
+                jitter.ndc,
+                1.0,
+                force_reset,
+            );
+            self.taa_prev_view_proj = temporal_state.prev_clip_from_world;
+            if (temporal_state.cut_detected) {
+                self.taa_history_valid = false;
+                self.motion_history_valid = false;
+            }
+        } else {
+            if (self.taa_was_enabled) self.taa_history_valid = false;
+            self.taa_prev_view_proj = if (self.motion_history_valid and self.previous_camera_key == self.frame_data.camera_key)
+                self.previous_view_proj
+            else
+                self.frame_data.view_proj;
+        }
+        self.taa_was_enabled = taa_enabled;
         self.groups.?.trim();
         self.ring.?.reset();
         self.vs_scratch.clearRetainingCapacity();
@@ -1069,6 +1185,7 @@ pub const PbrRenderer = struct {
                 .enable_ssao = prepass_ran,
                 .enable_screen_transport = self.screen_on,
                 .enable_volumetric = volumetric_active,
+                .enable_taa = taa_enabled,
                 .enable_auto_exposure = pp.auto_exposure.enabled,
                 .enable_bloom = pp.bloom.enabled,
             });
@@ -1525,6 +1642,53 @@ pub const PbrRenderer = struct {
 
         try self.executePrismPoint(input, prism_frame, .after_opaque, scene.view, depth_view);
 
+        if (taa_enabled) {
+            if (graph_execution) |*execution| try execution.executePass(.temporal_resolve);
+            const taa = try g.ensureTaa(ring.buffer);
+            const read_idx: usize = self.taa_history_read;
+            const write_idx: usize = 1 - read_idx;
+            const history_color = self.taa_color[read_idx].?;
+            const history_depth = self.taa_depth[read_idx].?;
+            const resolved_color = self.taa_color[write_idx].?;
+            const resolved_depth = self.taa_depth[write_idx].?;
+            const resolve_group = try groups.get(frame_res.key(&.{
+                0x7aa0,
+                frame_res.bits(scene.view),
+                frame_res.bits(history_color.view),
+                frame_res.bits(self.motion_vectors.?.view),
+                frame_res.bits(depth_view),
+                frame_res.bits(history_depth.view),
+            }), .{ .layout = taa.l_resolve, .entries = &.{
+                .{ .binding = 0, .resource = .{ .texture_view = scene.view } },
+                .{ .binding = 32, .resource = .{ .sampler = g.linear } },
+                .{ .binding = 1, .resource = .{ .texture_view = history_color.view } },
+                .{ .binding = 33, .resource = .{ .sampler = g.linear } },
+                .{ .binding = 2, .resource = .{ .texture_view = self.motion_vectors.?.view } },
+                .{ .binding = 34, .resource = .{ .sampler = g.nearest } },
+                .{ .binding = 3, .resource = .{ .texture_view = depth_view } },
+                .{ .binding = 4, .resource = .{ .texture_view = history_depth.view } },
+                .{ .binding = 35, .resource = .{ .sampler = g.nearest } },
+            } });
+            const params = layout.TaaParams{ .dimensions_blend_history = .{
+                @floatFromInt(tex_w),
+                @floatFromInt(tex_h),
+                0.1,
+                if (self.taa_history_valid and self.motion_history_valid) 1.0 else 0.0,
+            } };
+            const attachments = [_]gpu.ColorAttachment{
+                .{ .target = .{ .view = resolved_color.view }, .load = .clear },
+                .{ .target = .{ .view = resolved_depth.view }, .load = .clear },
+            };
+            try rec.beginRenderPass(.{ .label = "taa resolve", .color_attachments = &attachments });
+            try rec.setRenderPipeline(taa.resolve);
+            try rec.setBindGroup(0, resolve_group, &.{});
+            try rec.setBindGroup(1, taa.g_u_resolve, &.{try ring.pushValue(params)});
+            try rec.draw(3, 1, 0, 0);
+            try rec.endRenderPass();
+            scene = resolved_color;
+            self.taa_pending_write = @intCast(write_idx);
+        }
+
         // 4. Automatic exposure: luminance histogram, then adaptation into the 1x1 exposure texture.
         if (pp.auto_exposure.enabled) {
             if (graph_execution) |*execution| try execution.executePass(.auto_exposure);
@@ -1593,7 +1757,7 @@ pub const PbrRenderer = struct {
                 .grade_params = .{ pp.color_adjustments.exposure_ev + camera_ev_bias + pre_log2, pp.color_adjustments.contrast, pp.color_adjustments.saturation, @floatFromInt(@backingInt(pp.tonemap_mode)) },
                 .grade_tint_look = .{ pp.color_adjustments.filter_tint[0], pp.color_adjustments.filter_tint[1], pp.color_adjustments.filter_tint[2], if (pp.tonemap_look == .punchy) 1.0 else 0.0 },
                 .vignette_params = .{ pp.vignette.color[0], pp.vignette.color[1], pp.vignette.color[2], if (pp.vignette.enabled) pp.vignette.intensity else 0.0 },
-                .vignette_extra = .{ pp.vignette.smoothness, if (pp.auto_exposure.enabled) 1.0 else 0.0, if (pp.anti_aliasing == .fxaa) 1.0 else 0.0, pre_gain },
+                .vignette_extra = .{ pp.vignette.smoothness, if (pp.auto_exposure.enabled) 1.0 else 0.0, if (!taa_enabled and pp.anti_aliasing == .fxaa) 1.0 else 0.0, pre_gain },
                 .local_exposure = .{ physical_cfg.local_exposure_strength, physical_cfg.local_exposure_radius, physical_cfg.local_exposure_max_stops, 0 },
             };
             const group = try groups.get(frame_res.key(&.{ 0x9057, frame_res.bits(scene.view), frame_res.bits(bloom_view), frame_res.bits(g.exposure.view) }), .{ .layout = g.l_post, .entries = &.{
@@ -2318,7 +2482,7 @@ pub const PbrRenderer = struct {
         } });
 
         // With screen transport the lit pass also writes surface/diffuse/specular metadata; they start as "no data".
-        var lit_attachments: [4]gpu.ColorAttachment = undefined;
+        var lit_attachments: [5]gpu.ColorAttachment = undefined;
         lit_attachments[0] = .{ .target = .{ .view = hdr.view }, .load = .load };
         var lit_attachment_count: usize = 1;
         const transport: ?Gpu.Screen = if (self.screen_on) g.screen_gpu.? else null;
@@ -2327,7 +2491,11 @@ pub const PbrRenderer = struct {
             lit_attachments[1] = .{ .target = .{ .view = sc.surface.view }, .load = .clear, .clear_value = .{ .r = 0, .g = 0, .b = -1, .a = 0 } };
             lit_attachments[2] = .{ .target = .{ .view = sc.diffuse.view }, .load = .clear, .clear_value = .{ .r = 0, .g = 0, .b = 0, .a = 0 } };
             lit_attachments[3] = .{ .target = .{ .view = sc.specular.view }, .load = .clear, .clear_value = .{ .r = 0, .g = 0, .b = 0, .a = 0 } };
-            lit_attachment_count = 4;
+            lit_attachments[4] = .{ .target = .{ .view = self.motion_vectors.?.view }, .load = .clear, .clear_value = .{ .r = 0, .g = 0, .b = 0, .a = 0 } };
+            lit_attachment_count = 5;
+        } else {
+            lit_attachments[1] = .{ .target = .{ .view = self.motion_vectors.?.view }, .load = .clear, .clear_value = .{ .r = 0, .g = 0, .b = 0, .a = 0 } };
+            lit_attachment_count = 2;
         }
         try rec.beginRenderPass(.{
             .label = "pbr lit",
@@ -2383,7 +2551,11 @@ pub const PbrRenderer = struct {
             const vu = layout.PbrVertUniforms{
                 .model = qm.model_matrix,
                 .normal_matrix = util.normalMatrixFromModel(qm.model_matrix),
-                .mvp = qm.mvp_matrix,
+                .mvp = math3d.Mat4.mul(.{ .m = self.frame_data.view_proj }, .{ .m = qm.model_matrix }).m,
+                .prev_mvp = math3d.Mat4.mul(
+                    .{ .m = if (self.motion_history_valid and self.previous_camera_key == self.frame_data.camera_key) self.taa_prev_view_proj else self.frame_data.view_proj },
+                    .{ .m = qm.prev_model_matrix },
+                ).m,
                 .light_vp = .{ lp.light_vps[0].m, lp.light_vps[1].m, lp.light_vps[2].m, lp.light_vps[3].m },
                 .shadow_offset = .{ lp.normal_offset_texels, 0, 0, 0 },
                 .cascade_texel = lp.cascade_texel_world,

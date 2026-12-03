@@ -20,12 +20,14 @@ test "FrameProfilerService records per-pass timings and rolling FPS" {
     prof.recordPass("Volumetric", .volumetric, 900_000);
     prof.recordPass("Bloom", .bloom, 600_000);
     prof.recordPass("PostFX", .postfx, 400_000);
+    prof.recordPass("TAA", .taa, 300_000);
     prof.endFrame(9_700_000);
 
-    try testing.expectEqual(@as(usize, 6), prof.latestPasses().len);
+    try testing.expectEqual(@as(usize, 7), prof.latestPasses().len);
     try testing.expectEqualStrings("Shadow", prof.latestPasses()[0].nameSlice());
     try testing.expectApproxEqAbs(@as(f64, 2.2), prof.passMs(.shadow), 1e-4);
     try testing.expectApproxEqAbs(@as(f64, 3.5), prof.passMs(.forward_plus), 1e-4);
+    try testing.expectApproxEqAbs(@as(f64, 0.3), prof.passMs(.taa), 1e-4);
     try testing.expectApproxEqAbs(@as(f64, 8.7), prof.totalFrameMs(), 1e-4);
     try testing.expect(prof.fps() > 100.0);
 

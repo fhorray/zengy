@@ -173,6 +173,7 @@ pub const ViewTemporalState = struct {
         0, 0, 0, 1,
     },
     prev_camera_pos: [3]f32 = .{ 0, 0, 0 },
+    prev_camera_forward: [3]f32 = .{ 0, 0, -1 },
     prev_jitter_ndc: [2]f32 = .{ 0, 0 },
     valid_frames: u64 = 0,
     exposure_scale: f32 = 1.0,
@@ -184,6 +185,7 @@ pub const TemporalHistoryManager = struct {
     allocator: std.mem.Allocator,
     entries: std.AutoHashMapUnmanaged(u64, ViewTemporalState),
     camera_cut_distance: f32 = 5.0,
+    camera_cut_forward_dot: f32 = 0.70710677,
 
     /// Initializes an empty `TemporalHistoryManager`.
     pub fn init(allocator: std.mem.Allocator) TemporalHistoryManager {
@@ -206,6 +208,7 @@ pub const TemporalHistoryManager = struct {
         height: u32,
         clip_from_world: [16]f32,
         camera_pos: [3]f32,
+        camera_forward: [3]f32,
         jitter_ndc: [2]f32,
         exposure_scale: f32,
         force_reset: bool,
@@ -218,6 +221,7 @@ pub const TemporalHistoryManager = struct {
                 .height = height,
                 .prev_clip_from_world = clip_from_world,
                 .prev_camera_pos = camera_pos,
+                .prev_camera_forward = camera_forward,
                 .prev_jitter_ndc = jitter_ndc,
                 .valid_frames = 1,
                 .exposure_scale = exposure_scale,
@@ -231,14 +235,18 @@ pub const TemporalHistoryManager = struct {
         const dy = camera_pos[1] - st.prev_camera_pos[1];
         const dz = camera_pos[2] - st.prev_camera_pos[2];
         const moved = @sqrt(dx * dx + dy * dy + dz * dz);
+        const forward_dot = camera_forward[0] * st.prev_camera_forward[0] +
+            camera_forward[1] * st.prev_camera_forward[1] +
+            camera_forward[2] * st.prev_camera_forward[2];
         const resized = st.width != width or st.height != height;
-        const is_cut = force_reset or resized or (moved > self.camera_cut_distance);
+        const is_cut = force_reset or resized or moved > self.camera_cut_distance or forward_dot < self.camera_cut_forward_dot;
 
         const prev_snapshot = st.*;
         st.width = width;
         st.height = height;
         st.prev_clip_from_world = clip_from_world;
         st.prev_camera_pos = camera_pos;
+        st.prev_camera_forward = camera_forward;
         st.prev_jitter_ndc = jitter_ndc;
         st.exposure_scale = exposure_scale;
         st.cut_detected = is_cut;
@@ -248,6 +256,7 @@ pub const TemporalHistoryManager = struct {
             .height = st.height,
             .prev_clip_from_world = if (is_cut) clip_from_world else prev_snapshot.prev_clip_from_world,
             .prev_camera_pos = if (is_cut) camera_pos else prev_snapshot.prev_camera_pos,
+            .prev_camera_forward = if (is_cut) camera_forward else prev_snapshot.prev_camera_forward,
             .prev_jitter_ndc = if (is_cut) jitter_ndc else prev_snapshot.prev_jitter_ndc,
             .valid_frames = st.valid_frames,
             .exposure_scale = st.exposure_scale,
