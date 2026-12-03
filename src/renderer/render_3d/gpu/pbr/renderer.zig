@@ -62,6 +62,7 @@ const IblJob = struct {
     /// Half-float copy of a new HDRI, filled in slices and uploaded once complete.
     hdri_cpu: ?[]f16 = null,
     next_pixel: usize = 0,
+    sky_next_row: u32 = 0,
     sky: ?[][4]f32 = null,
     mips: [layout.ENV_MIPS]?[][4]f32 = @splat(null),
     next_level: u32 = 1,
@@ -106,10 +107,12 @@ pub const PbrRenderer = struct {
     taa_history_valid: bool = false,
     taa_pending_write: ?u8 = null,
     taa_prev_view_proj: [16]f32 = @splat(0),
+    taa_jitter_delta_uv: [2]f32 = .{ 0, 0 },
     taa_was_enabled: bool = false,
     ssao: ?Target = null,
     ssao_blur: ?Target = null,
     bloom: [layout.BLOOM_MIPS]?Target = @splat(null),
+    postfx_scratch: [2]?Target = @splat(null),
 
     // Environment lighting.
     sky_sh: ibl.SkyDiffuseSH = .{},
@@ -129,6 +132,10 @@ pub const PbrRenderer = struct {
     last_ground_albedo: [3]f32 = .{ 0, 0, 0 },
     last_solid_color: [3]f32 = .{ 0, 0, 0 },
     last_atmo_thick: f32 = -1.0,
+    last_rayleigh_scale: f32 = -1.0,
+    last_mie_scale: f32 = -1.0,
+    last_ozone_scale: f32 = -1.0,
+    last_observer_altitude: f32 = -1.0,
     last_hdri_ev: f32 = 0.0,
     last_hdri_ptr: usize = 0,
     last_hdri_hash: u64 = 0,
@@ -546,6 +553,8 @@ pub const PbrRenderer = struct {
         self.ssao = null;
         self.ssao_blur = null;
         self.bloom = @splat(null);
+        for (self.postfx_scratch) |target| if (target) |t| self.destroyTarget(device, t);
+        self.postfx_scratch = @splat(null);
         if (self.vol_target) |t| self.destroyTarget(device, t);
         self.vol_target = null;
         for (self.vol_history) |h| if (h) |t| self.destroyTarget(device, t);
@@ -616,6 +625,15 @@ pub const PbrRenderer = struct {
         self.taa_depth = depths;
         self.taa_history_read = 0;
         self.taa_history_valid = false;
+    }
+
+    fn ensurePostTargets(self: *PbrRenderer, device: gpu.GpuDevice, w: u32, h: u32) !void {
+        if (self.postfx_scratch[0]) |first| if (first.width == w and first.height == h) return;
+        var targets: [2]?Target = @splat(null);
+        errdefer for (targets) |target| if (target) |t| self.destroyTarget(device, t);
+        for (0..2) |i| targets[i] = try newTarget(device, w, h, hdr_format, "postfx scratch");
+        for (self.postfx_scratch) |target| if (target) |t| self.destroyTarget(device, t);
+        self.postfx_scratch = targets;
     }
 
     // --------------------------------------------------------------------------------------------
@@ -701,28 +719,54 @@ pub const PbrRenderer = struct {
             },
             .sky => {
                 const has_hdri = sky_cfg.kind == .hdri and sky_cfg.hdri_pixels != null and sky_cfg.hdri_width > 0 and sky_cfg.hdri_height > 0;
-                const sky_f32: [][4]f32 = if (has_hdri) blk: {
-                    const ds = try ibl.downsampleEquirectRgba32f(self.allocator, sky_cfg.hdri_pixels.?, sky_cfg.hdri_width, sky_cfg.hdri_height, layout.ENV_W, layout.ENV_H);
-                    errdefer self.allocator.free(ds);
-                    // Same rotation as the sky shader, so reflections and the visible sky agree.
-                    try ibl.rotateEquirectColumns(self.allocator, ds, layout.ENV_W, layout.ENV_H, sky_cfg.hdri_rotation_rad / (2.0 * std.math.pi));
-                    const ev_scale = std.math.pow(f32, 2.0, sky_cfg.hdri_exposure_ev);
-                    if (@abs(ev_scale - 1.0) > 1e-4) {
-                        for (ds) |*px_val| {
-                            px_val[0] *= ev_scale;
-                            px_val[1] *= ev_scale;
-                            px_val[2] *= ev_scale;
+                if (!has_hdri and sky_cfg.kind == .physical and budget == .sliced) {
+                    if (job.sky == null) {
+                        job.sky = try self.allocator.alloc([4]f32, @as(usize, layout.ENV_W) * layout.ENV_H);
+                        @memset(job.sky.?, .{ 0, 0, 0, 0 });
+                        if (job.analytic_sun and sky_cfg.sun_disk != .none) {
+                            job.sky_no_sun = try self.allocator.alloc([4]f32, @as(usize, layout.ENV_W) * layout.ENV_H);
+                            @memset(job.sky_no_sun.?, .{ 0, 0, 0, 0 });
                         }
                     }
-                    break :blk ds;
-                } else try ibl.generateProceduralEquirectSky(self.allocator, sky_cfg, job.sun_dir, job.sun_col, job.sun_int, layout.ENV_W, layout.ENV_H);
-                job.sky = sky_f32;
-                if (job.analytic_sun and !has_hdri and sky_cfg.sun_disk != .none) {
-                    job.sky_no_sun = try ibl.generateProceduralEquirectSky(self.allocator, sky_cfg, job.sun_dir, job.sun_col, 0.0, layout.ENV_W, layout.ENV_H);
+                    const row_end = @min(job.sky_next_row + 8, layout.ENV_H);
+                    ibl.fillPhysicalAtmosphereEquirectSky(job.sky.?, sky_cfg, job.sun_dir, job.sun_col, job.sun_int, layout.ENV_W, layout.ENV_H, job.sky_next_row, row_end, true);
+                    if (job.sky_no_sun) |no_sun| {
+                        ibl.fillPhysicalAtmosphereEquirectSky(no_sun, sky_cfg, job.sun_dir, job.sun_col, job.sun_int, layout.ENV_W, layout.ENV_H, job.sky_next_row, row_end, false);
+                    }
+                    job.sky_next_row = row_end;
+                    if (row_end < layout.ENV_H) return;
+                    job.mips[0] = try self.allocator.dupe([4]f32, job.sky.?);
+                    job.next_level = 1;
+                    job.stage = .mips;
+                } else {
+                    const sky_f32: [][4]f32 = if (has_hdri) blk: {
+                        const ds = try ibl.downsampleEquirectRgba32f(self.allocator, sky_cfg.hdri_pixels.?, sky_cfg.hdri_width, sky_cfg.hdri_height, layout.ENV_W, layout.ENV_H);
+                        errdefer self.allocator.free(ds);
+                        // Same rotation as the sky shader, so reflections and the visible sky agree.
+                        try ibl.rotateEquirectColumns(self.allocator, ds, layout.ENV_W, layout.ENV_H, sky_cfg.hdri_rotation_rad / (2.0 * std.math.pi));
+                        const ev_scale = std.math.pow(f32, 2.0, sky_cfg.hdri_exposure_ev);
+                        if (@abs(ev_scale - 1.0) > 1e-4) {
+                            for (ds) |*px_val| {
+                                px_val[0] *= ev_scale;
+                                px_val[1] *= ev_scale;
+                                px_val[2] *= ev_scale;
+                            }
+                        }
+                        break :blk ds;
+                    } else if (sky_cfg.kind == .physical) blk: {
+                        break :blk try ibl.generatePhysicalAtmosphereEquirectSky(self.allocator, sky_cfg, job.sun_dir, job.sun_col, job.sun_int, layout.ENV_W, layout.ENV_H, true);
+                    } else try ibl.generateProceduralEquirectSky(self.allocator, sky_cfg, job.sun_dir, job.sun_col, job.sun_int, layout.ENV_W, layout.ENV_H);
+                    job.sky = sky_f32;
+                    if (job.analytic_sun and !has_hdri and sky_cfg.sun_disk != .none) {
+                        job.sky_no_sun = if (sky_cfg.kind == .physical)
+                            try ibl.generatePhysicalAtmosphereEquirectSky(self.allocator, sky_cfg, job.sun_dir, job.sun_col, job.sun_int, layout.ENV_W, layout.ENV_H, false)
+                        else
+                            try ibl.generateProceduralEquirectSky(self.allocator, sky_cfg, job.sun_dir, job.sun_col, 0.0, layout.ENV_W, layout.ENV_H);
+                    }
+                    job.mips[0] = try self.allocator.dupe([4]f32, sky_f32);
+                    job.next_level = 1;
+                    job.stage = .mips;
                 }
-                job.mips[0] = try self.allocator.dupe([4]f32, sky_f32);
-                job.next_level = 1;
-                job.stage = .mips;
             },
             .mips => {
                 const sky_f32 = job.sky.?;
@@ -1026,11 +1070,17 @@ pub const PbrRenderer = struct {
                 force_reset,
             );
             self.taa_prev_view_proj = temporal_state.prev_clip_from_world;
+            self.taa_jitter_delta_uv = .{
+                (jitter.ndc[0] - temporal_state.prev_jitter_ndc[0]) * 0.5,
+                -(jitter.ndc[1] - temporal_state.prev_jitter_ndc[1]) * 0.5,
+            };
             if (temporal_state.cut_detected) {
                 self.taa_history_valid = false;
                 self.motion_history_valid = false;
+                self.taa_jitter_delta_uv = .{ 0, 0 };
             }
         } else {
+            self.taa_jitter_delta_uv = .{ 0, 0 };
             if (self.taa_was_enabled) self.taa_history_valid = false;
             self.taa_prev_view_proj = if (self.motion_history_valid and self.previous_camera_key == self.frame_data.camera_key)
                 self.previous_view_proj
@@ -1050,6 +1100,9 @@ pub const PbrRenderer = struct {
 
         const hdr = self.hdr.?;
         const pp = self.frame_data.post_process;
+        const motion_blur_enabled = pp.motion_blur.enabled and self.motion_history_valid;
+        const dof_enabled = pp.depth_of_field.enabled;
+        if (motion_blur_enabled or dof_enabled) try self.ensurePostTargets(device, tex_w, tex_h);
         const prepass_ran = pp.ssao.enabled or pp.contact_shadows.enabled;
         const physical_cfg = pp.auto_exposure.physical;
         const pre_log2: f32 = if (physical_cfg.enabled and std.math.isFinite(physical_cfg.pre_exposure_stops))
@@ -1110,7 +1163,7 @@ pub const PbrRenderer = struct {
         const hdri_ptr: usize = if (sky_cfg.hdri_pixels) |px| @intFromPtr(px.ptr) else 0;
         const hdri_hash = util.hdriSampleHash(sky_cfg.hdri_pixels);
         const dsun = @abs(sun_dir[0] - self.last_sun_dir[0]) + @abs(sun_dir[1] - self.last_sun_dir[1]) + @abs(sun_dir[2] - self.last_sun_dir[2]);
-        const sun_moved_enough = (sky_cfg.kind == .procedural) and (dsun > 0.15 or !std.mem.eql(f32, &self.last_sun_col, &sun_col) or @abs(sun_int - self.last_sun_int) > 0.15);
+        const sun_moved_enough = (sky_cfg.kind == .procedural or sky_cfg.kind == .physical) and (dsun > 0.15 or !std.mem.eql(f32, &self.last_sun_col, &sun_col) or @abs(sun_int - self.last_sun_int) > 0.15);
         const analytic_sun = dirs.len > 0 and !pp.quality.sun_in_ibl_diffuse;
         const sky_changed = !self.ibl_initialized or
             self.last_analytic_sun != analytic_sun or
@@ -1123,6 +1176,10 @@ pub const PbrRenderer = struct {
             !std.mem.eql(f32, &self.last_ground_albedo, &sky_cfg.ground_albedo) or
             !std.mem.eql(f32, &self.last_solid_color, &sky_cfg.solid_color) or
             self.last_atmo_thick != sky_cfg.atmosphere_thickness or
+            self.last_rayleigh_scale != sky_cfg.rayleigh_scale or
+            self.last_mie_scale != sky_cfg.mie_scale or
+            self.last_ozone_scale != sky_cfg.ozone_scale or
+            self.last_observer_altitude != sky_cfg.observer_altitude_m or
             self.last_hdri_ev != sky_cfg.hdri_exposure_ev or
             hdri_ptr != self.last_hdri_ptr or
             hdri_hash != self.last_hdri_hash or
@@ -1146,6 +1203,10 @@ pub const PbrRenderer = struct {
             self.last_ground_albedo = sky_cfg.ground_albedo;
             self.last_solid_color = sky_cfg.solid_color;
             self.last_atmo_thick = sky_cfg.atmosphere_thickness;
+            self.last_rayleigh_scale = sky_cfg.rayleigh_scale;
+            self.last_mie_scale = sky_cfg.mie_scale;
+            self.last_ozone_scale = sky_cfg.ozone_scale;
+            self.last_observer_altitude = sky_cfg.observer_altitude_m;
             self.last_hdri_ev = sky_cfg.hdri_exposure_ev;
             self.last_hdri_ptr = hdri_ptr;
             self.last_hdri_hash = hdri_hash;
@@ -1186,6 +1247,8 @@ pub const PbrRenderer = struct {
                 .enable_screen_transport = self.screen_on,
                 .enable_volumetric = volumetric_active,
                 .enable_taa = taa_enabled,
+                .enable_motion_blur = motion_blur_enabled,
+                .enable_depth_of_field = dof_enabled,
                 .enable_auto_exposure = pp.auto_exposure.enabled,
                 .enable_bloom = pp.bloom.enabled,
             });
@@ -1563,7 +1626,8 @@ pub const PbrRenderer = struct {
             const sky_mode: f32 = switch (sky.kind) {
                 .procedural => 0.0,
                 .solid_color => 1.0,
-                .hdri => 2.0,
+                .physical => 2.0,
+                .hdri => 3.0,
             };
             const sky_u = layout.SkyUniforms{
                 .inv_view_proj = util.invertMat4(self.frame_data.view_proj),
@@ -1579,7 +1643,7 @@ pub const PbrRenderer = struct {
                 .sun_col_intensity = .{ sun_col[0], sun_col[1], sun_col[2], if (sky.kind == .hdri) sky.hdri_exposure_ev else sun_int },
                 .hdri_rotation = .{ sky.hdri_rotation_rad / (2.0 * std.math.pi), pre_gain, 0, 0 },
             };
-            const sky_view = if (self.hdri_texture) |t| t.view else g.black.view;
+            const sky_view = if (sky.kind == .physical) g.env_prefilter.view else if (self.hdri_texture) |t| t.view else g.black.view;
             const sky_group = try groups.get(frame_res.key(&.{ 0x5b79, frame_res.bits(sky_view) }), .{ .layout = g.l_sky, .entries = &.{
                 .{ .binding = 0, .resource = .{ .texture_view = sky_view } },
                 .{ .binding = 32, .resource = .{ .sampler = g.ibl } },
@@ -1687,6 +1751,72 @@ pub const PbrRenderer = struct {
             try rec.endRenderPass();
             scene = resolved_color;
             self.taa_pending_write = @intCast(write_idx);
+        }
+
+        var post_scratch_write: usize = 0;
+        if (motion_blur_enabled) {
+            if (graph_execution) |*execution| try execution.executePass(.motion_blur);
+            const effects = try g.ensurePostEffects(ring.buffer);
+            const target = self.postfx_scratch[post_scratch_write].?;
+            post_scratch_write = 1 - post_scratch_write;
+            const group = try groups.get(frame_res.key(&.{ 0x4d424c, frame_res.bits(scene.view), frame_res.bits(self.motion_vectors.?.view), frame_res.bits(depth_view) }), .{ .layout = effects.l_motion, .entries = &.{
+                .{ .binding = 0, .resource = .{ .texture_view = scene.view } },
+                .{ .binding = 1, .resource = .{ .texture_view = self.motion_vectors.?.view } },
+                .{ .binding = 2, .resource = .{ .texture_view = depth_view } },
+            } });
+            const nf = cluster.perspectiveNearFar(self.frame_data.proj_matrix) orelse cluster.NearFar{ .near = 0.1, .far = 200.0 };
+            const params = layout.MotionBlurParams{
+                .dimensions = .{ @floatFromInt(tex_w), @floatFromInt(tex_h), 0, 0 },
+                .motion = .{
+                    self.taa_jitter_delta_uv[0],
+                    self.taa_jitter_delta_uv[1],
+                    std.math.clamp(pp.motion_blur.shutter_angle, 0.0, 360.0) / 360.0,
+                    std.math.clamp(pp.motion_blur.max_radius_pixels, 0.0, 64.0),
+                },
+                .quality = .{ @floatFromInt(std.math.clamp(pp.motion_blur.sample_count, 4, 16)), nf.near, nf.far, 0 },
+            };
+            const attachments = [_]gpu.ColorAttachment{.{ .target = .{ .view = target.view }, .load = .clear }};
+            try rec.beginRenderPass(.{ .label = "motion blur", .color_attachments = &attachments });
+            try rec.setRenderPipeline(effects.motion_blur);
+            try rec.setBindGroup(0, group, &.{});
+            try rec.setBindGroup(1, effects.g_u_motion, &.{try ring.pushValue(params)});
+            try rec.draw(3, 1, 0, 0);
+            try rec.endRenderPass();
+            scene = target;
+        }
+        if (dof_enabled) {
+            if (graph_execution) |*execution| try execution.executePass(.depth_of_field);
+            const effects = try g.ensurePostEffects(ring.buffer);
+            const target = self.postfx_scratch[post_scratch_write].?;
+            post_scratch_write = 1 - post_scratch_write;
+            const group = try groups.get(frame_res.key(&.{ 0x444f46, frame_res.bits(scene.view), frame_res.bits(depth_view) }), .{ .layout = effects.l_dof, .entries = &.{
+                .{ .binding = 0, .resource = .{ .texture_view = scene.view } },
+                .{ .binding = 1, .resource = .{ .texture_view = depth_view } },
+            } });
+            const nf = cluster.perspectiveNearFar(self.frame_data.proj_matrix) orelse cluster.NearFar{ .near = 0.1, .far = 200.0 };
+            const params = layout.DepthOfFieldParams{
+                .dimensions = .{ @floatFromInt(tex_w), @floatFromInt(tex_h), 0, 0 },
+                .lens = .{
+                    std.math.clamp(pp.depth_of_field.focal_length_mm, 1.0, 200.0),
+                    std.math.clamp(pp.depth_of_field.focus_distance_m, 0.1, 10_000.0),
+                    std.math.clamp(pp.depth_of_field.f_stop, 0.7, 32.0),
+                    std.math.clamp(pp.depth_of_field.sensor_width_mm, 1.0, 100.0),
+                },
+                .quality = .{
+                    std.math.clamp(pp.depth_of_field.max_radius_pixels, 0.0, 48.0),
+                    nf.near,
+                    nf.far,
+                    @floatFromInt(std.math.clamp(pp.depth_of_field.sample_count, 4, 16)),
+                },
+            };
+            const attachments = [_]gpu.ColorAttachment{.{ .target = .{ .view = target.view }, .load = .clear }};
+            try rec.beginRenderPass(.{ .label = "depth of field", .color_attachments = &attachments });
+            try rec.setRenderPipeline(effects.depth_of_field);
+            try rec.setBindGroup(0, group, &.{});
+            try rec.setBindGroup(1, effects.g_u_dof, &.{try ring.pushValue(params)});
+            try rec.draw(3, 1, 0, 0);
+            try rec.endRenderPass();
+            scene = target;
         }
 
         // 4. Automatic exposure: luminance histogram, then adaptation into the 1x1 exposure texture.

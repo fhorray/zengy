@@ -749,6 +749,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
     visual_pbr_mod.addImport("engine", engine_mod);
     visual_pbr_mod.addImport("zengy", mods.zengy_mod);
+    visual_pbr_mod.addImport("window", window_mod);
     visual_pbr_mod.addImport("window_sdl3", window_sdl3_mod);
     visual_pbr_mod.addImport("graphics", graphics_mod);
     visual_pbr_mod.addImport("testing_sdk", testing_sdk_mod);
@@ -760,6 +761,9 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     visual_pbr_mod.addImport("camera", camera_mod);
     visual_pbr_mod.addImport("render_3d", render_3d_mod);
     visual_pbr_mod.addImport("gizmos", gizmos_mod);
+    visual_pbr_mod.addImport("ui_core", ui_core_mod);
+    visual_pbr_mod.addImport("ui_widgets", ui_widgets_mod);
+    visual_pbr_mod.addImport("ui_plume", ui_plume_mod);
 
     const visual_pbr_exe = b.addExecutable(.{
         .name = "visual-pbr",

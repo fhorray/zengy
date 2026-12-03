@@ -107,6 +107,8 @@ test "PassGraph compiles Forward+ schedule via RecordingBackend and rejects inva
         .enable_screen_transport = true,
         .enable_volumetric = true,
         .enable_taa = true,
+        .enable_motion_blur = true,
+        .enable_depth_of_field = true,
         .enable_bloom = true,
     });
     defer graph.deinit();
@@ -114,7 +116,7 @@ test "PassGraph compiles Forward+ schedule via RecordingBackend and rejects inva
     try svc.executeGraphForView(view, &graph);
     try testing.expectEqual(@as(u64, 1), rec.frames_begun);
     try testing.expectEqual(@as(u64, 1), rec.frames_ended);
-    try testing.expectEqual(@as(usize, 12), rec.recorded_passes.items.len);
+    try testing.expectEqual(@as(usize, 14), rec.recorded_passes.items.len);
     try testing.expectEqualStrings("Shadow", rec.recorded_passes.items[0].pass_name);
     try testing.expectEqual(prism.PassKind.shadows, rec.recorded_passes.items[0].pass_kind);
     try testing.expectEqualStrings("Local Shadows", rec.recorded_passes.items[1].pass_name);
@@ -127,9 +129,13 @@ test "PassGraph compiles Forward+ schedule via RecordingBackend and rejects inva
     try testing.expectEqualStrings("Volumetric", rec.recorded_passes.items[7].pass_name);
     try testing.expectEqualStrings("Temporal Resolve", rec.recorded_passes.items[8].pass_name);
     try testing.expectEqual(prism.PassKind.temporal_resolve, rec.recorded_passes.items[8].pass_kind);
-    try testing.expectEqualStrings("Auto Exposure", rec.recorded_passes.items[9].pass_name);
-    try testing.expectEqualStrings("Bloom", rec.recorded_passes.items[10].pass_name);
-    try testing.expectEqualStrings("PostFX", rec.recorded_passes.items[11].pass_name);
+    try testing.expectEqualStrings("Motion Blur", rec.recorded_passes.items[9].pass_name);
+    try testing.expectEqual(prism.PassKind.motion_blur, rec.recorded_passes.items[9].pass_kind);
+    try testing.expectEqualStrings("Depth of Field", rec.recorded_passes.items[10].pass_name);
+    try testing.expectEqual(prism.PassKind.depth_of_field, rec.recorded_passes.items[10].pass_kind);
+    try testing.expectEqualStrings("Auto Exposure", rec.recorded_passes.items[11].pass_name);
+    try testing.expectEqualStrings("Bloom", rec.recorded_passes.items[12].pass_name);
+    try testing.expectEqualStrings("PostFX", rec.recorded_passes.items[13].pass_name);
 
     var ordered = try svc.beginGraphForView(view, &graph);
     try testing.expectError(error.UnexpectedPassKind, ordered.executePass(.post_process));

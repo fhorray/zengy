@@ -46,6 +46,8 @@ const sh = struct {
     const bloom_up_fs = @embedFile("../shaders/bloom_upsample_fs.wgsl");
     const postfx_fs = @embedFile("../shaders/postfx_fs.wgsl");
     const taa_resolve_fs = @embedFile("../shaders/taa_resolve_fs.wgsl");
+    const motion_blur_fs = @embedFile("../shaders/motion_blur_fs.wgsl");
+    const depth_of_field_fs = @embedFile("../shaders/depth_of_field_fs.wgsl");
     const pbr_screen_fs = @embedFile("../shaders/pbr_screen_fs.wgsl");
     const screen_transport_fs = @embedFile("../shaders/screen_transport_fs.wgsl");
     const hiz_reduce_cs = @embedFile("../shaders/hiz_reduce_cs.wgsl");
@@ -207,6 +209,8 @@ pub const Gpu = struct {
 
     /// TAA resolve pipeline, created on first use.
     taa_gpu: ?Taa = null,
+    /// Motion blur and depth of field are created only when requested.
+    post_effects: ?PostEffects = null,
 
     // Post-process pipeline depends on the frame target format.
     postfx_pl: gpu.PipelineLayoutHandle = undefined,
@@ -271,6 +275,16 @@ pub const Gpu = struct {
         resolve: gpu.RenderPipelineHandle,
         l_resolve: gpu.BindGroupLayoutHandle,
         g_u_resolve: gpu.BindGroupHandle,
+    };
+
+    /// On-demand full-resolution post effects that operate on HDR color and scene depth.
+    pub const PostEffects = struct {
+        motion_blur: gpu.RenderPipelineHandle,
+        l_motion: gpu.BindGroupLayoutHandle,
+        g_u_motion: gpu.BindGroupHandle,
+        depth_of_field: gpu.RenderPipelineHandle,
+        l_dof: gpu.BindGroupLayoutHandle,
+        g_u_dof: gpu.BindGroupHandle,
     };
 
     pub fn init(allocator: std.mem.Allocator, device: gpu.GpuDevice) !*Gpu {
@@ -747,6 +761,51 @@ pub const Gpu = struct {
             .g_u_resolve = try self.ringGroup(l_u_resolve, ring_buffer, @sizeOf(layout.TaaParams)),
         };
         return &self.taa_gpu.?;
+    }
+
+    /// Builds the optional motion blur and depth-of-field pipelines on first use.
+    pub fn ensurePostEffects(self: *Gpu, ring_buffer: gpu.BufferHandle) !*const PostEffects {
+        if (self.post_effects) |*effects| return effects;
+        const checkpoint = self.tracked.items.len;
+        errdefer self.rollbackTracked(checkpoint);
+        const f = frag;
+        const l_motion = try self.newLayout(&.{
+            tex(0, .unfilterable, f),
+            tex(1, .unfilterable, f),
+            tex(2, .depth, f),
+        });
+        const l_motion_u = try self.newLayout(&.{ubo(0, @sizeOf(layout.MotionBlurParams), f)});
+        const motion_pl = try self.newPipelineLayout(&.{ l_motion, l_motion_u });
+        const motion_blur = try self.newRender(.{
+            .label = "motion blur",
+            .layout = motion_pl,
+            .shader = self.m_fullscreen_vs,
+            .fragment_shader = try self.newShader("motion blur fs", sh.motion_blur_fs),
+            .vertex_entry = "main",
+            .fragment_entry = "main",
+            .color_targets = &.{.{ .format = hdr_format }},
+        });
+        const l_dof = try self.newLayout(&.{ tex(0, .unfilterable, f), tex(1, .depth, f) });
+        const l_dof_u = try self.newLayout(&.{ubo(0, @sizeOf(layout.DepthOfFieldParams), f)});
+        const dof_pl = try self.newPipelineLayout(&.{ l_dof, l_dof_u });
+        const depth_of_field = try self.newRender(.{
+            .label = "depth of field",
+            .layout = dof_pl,
+            .shader = self.m_fullscreen_vs,
+            .fragment_shader = try self.newShader("depth of field fs", sh.depth_of_field_fs),
+            .vertex_entry = "main",
+            .fragment_entry = "main",
+            .color_targets = &.{.{ .format = hdr_format }},
+        });
+        self.post_effects = .{
+            .motion_blur = motion_blur,
+            .l_motion = l_motion,
+            .g_u_motion = try self.ringGroup(l_motion_u, ring_buffer, @sizeOf(layout.MotionBlurParams)),
+            .depth_of_field = depth_of_field,
+            .l_dof = l_dof,
+            .g_u_dof = try self.ringGroup(l_dof_u, ring_buffer, @sizeOf(layout.DepthOfFieldParams)),
+        };
+        return &self.post_effects.?;
     }
 
     /// Returns the post-process pipeline for `format`, rebuilding it if the target format changed.

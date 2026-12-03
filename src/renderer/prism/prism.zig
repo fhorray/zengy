@@ -77,6 +77,8 @@ pub const ForwardPlusGraphOptions = struct {
     enable_screen_transport: bool = false,
     enable_volumetric: bool = false,
     enable_taa: bool = false,
+    enable_motion_blur: bool = false,
+    enable_depth_of_field: bool = false,
     enable_auto_exposure: bool = true,
     enable_bloom: bool = true,
 };
@@ -288,6 +290,15 @@ const TAA_ACC = [_]pass_graph.PassResourceAccess{
     .{ .resource = 10, .usage = .read_write },
     .{ .resource = 11, .usage = .read_write },
 };
+const MOTION_BLUR_ACC = [_]pass_graph.PassResourceAccess{
+    .{ .resource = 3, .usage = .read_write },
+    .{ .resource = 1, .usage = .read },
+    .{ .resource = 9, .usage = .read },
+};
+const DEPTH_OF_FIELD_ACC = [_]pass_graph.PassResourceAccess{
+    .{ .resource = 3, .usage = .read_write },
+    .{ .resource = 1, .usage = .read },
+};
 const SCREEN_ACC = [_]pass_graph.PassResourceAccess{
     .{ .resource = 3, .usage = .read_write },
 };
@@ -350,6 +361,8 @@ pub fn buildDefaultForwardPlusGraph(allocator: std.mem.Allocator, opts: ForwardP
     });
     _ = try g.addPass(.{ .name = "Volumetric", .kind = .volumetric, .scope = .view, .enabled = opts.enable_volumetric, .accesses = &VOL_ACC });
     _ = try g.addPass(.{ .name = "Temporal Resolve", .kind = .temporal_resolve, .scope = .view, .enabled = opts.enable_taa, .accesses = &TAA_ACC });
+    _ = try g.addPass(.{ .name = "Motion Blur", .kind = .motion_blur, .scope = .view, .enabled = opts.enable_motion_blur, .accesses = &MOTION_BLUR_ACC });
+    _ = try g.addPass(.{ .name = "Depth of Field", .kind = .depth_of_field, .scope = .view, .enabled = opts.enable_depth_of_field, .accesses = &DEPTH_OF_FIELD_ACC });
     _ = try g.addPass(.{
         .name = "Auto Exposure",
         .kind = .auto_exposure,

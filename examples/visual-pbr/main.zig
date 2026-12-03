@@ -1,16 +1,8 @@
 //! Visual PBR, Shadows, Sky, Compute Auto Exposure, Bloom & Tonemapping Demo (`examples/visual-pbr/main.zig`).
 //!
 //! Controls:
-//! - W/A/S/D (+Shift sprint, Q/E down/up) + Right-Click Drag: Fly FreeCamera
-//! - 1 / 2 / 3 / 4 / 5: Tonemapper (AgX Base, AgX Punchy, ACES, PBR Neutral, Neutral)
-//! - X: Toggle Compute Auto Exposure
-//! - B: Toggle HDR Bloom
-//! - F: Toggle Atmospheric Distance Fog
-//! - G: Toggle Directional CSM Shadows
-//! - O: Toggle Screen-Space Ambient Occlusion (SSAO)
-//! - N: Cycle Sky Brightness (HDRI -> Day -> Dusk -> Night)
-//! - V: Toggle Vignette
-//! - R: Toggle Sun Rotation (Day/Sunset cycle)
+//! - F1: Show/hide the Plume rendering controls
+//! - W/A/S/D (+Shift sprint, Q/E down/up) + Right-Click Drag: Fly FreeCamera (when panel is hidden)
 //!
 //! Run with: `zig build run-visual-pbr`
 //!
@@ -32,6 +24,10 @@ const input_sdl3 = @import("input_sdl3");
 const camera = @import("camera");
 const render_3d = @import("render_3d");
 const gizmos = @import("gizmos");
+const window = @import("window");
+const ui_core = @import("ui_core");
+const ui_widgets = @import("ui_widgets");
+const ui_plume = @import("ui_plume");
 
 const testing_sdk = @import("testing_sdk");
 const capture = testing_sdk.render_regression;
@@ -42,6 +38,18 @@ const SKY_HDR_BYTES = @embedFile("assets/sky.hdr");
 const PbrDemoState = struct {
     app: *engine.App,
     gfx: *graphics.GraphicsDeviceService,
+    input_service: *window.InputService,
+    window_service: *window.WindowService,
+    tree: *ui_core.UiTree,
+    widget_manager: *ui_widgets.WidgetManager,
+    theme: *ui_plume.UiTheme,
+    plume_root: usize,
+    plume_visible: bool = true,
+    plume_toggles: [12]ui_plume.controls.toggles.ToggleVisualMeta = undefined,
+    plume_sliders: [8]ui_plume.controls.inputs.SliderVisualMeta = undefined,
+    tonemap_buttons: [5]ui_plume.controls.button.ButtonStyleMeta = undefined,
+    sky_buttons: [4]ui_plume.controls.button.ButtonStyleMeta = undefined,
+    camera_buttons: [2]ui_plume.controls.button.ButtonStyleMeta = undefined,
     rt: graphics.RenderTargetHandle,
     cam_entity: engine.EntityHandle,
     sun_entity: engine.EntityHandle,
@@ -86,7 +94,7 @@ const MAX_DIFF_FRACTION: f64 = 0.002;
 /// Luma margin (0-255) by which a pixel must exceed all 8 neighbours to count as a speckle.
 const SPECKLE_MARGIN: f32 = 40;
 
-const Pose = enum { gallery, vol_room, closeup, materials };
+const Pose = enum { gallery, vol_room, closeup, materials, sky };
 
 const Scenario = struct {
     name: []const u8,
@@ -98,6 +106,11 @@ const Scenario = struct {
     aa: bool = true,
     /// Use Prism's temporal anti-aliasing for this scenario.
     taa: bool = false,
+    physical_sky: bool = false,
+    motion_blur: bool = false,
+    depth_of_field: bool = false,
+    continuous_motion: bool = false,
+    continuous_camera_motion: bool = false,
     sky_preset: u8 = 0,
     /// Render with `RenderQuality.reuse_depth_prepass`.
     reuse_depth: bool = false,
@@ -199,6 +212,10 @@ const SCENARIOS = [_]Scenario{
     .{ .name = "gallery_temporal", .temporal = true, .stability = true, .max_delta = 16, .golden_of = "gallery_default" },
     // Stage 02: move the camera through the gallery, settle, then compare a stable TAA frame with its golden.
     .{ .name = "gallery_taa_camera_motion", .taa = true, .fog = false, .shake = true, .stability = true, .max_stability_fraction = 0.02, .max_stability_delta = 160 },
+    // Phase 03: physical sky and opt-in cinematic effects. Motion blur keeps a small caster moving during capture.
+    .{ .name = "gallery_physical_atmosphere", .pose = .sky, .physical_sky = true, .sky_preset = 2, .sliced_ibl = true, .fog = false },
+    .{ .name = "gallery_motion_blur", .motion_blur = true, .continuous_camera_motion = true, .fog = false },
+    .{ .name = "gallery_depth_of_field", .depth_of_field = true, .fog = false },
     // Phase 5: shadow scalability. Prioritisation and the cache must not change the picture; adaptive tiles change
     // it only slightly; normal offset and PCSS change it on purpose and own goldens.
     .{ .name = "gallery_shadow_prioritize", .shadow_prioritize = true, .golden_of = "gallery_default" },
@@ -525,6 +542,96 @@ fn resetFreeCamera(ctx: *engine.SystemContext, st: *PbrDemoState) void {
     if (ctx.world.get(st.cam_entity, camera.FreeCamera)) |fc| fc.state.initialized = false;
 }
 
+fn addPbrLabel(tree: *ui_core.UiTree, parent: usize, text: []const u8, scale: f32) !void {
+    _ = try tree.createNode(parent, .{ .id = "", .kind = .label, .text = text, .style = .{ .min_height = 18, .padding = 1, .font_scale = scale, .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 } } });
+}
+
+fn addPbrToggle(st: *PbrDemoState, index: usize, label: []const u8, tag: []const u8, checked: bool) !void {
+    const row = try st.tree.createNode(st.plume_root, .{ .id = "", .kind = .panel, .style = .{ .direction = .row, .align_items = .center, .justify_content = .space_between, .min_height = 26, .padding = 0, .gap = 8, .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 } } });
+    try addPbrLabel(st.tree, row, label, 1.65);
+    st.plume_toggles[index] = try ui_plume.controls.toggles.toggleSwitch(st.tree, st.widget_manager, st.theme, row, .{ .checked = checked, .tag = tag });
+}
+
+fn addPbrSlider(st: *PbrDemoState, index: usize, label: []const u8, tag: []const u8, value: f64, min: f64, max: f64, step: f64, precision: u8) !void {
+    try addPbrLabel(st.tree, st.plume_root, label, 1.55);
+    st.plume_sliders[index] = try ui_plume.controls.inputs.slider(st.tree, st.widget_manager, st.theme, st.plume_root, .{ .value = value, .min = min, .max = max, .step = step, .precision = precision, .tag = tag });
+}
+
+fn createPbrControlPanel(st: *PbrDemoState) !void {
+    st.plume_root = try st.tree.createNode(null, .{
+        .id = "pbr-render-controls",
+        .kind = .panel,
+        .scrollable = true,
+        .style = .{
+            .position = .absolute,
+            .top = 16,
+            .right = 16,
+            .width = 360,
+            .max_height = 688,
+            .padding = 14,
+            .gap = 5,
+            .layer = .overlay,
+            .clip_children = true,
+            .bg_color = st.theme.color(.window_bg, .higher),
+            .border_color = st.theme.color(.field_border, .higher),
+            .border_widths = .{ 1, 1, 1, 1 },
+        },
+    });
+    try addPbrLabel(st.tree, st.plume_root, "Rendering Controls", 2.4);
+    try addPbrLabel(st.tree, st.plume_root, "F1 hides · hold RMB and WASD/QE to fly · scroll", 1.35);
+
+    const camera_row = try st.tree.createNode(st.plume_root, .{ .id = "", .kind = .panel, .style = .{ .direction = .row, .gap = 4, .padding = 0, .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 } } });
+    st.camera_buttons[0] = try ui_plume.controls.button.button(st.tree, st.widget_manager, st.theme, camera_row, .{ .label = "Effect test view", .width_spec = .{ .grow = 1 }, .tag = "effect_view" });
+    st.camera_buttons[1] = try ui_plume.controls.button.button(st.tree, st.widget_manager, st.theme, camera_row, .{ .label = "Reset view", .width_spec = .{ .grow = 1 }, .tag = "reset_view" });
+
+    try addPbrLabel(st.tree, st.plume_root, "Tonemapping", 1.8);
+    const tm_row = try st.tree.createNode(st.plume_root, .{ .id = "", .kind = .panel, .style = .{ .direction = .row, .gap = 3, .padding = 0, .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 } } });
+    const tm_labels = [_][]const u8{ "AgX", "Punchy", "ACES", "PBR", "Neutral" };
+    for (tm_labels, 0..) |label, i| st.tonemap_buttons[i] = try ui_plume.controls.button.button(st.tree, st.widget_manager, st.theme, tm_row, .{ .label = label, .width_spec = .{ .grow = 1 }, .tag = switch (i) {
+        0 => "tonemap_0",
+        1 => "tonemap_1",
+        2 => "tonemap_2",
+        3 => "tonemap_3",
+        else => "tonemap_4",
+    } });
+
+    try addPbrLabel(st.tree, st.plume_root, "Environment and lighting", 1.8);
+    const sky_row = try st.tree.createNode(st.plume_root, .{ .id = "", .kind = .panel, .style = .{ .direction = .row, .gap = 3, .padding = 0, .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 } } });
+    const sky_labels = [_][]const u8{ "HDRI", "Day", "Dusk", "Night" };
+    for (sky_labels, 0..) |label, i| st.sky_buttons[i] = try ui_plume.controls.button.button(st.tree, st.widget_manager, st.theme, sky_row, .{ .label = label, .width_spec = .{ .grow = 1 }, .tag = switch (i) {
+        0 => "sky_0",
+        1 => "sky_1",
+        2 => "sky_2",
+        else => "sky_3",
+    } });
+
+    try addPbrToggle(st, 0, "Compute auto exposure", "auto_exposure", (st.app.world.get(st.cam_entity, render_3d.pbr.PostProcessSettings) orelse unreachable).auto_exposure.enabled);
+    try addPbrToggle(st, 1, "HDR bloom", "bloom", (st.app.world.get(st.cam_entity, render_3d.pbr.PostProcessSettings) orelse unreachable).bloom.enabled);
+    try addPbrToggle(st, 2, "Atmospheric fog", "fog", (st.app.resources.get(render_3d.pbr.FogSettings) orelse unreachable).enabled);
+    try addPbrToggle(st, 3, "Directional shadows", "shadows", (st.app.world.get(st.sun_entity, render_3d.pbr.DirectionalLight) orelse unreachable).shadows_enabled);
+    try addPbrToggle(st, 4, "SSAO", "ssao", (st.app.world.get(st.cam_entity, render_3d.pbr.PostProcessSettings) orelse unreachable).ssao.enabled);
+    try addPbrToggle(st, 5, "Rotate sun", "rotate_sun", st.rotate_sun);
+    try addPbrToggle(st, 6, "Debug gizmos", "gizmos", st.show_gizmos);
+    try addPbrToggle(st, 7, "Physical atmosphere", "physical_sky", (st.app.resources.get(render_3d.pbr.SkyEnvironment) orelse unreachable).kind == .physical);
+    try addPbrToggle(st, 8, "Motion blur", "motion_blur", (st.app.world.get(st.cam_entity, render_3d.pbr.PostProcessSettings) orelse unreachable).motion_blur.enabled);
+    try addPbrToggle(st, 9, "Depth of field", "depth_of_field", (st.app.world.get(st.cam_entity, render_3d.pbr.PostProcessSettings) orelse unreachable).depth_of_field.enabled);
+    try addPbrToggle(st, 10, "Volumetric room", "volumetric_room", st.in_vol_room);
+    try addPbrToggle(st, 11, "Vignette", "vignette", (st.app.world.get(st.cam_entity, render_3d.pbr.PostProcessSettings) orelse unreachable).vignette.enabled);
+
+    try addPbrLabel(st.tree, st.plume_root, "Atmosphere", 1.8);
+    try addPbrSlider(st, 0, "Atmosphere thickness", "atmosphere_thickness", 1, 0, 2, 0.05, 2);
+    try addPbrSlider(st, 1, "Rayleigh scale", "rayleigh_scale", 1, 0, 2, 0.05, 2);
+    try addPbrSlider(st, 2, "Mie scale", "mie_scale", 1, 0, 2, 0.05, 2);
+    try addPbrSlider(st, 3, "Ozone scale", "ozone_scale", 1, 0, 2, 0.05, 2);
+    try addPbrLabel(st.tree, st.plume_root, "Motion blur", 1.8);
+    try addPbrSlider(st, 4, "Shutter angle", "shutter_angle", 180, 0, 360, 5, 0);
+    try addPbrSlider(st, 5, "Maximum blur radius", "blur_radius", 24, 0, 32, 1, 0);
+    try addPbrLabel(st.tree, st.plume_root, "Depth of field", 1.8);
+    try addPbrSlider(st, 6, "Focus distance (m)", "focus_distance", 8, 0.5, 30, 0.5, 1);
+    try addPbrSlider(st, 7, "F-stop", "f_stop", 2.8, 1, 16, 0.1, 1);
+    st.tree.layoutTree(1280, 720);
+}
+
 /// Configures the spot and point lights for a scenario: source radius (0 restores the default), layer mask, and
 /// whether they are switched off.
 fn applyLocalLights(ctx: *engine.SystemContext, st: *PbrDemoState, sc: Scenario) void {
@@ -552,6 +659,7 @@ fn scenarioPose(pose: Pose, dx: f32, dz: f32) camera.CameraPose {
         .vol_room => .{ .{ 11.2, 2.1, 2.8 }, .{ 15.2, 2.3, -1.2 } },
         .closeup => .{ .{ 0.5, 2.4, 5.5 }, .{ 0, 2.0, 0 } },
         .materials => .{ .{ -8.0, 1.9, 10.0 }, .{ -8.0, 1.2, 6.0 } },
+        .sky => .{ .{ 0.0, 2.5, 18.0 }, .{ 0.0, 10.0, 0.0 } },
     };
     const eye = [3]f32{ base[0][0] + dx, base[0][1], base[0][2] + dz };
     const target = [3]f32{ base[1][0] + dx * 0.3, base[1][1], base[1][2] + dz * 0.3 };
@@ -585,11 +693,16 @@ fn applyScenario(
     pp.ssao.enabled = sc.ssao;
     pp.contact_shadows.enabled = sc.ssao;
     pp.bloom.enabled = sc.bloom;
+    pp.motion_blur = .{ .enabled = sc.motion_blur, .shutter_angle = 180.0, .max_radius_pixels = 20.0, .sample_count = 8 };
+    pp.depth_of_field = .{ .enabled = sc.depth_of_field, .focus_distance_m = 7.0, .focal_length_mm = 50.0, .f_stop = 2.8, .max_radius_pixels = 10.0, .sample_count = 12 };
     pp.anti_aliasing = if (sc.aa) .fxaa else .none;
     pp.quality.reuse_depth_prepass = sc.reuse_depth;
     pp.quality.ibl_rebuild_budget = if (sc.sliced_ibl) .sliced else .unlimited;
     sun.shadows_enabled = sc.shadows;
-    if (sky) |s_env| applySkyPreset(s_env, sun, sc.sky_preset);
+    if (sky) |s_env| {
+        applySkyPreset(s_env, sun, sc.sky_preset);
+        if (sc.physical_sky) s_env.kind = .physical;
+    }
     if (sc.sun_lux > 0) sun.illuminance_lux = sc.sun_lux;
 }
 
@@ -661,6 +774,12 @@ fn stepCapture(
             if (sc.nudge and cr.frames == NUDGE_FRAME) {
                 if (ctx.world.get(st.nudge_entity, render_3d.Transform3D)) |tr| tr.position[0] = NUDGE_HOME_X + NUDGE_DISTANCE;
             }
+            if (sc.continuous_motion) {
+                if (ctx.world.get(st.nudge_entity, render_3d.Transform3D)) |tr| {
+                    const t: f32 = @floatFromInt(cr.frames);
+                    tr.position[0] = NUDGE_HOME_X + @sin(t * 0.22) * 0.7;
+                }
+            }
             if (sc.cut) {
                 // Odd frames use the scenario pose, even frames a bright pose 8 m away (a dark one would also swing the
                 // auto exposure). The final frame is odd, so the captured frame follows a cut.
@@ -673,6 +792,11 @@ fn stepCapture(
                 resetFreeCamera(ctx, st);
             } else if (sc.shake) {
                 cam_pose.* = scenarioPose(sc.pose, 0, 0);
+                resetFreeCamera(ctx, st);
+            }
+            if (sc.continuous_camera_motion) {
+                const t: f32 = @floatFromInt(cr.frames);
+                cam_pose.* = scenarioPose(sc.pose, @sin(t * 0.12) * 1.3, @cos(t * 0.12) * 0.5);
                 resetFreeCamera(ctx, st);
             }
             if (cr.frames >= WARMUP_FRAMES) {
@@ -830,42 +954,127 @@ fn updatePbrDemo(ctx: *engine.SystemContext) !void {
         return;
     }
 
-    if (keys.justPressed(.digit_1)) {
-        pp.tonemap_mode = .agx;
-        pp.tonemap_look = .base;
-    } else if (keys.justPressed(.digit_2)) {
-        pp.tonemap_mode = .agx;
-        pp.tonemap_look = .punchy;
-    } else if (keys.justPressed(.digit_3)) {
-        pp.tonemap_mode = .aces;
-    } else if (keys.justPressed(.digit_4)) {
-        pp.tonemap_mode = .pbr_neutral;
-    } else if (keys.justPressed(.digit_5)) {
-        pp.tonemap_mode = .neutral;
+    if (keys.justPressed(.f1)) st.plume_visible = !st.plume_visible;
+    if (st.plume_root < st.tree.nodes.items.len) st.tree.nodes.items[st.plume_root].style.visible = st.plume_visible;
+    if (ctx.world.get(st.cam_entity, camera.FreeCamera)) |fc| fc.enabled = true;
+    const px = window_sdl3.pixelSize(st.app);
+    const dpi = if (px) |p| (if (p.dpi_scale > 0) p.dpi_scale else 1.0) else 1.0;
+    const w: f32 = if (px) |p| @as(f32, @floatFromInt(p.width)) / dpi else 1280;
+    const h: f32 = if (px) |p| @as(f32, @floatFromInt(p.height)) / dpi else 720;
+
+    if (st.plume_visible) {
+        st.tree.layoutTree(w, h);
+        try st.widget_manager.processFrameWithDt(st.tree, st.input_service, st.window_service, w, h, ctx.dt * 1000.0);
+        for (st.tonemap_buttons) |b| ui_plume.controls.button.syncButtonStyle(st.tree, st.theme, b);
+        for (st.sky_buttons) |b| ui_plume.controls.button.syncButtonStyle(st.tree, st.theme, b);
+        for (st.camera_buttons) |b| ui_plume.controls.button.syncButtonStyle(st.tree, st.theme, b);
     }
 
-    if (keys.justPressed(.key_x)) pp.auto_exposure.enabled = !pp.auto_exposure.enabled;
-    if (keys.justPressed(.key_b)) pp.bloom.enabled = !pp.bloom.enabled;
-    if (keys.justPressed(.key_f)) {
-        fog.enabled = !fog.enabled;
-        fog.volumetric.enabled = fog.enabled;
-    }
-    if (keys.justPressed(.key_g)) sun.shadows_enabled = !sun.shadows_enabled;
-    if (keys.justPressed(.key_o)) pp.ssao.enabled = !pp.ssao.enabled;
-    if (keys.justPressed(.key_n)) {
-        st.sky_preset = (st.sky_preset + 1) % 4;
-        if (ctx.resources.get(render_3d.pbr.SkyEnvironment)) |sky| applySkyPreset(sky, sun, st.sky_preset);
-    }
-    if (keys.justPressed(.key_v)) pp.vignette.enabled = !pp.vignette.enabled;
-    if (keys.justPressed(.key_r)) st.rotate_sun = !st.rotate_sun;
-    if (keys.justPressed(.key_z)) st.show_gizmos = !st.show_gizmos;
-    if (keys.justPressed(.key_t)) {
-        st.in_vol_room = !st.in_vol_room;
-        if (st.in_vol_room) {
-            cam_pose.* = camera.CameraPose.lookAt(.{ 11.2, 2.1, 2.8 }, .{ 15.2, 2.3, -1.2 }, .{ 0, 1, 0 });
-        } else {
-            cam_pose.* = camera.CameraPose.lookAt(.{ 0, 2.6, 10.0 }, .{ 0, 2.6, 0 }, .{ 0, 1, 0 });
+    if (st.plume_visible) {
+        for (st.plume_toggles) |meta| {
+            ui_plume.controls.toggles.syncToggleStyle(st.tree, st.theme, meta);
         }
+        for (st.plume_sliders) |meta| ui_plume.controls.inputs.syncSlider(st.tree, st.widget_manager, st.theme, meta);
+        for (st.widget_manager.eventsSlice()) |ev| {
+            if (ev.payload != .activate) continue;
+            if (std.mem.eql(u8, ev.tag, "effect_view")) {
+                cam_pose.* = scenarioPose(.closeup, 0, 0);
+                pp.depth_of_field.focus_distance_m = 5.5;
+                pp.depth_of_field.f_stop = 1.4;
+                pp.motion_blur.shutter_angle = 300;
+                pp.motion_blur.max_radius_pixels = 32;
+                resetFreeCamera(ctx, st);
+            } else if (std.mem.eql(u8, ev.tag, "reset_view")) {
+                cam_pose.* = scenarioPose(.gallery, 0, 0);
+                resetFreeCamera(ctx, st);
+            } else if (std.mem.startsWith(u8, ev.tag, "tonemap_")) {
+                const i = std.fmt.parseInt(usize, ev.tag[8..], 10) catch continue;
+                if (i >= st.tonemap_buttons.len) continue;
+                switch (i) {
+                    0 => {
+                        pp.tonemap_mode = .agx;
+                        pp.tonemap_look = .base;
+                    },
+                    1 => {
+                        pp.tonemap_mode = .agx;
+                        pp.tonemap_look = .punchy;
+                    },
+                    2 => pp.tonemap_mode = .aces,
+                    3 => pp.tonemap_mode = .pbr_neutral,
+                    else => pp.tonemap_mode = .neutral,
+                }
+            } else if (std.mem.startsWith(u8, ev.tag, "sky_")) {
+                const i = std.fmt.parseInt(u8, ev.tag[4..], 10) catch continue;
+                if (i < 4) {
+                    st.sky_preset = i;
+                    if (ctx.resources.get(render_3d.pbr.SkyEnvironment)) |sky| applySkyPreset(sky, sun, i);
+                    if (st.tree.resolveId(st.plume_toggles[7].root)) |idx| st.tree.nodes.items[idx].checked = false;
+                    if (st.widget_manager.findByNode(st.plume_toggles[7].root)) |toggle| {
+                        if (toggle.behavior == .checkbox) toggle.behavior.checkbox.checked = false;
+                    }
+                }
+            }
+        }
+        for (st.plume_toggles, 0..) |meta, i| {
+            if (st.tree.resolveId(meta.root)) |idx| {
+                const value = st.tree.nodes.items[idx].checked;
+                switch (i) {
+                    0 => pp.auto_exposure.enabled = value,
+                    1 => pp.bloom.enabled = value,
+                    2 => {
+                        fog.enabled = value;
+                        fog.volumetric.enabled = value;
+                    },
+                    3 => sun.shadows_enabled = value,
+                    4 => pp.ssao.enabled = value,
+                    5 => st.rotate_sun = value,
+                    6 => st.show_gizmos = value,
+                    7 => if (ctx.resources.get(render_3d.pbr.SkyEnvironment)) |sky| {
+                        if (value) sky.kind = .physical else if (sky.kind == .physical) applySkyPreset(sky, sun, st.sky_preset);
+                    },
+                    8 => pp.motion_blur.enabled = value,
+                    9 => pp.depth_of_field.enabled = value,
+                    10 => {
+                        if (st.in_vol_room != value) {
+                            st.in_vol_room = value;
+                            cam_pose.* = if (value)
+                                camera.CameraPose.lookAt(.{ 11.2, 2.1, 2.8 }, .{ 15.2, 2.3, -1.2 }, .{ 0, 1, 0 })
+                            else
+                                camera.CameraPose.lookAt(.{ 0, 2.6, 10.0 }, .{ 0, 2.6, 0 }, .{ 0, 1, 0 });
+                            resetFreeCamera(ctx, st);
+                        }
+                    },
+                    11 => pp.vignette.enabled = value,
+                    else => {},
+                }
+            }
+        }
+        for (st.plume_sliders, 0..) |meta, i| {
+            if (st.widget_manager.findByNode(meta.root)) |widget| {
+                if (widget.behavior != .slider) continue;
+                const value: f32 = @floatCast(widget.behavior.slider.value);
+                switch (i) {
+                    0 => {
+                        if (ctx.resources.get(render_3d.pbr.SkyEnvironment)) |sky| sky.atmosphere_thickness = value;
+                    },
+                    1 => {
+                        if (ctx.resources.get(render_3d.pbr.SkyEnvironment)) |sky| sky.rayleigh_scale = value;
+                    },
+                    2 => {
+                        if (ctx.resources.get(render_3d.pbr.SkyEnvironment)) |sky| sky.mie_scale = value;
+                    },
+                    3 => {
+                        if (ctx.resources.get(render_3d.pbr.SkyEnvironment)) |sky| sky.ozone_scale = value;
+                    },
+                    4 => pp.motion_blur.shutter_angle = value,
+                    5 => pp.motion_blur.max_radius_pixels = value,
+                    6 => pp.depth_of_field.focus_distance_m = value,
+                    7 => pp.depth_of_field.f_stop = value,
+                    else => {},
+                }
+            }
+        }
+        st.tree.layoutTree(w, h);
     }
 
     if (st.rotate_sun) {
@@ -873,25 +1082,10 @@ fn updatePbrDemo(ctx: *engine.SystemContext) !void {
         sun.direction = .{ -@cos(st.sun_angle) * 0.6, -@max(@sin(st.sun_angle), 0.05), -0.45 };
     }
 
-    const sky_label: []const u8 = switch (st.sky_preset) {
-        0 => "HDRI",
-        1 => "Day",
-        2 => "Dusk",
-        else => "Night",
-    };
-    const look_tag: []const u8 = if (pp.tonemap_mode == .agx and pp.tonemap_look == .punchy) " (Punchy)" else "";
-    const h1 = std.fmt.bufPrint(
-        &st.hud1,
-        "Tonemap[1-5]: {s}{s} | AutoExp[X]: {any} | Bloom[B]: {any} | Shadows[G]: {any} | SSAO[O]: {any} | Sky[N]: {s}",
-        .{ @tagName(pp.tonemap_mode), look_tag, pp.auto_exposure.enabled, pp.bloom.enabled, sun.shadows_enabled, pp.ssao.enabled, sky_label },
-    ) catch "PBR Demo";
+    const h1 = std.fmt.bufPrint(&st.hud1, "F1: Rendering Controls ({s})", .{if (st.plume_visible) "open" else "hidden"}) catch "PBR Demo";
     st.hud1_len = h1.len;
 
-    const h2 = std.fmt.bufPrint(
-        &st.hud2,
-        "WASD+RMB=Fly | T=VolRoom | Z=Gizmos({any}) | F=Fog({any}) | R=SunCycle({any}) | Pos:({d:.1},{d:.1},{d:.1})",
-        .{ st.show_gizmos, fog.enabled, st.rotate_sun, cam_pose.position[0], cam_pose.position[1], cam_pose.position[2] },
-    ) catch "";
+    const h2 = std.fmt.bufPrint(&st.hud2, "Camera navigation: WASD/QE + Shift, hold RMB to look | Pos:({d:.1},{d:.1},{d:.1})", .{ cam_pose.position[0], cam_pose.position[1], cam_pose.position[2] }) catch "";
     st.hud2_len = h2.len;
 
     if (st.show_gizmos) {
@@ -919,6 +1113,12 @@ fn renderPbrOverlay(ctx: *engine.SystemContext) !void {
         .{ .text = .{ .x = 18, .y = 18, .content = st.hud1[0..st.hud1_len], .color = .{ .r = 0.96, .g = 0.98, .b = 1.0, .a = 1.0 } } },
         .{ .text = .{ .x = 18, .y = 42, .content = st.hud2[0..st.hud2_len], .color = .{ .r = 0.78, .g = 0.88, .b = 0.98, .a = 1.0 } } },
     });
+    if (st.capture == null and st.plume_visible) {
+        var commands: std.ArrayList(graphics.DrawCommand) = .empty;
+        defer commands.deinit(st.app.allocator);
+        try st.tree.paint(st.app.allocator, &commands);
+        try st.gfx.submitDrawCommands(st.rt, commands.items);
+    }
     _ = try st.gfx.present(st.rt);
 }
 
@@ -930,7 +1130,7 @@ pub fn main(init: std.process.Init) !void {
 
     try zengy.bootstrap.registerModules(&app, .{
         .profile = .desktop,
-        .renderer = .{ .ui = false, .editor_tools = true },
+        .renderer = .{ .ui = true, .editor_tools = true },
     });
 
     try app.resources.insert(window_sdl3.WindowConfig, .{
@@ -945,8 +1145,17 @@ pub fn main(init: std.process.Init) !void {
 
     try app.initialize();
 
+    const w_entry = try app.services.getService("engine.window", 1);
+    const win: *window.WindowService = @ptrCast(@alignCast(@constCast(w_entry.api_ptr)));
+    const i_entry = try app.services.getService("engine.input", 1);
+    const inp: *window.InputService = @ptrCast(@alignCast(@constCast(i_entry.api_ptr)));
     const g_entry = try app.services.getService("engine.graphics.device", 1);
     const gfx: *graphics.GraphicsDeviceService = @ptrCast(@alignCast(@constCast(g_entry.api_ptr)));
+    const tree = app.resources.get(ui_core.UiTree) orelse return error.UiTreeUnavailable;
+    const mgr = app.resources.get(ui_widgets.WidgetManager) orelse return error.WidgetManagerUnavailable;
+    const th = app.resources.get(ui_plume.UiTheme) orelse return error.PlumeThemeUnavailable;
+    tree.measure_text_fn = draw_2d.measureTextWidth;
+    tree.measure_text_ctx = draw_2d.rendererOf(&app);
     const mats = app.resources.get(render_3d.pbr.MaterialRegistry).?;
 
     var sphere = try createUvSphere(allocator, 0.55, 20, 32);
@@ -1240,6 +1449,13 @@ pub fn main(init: std.process.Init) !void {
     try app.resources.insert(PbrDemoState, .{
         .app = &app,
         .gfx = gfx,
+        .input_service = inp,
+        .window_service = win,
+        .tree = tree,
+        .widget_manager = mgr,
+        .theme = th,
+        .plume_root = 0,
+        .plume_visible = capture_runner == null,
         .rt = rt,
         .cam_entity = cam_e,
         .sun_entity = sun_e,
@@ -1254,6 +1470,9 @@ pub fn main(init: std.process.Init) !void {
         .hdri_alt = hdri_alt,
         .capture = capture_runner,
     });
+
+    const demo = app.resources.get(PbrDemoState).?;
+    try createPbrControlPanel(demo);
 
     try window_sdl3.runVisualLoop(&app);
     if (g_capture_failures > 0) return error.CaptureFailures;

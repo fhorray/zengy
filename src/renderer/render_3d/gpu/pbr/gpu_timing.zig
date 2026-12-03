@@ -9,7 +9,7 @@ const graphics = @import("graphics");
 const gpu = graphics.gpu;
 
 /// Pass groups reported to the profiler. A consumer maps them by name onto its own category enum.
-pub const Category = enum { shadow, ssao, volumetric, forward_plus, bloom, postfx, taa };
+pub const Category = enum { shadow, ssao, volumetric, forward_plus, bloom, postfx, taa, motion_blur, depth_of_field };
 
 /// Receives one completed frame of GPU timings. `frame_ns` is the wall-clock frame interval.
 pub const Sink = struct {
@@ -37,6 +37,8 @@ fn classify(label: []const u8) ?Span {
         .{ .prefix = "volumetric", .span = .{ .name = "Volumetric", .category = .volumetric } },
         .{ .prefix = "froxel", .span = .{ .name = "Volumetric", .category = .volumetric } },
         .{ .prefix = "taa", .span = .{ .name = "TAA", .category = .taa } },
+        .{ .prefix = "motion blur", .span = .{ .name = "Motion Blur", .category = .motion_blur } },
+        .{ .prefix = "depth of field", .span = .{ .name = "Depth of Field", .category = .depth_of_field } },
         .{ .prefix = "bloom", .span = .{ .name = "Bloom", .category = .bloom } },
         .{ .prefix = "exposure", .span = .{ .name = "AutoExposure", .category = .postfx } },
         .{ .prefix = "postfx", .span = .{ .name = "PostFX", .category = .postfx } },

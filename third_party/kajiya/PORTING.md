@@ -11,6 +11,7 @@ upstream MIT and Apache license texts are retained alongside this notice.
 | --- | --- | --- |
 | `assets/shaders/inc/brdf.hlsl` | `src/renderer/render_3d/brdf_math.zig` | GGX visible-normal sampling and height-correlated Smith GGX masking were translated to Zig; deterministic low-discrepancy integration was added for white-furnace checks. |
 | `assets/shaders/inc/brdf.hlsl` | `src/renderer/render_3d/gpu/pbr/shader_source.zig` | The correlated Smith GGX masking expression was adapted to a shared WGSL prefix used by both live PBR fragment shaders. |
+| `assets/shaders/inc/atmosphere_felix.hlsl` | `src/renderer/render_3d/ibl.zig` | Rayleigh, Mie, and ozone coefficients and density/phase model were adapted into a lower-sample CPU single-scattering integration that supplies the visible sky and IBL source. The HLSL shader itself was not copied. |
 
 The CPU BRDF LUT generator uses the same VNDF and correlated Smith terms. The
 existing multiscattering IBL compensation remains in place. Other Kajiya

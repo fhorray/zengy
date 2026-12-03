@@ -58,6 +58,8 @@ pub const PassKind = enum(u8) {
     bloom = 10,
     post_process = 11,
     temporal_resolve = 12,
+    motion_blur = 13,
+    depth_of_field = 14,
 };
 
 /// Descriptor for a transient or persistent render graph resource.

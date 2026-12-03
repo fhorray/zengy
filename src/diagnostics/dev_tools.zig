@@ -29,6 +29,8 @@ pub const PassCategory = enum(u8) {
     ui = 7,
     other = 8,
     taa = 9,
+    motion_blur = 10,
+    depth_of_field = 11,
 };
 
 /// Single pass timing entry for one frame.

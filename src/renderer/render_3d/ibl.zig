@@ -126,6 +126,124 @@ pub fn generateProceduralEquirectSky(
     return pixels;
 }
 
+/// Generates a compact single-scattering atmosphere using Kajiya's Rayleigh, Mie, and ozone coefficients.
+/// It is intentionally a CPU IBL build step, so the visible sky, diffuse SH, and specular mips share one source.
+pub fn generatePhysicalAtmosphereEquirectSky(
+    allocator: std.mem.Allocator,
+    sky: pbr.SkyEnvironment,
+    sun_dir_raw: [3]f32,
+    sun_col: [3]f32,
+    sun_intensity: f32,
+    width: u32,
+    height: u32,
+    include_sun_disc: bool,
+) ![][4]f32 {
+    const pixels = try allocator.alloc([4]f32, @as(usize, width) * @as(usize, height));
+    fillPhysicalAtmosphereEquirectSky(pixels, sky, sun_dir_raw, sun_col, sun_intensity, width, height, 0, height, include_sun_disc);
+    return pixels;
+}
+
+/// Fills a row range of a physical atmosphere map so long IBL rebuilds can be divided over frames.
+pub fn fillPhysicalAtmosphereEquirectSky(
+    pixels: [][4]f32,
+    sky: pbr.SkyEnvironment,
+    sun_dir_raw: [3]f32,
+    sun_col: [3]f32,
+    sun_intensity: f32,
+    width: u32,
+    height: u32,
+    row_start: u32,
+    row_end: u32,
+    include_sun_disc: bool,
+) void {
+    const sun_dir = normalize3(sun_dir_raw);
+    const planet_radius: f32 = 6_371_000.0;
+    const atmosphere_radius = planet_radius + 100_000.0;
+    const observer_radius = planet_radius + std.math.clamp(sky.observer_altitude_m, 0.0, 80_000.0);
+    const beta_rayleigh = [3]f32{ 5.802e-6, 13.558e-6, 33.100e-6 };
+    const beta_mie = [3]f32{ 3.996e-6, 3.996e-6, 3.996e-6 };
+    const beta_ozone = [3]f32{ 0.650e-6, 1.881e-6, 0.085e-6 };
+    const rayleigh_scale = @max(sky.rayleigh_scale, 0.0) * @max(sky.atmosphere_thickness, 0.0);
+    const mie_scale = @max(sky.mie_scale, 0.0) * @max(sky.atmosphere_thickness, 0.0);
+    const ozone_scale = @max(sky.ozone_scale, 0.0) * @max(sky.atmosphere_thickness, 0.0);
+    const mu = std.math.clamp(dot3(.{ 0, 1, 0 }, sun_dir), -1.0, 1.0);
+    const rayleigh_phase = 3.0 / (16.0 * std.math.pi) * (1.0 + mu * mu);
+    const mie_g: f32 = 0.76;
+    const mie_phase = (1.0 - mie_g * mie_g) / (4.0 * std.math.pi * std.math.pow(f32, @max(1.0 + mie_g * mie_g - 2.0 * mie_g * mu, 1e-3), 1.5));
+    const steps: usize = 12;
+    const sun_horizon = -@sqrt(@max(1.0 - (planet_radius / observer_radius) * (planet_radius / observer_radius), 0.0));
+    const sun_visible = sun_dir[1] > sun_horizon;
+
+    for (row_start..@min(row_end, height)) |y| {
+        const v = (@as(f32, @floatFromInt(y)) + 0.5) / @as(f32, @floatFromInt(height));
+        for (0..width) |x| {
+            const u = (@as(f32, @floatFromInt(x)) + 0.5) / @as(f32, @floatFromInt(width));
+            const dir = skyDirectionFromUv(u, v);
+            const b = dot3(dir, .{ 0, 1, 0 });
+            const c = observer_radius * observer_radius - atmosphere_radius * atmosphere_radius;
+            const disc = b * b * observer_radius * observer_radius - c;
+            const outer_distance = @max(-observer_radius * b + @sqrt(@max(disc, 0.0)), 0.0);
+            const ground_disc = b * b * observer_radius * observer_radius - (observer_radius * observer_radius - planet_radius * planet_radius);
+            const hits_ground = b < 0.0 and ground_disc >= 0.0;
+            const ground_distance = if (hits_ground) -observer_radius * b - @sqrt(ground_disc) else outer_distance;
+            const view_distance = @min(outer_distance, ground_distance);
+            var view_r: f32 = 0.0;
+            var view_m: f32 = 0.0;
+            var view_o: f32 = 0.0;
+            var radiance: [3]f32 = .{ 0, 0, 0 };
+            const ds = view_distance / @as(f32, @floatFromInt(steps));
+            for (0..steps) |step| {
+                const distance = (@as(f32, @floatFromInt(step)) + 0.5) * ds;
+                const h2 = @max(observer_radius * observer_radius + distance * distance + 2.0 * observer_radius * distance * b, 0.0);
+                const altitude = @max(@sqrt(h2) - planet_radius, 0.0);
+                const density_r = @exp(-altitude / 8_000.0) * rayleigh_scale;
+                const density_m = @exp(-altitude / 1_200.0) * mie_scale;
+                const ozone_height = @max(1.0 - @abs(altitude - 25_000.0) / 15_000.0, 0.0) * ozone_scale;
+                const sun_b = sun_dir[1];
+                const sample_radius = planet_radius + altitude;
+                const sun_disc = sun_b * sun_b * sample_radius * sample_radius - (sample_radius * sample_radius - atmosphere_radius * atmosphere_radius);
+                const sun_distance = if (sun_visible and sun_disc > 0.0) -sample_radius * sun_b + @sqrt(sun_disc) else 0.0;
+                var sun_r: f32 = 0.0;
+                var sun_m: f32 = 0.0;
+                var sun_o: f32 = 0.0;
+                const light_steps: usize = 4;
+                const light_ds = sun_distance / @as(f32, @floatFromInt(light_steps));
+                for (0..light_steps) |light_step| {
+                    const ld = (@as(f32, @floatFromInt(light_step)) + 0.5) * light_ds;
+                    const lh2 = @max(sample_radius * sample_radius + ld * ld + 2.0 * sample_radius * ld * sun_b, 0.0);
+                    const lh = @max(@sqrt(lh2) - planet_radius, 0.0);
+                    sun_r += @exp(-lh / 8_000.0) * rayleigh_scale * light_ds;
+                    sun_m += @exp(-lh / 1_200.0) * mie_scale * light_ds;
+                    sun_o += @max(1.0 - @abs(lh - 25_000.0) / 15_000.0, 0.0) * ozone_scale * light_ds;
+                }
+                view_r += density_r * ds;
+                view_m += density_m * ds;
+                view_o += ozone_height * ds;
+                for (0..3) |channel| {
+                    const extinction = beta_rayleigh[channel] * (view_r + sun_r) + beta_mie[channel] * (view_m + sun_m) + beta_ozone[channel] * (view_o + sun_o);
+                    const transmittance = @exp(-@min(extinction, 80.0));
+                    const scatter = beta_rayleigh[channel] * density_r * rayleigh_phase + beta_mie[channel] * density_m * mie_phase;
+                    // The renderer's directional-light value is normalized from lux, not solar radiance.
+                    // Convert that engine unit to the radiance scale implied by the tabulated per-metre coefficients.
+                    radiance[channel] += @max(sun_col[channel], 0.0) * @max(sun_intensity, 0.0) * 24.0 * scatter * transmittance * ds;
+                }
+            }
+            if (hits_ground) {
+                const ground = @max(0.0, -dir[1]) * 0.08;
+                for (0..3) |channel| radiance[channel] += sky.ground_albedo[channel] * ground;
+            }
+            if (include_sun_disc and sky.sun_disk != .none and sun_intensity > 0.0 and !hits_ground) {
+                const cos_theta = std.math.clamp(dot3(dir, sun_dir), 0.0, 1.0);
+                const angle = std.math.acos(cos_theta);
+                if (angle < @max(sky.sun_size, 0.005)) {
+                    for (0..3) |channel| radiance[channel] += sun_col[channel] * sun_intensity * 2.0;
+                }
+            }
+            pixels[y * width + x] = .{ @min(@max(radiance[0], 0.0), 65_000.0), @min(@max(radiance[1], 0.0), 65_000.0), @min(@max(radiance[2], 0.0), 65_000.0), 1.0 };
+        }
+    }
+}
+
 /// Rotates an equirectangular map around the vertical axis, in place: `out(u) = in(u + turns)`.
 /// `turns` is a fraction of a full revolution; positive values move the image toward +u. The sky shader
 /// applies the same convention to the HDRI texture, so the IBL and the visible sky stay aligned.

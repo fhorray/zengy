@@ -200,6 +200,20 @@ pub const TaaParams = extern struct {
     dimensions_blend_history: [4]f32,
 };
 
+/// Parameters for the motion-vector integration pass.
+pub const MotionBlurParams = extern struct {
+    dimensions: [4]f32,
+    motion: [4]f32,
+    quality: [4]f32,
+};
+
+/// Parameters for the depth-aware lens blur pass.
+pub const DepthOfFieldParams = extern struct {
+    dimensions: [4]f32,
+    lens: [4]f32,
+    quality: [4]f32,
+};
+
 pub const DrawOrderEntry = struct {
     index: u32,
     depth: f32,

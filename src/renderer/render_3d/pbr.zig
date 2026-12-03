@@ -232,6 +232,8 @@ pub const AmbientLight = struct {
 /// Skybox rendering mode.
 pub const SkyboxKind = enum {
     procedural,
+    /// CPU-integrated Rayleigh, Mie, and ozone sky, shared by the visible sky and IBL.
+    physical,
     solid_color,
     hdri,
 };
@@ -251,6 +253,10 @@ pub const SkyEnvironment = struct {
     atmosphere_thickness: f32 = 1.0,
     rayleigh_scale: f32 = 1.0,
     mie_scale: f32 = 1.0,
+    /// Ozone absorption multiplier for physical atmosphere skies.
+    ozone_scale: f32 = 1.0,
+    /// Observer altitude above the reference sea-level planet surface, in metres.
+    observer_altitude_m: f32 = 2_000.0,
     sky_tint: [3]f32 = .{ 0.08, 0.24, 0.62 },
     horizon_tint: [3]f32 = .{ 0.38, 0.52, 0.72 },
     ground_albedo: [3]f32 = .{ 0.06, 0.06, 0.07 },
@@ -362,6 +368,28 @@ pub const BloomSettings = struct {
     threshold: f32 = 1.0,
     scatter: f32 = 0.7,
     tint: [3]f32 = .{ 1.0, 1.0, 1.0 },
+};
+
+/// Motion blur integrated along the renderer's motion vectors.
+pub const MotionBlurSettings = struct {
+    enabled: bool = false,
+    /// Exposure interval in degrees, clamped to 0..360 by the renderer.
+    shutter_angle: f32 = 180.0,
+    /// Maximum blur radius in output pixels.
+    max_radius_pixels: f32 = 24.0,
+    /// Number of integration taps, clamped to 4..16.
+    sample_count: u32 = 8,
+};
+
+/// Depth-of-field gather settings. Focus distance and focal length use metres and millimetres respectively.
+pub const DepthOfFieldSettings = struct {
+    enabled: bool = false,
+    focus_distance_m: f32 = 8.0,
+    focal_length_mm: f32 = 50.0,
+    f_stop: f32 = 2.8,
+    sensor_width_mm: f32 = 36.0,
+    max_radius_pixels: f32 = 12.0,
+    sample_count: u32 = 12,
 };
 
 /// Tonemapping curve applied during HDR -> SDR composite.
@@ -512,6 +540,8 @@ pub const RenderQuality = struct {
 pub const PostProcessSettings = struct {
     auto_exposure: AutoExposureSettings = .{},
     bloom: BloomSettings = .{},
+    motion_blur: MotionBlurSettings = .{},
+    depth_of_field: DepthOfFieldSettings = .{},
     tonemap_mode: TonemapMode = .agx,
     tonemap_look: TonemapLook = .base,
     color_adjustments: ColorAdjustments = .{},

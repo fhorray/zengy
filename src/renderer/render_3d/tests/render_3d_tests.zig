@@ -337,6 +337,54 @@ test "Phase 1 IBL: SH9 diffuse projection, prefiltered mip chain, and BRDF LUT" 
     try testing.expectEqual(@as(usize, 32 * 32 * 4), lut.len);
 }
 
+test "Phase 3 atmosphere: physical sky is finite and separates the sun disc from diffuse SH" {
+    const physical = render_3d.pbr.SkyEnvironment{
+        .kind = .physical,
+        .sun_disk = .high_quality,
+        .observer_altitude_m = 1_500.0,
+    };
+    const with_sun = try render_3d.ibl.generatePhysicalAtmosphereEquirectSky(
+        testing.allocator,
+        physical,
+        .{ 0.2, 0.95, 0.2 },
+        .{ 1.0, 0.92, 0.8 },
+        2.4,
+        32,
+        16,
+        true,
+    );
+    defer testing.allocator.free(with_sun);
+    const without_disc = try render_3d.ibl.generatePhysicalAtmosphereEquirectSky(
+        testing.allocator,
+        physical,
+        .{ 0.2, 0.95, 0.2 },
+        .{ 1.0, 0.92, 0.8 },
+        2.4,
+        32,
+        16,
+        false,
+    );
+    defer testing.allocator.free(without_disc);
+    const sliced = try testing.allocator.alloc([4]f32, with_sun.len);
+    defer testing.allocator.free(sliced);
+    @memset(sliced, .{ 0, 0, 0, 0 });
+    render_3d.ibl.fillPhysicalAtmosphereEquirectSky(sliced, physical, .{ 0.2, 0.95, 0.2 }, .{ 1.0, 0.92, 0.8 }, 2.4, 32, 16, 0, 8, true);
+    render_3d.ibl.fillPhysicalAtmosphereEquirectSky(sliced, physical, .{ 0.2, 0.95, 0.2 }, .{ 1.0, 0.92, 0.8 }, 2.4, 32, 16, 8, 16, true);
+
+    var disc_difference: f32 = 0.0;
+    for (with_sun, without_disc, sliced) |a, b, c| {
+        for (0..3) |channel| {
+            try testing.expect(std.math.isFinite(a[channel]) and a[channel] >= 0.0);
+            disc_difference += @abs(a[channel] - b[channel]);
+            try testing.expectApproxEqAbs(a[channel], c[channel], 1e-6);
+        }
+    }
+    try testing.expect(disc_difference > 0.0);
+    const sh = render_3d.ibl.projectSkyDiffuse(without_disc, 32, 16);
+    const zenith = render_3d.ibl.evaluateSkyDiffuse(&sh, .{ 0, 1, 0 });
+    try testing.expect(zenith[0] > 0.0 and zenith[2] > 0.0);
+}
+
 test "Phase 1 CSM: exponential cascade bounds" {
     const b = render_3d.pbr.calculateCascadeBounds(.{
         .cascade_count = 4,
