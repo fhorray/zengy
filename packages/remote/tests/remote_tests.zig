@@ -69,6 +69,7 @@ test "RemoteInspectorService inspects live ECS, mutates fields, and reads profil
         .{ e.index, e.generation },
     );
     defer testing.allocator.free(set_req);
+    rem.setReadOnly(false);
     const set_res = try rem.handleRequest(&app, set_req, testing.allocator);
     defer testing.allocator.free(set_res);
     try testing.expect(std.mem.indexOf(u8, set_res, "\"ok\":true") != null);
@@ -104,7 +105,7 @@ const TestIntegration = struct {
     fn panels(ctx: *anyopaque, app: *engine.App, visitor: remote.PanelVisitor) anyerror!void {
         _ = ctx;
         _ = app;
-        try visitor.visit(visitor.context, .{ .id = "test.panel", .title = "Test", .open = true });
+        try visitor.visit(visitor.context, .{ .id = "test.panel", .title = "Test \"panel\"\nline", .open = true });
     }
 };
 
@@ -153,8 +154,10 @@ test "attached integration receives each valid edit once and drives list_panels"
     const panels = try rem.handleRequest(&app, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"zengy/list_panels\"}", testing.allocator);
     defer testing.allocator.free(panels);
     try testing.expect(std.mem.indexOf(u8, panels, "test.panel") != null);
+    try testing.expect(try std.json.validate(testing.allocator, panels));
 
     rem.clearIntegration();
+    rem.setReadOnly(false);
     const res2 = try rem.handleRequest(&app, req, testing.allocator);
     defer testing.allocator.free(res2);
     try testing.expectEqual(@as(u32, 1), hooks.edits);
@@ -191,4 +194,135 @@ test "invalid edits never reach the integration and adapter errors do not fall b
     try testing.expectError(error.TestEditFailed, rem.handleRequest(&app, good, testing.allocator));
     try testing.expectEqual(@as(u32, 1), hooks.edits);
     try testing.expectApproxEqAbs(@as(f32, 100.0), (try engine.TypeRegistry.getField(h.schema, app.world.getRaw(h.entity, h.schema.component_type_id).?, "hp")).f32_t, 1e-3);
+}
+
+test "developer protocol is read-only by default and exposes schemas, systems, and metrics" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(remote.module());
+    try app.initialize();
+    const h = try setupHealth(&app);
+    const rem = app.resources.get(remote.RemoteInspectorService).?;
+
+    const denied = try setReq(h.entity, "game.Health", "12.0");
+    defer testing.allocator.free(denied);
+    const denied_response = try rem.handleRequest(&app, denied, testing.allocator);
+    defer testing.allocator.free(denied_response);
+    try testing.expect(std.mem.indexOf(u8, denied_response, "-32010") != null);
+
+    const schemas = try rem.handleRequest(&app, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"schema.list\"}", testing.allocator);
+    defer testing.allocator.free(schemas);
+    try testing.expect(std.mem.indexOf(u8, schemas, "game.Health") != null);
+
+    const describe = try rem.handleRequest(&app, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"schema.describe\",\"params\":{\"name\":\"game.Health\"}}", testing.allocator);
+    defer testing.allocator.free(describe);
+    try testing.expect(std.mem.indexOf(u8, describe, "hp") != null);
+    try testing.expect(std.mem.indexOf(u8, describe, "f32_t") != null);
+
+    const metrics = try rem.handleRequest(&app, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"diagnostics.get_metrics\"}", testing.allocator);
+    defer testing.allocator.free(metrics);
+    try testing.expect(std.mem.indexOf(u8, metrics, "\"entities\":1") != null);
+    try testing.expect(std.mem.indexOf(u8, metrics, "\"read_only\":true") != null);
+}
+
+test "remote protocol rejects oversized requests before parsing" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(remote.module());
+    try app.initialize();
+    const rem = app.resources.get(remote.RemoteInspectorService).?;
+    rem.max_request_bytes = 4;
+    const response = try rem.handleRequest(&app, "{ \"method\": \"world.spawn\" }", testing.allocator);
+    defer testing.allocator.free(response);
+    try testing.expect(std.mem.indexOf(u8, response, "Request too large") != null);
+    try testing.expect(try std.json.validate(testing.allocator, response));
+    try testing.expectEqual(@as(usize, 0), app.world.alive_flags.items.len);
+}
+
+test "immutable raw component reads do not affect change detection" {
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    const component = try world.registerDynamicComponent("game.Counter", @sizeOf(u32));
+    try world.enableChangeTrackingRaw(component);
+    const entity = try world.spawn();
+    const bytes = [_]u8{ 1, 0, 0, 0 };
+    try world.setRaw(entity, component, &bytes);
+    world.advanceTick();
+    const pool = world.pools.get(component).?;
+    const dense_index = pool.sparse.items[entity.index];
+    const before = pool.changed_ticks.items[dense_index];
+    try testing.expect(world.getRawConst(entity, component) != null);
+    try testing.expectEqual(before, pool.changed_ticks.items[dense_index]);
+    try testing.expect(world.getRaw(entity, component) != null);
+    try testing.expectEqual(world.tick, pool.changed_ticks.items[dense_index]);
+}
+
+test "world and scheduler mutations require explicit write access" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(remote.module());
+    try app.initialize();
+    const rem = app.resources.get(remote.RemoteInspectorService).?;
+
+    const spawn_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"world.spawn\"}";
+    const blocked = try rem.handleRequest(&app, spawn_req, testing.allocator);
+    defer testing.allocator.free(blocked);
+    try testing.expect(std.mem.indexOf(u8, blocked, "-32010") != null);
+    try testing.expectEqual(@as(usize, 0), app.world.alive_flags.items.len);
+
+    rem.setReadOnly(false);
+    const created = try rem.handleRequest(&app, spawn_req, testing.allocator);
+    defer testing.allocator.free(created);
+    try testing.expect(std.mem.indexOf(u8, created, "\"entity\"") != null);
+    try testing.expect(try std.json.validate(testing.allocator, created));
+
+    const dynamic = try setupHealth(&app);
+    const query = try rem.handleRequest(&app, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"world.query\",\"params\":{\"schema\":\"game.Health\",\"limit\":1}}", testing.allocator);
+    defer testing.allocator.free(query);
+    try testing.expect(try std.json.validate(testing.allocator, query));
+    try testing.expect(std.mem.indexOf(u8, query, "game.Health") != null);
+
+    const blank = try app.world.spawn();
+    const insert_req = try std.fmt.allocPrint(testing.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"world.insert_component\",\"params\":{{\"index\":{d},\"generation\":{d},\"schema\":\"game.Health\"}}}}", .{ blank.index, blank.generation });
+    defer testing.allocator.free(insert_req);
+    const inserted = try rem.handleRequest(&app, insert_req, testing.allocator);
+    defer testing.allocator.free(inserted);
+    try testing.expect(std.mem.indexOf(u8, inserted, "\"ok\":true") != null);
+    try testing.expect(app.world.getRaw(blank, dynamic.schema.component_type_id) != null);
+
+    const remove_req = try std.fmt.allocPrint(testing.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"world.remove_component\",\"params\":{{\"index\":{d},\"generation\":{d},\"schema\":\"game.Health\"}}}}", .{ blank.index, blank.generation });
+    defer testing.allocator.free(remove_req);
+    const removed = try rem.handleRequest(&app, remove_req, testing.allocator);
+    defer testing.allocator.free(removed);
+    try testing.expect(std.mem.indexOf(u8, removed, "\"ok\":true") != null);
+    try testing.expect(app.world.getRaw(blank, dynamic.schema.component_type_id) == null);
+
+    const systems = try rem.handleRequest(&app, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"scheduler.list_systems\"}", testing.allocator);
+    defer testing.allocator.free(systems);
+    try testing.expect(try std.json.validate(testing.allocator, systems));
+}
+
+test "simulation control requires a host hook and forwards actions" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(remote.module());
+    try app.initialize();
+    const rem = app.resources.get(remote.RemoteInspectorService).?;
+    const request = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"simulation.step\"}";
+    const unavailable = try rem.handleRequest(&app, request, testing.allocator);
+    defer testing.allocator.free(unavailable);
+    try testing.expect(std.mem.indexOf(u8, unavailable, "-32030") != null);
+    var counter: u32 = 0;
+    const Control = struct {
+        fn invoke(ctx: *anyopaque, target: *engine.App, action: remote.SimulationAction) anyerror!void {
+            _ = target;
+            const value: *u32 = @ptrCast(@alignCast(ctx));
+            if (action == .step) value.* += 1;
+        }
+    };
+    rem.setIntegration(.{ .context = &counter, .simulation_control = Control.invoke });
+    const response = try rem.handleRequest(&app, request, testing.allocator);
+    defer testing.allocator.free(response);
+    try testing.expect(std.mem.indexOf(u8, response, "\"ok\":true") != null);
+    try testing.expectEqual(@as(u32, 1), counter);
 }

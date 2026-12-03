@@ -1043,6 +1043,13 @@ pub const World = struct {
         return self.getRawAtTick(entity, tid, self.tick);
     }
 
+    /// Returns immutable raw component bytes without advancing change detection.
+    pub fn getRawConst(self: *const World, entity: EntityHandle, tid: ComponentTypeId) ?[]const u8 {
+        if (!self.isAlive(entity)) return null;
+        const pool = self.pools.get(tid) orelse return null;
+        return pool.getBytesConst(entity);
+    }
+
     /// Raw mutable access that records changes at an explicit system tick.
     pub fn getRawAtTick(self: *World, entity: EntityHandle, tid: ComponentTypeId, tick: u64) ?[]u8 {
         if (!self.isAlive(entity)) return null;
