@@ -18,6 +18,7 @@ const world_mod = @import("world.zig");
 const scheduler_mod = @import("scheduler.zig");
 const commands_mod = @import("commands.zig");
 const events_mod = @import("events.zig");
+const observers_mod = @import("observers.zig");
 const resources_mod = @import("resources.zig");
 const service_mod = @import("service_registry.zig");
 const module_mod = @import("module_registry.zig");
@@ -182,6 +183,7 @@ pub const App = struct {
     scheduler: scheduler_mod.Scheduler,
     commands: commands_mod.CommandBuffer,
     events: events_mod.EventBus,
+    observers: observers_mod.ObserverRegistry,
     resources: resources_mod.ResourceRegistry,
     services: service_mod.ServiceRegistry,
     modules: module_mod.ModuleRegistry,
@@ -213,6 +215,7 @@ pub const App = struct {
             .scheduler = sched,
             .commands = commands_mod.CommandBuffer.init(allocator),
             .events = events_mod.EventBus.init(allocator, config.event_queue_capacity, config.event_overflow_policy),
+            .observers = observers_mod.ObserverRegistry.init(allocator),
             .resources = resources_mod.ResourceRegistry.init(allocator),
             .services = service_mod.ServiceRegistry.init(allocator),
             .modules = module_mod.ModuleRegistry.init(allocator),
@@ -237,6 +240,7 @@ pub const App = struct {
         self.plugin_registrations.deinit(self.allocator);
         self.services.deinit();
         self.types.deinit();
+        self.observers.deinit();
         self.resources.deinit();
         self.events.deinit();
         self.commands.deinit();
@@ -527,6 +531,7 @@ pub const App = struct {
     fn cleanupPluginOwnedRegistrations(self: *App, owner_id: u64) void {
         _ = self.scheduler.removeSystemsByOwner(owner_id);
         _ = self.events.unsubscribeByOwner(owner_id);
+        _ = self.observers.unsubscribeByOwner(owner_id);
         _ = self.types.unregisterByOwner(owner_id);
         var i = self.plugin_cleanups.items.len;
         while (i > 0) {
@@ -572,6 +577,19 @@ pub const App = struct {
         var owned_desc = desc;
         if (owned_desc.owner_id == 0) owned_desc.owner_id = self.active_plugin_owner_id;
         try self.scheduler.addSystem(owned_desc);
+    }
+
+    /// Registers a typed observer owned by the active plugin lifecycle hook, if any.
+    pub fn addObserver(
+        self: *App,
+        comptime T: type,
+        callback: observers_mod.ObserverFn(T),
+        user_data: ?*anyopaque,
+    ) !observers_mod.ObserverId {
+        if (@atomicLoad(bool, &self.world.parallel_phase, .acquire)) {
+            return error.ObserverRegistryDuringParallelPhase;
+        }
+        return self.observers.subscribe(T, self.active_plugin_owner_id, callback, user_data);
     }
 
     /// Queues a system disable for initialization. Returns true when accepted; unknown IDs fail initialization.
@@ -728,6 +746,7 @@ pub const App = struct {
             .world = &self.world,
             .commands = &self.commands,
             .events = &self.events,
+            .observers = &self.observers,
             .resources = &self.resources,
             .diagnostics = &self.diagnostics,
             .dt = dt,
@@ -790,6 +809,9 @@ pub const App = struct {
                 .fixed_delta_s = @floatCast(self.scheduler.fixed_dt),
             });
         }
+        if (!self.resources.contains(time_mod.ClockRegistry)) {
+            try self.resources.insert(time_mod.ClockRegistry, time_mod.ClockRegistry.init(self.allocator));
+        }
 
         try self.scheduler.buildAll();
 
@@ -813,6 +835,10 @@ pub const App = struct {
         if (self.resources.get(time_mod.Time)) |t| {
             t.advance(@floatCast(frame_dt), @floatCast(self.scheduler.fixed_dt));
         }
+        if (self.resources.get(time_mod.ClockRegistry)) |clocks| {
+            clocks.advance(@floatCast(frame_dt));
+            clocks.setFixedDelta(@floatCast(self.scheduler.fixed_dt));
+        }
         var ctx = self.makeSystemContext(@floatCast(frame_dt));
         _ = try self.scheduler.stepFrame(frame_dt, &ctx);
         self.diagnostics.frame_count += 1;
@@ -833,6 +859,10 @@ pub const App = struct {
 
         if (self.resources.get(time_mod.Time)) |t| {
             t.advance(@floatCast(self.scheduler.fixed_dt), @floatCast(self.scheduler.fixed_dt));
+        }
+        if (self.resources.get(time_mod.ClockRegistry)) |clocks| {
+            clocks.advance(@floatCast(self.scheduler.fixed_dt));
+            clocks.setFixedDelta(@floatCast(self.scheduler.fixed_dt));
         }
         var ctx = self.makeSystemContext(@floatCast(self.scheduler.fixed_dt));
         try self.scheduler.stepFixedTick(&ctx);

@@ -14,11 +14,14 @@ pub const CellStreamer = struct {
     allocator: std.mem.Allocator,
     loaded: std.StringHashMapUnmanaged(prefab_mod.Instance) = .empty,
     queue: std.ArrayList(Pending) = .empty,
+    next_sequence: u64 = 1,
 
     const Pending = struct {
         name: []u8,
         plan: prefab_mod.Prepared,
         opts: prefab_mod.InstantiateOptions,
+        priority: i32 = 0,
+        sequence: u64 = 0,
     };
 
     pub fn init(allocator: std.mem.Allocator) CellStreamer {
@@ -55,13 +58,21 @@ pub const CellStreamer = struct {
     /// Queues `plan` (taking ownership, also on error) to be committed by `update`.
     /// `error.CellAlreadyLoaded` / `error.CellAlreadyQueued` reject duplicates.
     pub fn request(self: *CellStreamer, name: []const u8, plan: prefab_mod.Prepared, opts: prefab_mod.InstantiateOptions) !void {
+        return self.requestPriority(name, plan, opts, 0);
+    }
+
+    /// Queues a cell with caller-defined priority. Higher values load first; equal priorities
+    /// preserve FIFO order. A game can derive this value from camera distance or urgency.
+    pub fn requestPriority(self: *CellStreamer, name: []const u8, plan: prefab_mod.Prepared, opts: prefab_mod.InstantiateOptions, priority: i32) !void {
         var owned_plan = plan;
         errdefer owned_plan.deinit();
         if (self.isLoaded(name)) return error.CellAlreadyLoaded;
         if (self.isQueued(name)) return error.CellAlreadyQueued;
+        if (self.next_sequence == std.math.maxInt(u64)) return error.SequenceExhausted;
         const name_copy = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(name_copy);
-        try self.queue.append(self.allocator, .{ .name = name_copy, .plan = owned_plan, .opts = opts });
+        try self.queue.append(self.allocator, .{ .name = name_copy, .plan = owned_plan, .opts = opts, .priority = priority, .sequence = self.next_sequence });
+        self.next_sequence += 1;
     }
 
     /// Cancels a queued (not yet committed) cell; returns false if it was not queued.
@@ -84,9 +95,10 @@ pub const CellStreamer = struct {
     pub fn update(self: *CellStreamer, world: *engine.World, max_entities: usize) !usize {
         var committed: usize = 0;
         while (self.queue.items.len > 0) {
-            const next_size = self.queue.items[0].plan.entities.len;
+            const selected = self.nextPendingIndex();
+            const next_size = self.queue.items[selected].plan.entities.len;
             if (committed > 0 and committed + next_size > max_entities) break;
-            var pending = self.queue.orderedRemove(0);
+            var pending = self.queue.swapRemove(selected);
             defer pending.plan.deinit();
             errdefer self.allocator.free(pending.name);
             const inst = try prefab_mod.commit(self.allocator, world, &pending.plan, pending.opts);
@@ -99,6 +111,16 @@ pub const CellStreamer = struct {
             committed += next_size;
         }
         return committed;
+    }
+
+    fn nextPendingIndex(self: *const CellStreamer) usize {
+        var best: usize = 0;
+        for (self.queue.items[1..], 1..) |candidate, index| {
+            const current = self.queue.items[best];
+            if (candidate.priority > current.priority or
+                (candidate.priority == current.priority and candidate.sequence < current.sequence)) best = index;
+        }
+        return best;
     }
 
     /// Despawns every entity of cell `name` and forgets it; returns false if it was not loaded.
@@ -117,3 +139,18 @@ pub const CellStreamer = struct {
         return true;
     }
 };
+
+test "cell request priority is descending and stable for ties" {
+    const testing = std.testing;
+    var streamer = CellStreamer.init(testing.allocator);
+    defer streamer.deinit();
+    const empty_plan = prefab_mod.Prepared{ .arena = std.heap.ArenaAllocator.init(testing.allocator), .entities = &.{}, .top_level = 0 };
+    try streamer.requestPriority("low", empty_plan, .{}, 1);
+    const second_plan = prefab_mod.Prepared{ .arena = std.heap.ArenaAllocator.init(testing.allocator), .entities = &.{}, .top_level = 0 };
+    try streamer.requestPriority("first-high", second_plan, .{}, 5);
+    const third_plan = prefab_mod.Prepared{ .arena = std.heap.ArenaAllocator.init(testing.allocator), .entities = &.{}, .top_level = 0 };
+    try streamer.requestPriority("second-high", third_plan, .{}, 5);
+    try testing.expectEqualStrings("first-high", streamer.queue.items[streamer.nextPendingIndex()].name);
+    try testing.expect(streamer.cancel("first-high"));
+    try testing.expectEqualStrings("second-high", streamer.queue.items[streamer.nextPendingIndex()].name);
+}

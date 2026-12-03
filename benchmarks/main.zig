@@ -15,6 +15,7 @@ const graphics = @import("graphics");
 const ui_core = @import("ui_core");
 const scene = @import("scene");
 const json_format = @import("json_format");
+const task_pool_bench = @import("task_pool.zig");
 
 const Position = struct { x: f32 = 0, y: f32 = 0 };
 const Velocity = struct { x: f32 = 1, y: f32 = 2 };
@@ -350,6 +351,7 @@ pub fn main(init: std.process.Init) !void {
         );
     }
 
+    try task_pool_bench.run(allocator, io);
     try runPluginCompositionBenchmarks(allocator, io);
 }
 

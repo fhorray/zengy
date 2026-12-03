@@ -83,6 +83,337 @@ pub const SchemaId = u64;
 /// stores this plus a schema version, never a runtime index or a Zig type name hash.
 pub const StableTypeId = u128;
 
+/// Owned dynamic value used by tools, migrations, and serializers that need nested reflected data.
+/// Arrays and objects are allocator-owned; object keys and strings are copied by `clone`.
+pub const ReflectValue = union(enum) {
+    null,
+    boolean: bool,
+    signed: i64,
+    unsigned: u64,
+    float: f64,
+    string: []u8,
+    array: []ReflectValue,
+    object: []ObjectField,
+    optional: ?*ReflectValue,
+    tagged: TaggedValue,
+
+    pub const ObjectField = struct { name: []u8, value: ReflectValue };
+    pub const TaggedValue = struct { tag: []u8, value: ?*ReflectValue };
+    pub const Difference = struct {
+        allocator: std.mem.Allocator,
+        paths: [][]u8,
+        pub fn deinit(self: *Difference) void {
+            for (self.paths) |path| self.allocator.free(path);
+            self.allocator.free(self.paths);
+        }
+    };
+
+    pub fn deinit(self: *ReflectValue, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .string => |value| allocator.free(value),
+            .array => |values| {
+                for (values) |*value| value.deinit(allocator);
+                allocator.free(values);
+            },
+            .object => |fields| {
+                for (fields) |*field| {
+                    allocator.free(field.name);
+                    field.value.deinit(allocator);
+                }
+                allocator.free(fields);
+            },
+            .optional => |maybe| if (maybe) |value| {
+                value.deinit(allocator);
+                allocator.destroy(value);
+            },
+            .tagged => |tagged| {
+                allocator.free(tagged.tag);
+                if (tagged.value) |value| {
+                    value.deinit(allocator);
+                    allocator.destroy(value);
+                }
+            },
+            else => {},
+        }
+        self.* = .null;
+    }
+
+    pub fn clone(self: *const ReflectValue, allocator: std.mem.Allocator) anyerror!ReflectValue {
+        return switch (self.*) {
+            .null => .null,
+            .boolean => |v| .{ .boolean = v },
+            .signed => |v| .{ .signed = v },
+            .unsigned => |v| .{ .unsigned = v },
+            .float => |v| .{ .float = v },
+            .string => |v| .{ .string = try allocator.dupe(u8, v) },
+            .array => |items| blk: {
+                const out = try allocator.alloc(ReflectValue, items.len);
+                var done: usize = 0;
+                errdefer {
+                    for (out[0..done]) |*item| item.deinit(allocator);
+                    allocator.free(out);
+                }
+                for (items, 0..) |*item, i| {
+                    out[i] = try item.clone(allocator);
+                    done += 1;
+                }
+                break :blk .{ .array = out };
+            },
+            .object => |fields| blk: {
+                const out = try allocator.alloc(ObjectField, fields.len);
+                var done: usize = 0;
+                errdefer {
+                    for (out[0..done]) |*field| {
+                        allocator.free(field.name);
+                        field.value.deinit(allocator);
+                    }
+                    allocator.free(out);
+                }
+                for (fields, 0..) |field, i| {
+                    const name = try allocator.dupe(u8, field.name);
+                    const value = field.value.clone(allocator) catch |err| {
+                        allocator.free(name);
+                        return err;
+                    };
+                    out[i] = .{ .name = name, .value = value };
+                    done += 1;
+                }
+                break :blk .{ .object = out };
+            },
+            .optional => |maybe| blk: {
+                if (maybe) |v| {
+                    const ptr = try allocator.create(ReflectValue);
+                    errdefer allocator.destroy(ptr);
+                    ptr.* = try v.clone(allocator);
+                    break :blk .{ .optional = ptr };
+                }
+                break :blk .{ .optional = null };
+            },
+            .tagged => |tagged| blk: {
+                const name = try allocator.dupe(u8, tagged.tag);
+                errdefer allocator.free(name);
+                if (tagged.value) |v| {
+                    const ptr = try allocator.create(ReflectValue);
+                    errdefer allocator.destroy(ptr);
+                    ptr.* = try v.clone(allocator);
+                    break :blk .{ .tagged = .{ .tag = name, .value = ptr } };
+                }
+                break :blk .{ .tagged = .{ .tag = name, .value = null } };
+            },
+        };
+    }
+
+    pub fn eql(a: *const ReflectValue, b: *const ReflectValue) bool {
+        if (@as(std.meta.Tag(ReflectValue), a.*) != @as(std.meta.Tag(ReflectValue), b.*)) return false;
+        return switch (a.*) {
+            .null => true,
+            .boolean => |v| v == b.boolean,
+            .signed => |v| v == b.signed,
+            .unsigned => |v| v == b.unsigned,
+            .float => |v| v == b.float,
+            .string => |v| std.mem.eql(u8, v, b.string),
+            .array => |items| items.len == b.array.len and blk: {
+                for (items, b.array) |*x, *y| if (!eql(x, y)) break :blk false;
+                break :blk true;
+            },
+            .object => |fields| fields.len == b.object.len and blk: {
+                for (fields, b.object) |x, y| if (!std.mem.eql(u8, x.name, y.name) or !eql(&x.value, &y.value)) break :blk false;
+                break :blk true;
+            },
+            .optional => |maybe| if (maybe) |v| if (b.optional) |other| eql(v, other) else false else b.optional == null,
+            .tagged => |v| std.mem.eql(u8, v.tag, b.tagged.tag) and (if (v.value) |x| if (b.tagged.value) |y| eql(x, y) else false else b.tagged.value == null),
+        };
+    }
+
+    /// Resolves a dot-separated object path and numeric array indexes, e.g. `stats.weapons.0.damage`.
+    pub fn getPath(self: *const ReflectValue, path: []const u8) ?*const ReflectValue {
+        var current = self;
+        var parts = std.mem.splitScalar(u8, path, '.');
+        while (parts.next()) |part| {
+            switch (current.*) {
+                .object => |fields| {
+                    var found: ?*const ReflectValue = null;
+                    for (fields) |*field| if (std.mem.eql(u8, field.name, part)) {
+                        found = &field.value;
+                        break;
+                    };
+                    current = found orelse return null;
+                },
+                .array => |items| {
+                    const index = std.fmt.parseInt(usize, part, 10) catch return null;
+                    if (index >= items.len) return null;
+                    current = &items[index];
+                },
+                .optional => |maybe| current = (maybe orelse return null),
+                .tagged => |tagged| {
+                    if (!std.mem.eql(u8, tagged.tag, part)) return null;
+                    current = tagged.value orelse return null;
+                },
+                else => return null,
+            }
+        }
+        return current;
+    }
+
+    /// Replaces an existing reflected property with an owned clone of `value`.
+    pub fn setPath(self: *ReflectValue, allocator: std.mem.Allocator, path: []const u8, value: *const ReflectValue) !void {
+        var parts = std.mem.splitScalar(u8, path, '.');
+        var components: std.ArrayList([]const u8) = .empty;
+        defer components.deinit(allocator);
+        while (parts.next()) |part| try components.append(allocator, part);
+        if (components.items.len == 0) return error.EmptyPropertyPath;
+        try setPathParts(self, allocator, components.items, 0, value);
+    }
+
+    fn setPathParts(self: *ReflectValue, allocator: std.mem.Allocator, parts: []const []const u8, depth: usize, value: *const ReflectValue) !void {
+        const part = parts[depth];
+        const is_last = depth + 1 == parts.len;
+        var target: *ReflectValue = undefined;
+        switch (self.*) {
+            .object => |fields| {
+                var found: ?*ReflectValue = null;
+                for (fields) |*field| if (std.mem.eql(u8, field.name, part)) {
+                    found = &field.value;
+                    break;
+                };
+                target = found orelse return error.PropertyNotFound;
+            },
+            .array => |items| {
+                const index = std.fmt.parseInt(usize, part, 10) catch return error.InvalidArrayIndex;
+                if (index >= items.len) return error.PropertyNotFound;
+                target = &items[index];
+            },
+            .optional => |maybe| target = maybe orelse return error.PropertyNotFound,
+            .tagged => |tagged| {
+                if (!std.mem.eql(u8, tagged.tag, part)) return error.PropertyNotFound;
+                target = tagged.value orelse return error.PropertyNotFound;
+            },
+            else => return error.PropertyNotFound,
+        }
+        if (is_last) {
+            const replacement = try value.clone(allocator);
+            target.deinit(allocator);
+            target.* = replacement;
+        } else try setPathParts(target, allocator, parts, depth + 1, value);
+    }
+
+    /// Deeply compares values and returns changed property paths. Object key sets are compared by name.
+    pub fn diff(allocator: std.mem.Allocator, a: *const ReflectValue, b: *const ReflectValue) !Difference {
+        var paths: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (paths.items) |path| allocator.free(path);
+            paths.deinit(allocator);
+        }
+        try diffInto(allocator, a, b, "", &paths);
+        return .{ .allocator = allocator, .paths = try paths.toOwnedSlice(allocator) };
+    }
+
+    fn diffInto(allocator: std.mem.Allocator, a: *const ReflectValue, b: *const ReflectValue, prefix: []const u8, out: *std.ArrayList([]u8)) !void {
+        if (eql(a, b)) return;
+        if (a.* == .object and b.* == .object) {
+            for (a.object) |field| {
+                const child = b.getField(field.name) orelse {
+                    const path = try joinPath(allocator, prefix, field.name);
+                    defer allocator.free(path);
+                    try out.append(allocator, try allocator.dupe(u8, path));
+                    continue;
+                };
+                const path = try joinPath(allocator, prefix, field.name);
+                defer allocator.free(path);
+                try diffInto(allocator, &field.value, child, path, out);
+            }
+            for (b.object) |field| if (a.getField(field.name) == null) {
+                const path = try joinPath(allocator, prefix, field.name);
+                defer allocator.free(path);
+                try out.append(allocator, try allocator.dupe(u8, path));
+            };
+            return;
+        }
+        if (a.* == .array and b.* == .array) {
+            const common = @min(a.array.len, b.array.len);
+            for (a.array[0..common], b.array[0..common], 0..) |*left, *right, index| {
+                const part = try std.fmt.allocPrint(allocator, "{d}", .{index});
+                defer allocator.free(part);
+                const path = try joinPath(allocator, prefix, part);
+                defer allocator.free(path);
+                try diffInto(allocator, left, right, path, out);
+            }
+            var index = common;
+            while (index < a.array.len) : (index += 1) {
+                const part = try std.fmt.allocPrint(allocator, "{d}", .{index});
+                defer allocator.free(part);
+                const path = try joinPath(allocator, prefix, part);
+                defer allocator.free(path);
+                try out.append(allocator, try allocator.dupe(u8, path));
+            }
+            while (index < b.array.len) : (index += 1) {
+                const part = try std.fmt.allocPrint(allocator, "{d}", .{index});
+                defer allocator.free(part);
+                const path = try joinPath(allocator, prefix, part);
+                defer allocator.free(path);
+                try out.append(allocator, try allocator.dupe(u8, path));
+            }
+            return;
+        }
+        try out.append(allocator, try allocator.dupe(u8, if (prefix.len == 0) "$" else prefix));
+    }
+
+    fn getField(self: *const ReflectValue, name: []const u8) ?*const ReflectValue {
+        if (self.* != .object) return null;
+        for (self.object) |*field| if (std.mem.eql(u8, field.name, name)) return &field.value;
+        return null;
+    }
+    fn joinPath(allocator: std.mem.Allocator, prefix: []const u8, part: []const u8) ![]u8 {
+        if (prefix.len == 0) return allocator.dupe(u8, part);
+        return std.fmt.allocPrint(allocator, "{s}.{s}", .{ prefix, part });
+    }
+};
+
+test "dynamic reflected values clone, resolve paths, and report nested differences" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const object_fields = try alloc.alloc(ReflectValue.ObjectField, 1);
+    object_fields[0] = .{ .name = try alloc.dupe(u8, "stats"), .value = .{ .object = try alloc.alloc(ReflectValue.ObjectField, 1) } };
+    object_fields[0].value.object[0] = .{ .name = try alloc.dupe(u8, "health"), .value = .{ .signed = 100 } };
+    var left = ReflectValue{ .object = object_fields };
+    defer left.deinit(alloc);
+    var right = try left.clone(alloc);
+    defer right.deinit(alloc);
+    right.object[0].value.object[0].value.signed = 75;
+    try testing.expectEqual(@as(i64, 75), right.getPath("stats.health").?.signed);
+    const replacement = ReflectValue{ .signed = 60 };
+    try right.setPath(alloc, "stats.health", &replacement);
+    try testing.expectEqual(@as(i64, 60), right.getPath("stats.health").?.signed);
+    var changes = try ReflectValue.diff(alloc, &left, &right);
+    defer changes.deinit();
+    try testing.expectEqual(@as(usize, 1), changes.paths.len);
+    try testing.expectEqualStrings("stats.health", changes.paths[0]);
+}
+
+test "filtered world snapshots select entities and reflected component types" {
+    const testing = std.testing;
+    var registry = TypeRegistry.init(testing.allocator);
+    defer registry.deinit();
+    const schema = try registry.registerSchema("game", "Health", 1, .blittable, &.{.{ .name = "value", .field_type = .i32_t }});
+    var world = world_mod.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    const type_id = try world.registerComponentDesc(.{ .name = "game.Health", .size = schema.byte_size, .alignment = 4, .schema_version = 1 });
+    const first = try world.spawn();
+    const second = try world.spawn();
+    var bytes: [4]u8 = undefined;
+    try TypeRegistry.setField(schema, &bytes, "value", .{ .i32_t = 10 });
+    try world.setRaw(first, type_id, &bytes);
+    try TypeRegistry.setField(schema, &bytes, "value", .{ .i32_t = 20 });
+    try world.setRaw(second, type_id, &bytes);
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(testing.allocator);
+    try registry.serializeWorldFiltered(testing.allocator, &world, &output, .{ .entities = &.{second}, .included_types = &.{schema.stable_id} });
+    try testing.expectEqualStrings("ZENGYWLD", output.items[0..8]);
+    try testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, output.items[12..16], .little));
+    try testing.expectEqual(second.index, std.mem.readInt(u32, output.items[16..20], .little));
+    try testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, output.items[24..28], .little));
+}
+
 /// Upgrades the raw bytes of version `v` into the layout of version `v + 1`.
 /// The returned buffer is owned by `allocator` (the registry frees it after use).
 pub const MigrationFn = *const fn (allocator: std.mem.Allocator, old_bytes: []const u8) anyerror![]u8;
@@ -583,19 +914,49 @@ pub const TypeRegistry = struct {
         unknown_policy: enum { error_on_unknown, skip_unknown } = .error_on_unknown,
     };
 
+    /// Selects entities and reflected component types for a portable world snapshot.
+    pub const WorldSerializeOptions = struct {
+        /// Null serializes every live entity; an explicit slice preserves its order.
+        entities: ?[]const world_mod.EntityHandle = null,
+        /// Null includes all registered latest schemas; an empty slice includes none.
+        included_types: ?[]const StableTypeId = null,
+        /// Excluded types are applied after `included_types`.
+        excluded_types: []const StableTypeId = &.{},
+    };
+
     const world_magic = "ZENGYWLD";
     const world_format_version: u32 = 1;
 
     /// Serializes all alive entities and their reflected components from `world` into a
     /// portable, endian-independent binary stream.
     pub fn serializeWorld(self: *const TypeRegistry, allocator: std.mem.Allocator, world: *const world_mod.World, out: *std.ArrayList(u8)) !void {
+        return self.serializeWorldFiltered(allocator, world, out, .{});
+    }
+
+    /// Serializes a selected entity subset and component schema subset as a portable snapshot.
+    /// Invalid or repeated entity handles are rejected before bytes are appended.
+    pub fn serializeWorldFiltered(
+        self: *const TypeRegistry,
+        allocator: std.mem.Allocator,
+        world: *const world_mod.World,
+        out: *std.ArrayList(u8),
+        opts: WorldSerializeOptions,
+    ) !void {
         var alive_entities: std.ArrayList(world_mod.EntityHandle) = .empty;
         defer alive_entities.deinit(allocator);
 
-        for (world.generations.items, 0..) |gen, idx| {
-            const h = world_mod.EntityHandle{ .index = @intCast(idx), .generation = gen };
-            if (world.isAlive(h)) {
-                try alive_entities.append(allocator, h);
+        if (opts.entities) |selected| {
+            for (selected, 0..) |entity, index| {
+                if (!world.isAlive(entity)) return error.InvalidEntityHandle;
+                for (selected[0..index]) |previous| {
+                    if (std.meta.eql(previous, entity)) return error.DuplicateEntity;
+                }
+                try alive_entities.append(allocator, entity);
+            }
+        } else {
+            for (world.generations.items, 0..) |gen, idx| {
+                const h = world_mod.EntityHandle{ .index = @intCast(idx), .generation = gen };
+                if (world.isAlive(h)) try alive_entities.append(allocator, h);
             }
         }
 
@@ -625,6 +986,10 @@ pub const TypeRegistry = struct {
 
             var comp_count: u32 = 0;
             for (latest_schemas.items) |schema| {
+                if (opts.included_types) |included| {
+                    if (!containsStableType(included, schema.stable_id)) continue;
+                }
+                if (containsStableType(opts.excluded_types, schema.stable_id)) continue;
                 const pool = world.pools.get(schema.component_type_id) orelse continue;
                 const bytes = pool.getBytesConst(h) orelse continue;
                 try encodeComponent(allocator, schema, bytes, out);
@@ -718,6 +1083,11 @@ fn fullNameEquals(full_name: []const u8, namespace: []const u8, name: []const u8
         std.mem.startsWith(u8, full_name, namespace) and
         full_name[namespace.len] == '.' and
         std.mem.eql(u8, full_name[namespace.len + 1 ..], name);
+}
+
+fn containsStableType(ids: []const StableTypeId, id: StableTypeId) bool {
+    for (ids) |candidate| if (candidate == id) return true;
+    return false;
 }
 
 fn identityMigration(allocator: std.mem.Allocator, old_bytes: []const u8) ![]u8 {

@@ -395,6 +395,8 @@ pub const GamepadBackendVTable = struct {
 pub const Gamepads = struct {
     slots: [MAX_GAMEPADS]GamepadState = @splat(.{}),
     backend: ?GamepadBackendVTable = null,
+    /// Set by input playback to keep a live hardware provider from overwriting recorded slots.
+    replay_active: bool = false,
 
     /// Registers a hardware gamepad polling backend.
     pub fn setBackend(self: *Gamepads, backend: ?GamepadBackendVTable) void {
@@ -460,9 +462,141 @@ pub const BevyInputService = struct {
     win_input: ?*window.InputService = null,
 };
 
+/// Owned canonical keyboard and pointer frame recording for deterministic replay tests.
+pub const InputRecording = struct {
+    allocator: std.mem.Allocator,
+    initial_keys: [256]bool,
+    initial_mouse: [3]bool,
+    initial_mouse_x: f32,
+    initial_mouse_y: f32,
+    frames: std.ArrayList(RecordedFrame) = .empty,
+
+    const RecordedFrame = struct {
+        raw_delta_s: f32,
+        transitions: []window.InputTransition,
+        mouse_x: f32,
+        mouse_y: f32,
+        mouse_delta: [2]f32,
+        scroll: [2]f32,
+        modifiers: window.KeyModifiers,
+        text: [64]u8,
+        text_len: usize,
+        gamepads: ?[MAX_GAMEPADS]GamepadState = null,
+    };
+
+    /// Starts a recording from the current held-control baseline.
+    pub fn init(allocator: std.mem.Allocator, input_service: *const window.InputService) InputRecording {
+        return .{
+            .allocator = allocator,
+            .initial_keys = input_service.keys_down,
+            .initial_mouse = input_service.mouse_down,
+            .initial_mouse_x = input_service.mouse_x,
+            .initial_mouse_y = input_service.mouse_y,
+        };
+    }
+
+    /// Captures one canonical frame including ordered digital transitions and analog pointer data.
+    pub fn recordFrame(self: *InputRecording, input_service: *const window.InputService, raw_delta_s: f32) !void {
+        try self.recordFrameInternal(input_service, raw_delta_s, null);
+    }
+
+    /// Captures a frame and the current gamepad slot states, without recording backend pointers.
+    pub fn recordFrameWithGamepads(self: *InputRecording, input_service: *const window.InputService, gamepads: *const Gamepads, raw_delta_s: f32) !void {
+        try self.recordFrameInternal(input_service, raw_delta_s, gamepads.slots);
+    }
+
+    fn recordFrameInternal(self: *InputRecording, input_service: *const window.InputService, raw_delta_s: f32, gamepads: ?[MAX_GAMEPADS]GamepadState) !void {
+        const transitions = try self.allocator.dupe(window.InputTransition, input_service.inputTransitions());
+        errdefer self.allocator.free(transitions);
+        try self.frames.append(self.allocator, .{
+            .raw_delta_s = raw_delta_s,
+            .transitions = transitions,
+            .mouse_x = input_service.mouse_x,
+            .mouse_y = input_service.mouse_y,
+            .mouse_delta = .{ input_service.mouse_delta_x, input_service.mouse_delta_y },
+            .scroll = .{ input_service.scroll_x, input_service.scroll_y },
+            .modifiers = input_service.modifiers,
+            .text = input_service.last_text,
+            .text_len = input_service.last_text_len,
+            .gamepads = gamepads,
+        });
+    }
+
+    /// Releases all recorded frame storage.
+    pub fn deinit(self: *InputRecording) void {
+        for (self.frames.items) |frame| self.allocator.free(frame.transitions);
+        self.frames.deinit(self.allocator);
+    }
+
+    /// Creates a replay cursor. The cursor is independent, so recordings can be replayed repeatedly.
+    pub fn playback(self: *const InputRecording) InputPlayback {
+        return .{ .recording = self };
+    }
+};
+
+/// Playback cursor that injects recorded frames into a canonical window input service.
+pub const InputPlayback = struct {
+    recording: *const InputRecording,
+    frame_index: usize = 0,
+    initialized: bool = false,
+
+    /// Applies the next frame and returns its raw delta, or null when the recording is exhausted.
+    pub fn step(self: *InputPlayback, target: *window.InputService) ?f32 {
+        return self.applyFrame(target, null);
+    }
+
+    /// Applies the next frame to canonical input and, when recorded, restores gamepad slots.
+    pub fn stepWithGamepads(self: *InputPlayback, target: *window.InputService, gamepads: *Gamepads) ?f32 {
+        return self.applyFrame(target, gamepads);
+    }
+
+    fn applyFrame(self: *InputPlayback, target: *window.InputService, gamepads_target: ?*Gamepads) ?f32 {
+        if (self.frame_index >= self.recording.frames.items.len) {
+            if (gamepads_target) |destination| destination.replay_active = false;
+            return null;
+        }
+        if (!self.initialized) {
+            target.keys_down = self.recording.initial_keys;
+            target.mouse_down = self.recording.initial_mouse;
+            target.mouse_x = self.recording.initial_mouse_x;
+            target.mouse_y = self.recording.initial_mouse_y;
+            self.initialized = true;
+        }
+        target.beginFrame();
+        const frame = self.recording.frames.items[self.frame_index];
+        for (frame.transitions) |transition| switch (transition.control) {
+            .key => |key| target.injectKey(key, transition.down),
+            .mouse => |button| target.injectMouseButton(button, transition.down),
+        };
+        target.injectMouseMove(frame.mouse_x, frame.mouse_y);
+        target.mouse_delta_x = frame.mouse_delta[0];
+        target.mouse_delta_y = frame.mouse_delta[1];
+        target.injectMouseWheel(frame.scroll[0], frame.scroll[1]);
+        target.injectModifiers(frame.modifiers);
+        target.injectText(frame.text[0..frame.text_len]);
+        if (gamepads_target) |destination| {
+            if (frame.gamepads) |slots| {
+                destination.slots = slots;
+                destination.replay_active = true;
+            } else {
+                destination.replay_active = false;
+            }
+        }
+        self.frame_index += 1;
+        return frame.raw_delta_s;
+    }
+
+    /// Restarts playback from the first recorded frame.
+    pub fn rewind(self: *InputPlayback) void {
+        self.frame_index = 0;
+        self.initialized = false;
+    }
+};
+
 /// `.pre_update` system that advances gamepad edges and polls the selected backend.
 pub fn pollGamepadsSystem(ctx: *engine.SystemContext) !void {
     const svc = ctx.resources.get(BevyInputService) orelse return;
+    if (svc.gamepads.replay_active) return;
     for (&svc.gamepads.slots) |*slot| {
         slot.buttons.beginFrame();
     }

@@ -1656,6 +1656,122 @@ test "Query change filters require enableChangeTracking; pre-existing components
     try testing.expect(q.next() == null);
 }
 
+test "World query borrows release once even after repeated deinit" {
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    _ = try world.registerComponent(Position);
+    const entity = try world.spawn();
+    try world.set(entity, Position, .{});
+
+    var first = try world.query(.{ .read = .{Position} });
+    defer first.deinit();
+    var second = try world.query(.{ .read = .{Position} });
+    defer second.deinit();
+    try testing.expectEqual(@as(u32, 2), world.active_queries);
+
+    first.deinit();
+    first.deinit();
+    try testing.expectEqual(@as(u32, 1), world.active_queries);
+    try testing.expect(first.next() == null);
+    try testing.expectError(error.MutationDuringActiveQuery, world.spawn());
+
+    second.deinit();
+    try testing.expectEqual(@as(u32, 0), world.active_queries);
+    _ = try world.spawn();
+}
+
+test "Query any_of, single, and getMany preserve query semantics" {
+    const Required = struct { value: u8 };
+    const TagA = struct {};
+    const TagB = struct {};
+    const NeverRegistered = struct {};
+
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    _ = try world.registerComponent(Required);
+    _ = try world.registerComponent(TagA);
+    _ = try world.registerComponent(TagB);
+
+    const both = try world.spawn();
+    const only_b = try world.spawn();
+    const neither = try world.spawn();
+    try world.set(both, Required, .{ .value = 1 });
+    try world.set(both, TagA, .{});
+    try world.set(both, TagB, .{});
+    try world.set(only_b, Required, .{ .value = 2 });
+    try world.set(only_b, TagB, .{});
+    try world.set(neither, Required, .{ .value = 3 });
+
+    var query = try world.query(.{ .read = .{Required}, .any_of = .{ TagA, TagB } });
+    defer query.deinit();
+    const Row = @TypeOf(try query.single());
+    var rows: [2]Row = undefined;
+    try query.getMany(&.{ only_b, both }, &rows);
+    try testing.expectEqual(@as(u8, 2), rows[0].read(Required).value);
+    try testing.expectEqual(@as(u8, 1), rows[1].read(Required).value);
+    // Explicit lookups do not consume the query iterator.
+    try testing.expectEqual(both, query.next().?.entity);
+    try testing.expectError(error.DuplicateEntity, query.getMany(&.{ both, both }, &rows));
+    try testing.expectError(error.EntityDoesNotMatch, query.getMany(&.{ neither, only_b }, &rows));
+    try testing.expectError(error.InvalidOutputLength, query.getMany(&.{both}, &rows));
+
+    var any_of_only = try world.query(.{ .any_of = .{ TagA, TagB } });
+    defer any_of_only.deinit();
+    var union_count: usize = 0;
+    while (any_of_only.next()) |row| : (union_count += 1) {
+        try testing.expect(row.entity == both or row.entity == only_b);
+    }
+    try testing.expectEqual(@as(usize, 2), union_count); // `both` appears only once in the union.
+
+    var empty_filter = try world.query(.{ .read = .{Required}, .any_of = .{} });
+    defer empty_filter.deinit();
+    var empty_filter_count: usize = 0;
+    while (empty_filter.next()) |_| empty_filter_count += 1;
+    try testing.expectEqual(@as(usize, 3), empty_filter_count);
+
+    var missing_filter = try world.query(.{ .read = .{Required}, .any_of = .{NeverRegistered} });
+    defer missing_filter.deinit();
+    try testing.expect(missing_filter.next() == null);
+    var missing_only = try world.query(.{ .any_of = .{NeverRegistered} });
+    defer missing_only.deinit();
+    try testing.expect(missing_only.next() == null);
+
+    var one = try world.query(.{ .read = .{Required}, .without = .{ TagA, TagB } });
+    defer one.deinit();
+    try testing.expectEqual(neither, (try one.single()).entity);
+
+    var none = try world.query(.{ .read = .{Required}, .without = .{Required} });
+    defer none.deinit();
+    try testing.expectError(error.NoEntities, none.single());
+
+    var multiple = try world.query(.{ .read = .{Required}, .any_of = .{ TagA, TagB } });
+    defer multiple.deinit();
+    try testing.expectError(error.MultipleEntities, multiple.single());
+}
+
+test "World component reservation detects size multiplication overflow" {
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    const huge = try world.registerComponentDesc(.{
+        .name = "tests.ReservationOverflow",
+        .size = std.math.maxInt(usize) / 2 + 1,
+        .alignment = 1,
+    });
+    try testing.expectError(error.ComponentSizeOverflow, world.reserveComponentSlots(huge, 2, 0));
+}
+
+test "removing an absent tracked component does not allocate" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var world = engine.World.init(failing.allocator(), .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    try world.enableChangeTracking(Health);
+    const entity = try world.spawn();
+
+    failing.fail_index = failing.alloc_index;
+    try testing.expect(!(try world.remove(entity, Health)));
+    try testing.expect(!(try world.removeRaw(entity, engine.World.comptimeTypeId(Health))));
+}
+
 test "CommandBuffer.apply is atomic with respect to allocation failure" {
     var fail_index: usize = 0;
     var saw_failure = false;
@@ -2786,4 +2902,36 @@ test "Time, Stopwatch, Timer, and Scheduler run_if conditions" {
     try testing.expectEqual(@as(u32, 1), app.resources.getConst(Gate).?.hits);
     try testing.expectApproxEqAbs(@as(f32, 0.0), app.resources.getConst(engine.Time).?.delta_s, 1e-6);
     try testing.expectApproxEqAbs(@as(f64, 0.5), app.resources.getConst(engine.Time).?.elapsed_s, 1e-5);
+}
+
+test "custom clock domains scale and pause independently" {
+    var clocks = engine.ClockRegistry.init(testing.allocator);
+    defer clocks.deinit();
+    const gameplay = try clocks.getOrCreate("gameplay");
+    gameplay.time_scale = 0.5;
+    const ui_clock = try clocks.getOrCreate("ui");
+    ui_clock.paused = true;
+    clocks.advance(2);
+    clocks.setFixedDelta(0.1);
+    try testing.expectApproxEqAbs(@as(f32, 1), gameplay.delta_s, 1e-6);
+    try testing.expectApproxEqAbs(@as(f64, 1), gameplay.elapsed_s, 1e-6);
+    try testing.expectApproxEqAbs(@as(f64, 2), gameplay.real_elapsed_s, 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0), ui_clock.delta_s, 1e-6);
+    try testing.expectApproxEqAbs(@as(f64, 2), ui_clock.real_elapsed_s, 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.05), gameplay.fixed_delta_s, 1e-6);
+    try testing.expect(clocks.remove("ui"));
+    try testing.expect(clocks.get("ui") == null);
+}
+
+test "App advances registered clocks from frame and fixed deltas" {
+    var app = engine.App.init(testing.allocator, .{ .fixed_dt = 0.01 });
+    defer app.deinit();
+    try app.tick(0.02);
+    const clock = try app.resources.get(engine.ClockRegistry).?.getOrCreate("combat");
+    clock.time_scale = 2;
+    try app.tick(0.03);
+    try testing.expectApproxEqAbs(@as(f64, 0.06), clock.elapsed_s, 1e-6);
+    try app.tickFixed();
+    try testing.expectApproxEqAbs(@as(f64, 0.08), clock.elapsed_s, 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.02), clock.fixed_delta_s, 1e-6);
 }

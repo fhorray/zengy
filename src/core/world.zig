@@ -25,6 +25,7 @@
 //!   `despawn`, `set`, `remove`) while a query is active; use `CommandBuffer` instead.
 
 const std = @import("std");
+const tasks_mod = @import("tasks.zig");
 const resources = @import("resources.zig");
 
 /// Generational identifier distinguishing separate `World` instances.
@@ -72,13 +73,61 @@ pub const RemovedRecord = struct {
     tick: u64,
 };
 
+/// Lifecycle events emitted by component insertions, replacements, removals, and despawns.
+pub const ComponentHookKind = enum { add, insert, replace, remove, despawn };
+
+/// Non-fallible lifecycle notification. `value` refers to component bytes that are valid only
+/// during the callback; `world` is read-only so a hook cannot invalidate the mutation in flight.
+pub const ComponentHookContext = struct {
+    world: *const World,
+    entity: EntityHandle,
+    type_id: ComponentTypeId,
+    kind: ComponentHookKind,
+    value: []const u8,
+};
+
+fn validateComponentBundle(comptime Bundle: type) void {
+    if (@typeInfo(Bundle) != .@"struct") @compileError("Component bundles must be structs");
+    const field_types = @typeInfo(Bundle).@"struct".field_types;
+    inline for (field_types, 0..) |field_type, index| {
+        inline for (field_types[0..index]) |previous_type| {
+            if (previous_type == field_type) {
+                @compileError("Component bundles cannot contain the same component type twice");
+            }
+        }
+    }
+}
+
+/// Optional component lifecycle callbacks. Callbacks cannot fail, so component mutations remain
+/// infallible after their storage has been prepared.
+pub const ComponentHookFn = *const fn (*ComponentHookContext) void;
+
+/// Lifecycle callbacks associated with a component pool.
+pub const ComponentHooks = struct {
+    on_add: ?ComponentHookFn = null,
+    on_insert: ?ComponentHookFn = null,
+    on_replace: ?ComponentHookFn = null,
+    on_remove: ?ComponentHookFn = null,
+    on_despawn: ?ComponentHookFn = null,
+};
+
 /// Schema metadata used to register and validate component pools (name, size, alignment, version).
 pub const ComponentDescriptor = struct {
     name: []const u8,
     size: usize,
     alignment: usize = 16,
     schema_version: u32 = 1,
+    hooks: ComponentHooks = .{},
 };
+
+fn typedComponentHook(comptime T: type, comptime decl_name: []const u8) ?ComponentHookFn {
+    if (!@hasDecl(T, decl_name)) return null;
+    return struct {
+        fn invoke(ctx: *ComponentHookContext) void {
+            @field(T, decl_name)(ctx);
+        }
+    }.invoke;
+}
 
 const ComponentPool = struct {
     type_id: ComponentTypeId,
@@ -99,6 +148,7 @@ const ComponentPool = struct {
     changed_ticks: std.ArrayList(u64) = .empty,
     /// Components removed (or despawned) while tracked; consumed through `World.removedSince`.
     removed_log: std.ArrayList(RemovedRecord) = .empty,
+    hooks: ComponentHooks = .{},
 
     fn init(
         allocator: std.mem.Allocator,
@@ -107,6 +157,7 @@ const ComponentPool = struct {
         elem_size: usize,
         elem_align: usize,
         schema_version: u32,
+        hooks: ComponentHooks,
     ) !ComponentPool {
         const safe_align = if (elem_align == 0) 1 else elem_align;
         const stride = if (elem_size == 0) 0 else blk: {
@@ -124,7 +175,26 @@ const ComponentPool = struct {
             .sparse = .empty,
             .dense_entities = .empty,
             .dense_bytes = .empty,
+            .hooks = hooks,
         };
+    }
+
+    fn invokeHook(self: *ComponentPool, world: *const World, entity: EntityHandle, kind: ComponentHookKind, value: []const u8) void {
+        const callback = switch (kind) {
+            .add => self.hooks.on_add,
+            .insert => self.hooks.on_insert,
+            .replace => self.hooks.on_replace,
+            .remove => self.hooks.on_remove,
+            .despawn => self.hooks.on_despawn,
+        } orelse return;
+        var ctx = ComponentHookContext{
+            .world = world,
+            .entity = entity,
+            .type_id = self.type_id,
+            .kind = kind,
+            .value = value,
+        };
+        callback(&ctx);
     }
 
     fn deinit(self: *ComponentPool, allocator: std.mem.Allocator) void {
@@ -158,9 +228,12 @@ const ComponentPool = struct {
     /// so the following `setBytes` calls cannot fail with OutOfMemory.
     fn reserve(self: *ComponentPool, allocator: std.mem.Allocator, extra: usize, max_entity_index: u32) !void {
         try self.ensureSparse(allocator, max_entity_index);
-        const total = self.dense_entities.items.len + extra;
+        const total = std.math.add(usize, self.dense_entities.items.len, extra) catch return error.ComponentSizeOverflow;
         try self.dense_entities.ensureTotalCapacity(allocator, total);
-        if (self.stride > 0) try self.dense_bytes.ensureTotalCapacity(allocator, total * self.stride);
+        if (self.stride > 0) {
+            const bytes = std.math.mul(usize, total, self.stride) catch return error.ComponentSizeOverflow;
+            try self.dense_bytes.ensureTotalCapacity(allocator, bytes);
+        }
         if (self.tracked) {
             try self.added_ticks.ensureTotalCapacity(allocator, total);
             try self.changed_ticks.ensureTotalCapacity(allocator, total);
@@ -223,8 +296,9 @@ const ComponentPool = struct {
 
         if (self.stride > 0) {
             const old_len = self.dense_bytes.items.len;
-            try self.dense_bytes.resize(allocator, old_len + self.stride);
-            @memset(self.dense_bytes.items[old_len .. old_len + self.stride], 0);
+            const new_len = std.math.add(usize, old_len, self.stride) catch return error.ComponentSizeOverflow;
+            try self.dense_bytes.resize(allocator, new_len);
+            @memset(self.dense_bytes.items[old_len..new_len], 0);
             @memcpy(self.dense_bytes.items[old_len .. old_len + self.elem_size], bytes);
         }
 
@@ -238,8 +312,18 @@ const ComponentPool = struct {
     /// Removes `entity`'s component. For tracked pools a record is logged at `tick`; callers must
     /// have called `reserveRemoval` first.
     pub fn remove(self: *ComponentPool, entity: EntityHandle, tick: u64) bool {
+        return self.removeInternal(entity, tick);
+    }
+
+    fn removeWithoutLog(self: *ComponentPool, entity: EntityHandle) bool {
+        return self.removeInternal(entity, null);
+    }
+
+    fn removeInternal(self: *ComponentPool, entity: EntityHandle, tick: ?u64) bool {
         if (!self.has(entity)) return false;
-        if (self.tracked) self.removed_log.appendAssumeCapacity(.{ .entity = entity, .tick = tick });
+        if (self.tracked) {
+            if (tick) |remove_tick| self.removed_log.appendAssumeCapacity(.{ .entity = entity, .tick = remove_tick });
+        }
         const dense_idx = self.sparse.items[entity.index];
         const last_idx: u32 = @intCast(self.dense_entities.items.len - 1);
 
@@ -273,6 +357,18 @@ const ComponentPool = struct {
 
 /// Generational ECS container owning entity lifecycles and sparse-set component pools.
 pub const World = struct {
+    /// Identifier returned by `addDespawnObserver`.
+    pub const DespawnObserverId = u64;
+    /// Callback fired immediately before an entity's component storage is erased.
+    pub const DespawnObserverFn = *const fn (user_data: ?*anyopaque, entity: EntityHandle) void;
+
+    const DespawnObserver = struct {
+        id: DespawnObserverId,
+        callback: DespawnObserverFn,
+        user_data: ?*anyopaque,
+        pending_remove: bool = false,
+    };
+
     allocator: std.mem.Allocator,
     id: WorldId,
     generations: std.ArrayList(u32),
@@ -287,6 +383,9 @@ pub const World = struct {
     membership: std.ArrayList(u64),
     membership_words: usize,
     name_to_type: std.StringHashMapUnmanaged(ComponentTypeId),
+    despawn_observers: std.ArrayList(DespawnObserver),
+    next_despawn_observer_id: DespawnObserverId = 1,
+    despawn_observer_dispatch_depth: u32 = 0,
     active_queries: u32,
     entity_count: usize,
     /// True while the scheduler runs systems concurrently: every mutating `World` API (including
@@ -317,6 +416,7 @@ pub const World = struct {
             .membership = .empty,
             .membership_words = 1,
             .name_to_type = .empty,
+            .despawn_observers = .empty,
             .active_queries = 0,
             .entity_count = 0,
             .gen_tag = (id.index & 0xFF) << 24,
@@ -324,6 +424,8 @@ pub const World = struct {
     }
 
     pub fn deinit(self: *World) void {
+        std.debug.assert(self.despawn_observer_dispatch_depth == 0);
+        std.debug.assert(self.despawn_observers.items.len == 0);
         var it = self.pools.valueIterator();
         while (it.next()) |pool_ptr| {
             pool_ptr.*.deinit(self.allocator);
@@ -338,6 +440,7 @@ pub const World = struct {
             self.allocator.free(key.*);
         }
         self.name_to_type.deinit(self.allocator);
+        self.despawn_observers.deinit(self.allocator);
 
         self.generations.deinit(self.allocator);
         self.alive_flags.deinit(self.allocator);
@@ -349,6 +452,69 @@ pub const World = struct {
     pub fn checkMutable(self: *const World) !void {
         if (@atomicLoad(u32, &self.active_queries, .acquire) > 0) return error.MutationDuringActiveQuery;
         if (@atomicLoad(bool, &self.parallel_phase, .acquire)) return error.MutationDuringParallelPhase;
+        if (self.despawn_observer_dispatch_depth > 0) return error.MutationDuringDespawnObserver;
+    }
+
+    /// Registers a non-fallible callback for entity despawns. Callbacks run in registration order
+    /// after all removal-log capacity is reserved and before component storage is erased. A callback
+    /// may update external indexes but must not mutate this World. User data must remain valid until
+    /// the observer is removed.
+    pub fn addDespawnObserver(
+        self: *World,
+        callback: DespawnObserverFn,
+        user_data: ?*anyopaque,
+    ) !DespawnObserverId {
+        try self.checkMutable();
+        if (self.next_despawn_observer_id == std.math.maxInt(DespawnObserverId)) {
+            return error.DespawnObserverIdExhausted;
+        }
+        const id = self.next_despawn_observer_id;
+        try self.despawn_observers.append(self.allocator, .{
+            .id = id,
+            .callback = callback,
+            .user_data = user_data,
+        });
+        self.next_despawn_observer_id += 1;
+        return id;
+    }
+
+    /// Removes a despawn callback. During dispatch, removal is deferred until callbacks unwind.
+    pub fn removeDespawnObserver(self: *World, id: DespawnObserverId) bool {
+        for (self.despawn_observers.items, 0..) |*observer, index| {
+            if (observer.id != id or observer.pending_remove) continue;
+            if (self.despawn_observer_dispatch_depth > 0) {
+                observer.pending_remove = true;
+            } else {
+                _ = self.despawn_observers.orderedRemove(index);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    fn notifyDespawnObservers(self: *World, entity: EntityHandle) void {
+        const visible_count = self.despawn_observers.items.len;
+        self.despawn_observer_dispatch_depth += 1;
+        defer {
+            self.despawn_observer_dispatch_depth -= 1;
+            if (self.despawn_observer_dispatch_depth == 0) self.sweepDespawnObservers();
+        }
+        var index: usize = 0;
+        while (index < visible_count and index < self.despawn_observers.items.len) : (index += 1) {
+            const observer = self.despawn_observers.items[index];
+            if (!observer.pending_remove) observer.callback(observer.user_data, entity);
+        }
+    }
+
+    fn sweepDespawnObservers(self: *World) void {
+        var index: usize = 0;
+        while (index < self.despawn_observers.items.len) {
+            if (self.despawn_observers.items[index].pending_remove) {
+                _ = self.despawn_observers.orderedRemove(index);
+            } else {
+                index += 1;
+            }
+        }
     }
 
     /// Sets the high 64 bits of every `EntityGuid` this world generates, so GUIDs minted by
@@ -373,6 +539,13 @@ pub const World = struct {
             .size = @sizeOf(T),
             .alignment = @alignOf(T),
             .schema_version = 1,
+            .hooks = .{
+                .on_add = typedComponentHook(T, "onAdd"),
+                .on_insert = typedComponentHook(T, "onInsert"),
+                .on_replace = typedComponentHook(T, "onReplace"),
+                .on_remove = typedComponentHook(T, "onRemove"),
+                .on_despawn = typedComponentHook(T, "onDespawn"),
+            },
         });
     }
 
@@ -388,13 +561,22 @@ pub const World = struct {
             if (existing.elem_size != desc.size or existing.elem_align != safe_align or existing.schema_version != desc.schema_version) {
                 return error.ComponentLayoutMismatch;
             }
+            const existing_has_hooks = !std.meta.eql(existing.hooks, .{});
+            const requested_has_hooks = !std.meta.eql(desc.hooks, .{});
+            if (existing_has_hooks and requested_has_hooks and !std.meta.eql(existing.hooks, desc.hooks)) {
+                return error.ComponentHooksMismatch;
+            }
+            if (!existing_has_hooks and requested_has_hooks) {
+                try self.checkMutable();
+                existing.hooks = desc.hooks;
+            }
             return tid;
         }
         try self.checkMutable();
 
         const pool_ptr = try self.allocator.create(ComponentPool);
         errdefer self.allocator.destroy(pool_ptr);
-        pool_ptr.* = try ComponentPool.init(self.allocator, tid, desc.name, desc.size, safe_align, desc.schema_version);
+        pool_ptr.* = try ComponentPool.init(self.allocator, tid, desc.name, desc.size, safe_align, desc.schema_version, desc.hooks);
         errdefer pool_ptr.deinit(self.allocator);
 
         try self.pools.ensureUnusedCapacity(self.allocator, 1);
@@ -421,12 +603,14 @@ pub const World = struct {
 
     /// Widens the per-entity membership rows so `pool_count` bits fit; no-op when they already do.
     fn growMembership(self: *World, pool_count: usize) !void {
-        const needed = @max(1, (pool_count + 63) / 64);
+        const rounded_pool_count = std.math.add(usize, pool_count, 63) catch return error.ComponentSizeOverflow;
+        const needed = @max(1, rounded_pool_count / 64);
         if (needed <= self.membership_words) return;
         const slots = self.generations.items.len;
+        const membership_len = std.math.mul(usize, slots, needed) catch return error.ComponentSizeOverflow;
         var fresh: std.ArrayList(u64) = .empty;
         errdefer fresh.deinit(self.allocator);
-        try fresh.resize(self.allocator, slots * needed);
+        try fresh.resize(self.allocator, membership_len);
         @memset(fresh.items, 0);
         for (0..slots) |i| {
             @memcpy(fresh.items[i * needed ..][0..self.membership_words], self.membership.items[i * self.membership_words ..][0..self.membership_words]);
@@ -453,6 +637,16 @@ pub const World = struct {
         const was_member = pool.has(entity);
         try pool.setBytes(self.allocator, entity, bytes, self.tick);
         if (!was_member) self.markMember(entity.index, pool);
+    }
+
+    fn storeBytesWithHooks(self: *World, entity: EntityHandle, pool: *ComponentPool, bytes: []const u8) !void {
+        if (bytes.len != pool.elem_size) return error.ComponentSizeMismatch;
+        const was_present = pool.has(entity);
+        if (was_present) pool.invokeHook(self, entity, .replace, pool.getBytes(entity).?);
+        try self.storeBytes(entity, pool, bytes);
+        const stored = pool.getBytes(entity).?;
+        if (!was_present) pool.invokeHook(self, entity, .add, stored);
+        pool.invokeHook(self, entity, .insert, stored);
     }
 
     /// Enables `.added`/`.changed` filtering for `T` (registering it if needed). Existing
@@ -603,6 +797,18 @@ pub const World = struct {
                 try self.pool_list.items[wi * 64 + bit].reserveRemoval(self.allocator);
             }
         }
+        for (row, 0..) |word, wi| {
+            var bits = word;
+            while (bits != 0) {
+                const bit = @ctz(bits);
+                bits &= bits - 1;
+                const pool = self.pool_list.items[wi * 64 + bit];
+                const bytes = pool.getBytes(entity).?;
+                pool.invokeHook(self, entity, .remove, bytes);
+                pool.invokeHook(self, entity, .despawn, bytes);
+            }
+        }
+        self.notifyDespawnObservers(entity);
         for (row, 0..) |*word, wi| {
             var bits = word.*;
             while (bits != 0) {
@@ -639,9 +845,170 @@ pub const World = struct {
         try self.checkMutable();
         if (!self.isAlive(entity)) return error.InvalidEntity;
 
+        if (@hasDecl(T, "required_components")) {
+            var plan = ComponentWritePlan.init(self.allocator);
+            defer plan.deinit();
+            var stack: [64]ComponentTypeId = undefined;
+            try plan.collect(self, T, value, true, &stack, 0);
+            try plan.apply(self, entity);
+            return;
+        }
+
         const tid = try self.registerComponent(T);
         const pool = self.pools.get(tid).?;
-        try self.storeBytes(entity, pool, std.mem.asBytes(&value));
+        try self.storeBytesWithHooks(entity, pool, std.mem.asBytes(&value));
+    }
+
+    /// Sets all components in a struct bundle. Explicit bundle values overwrite matching
+    /// requirements and existing components; missing requirements use their default values.
+    pub fn setBundle(self: *World, entity: EntityHandle, bundle: anytype) !void {
+        try self.checkMutable();
+        if (!self.isAlive(entity)) return error.InvalidEntity;
+        var plan = ComponentWritePlan.init(self.allocator);
+        defer plan.deinit();
+        try plan.collectBundle(self, bundle);
+        try plan.apply(self, entity);
+    }
+
+    /// Spawns one entity with the components in a struct bundle.
+    pub fn spawnBundle(self: *World, bundle: anytype) !EntityHandle {
+        const Bundle = @TypeOf(bundle);
+        const one = [_]Bundle{bundle};
+        const entities = try self.spawnBatch(Bundle, &one);
+        defer self.allocator.free(entities);
+        return entities[0];
+    }
+
+    /// Atomically spawns a batch of entities from struct bundles. On success, the returned handles
+    /// are owned by the caller and must be freed with this World's allocator. A failed call leaves
+    /// no spawned entities or component changes; component type registrations may remain.
+    pub fn spawnBatch(self: *World, comptime Bundle: type, values: []const Bundle) ![]EntityHandle {
+        validateComponentBundle(Bundle);
+        try self.checkMutable();
+
+        const handles = try self.allocator.alloc(EntityHandle, values.len);
+        errdefer self.allocator.free(handles);
+        if (values.len == 0) return handles;
+
+        const plans = try self.allocator.alloc(ComponentWritePlan, values.len);
+        defer {
+            for (plans) |*plan| plan.deinit();
+            self.allocator.free(plans);
+        }
+        for (plans) |*plan| plan.* = ComponentWritePlan.init(self.allocator);
+        for (values, 0..) |value, i| try plans[i].collectBundle(self, value);
+
+        const new_slots = try self.reserveSpawnCapacity(values.len);
+        const reused = @min(values.len, self.free_indices.items.len);
+        const max_entity_index = self.maxSpawnIndex(values.len, reused, new_slots);
+
+        // Every bundle has the same compile-time component set. Reserve the full batch once per
+        // unique pool so no component insertion can allocate after the first entity is spawned.
+        for (plans, 0..) |plan, plan_index| {
+            for (plan.entries.items, 0..) |entry, entry_index| {
+                var seen = false;
+                for (plans[0 .. plan_index + 1], 0..) |prior_plan, prior_plan_index| {
+                    const limit = if (prior_plan_index == plan_index) entry_index else prior_plan.entries.items.len;
+                    for (prior_plan.entries.items[0..limit]) |prior| {
+                        if (prior.type_id == entry.type_id) seen = true;
+                    }
+                }
+                if (seen) continue;
+                const pool = self.pools.get(entry.type_id) orelse return error.ComponentNotRegistered;
+                try pool.reserve(self.allocator, values.len, max_entity_index);
+            }
+        }
+
+        const old_next_guid = self.next_guid;
+        var spawned: usize = 0;
+        var reused_guids = try self.allocator.alloc(EntityGuid, reused);
+        defer self.allocator.free(reused_guids);
+        for (0..reused) |i| {
+            const index = self.free_indices.items[self.free_indices.items.len - 1 - i];
+            reused_guids[i] = self.guids.items[index];
+        }
+        for (0..values.len) |i| {
+            handles[i] = self.spawn() catch |err| {
+                self.rollbackSpawnBatch(handles[0..spawned], reused, reused_guids, old_next_guid);
+                return err;
+            };
+            spawned += 1;
+        }
+
+        var written_plans: usize = 0;
+        for (plans, 0..) |*plan, i| {
+            for (plan.entries.items) |*entry| {
+                entry.was_present = false;
+                entry.will_write = true;
+            }
+            plan.writePrepared(self, handles[i]) catch |err| {
+                var rollback_index = written_plans;
+                while (rollback_index > 0) {
+                    rollback_index -= 1;
+                    plans[rollback_index].rollback(self, handles[rollback_index]);
+                }
+                self.rollbackSpawnBatch(handles, reused, reused_guids, old_next_guid);
+                return err;
+            };
+            written_plans += 1;
+        }
+        for (plans, 0..) |*plan, i| plan.notifyPrepared(self, handles[i]);
+        return handles;
+    }
+
+    fn reserveSpawnCapacity(self: *World, count: usize) !usize {
+        _ = std.math.add(usize, self.entity_count, count) catch return error.EntityCapacityExceeded;
+        _ = std.math.add(u128, self.next_guid, count) catch return error.EntityGuidOverflow;
+        const reused = @min(count, self.free_indices.items.len);
+        const new_slots = count - reused;
+        if (new_slots > 0) {
+            const end_index = std.math.add(usize, self.generations.items.len, new_slots) catch return error.EntityCapacityExceeded;
+            if (end_index > std.math.maxInt(u32)) return error.EntityCapacityExceeded;
+            try self.generations.ensureUnusedCapacity(self.allocator, new_slots);
+            try self.alive_flags.ensureUnusedCapacity(self.allocator, new_slots);
+            try self.guids.ensureUnusedCapacity(self.allocator, new_slots);
+            const membership_extra = std.math.mul(usize, new_slots, self.membership_words) catch return error.EntityCapacityExceeded;
+            try self.membership.ensureUnusedCapacity(self.allocator, membership_extra);
+        }
+        try self.free_indices.ensureUnusedCapacity(self.allocator, count);
+        return new_slots;
+    }
+
+    fn maxSpawnIndex(self: *const World, count: usize, reused: usize, new_slots: usize) u32 {
+        if (new_slots > 0) return @intCast(self.generations.items.len + new_slots - 1);
+        var max_index: u32 = 0;
+        for (0..reused) |i| {
+            max_index = @max(max_index, self.free_indices.items[self.free_indices.items.len - 1 - i]);
+        }
+        _ = count;
+        return max_index;
+    }
+
+    fn rollbackSpawnBatch(
+        self: *World,
+        handles: []const EntityHandle,
+        reused: usize,
+        prior_guids: []const EntityGuid,
+        old_next_guid: EntityGuid,
+    ) void {
+        var i = handles.len;
+        while (i > 0) {
+            i -= 1;
+            const entity = handles[i];
+            self.entity_count -= 1;
+            if (i < reused) {
+                self.alive_flags.items[entity.index] = false;
+                self.guids.items[entity.index] = prior_guids[i];
+                self.free_indices.appendAssumeCapacity(entity.index);
+            } else {
+                std.debug.assert(entity.index == self.generations.items.len - 1);
+                self.membership.items.len -= self.membership_words;
+                _ = self.generations.pop();
+                _ = self.alive_flags.pop();
+                _ = self.guids.pop();
+            }
+        }
+        self.next_guid = old_next_guid;
     }
 
     pub fn setRaw(self: *World, entity: EntityHandle, tid: ComponentTypeId, bytes: []const u8) !void {
@@ -649,7 +1016,7 @@ pub const World = struct {
         if (!self.isAlive(entity)) return error.InvalidEntity;
 
         const pool = self.pools.get(tid) orelse return error.ComponentNotRegistered;
-        try self.storeBytes(entity, pool, bytes);
+        try self.storeBytesWithHooks(entity, pool, bytes);
     }
 
     pub fn get(self: *World, entity: EntityHandle, comptime T: type) ?*T {
@@ -706,14 +1073,183 @@ pub const World = struct {
     }
 
     fn removeFromPool(self: *World, entity: EntityHandle, pool: *ComponentPool) !bool {
+        if (!pool.has(entity)) return false;
         try pool.reserveRemoval(self.allocator);
+        pool.invokeHook(self, entity, .remove, pool.getBytes(entity).?);
         if (!pool.remove(entity, self.tick)) return false;
         self.clearMember(entity.index, pool);
         return true;
     }
 
     pub fn query(self: *World, comptime spec: anytype) !Query(spec) {
+        if (self.despawn_observer_dispatch_depth > 0) return error.QueryDuringDespawnObserver;
         return Query(spec).init(self);
+    }
+};
+
+const PlannedComponentWrite = struct {
+    type_id: ComponentTypeId,
+    bytes: []u8,
+    explicit: bool = false,
+    was_present: bool = false,
+    will_write: bool = false,
+    wrote: bool = false,
+    backup_bytes: ?[]u8 = null,
+    backup_added_tick: u64 = 0,
+    backup_changed_tick: u64 = 0,
+};
+
+/// Prepares a set of typed components before mutating an entity. All fallible allocation occurs
+/// during collection/preflight; after that, application writes are allocation-free and callbacks
+/// are non-fallible.
+const ComponentWritePlan = struct {
+    allocator: std.mem.Allocator,
+    entries: std.ArrayList(PlannedComponentWrite) = .empty,
+
+    fn init(allocator: std.mem.Allocator) ComponentWritePlan {
+        return .{ .allocator = allocator };
+    }
+
+    fn deinit(self: *ComponentWritePlan) void {
+        for (self.entries.items) |entry| {
+            self.allocator.free(entry.bytes);
+            if (entry.backup_bytes) |backup| self.allocator.free(backup);
+        }
+        self.entries.deinit(self.allocator);
+    }
+
+    fn collect(
+        self: *ComponentWritePlan,
+        world: *World,
+        comptime T: type,
+        value: T,
+        explicit: bool,
+        stack: *[64]ComponentTypeId,
+        depth: usize,
+    ) anyerror!void {
+        if (depth == stack.len) return error.RequiredComponentDepthExceeded;
+        const type_id = try world.registerComponent(T);
+        for (stack[0..depth]) |parent_id| {
+            if (parent_id == type_id) return error.RequiredComponentCycle;
+        }
+        stack[depth] = type_id;
+
+        if (@hasDecl(T, "required_components")) {
+            inline for (T.required_components) |Required| {
+                const required_value: Required = .{};
+                try self.collect(world, Required, required_value, false, stack, depth + 1);
+            }
+        }
+        try self.add(type_id, std.mem.asBytes(&value), explicit);
+    }
+
+    fn add(self: *ComponentWritePlan, type_id: ComponentTypeId, bytes: []const u8, explicit: bool) !void {
+        for (self.entries.items) |*entry| {
+            if (entry.type_id != type_id) continue;
+            if (explicit) {
+                if (entry.bytes.len != bytes.len) return error.ComponentLayoutMismatch;
+                @memcpy(entry.bytes, bytes);
+                entry.explicit = true;
+            }
+            return;
+        }
+        const bytes_copy = try self.allocator.dupe(u8, bytes);
+        errdefer self.allocator.free(bytes_copy);
+        try self.entries.append(self.allocator, .{
+            .type_id = type_id,
+            .bytes = bytes_copy,
+            .explicit = explicit,
+        });
+    }
+
+    fn collectBundle(self: *ComponentWritePlan, world: *World, bundle: anytype) !void {
+        const Bundle = @TypeOf(bundle);
+        validateComponentBundle(Bundle);
+        var stack: [64]ComponentTypeId = undefined;
+        const struct_info = @typeInfo(Bundle).@"struct";
+        inline for (struct_info.field_names, struct_info.field_types) |field_name, Component| {
+            const value: Component = @field(bundle, field_name);
+            try self.collect(world, Component, value, true, &stack, 0);
+        }
+    }
+
+    fn reserveForEntity(self: *ComponentWritePlan, world: *World, entity: EntityHandle) !void {
+        for (self.entries.items) |*entry| {
+            const pool = world.pools.get(entry.type_id) orelse return error.ComponentNotRegistered;
+            entry.was_present = pool.has(entity);
+            entry.will_write = entry.explicit or !entry.was_present;
+            if (!entry.will_write) continue;
+            if (entry.was_present) {
+                const current = pool.getBytes(entity).?;
+                entry.backup_bytes = try self.allocator.dupe(u8, current);
+                if (pool.tracked) {
+                    const dense = pool.sparse.items[entity.index];
+                    entry.backup_added_tick = pool.added_ticks.items[dense];
+                    entry.backup_changed_tick = pool.changed_ticks.items[dense];
+                }
+            } else {
+                try pool.reserve(world.allocator, 1, entity.index);
+            }
+        }
+    }
+
+    fn rollback(self: *ComponentWritePlan, world: *World, entity: EntityHandle) void {
+        var i = self.entries.items.len;
+        while (i > 0) {
+            i -= 1;
+            const entry = &self.entries.items[i];
+            if (!entry.wrote) continue;
+            const pool = world.pools.get(entry.type_id).?;
+            if (entry.was_present) {
+                pool.setBytes(world.allocator, entity, entry.backup_bytes.?, world.tick) catch unreachable;
+                if (pool.tracked) {
+                    const dense = pool.sparse.items[entity.index];
+                    pool.added_ticks.items[dense] = entry.backup_added_tick;
+                    pool.changed_ticks.items[dense] = entry.backup_changed_tick;
+                }
+            } else {
+                _ = pool.removeWithoutLog(entity);
+                world.clearMember(entity.index, pool);
+            }
+            entry.wrote = false;
+        }
+    }
+
+    fn writePrepared(self: *ComponentWritePlan, world: *World, entity: EntityHandle) !void {
+        // Replacements report the previous bytes before any value in the set is changed.
+        for (self.entries.items) |entry| {
+            if (!entry.will_write or !entry.was_present) continue;
+            const pool = world.pools.get(entry.type_id).?;
+            pool.invokeHook(world, entity, .replace, entry.backup_bytes.?);
+        }
+
+        for (self.entries.items) |*entry| {
+            if (!entry.will_write) continue;
+            const pool = world.pools.get(entry.type_id).?;
+            world.storeBytes(entity, pool, entry.bytes) catch |err| {
+                self.rollback(world, entity);
+                return err;
+            };
+            entry.wrote = true;
+        }
+    }
+
+    fn notifyPrepared(self: *ComponentWritePlan, world: *World, entity: EntityHandle) void {
+        // onInsert runs after every insertion and replacement; onAdd runs only for new values.
+        for (self.entries.items) |*entry| {
+            if (!entry.will_write) continue;
+            const pool = world.pools.get(entry.type_id).?;
+            const current = pool.getBytes(entity).?;
+            if (!entry.was_present) pool.invokeHook(world, entity, .add, current);
+            pool.invokeHook(world, entity, .insert, current);
+            entry.wrote = false;
+        }
+    }
+
+    fn apply(self: *ComponentWritePlan, world: *World, entity: EntityHandle) !void {
+        try self.reserveForEntity(world, entity);
+        try self.writePrepared(world, entity);
+        self.notifyPrepared(world, entity);
     }
 };
 
@@ -728,6 +1264,8 @@ pub fn Query(comptime spec: anytype) type {
     const added_types = if (@hasField(@TypeOf(spec), "added")) spec.added else .{};
     const changed_types = if (@hasField(@TypeOf(spec), "changed")) spec.changed else .{};
     const optional_types = if (@hasField(@TypeOf(spec), "optional")) spec.optional else .{};
+    // `.any_of = .{A, B}` matches when the entity has at least one listed component.
+    const any_of_types = if (@hasField(@TypeOf(spec), "any_of")) spec.any_of else .{};
     const total_terms = write_types.len + read_types.len;
 
     return struct {
@@ -806,6 +1344,18 @@ pub fn Query(comptime spec: anytype) type {
             }
         };
 
+        /// Errors from `single` when the query does not match exactly one entity.
+        pub const SingleError = error{ NoEntities, MultipleEntities, InactiveQuery };
+
+        /// Errors from `getMany` when one of the requested entities cannot produce a unique row.
+        pub const GetManyError = error{
+            InactiveQuery,
+            NoRequiredComponents,
+            InvalidOutputLength,
+            DuplicateEntity,
+            EntityDoesNotMatch,
+        };
+
         world: *World,
         driver_pool: ?*ComponentPool,
         write_pools: [write_types.len]?*ComponentPool,
@@ -815,11 +1365,14 @@ pub fn Query(comptime spec: anytype) type {
         added_pools: [added_types.len]?*ComponentPool,
         changed_pools: [changed_types.len]?*ComponentPool,
         optional_pools: [optional_types.len]?*ComponentPool,
+        any_of_pools: [any_of_types.len]?*ComponentPool,
         /// Change-detection threshold (`World.query_since` for `init`, the system's for `initWith`).
         since: u64,
         /// Tick stamped on components written through `Row.write`.
         write_tick: u64,
         cursor: usize,
+        active: bool = true,
+        any_of_pool_cursor: usize = 0,
 
         pub fn init(world: *World) !Self {
             return initWith(world, world.query_since, world.tick);
@@ -860,6 +1413,7 @@ pub fn Query(comptime spec: anytype) type {
             var ad_pools: [added_types.len]?*ComponentPool = @splat(null);
             var ch_pools: [changed_types.len]?*ComponentPool = @splat(null);
             var op_pools: [optional_types.len]?*ComponentPool = @splat(null);
+            var any_pools: [any_of_types.len]?*ComponentPool = @splat(null);
             inline for (added_types, 0..) |T, idx| {
                 if (world.pools.get(World.comptimeTypeId(T))) |pool| {
                     if (!pool.tracked) return error.ChangeTrackingNotEnabled;
@@ -879,6 +1433,9 @@ pub fn Query(comptime spec: anytype) type {
             inline for (optional_types, 0..) |T, idx| {
                 op_pools[idx] = world.pools.get(World.comptimeTypeId(T));
             }
+            inline for (any_of_types, 0..) |T, idx| {
+                any_pools[idx] = world.pools.get(World.comptimeTypeId(T));
+            }
 
             _ = @atomicRmw(u32, &world.active_queries, .Add, 1, .acq_rel);
             return .{
@@ -890,6 +1447,7 @@ pub fn Query(comptime spec: anytype) type {
                 .added_pools = ad_pools,
                 .changed_pools = ch_pools,
                 .optional_pools = op_pools,
+                .any_of_pools = any_pools,
                 .since = since,
                 .write_tick = write_tick,
                 .cursor = 0,
@@ -912,14 +1470,212 @@ pub fn Query(comptime spec: anytype) type {
             return pool.changed_ticks.items[d] > self.since;
         }
 
-        pub fn deinit(self: *Self) void {
-            if (@atomicLoad(u32, &self.world.active_queries, .acquire) > 0) {
-                _ = @atomicRmw(u32, &self.world.active_queries, .Sub, 1, .acq_rel);
+        fn filtersMatch(self: *const Self, entity: EntityHandle) bool {
+            inline for (0..without_types.len) |idx| {
+                if (self.without_pools[idx]) |pool| {
+                    if (pool.has(entity)) return false;
+                }
+            }
+            inline for (0..added_types.len) |idx| {
+                if (!self.addedMatches(idx, entity)) return false;
+            }
+            inline for (0..changed_types.len) |idx| {
+                if (!self.changedMatches(idx, entity)) return false;
+            }
+            if (any_of_types.len > 0) {
+                var has_any = false;
+                inline for (0..any_of_types.len) |idx| {
+                    if (self.any_of_pools[idx]) |pool| {
+                        if (pool.has(entity)) has_any = true;
+                    }
+                }
+                if (!has_any) return false;
+            }
+            return true;
+        }
+
+        fn rowForEntity(self: *Self, entity: EntityHandle) ?Row {
+            if (!self.world.isAlive(entity) or !self.filtersMatch(entity)) return null;
+
+            var w_dense: [write_types.len]u32 = undefined;
+            var r_dense: [read_types.len]u32 = undefined;
+            inline for (write_types, 0..) |_, idx| {
+                const pool = self.write_pools[idx] orelse return null;
+                if (entity.index >= pool.sparse.items.len) return null;
+                const dense = pool.sparse.items[entity.index];
+                if (dense == ABSENT_INDEX or pool.dense_entities.items[dense].generation != entity.generation) return null;
+                w_dense[idx] = dense;
+            }
+            inline for (read_types, 0..) |_, idx| {
+                const pool = self.read_pools[idx] orelse return null;
+                if (entity.index >= pool.sparse.items.len) return null;
+                const dense = pool.sparse.items[entity.index];
+                if (dense == ABSENT_INDEX or pool.dense_entities.items[dense].generation != entity.generation) return null;
+                r_dense[idx] = dense;
+            }
+            return .{
+                .query_ptr = self,
+                .entity = entity,
+                .w_dense = w_dense,
+                .r_dense = r_dense,
+            };
+        }
+
+        fn nextAnyOfOnly(self: *Self) ?Row {
+            while (self.any_of_pool_cursor < any_of_types.len) {
+                const pool_index = self.any_of_pool_cursor;
+                const pool = self.any_of_pools[pool_index] orelse {
+                    self.any_of_pool_cursor += 1;
+                    self.cursor = 0;
+                    continue;
+                };
+                while (self.cursor < pool.dense_entities.items.len) {
+                    const entity = pool.dense_entities.items[self.cursor];
+                    self.cursor += 1;
+                    var already_emitted = false;
+                    inline for (0..any_of_types.len) |previous_index| {
+                        if (previous_index < pool_index) {
+                            if (self.any_of_pools[previous_index]) |previous_pool| {
+                                if (previous_pool.has(entity)) already_emitted = true;
+                            }
+                        }
+                    }
+                    if (already_emitted or !self.world.isAlive(entity) or !self.filtersMatch(entity)) continue;
+                    return .{
+                        .query_ptr = self,
+                        .entity = entity,
+                        .w_dense = .{},
+                        .r_dense = .{},
+                    };
+                }
+                self.any_of_pool_cursor += 1;
+                self.cursor = 0;
+            }
+            return null;
+        }
+
+        /// Returns the sole matching row, or an error if the query matches zero or multiple entities.
+        pub fn single(self: *Self) SingleError!Row {
+            if (!self.active) return error.InactiveQuery;
+            const first = self.next() orelse return error.NoEntities;
+            if (self.next() != null) return error.MultipleEntities;
+            return first;
+        }
+
+        /// Resolves explicit entities without advancing the query iterator. Output rows retain the
+        /// input order. Duplicate handles are rejected to prevent aliased mutable rows.
+        pub fn getMany(self: *Self, entities: []const EntityHandle, out_rows: []Row) GetManyError!void {
+            if (!self.active) return error.InactiveQuery;
+            if (total_terms == 0 and any_of_types.len == 0) return error.NoRequiredComponents;
+            if (out_rows.len != entities.len) return error.InvalidOutputLength;
+            for (entities, 0..) |entity, idx| {
+                for (entities[0..idx]) |previous| {
+                    if (std.meta.eql(entity, previous)) return error.DuplicateEntity;
+                }
+                out_rows[idx] = self.rowForEntity(entity) orelse return error.EntityDoesNotMatch;
             }
         }
 
+        /// Runs matching rows through bounded task batches. Query matching and row creation remain
+        /// on the caller thread; each task owns a disjoint row range. The query must stay active
+        /// until this call returns, and callback context must be safe to share between workers.
+        pub fn parIter(
+            self: *Self,
+            pool: *tasks_mod.TaskPool,
+            allocator: std.mem.Allocator,
+            comptime chunk_size: usize,
+            context: anytype,
+            comptime callback: fn (@TypeOf(context), Row) anyerror!void,
+        ) anyerror!void {
+            if (!self.active) return error.InactiveQuery;
+            if (chunk_size == 0) return error.InvalidChunkSize;
+            var rows: std.ArrayList(Row) = .empty;
+            defer rows.deinit(allocator);
+            while (self.next()) |row| try rows.append(allocator, row);
+            if (rows.items.len == 0) return;
+
+            const batch_count = (rows.items.len - 1) / chunk_size + 1;
+            var handles: std.ArrayList(tasks_mod.TaskHandle(void)) = .empty;
+            defer handles.deinit(allocator);
+            try handles.ensureTotalCapacity(allocator, batch_count);
+            const group = try pool.createGroup();
+            const Batch = struct {
+                rows: []Row,
+                start: usize,
+                end: usize,
+                context: @TypeOf(context),
+                callback: *const fn (@TypeOf(context), Row) anyerror!void,
+
+                fn execute(batch: @This(), token: tasks_mod.CancellationToken, _: std.Io) anyerror!void {
+                    for (batch.rows[batch.start..batch.end]) |row| {
+                        if (token.isCancelled()) return error.Canceled;
+                        try batch.callback(batch.context, row);
+                    }
+                }
+            };
+
+            var start: usize = 0;
+            while (start < rows.items.len) {
+                const end = start + @min(chunk_size, rows.items.len - start);
+                const batch = Batch{
+                    .rows = rows.items,
+                    .start = start,
+                    .end = end,
+                    .context = context,
+                    .callback = callback,
+                };
+                const handle = pool.submit(void, batch, Batch.execute, .{ .group = group }, null) catch |err| {
+                    if (err == error.QueueFull and handles.items.len > 0) {
+                        if (finishTaskHandles(handles.items, pool, group, false)) |task_err| return task_err;
+                        handles.clearRetainingCapacity();
+                        continue;
+                    }
+                    _ = pool.cancelGroup(group);
+                    _ = finishTaskHandles(handles.items, pool, group, true);
+                    return err;
+                };
+                handles.appendAssumeCapacity(handle);
+                start = end;
+            }
+            if (finishTaskHandles(handles.items, pool, group, false)) |err| return err;
+        }
+
+        fn finishTaskHandles(
+            handles: []tasks_mod.TaskHandle(void),
+            pool: *tasks_mod.TaskPool,
+            group: tasks_mod.TaskGroup,
+            cancel_remaining: bool,
+        ) ?anyerror {
+            if (cancel_remaining) _ = pool.cancelGroup(group);
+            var first_error: ?anyerror = null;
+            for (handles) |*handle| {
+                handle.wait() catch |err| {
+                    if (first_error == null) first_error = err;
+                };
+                _ = handle.take() catch |err| {
+                    if (first_error == null) first_error = err;
+                    if (!cancel_remaining) _ = pool.cancelGroup(group);
+                };
+                handle.deinit() catch |err| {
+                    if (first_error == null) first_error = err;
+                };
+            }
+            return first_error;
+        }
+
+        /// Live query values must not be copied; deinitializing the same value more than once is safe.
+        pub fn deinit(self: *Self) void {
+            if (!self.active) return;
+            self.active = false;
+            _ = @atomicRmw(u32, &self.world.active_queries, .Sub, 1, .acq_rel);
+        }
+
         pub fn next(self: *Self) ?Row {
-            if (total_terms == 0) return null;
+            if (!self.active) return null;
+            if (total_terms == 0) {
+                if (any_of_types.len == 0) return null;
+                return self.nextAnyOfOnly();
+            }
             const driver = self.driver_pool orelse return null;
 
             while (self.cursor < driver.dense_entities.items.len) {
@@ -929,23 +1685,9 @@ pub fn Query(comptime spec: anytype) type {
 
                 var w_dense: [write_types.len]u32 = undefined;
                 var r_dense: [read_types.len]u32 = undefined;
+                if (!self.filtersMatch(entity)) continue;
+
                 var matches = true;
-
-                inline for (0..without_types.len) |idx| {
-                    if (self.without_pools[idx]) |pool| {
-                        if (pool.has(entity)) matches = false;
-                    }
-                }
-                if (!matches) continue;
-
-                inline for (0..added_types.len) |idx| {
-                    if (!self.addedMatches(idx, entity)) matches = false;
-                }
-                if (!matches) continue;
-                inline for (0..changed_types.len) |idx| {
-                    if (!self.changedMatches(idx, entity)) matches = false;
-                }
-                if (!matches) continue;
 
                 inline for (0..write_types.len) |idx| {
                     const pool = self.write_pools[idx].?;

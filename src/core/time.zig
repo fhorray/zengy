@@ -5,6 +5,101 @@
 
 const std = @import("std");
 
+/// Independent scaled clock for a subsystem, gameplay region, or simulation domain.
+pub const Clock = struct {
+    /// Unscaled delta supplied by the app's frame or fixed tick.
+    raw_delta_s: f32 = 0,
+    /// Scaled delta supplied by the app's frame or fixed tick.
+    delta_s: f32 = 0,
+    /// Scaled fixed simulation delta for fixed-update systems.
+    fixed_delta_s: f32 = 0,
+    /// Total elapsed scaled time, advanced once per app tick.
+    elapsed_s: f64 = 0,
+    /// Total elapsed unscaled time, advanced once per app tick.
+    real_elapsed_s: f64 = 0,
+    /// Multiplier applied to frame and fixed deltas.
+    time_scale: f32 = 1,
+    /// When true, scaled deltas are zero while real time continues.
+    paused: bool = false,
+    /// Number of frame or fixed ticks applied to this clock.
+    tick_count: u64 = 0,
+
+    /// Advances this clock from an unscaled host delta.
+    pub fn advance(self: *Clock, raw_dt: f32) void {
+        const raw = if (std.math.isFinite(raw_dt) and raw_dt > 0) raw_dt else 0;
+        const scale = if (std.math.isFinite(self.time_scale) and self.time_scale >= 0) self.time_scale else 0;
+        self.raw_delta_s = raw;
+        self.real_elapsed_s += raw;
+        self.delta_s = if (self.paused) 0 else raw * scale;
+        self.elapsed_s += self.delta_s;
+        self.tick_count +%= 1;
+    }
+
+    /// Sets the scaled delta for the fixed simulation step without advancing frame elapsed time.
+    pub fn setFixedDelta(self: *Clock, fixed_dt: f32) void {
+        const fixed = if (std.math.isFinite(fixed_dt) and fixed_dt > 0) fixed_dt else 0;
+        const scale = if (std.math.isFinite(self.time_scale) and self.time_scale >= 0) self.time_scale else 0;
+        self.fixed_delta_s = if (self.paused) 0 else fixed * scale;
+    }
+};
+
+/// Named independent clocks. Names and storage are owned by the registry.
+pub const ClockRegistry = struct {
+    /// Allocator used for clock records and names.
+    allocator: std.mem.Allocator,
+    /// Named clocks stored behind stable heap addresses.
+    clocks: std.StringHashMapUnmanaged(*Clock) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) ClockRegistry {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *ClockRegistry) void {
+        var keys = self.clocks.keyIterator();
+        while (keys.next()) |key| self.allocator.free(key.*);
+        var values = self.clocks.valueIterator();
+        while (values.next()) |clock| self.allocator.destroy(clock.*);
+        self.clocks.deinit(self.allocator);
+    }
+
+    /// Returns an existing clock or creates a new clock at default scale 1.
+    pub fn getOrCreate(self: *ClockRegistry, name: []const u8) !*Clock {
+        if (self.clocks.get(name)) |clock| return clock;
+        const owned_name = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(owned_name);
+        const clock = try self.allocator.create(Clock);
+        errdefer self.allocator.destroy(clock);
+        clock.* = .{};
+        try self.clocks.put(self.allocator, owned_name, clock);
+        return clock;
+    }
+
+    /// Returns a named clock or null when it has not been created.
+    pub fn get(self: *ClockRegistry, name: []const u8) ?*Clock {
+        return self.clocks.get(name);
+    }
+
+    /// Advances every registered clock by the same unscaled host delta.
+    pub fn advance(self: *ClockRegistry, raw_dt: f32) void {
+        var values = self.clocks.valueIterator();
+        while (values.next()) |clock| clock.*.advance(raw_dt);
+    }
+
+    /// Updates each clock's scaled fixed delta without advancing frame elapsed time.
+    pub fn setFixedDelta(self: *ClockRegistry, fixed_dt: f32) void {
+        var values = self.clocks.valueIterator();
+        while (values.next()) |clock| clock.*.setFixedDelta(fixed_dt);
+    }
+
+    /// Removes a clock and releases its owned name.
+    pub fn remove(self: *ClockRegistry, name: []const u8) bool {
+        const entry = self.clocks.fetchRemove(name) orelse return false;
+        self.allocator.free(entry.key);
+        self.allocator.destroy(entry.value);
+        return true;
+    }
+};
+
 /// Core timing resource updated automatically on every `App.tick()` / `App.tickFixed()`.
 pub const Time = struct {
     /// Unscaled duration of the current frame in seconds.
@@ -103,7 +198,8 @@ pub const Timer = struct {
                     self.times_finished_this_tick = 1;
                 },
                 .repeating => {
-                    const count: u32 = @intFromFloat(@floor(self.elapsed_s / self.duration_s));
+                    const completions = @floor(self.elapsed_s / self.duration_s);
+                    const count: u32 = if (completions >= @as(f64, @floatFromInt(std.math.maxInt(u32)))) std.math.maxInt(u32) else @intFromFloat(completions);
                     self.elapsed_s = @mod(self.elapsed_s, self.duration_s);
                     self.finished_flag = true;
                     self.times_finished_this_tick = count;

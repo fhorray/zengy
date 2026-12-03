@@ -22,6 +22,7 @@ const commands_mod = @import("commands.zig");
 const events_mod = @import("events.zig");
 const resources_mod = @import("resources.zig");
 const diagnostics_mod = @import("diagnostics.zig");
+const observers_mod = @import("observers.zig");
 
 /// Execution phase within a single frame or lifecycle transition.
 pub const Stage = enum(usize) {
@@ -50,6 +51,7 @@ pub const SystemContext = struct {
     world: *world_mod.World,
     commands: *commands_mod.CommandBuffer,
     events: *events_mod.EventBus,
+    observers: ?*observers_mod.ObserverRegistry = null,
     resources: *resources_mod.ResourceRegistry,
     diagnostics: *diagnostics_mod.Diagnostics,
     dt: f32,
@@ -103,6 +105,26 @@ pub const SystemContext = struct {
         } else {
             self.world.markChanged(entity, T);
         }
+    }
+
+    /// Triggers typed observers with this system's ECS and runtime context.
+    /// Observers are single-threaded and therefore cannot run from a parallel worker.
+    pub fn triggerObserver(self: *SystemContext, comptime T: type, event: *const T) !usize {
+        if (@atomicLoad(bool, &self.world.parallel_phase, .acquire)) {
+            return error.ObserverTriggerDuringParallelPhase;
+        }
+        const registry = self.observers orelse return error.ObserverRegistryUnavailable;
+        return registry.triggerWithRuntime(T, event, .{
+            .world = self.world,
+            .commands = self.commands,
+            .events = self.events,
+            .resources = self.resources,
+            .diagnostics = self.diagnostics,
+            .dt = self.dt,
+            .fixed_dt = self.fixed_dt,
+            .tick = self.tick,
+            .query_since = self.query_since,
+        });
     }
 };
 
@@ -268,7 +290,7 @@ pub const Scheduler = struct {
 
     pub fn addSystem(self: *Scheduler, desc: SystemDescriptor) !void {
         if (self.hasSystem(desc.name)) return error.DuplicateSystem;
-        const s_idx = @intFromEnum(desc.stage);
+        const s_idx = @backingInt(desc.stage);
         const name_copy = try self.allocator.dupe(u8, desc.name);
         errdefer self.allocator.free(name_copy);
 
@@ -317,10 +339,10 @@ pub const Scheduler = struct {
             return error.UnknownSystem;
         };
         const replacement = try self.copySystem(desc);
-        const old = self.stages[@intFromEnum(old_stage)].items[index];
-        self.stages[@intFromEnum(old_stage)].items[index] = replacement;
+        const old = self.stages[@backingInt(old_stage)].items[index];
+        self.stages[@backingInt(old_stage)].items[index] = replacement;
         self.freeSystem(old);
-        const stage_index = @intFromEnum(old_stage);
+        const stage_index = @backingInt(old_stage);
         self.dirty[stage_index] = true;
         self.dropBatchPlan(stage_index);
     }
@@ -328,7 +350,7 @@ pub const Scheduler = struct {
     /// Replaces only a system callback while retaining ownership and all scheduling metadata.
     pub fn replaceSystemCallback(self: *Scheduler, name: []const u8, run: SystemFn) !void {
         const stage = self.findSystemStage(name) orelse return error.UnknownSystem;
-        const stage_index = @intFromEnum(stage);
+        const stage_index = @backingInt(stage);
         const index = self.findSystemIndex(stage, name).?;
         self.stages[stage_index].items[index].run = run;
         self.stages[stage_index].items[index].last_run_tick = 0;
@@ -339,7 +361,7 @@ pub const Scheduler = struct {
     /// Removes a registered system and invalidates its compiled stage and parallel plan.
     pub fn removeSystem(self: *Scheduler, name: []const u8) bool {
         const stage = self.findSystemStage(name) orelse return false;
-        const stage_index = @intFromEnum(stage);
+        const stage_index = @backingInt(stage);
         const index = self.findSystemIndex(stage, name).?;
         const removed = self.stages[stage_index].orderedRemove(index);
         self.freeSystem(removed);
@@ -370,14 +392,14 @@ pub const Scheduler = struct {
     fn findSystemStage(self: *const Scheduler, name: []const u8) ?Stage {
         for (self.stages, 0..) |stage, stage_index| {
             for (stage.items) |system| {
-                if (std.mem.eql(u8, system.name, name)) return @enumFromInt(stage_index);
+                if (std.mem.eql(u8, system.name, name)) return @fromBackingInt(@intCast(stage_index));
             }
         }
         return null;
     }
 
     fn findSystemIndex(self: *const Scheduler, stage: Stage, name: []const u8) ?usize {
-        for (self.stages[@intFromEnum(stage)].items, 0..) |system, index| {
+        for (self.stages[@backingInt(stage)].items, 0..) |system, index| {
             if (std.mem.eql(u8, system.name, name)) return index;
         }
         return null;
@@ -438,13 +460,13 @@ pub const Scheduler = struct {
     pub fn isSystemEnabled(self: *const Scheduler, name: []const u8) ?bool {
         const stage = self.findSystemStage(name) orelse return null;
         const index = self.findSystemIndex(stage, name).?;
-        return self.stages[@intFromEnum(stage)].items[index].enabled;
+        return self.stages[@backingInt(stage)].items[index].enabled;
     }
 
     /// Enables or disables a system without removing its ordering node from the schedule graph.
     pub fn setSystemEnabled(self: *Scheduler, name: []const u8, enabled: bool) !void {
         const stage = self.findSystemStage(name) orelse return error.UnknownSystem;
-        const stage_index = @intFromEnum(stage);
+        const stage_index = @backingInt(stage);
         const index = self.findSystemIndex(stage, name).?;
         self.stages[stage_index].items[index].enabled = enabled;
     }
@@ -463,14 +485,14 @@ pub const Scheduler = struct {
 
     /// Returns whether a system belongs to a named set in the requested stage.
     pub fn hasSystemInSet(self: *const Scheduler, stage: Stage, set_id: []const u8, system_name: []const u8) bool {
-        for (self.stages[@intFromEnum(stage)].items) |sys| {
+        for (self.stages[@backingInt(stage)].items) |sys| {
             if (std.mem.eql(u8, sys.name, system_name)) return containsName(sys.sets, set_id);
         }
         return false;
     }
 
     pub fn buildStageSchedule(self: *Scheduler, stage: Stage) !void {
-        const s_idx = @intFromEnum(stage);
+        const s_idx = @backingInt(stage);
         const systems = self.stages[s_idx].items;
         const n = systems.len;
 
@@ -598,7 +620,7 @@ pub const Scheduler = struct {
 
     pub fn buildAll(self: *Scheduler) !void {
         for (0..Stage.count) |i| {
-            try self.buildStageSchedule(@enumFromInt(i));
+            try self.buildStageSchedule(@fromBackingInt(@intCast(i)));
         }
     }
 
@@ -681,7 +703,7 @@ pub const Scheduler = struct {
     /// Plans safe concurrency for `stage` (building the schedule first if needed). This is analysis
     /// only: `runStage` still executes serially until a worker pool consumes the plan.
     pub fn parallelBatches(self: *Scheduler, stage: Stage) !BatchPlan {
-        const s_idx = @intFromEnum(stage);
+        const s_idx = @backingInt(stage);
         if (self.dirty[s_idx]) try self.buildStageSchedule(stage);
         const systems = self.stages[s_idx].items;
         const order = try self.allocator.dupe(usize, self.execution_order[s_idx].items);
@@ -818,7 +840,7 @@ pub const Scheduler = struct {
     /// Walks the stage's batches; consecutive eligible systems inside a batch run concurrently, all
     /// others run serially in their original position.
     fn runStageParallel(self: *Scheduler, stage: Stage, ctx: *SystemContext) !void {
-        const s_idx = @intFromEnum(stage);
+        const s_idx = @backingInt(stage);
         if (self.batch_plans[s_idx] == null) self.batch_plans[s_idx] = try self.parallelBatches(stage);
         const plan = &self.batch_plans[s_idx].?;
         const systems = self.stages[s_idx].items;
@@ -967,7 +989,7 @@ pub const Scheduler = struct {
         var oldest: u64 = std.math.maxInt(u64);
         var any = false;
         for (self.stages, 0..) |stage_systems, stage_index| {
-            if (stage_index == @intFromEnum(Stage.startup) or stage_index == @intFromEnum(Stage.shutdown)) continue;
+            if (stage_index == @backingInt(Stage.startup) or stage_index == @backingInt(Stage.shutdown)) continue;
             for (stage_systems.items) |sys| {
                 oldest = @min(oldest, sys.last_run_tick);
                 any = true;

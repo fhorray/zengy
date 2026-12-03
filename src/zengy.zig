@@ -4,6 +4,8 @@
 pub const core = @import("engine");
 /// Type-derived scheduler access identifiers for components and resources.
 pub const access = core.access;
+/// Async compute, I/O work, typed task handles, and parallel query iteration.
+pub const tasks = core.tasks;
 /// Platform capabilities and native providers.
 pub const platform = struct {
     /// Window capability contract.
@@ -126,10 +128,18 @@ pub const World = core.World;
 pub const EntityHandle = core.EntityHandle;
 /// Scheduler system context.
 pub const SystemContext = core.SystemContext;
+/// Bounded async task pool type.
+pub const TaskPool = core.TaskPool;
+pub const ReflectValue = core.ReflectValue;
+pub const Clock = core.Clock;
+pub const ClockRegistry = core.ClockRegistry;
+pub const curves = core.curves;
+pub const spatial = core.spatial;
 
 test "integrated facade preserves core type identity" {
     const std = @import("std");
     try std.testing.expect(App == core.App);
     try std.testing.expect(World == core.World);
     try std.testing.expect(EntityHandle == core.EntityHandle);
+    try std.testing.expect(TaskPool == core.TaskPool);
 }

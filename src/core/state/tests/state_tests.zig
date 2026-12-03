@@ -67,3 +67,111 @@ test "StateMachine transitions in pre_update, gates systems with inState, and em
     try testing.expect(app.resources.getConst(state.StateMachine(GameState)).?.justEntered(.playing));
     try testing.expect(app.resources.getConst(state.StateMachine(GameState)).?.justExited(.menu));
 }
+
+test "guarded transitions and on-enter/on-exit systems run at the state barrier" {
+    const Lifecycle = struct { entered: u32 = 0, exited: u32 = 0 };
+    const TransitionCount = struct { value: u32 = 0 };
+    const Systems = struct {
+        fn allow(_: ?*anyopaque, _: GameState, to: GameState) bool {
+            return to != .paused;
+        }
+        fn enter(ctx: *engine.SystemContext) !void {
+            ctx.resources.get(Lifecycle).?.entered += 1;
+        }
+        fn exit(ctx: *engine.SystemContext) !void {
+            ctx.resources.get(Lifecycle).?.exited += 1;
+        }
+        fn transitioned(ctx: *engine.SystemContext) !void {
+            ctx.resources.get(TransitionCount).?.value += 1;
+        }
+    };
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try state.registerState(&app, GameState, .menu);
+    try app.resources.insert(Lifecycle, .{});
+    try app.resources.insert(TransitionCount, .{});
+    try state.addOnEnterSystem(&app, GameState, .playing, "test.on_enter_playing", Systems.enter);
+    try state.addOnExitSystem(&app, GameState, .menu, "test.on_exit_menu", Systems.exit);
+    try state.addOnTransitionSystem(&app, GameState, .menu, .playing, "test.on_transition_playing", Systems.transitioned);
+    app.resources.get(state.StateMachine(GameState)).?.setGuard(null, Systems.allow);
+
+    app.resources.get(state.StateMachine(GameState)).?.set(.paused);
+    try app.tick(1.0 / 60.0);
+    try testing.expect(app.resources.getConst(state.StateMachine(GameState)).?.is(.menu));
+    app.resources.get(state.StateMachine(GameState)).?.set(.playing);
+    try app.tick(1.0 / 60.0);
+    try testing.expectEqual(@as(u32, 1), app.resources.getConst(Lifecycle).?.entered);
+    try testing.expectEqual(@as(u32, 1), app.resources.getConst(Lifecycle).?.exited);
+    try testing.expectEqual(@as(u32, 1), app.resources.getConst(TransitionCount).?.value);
+}
+
+test "substates defer while inactive and transition under the active parent" {
+    const ChildState = enum { idle, attacking };
+    const ChildTicks = struct { attack: u32 = 0 };
+    const run_attack = struct {
+        fn run(ctx: *engine.SystemContext) !void {
+            ctx.resources.get(ChildTicks).?.attack += 1;
+        }
+    }.run;
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try state.registerState(&app, GameState, .menu);
+    try state.registerSubState(&app, GameState, ChildState, .playing, .idle);
+    try app.resources.insert(ChildTicks, .{});
+    try app.addSystem(.{ .name = "test.child.attacking", .run = run_attack, .run_if = state.inSubState(GameState, ChildState, .playing, .attacking) });
+
+    app.resources.get(state.SubStateMachine(GameState, ChildState)).?.set(.attacking);
+    try app.tick(1.0 / 60.0);
+    try testing.expectEqual(@as(u32, 0), app.resources.getConst(ChildTicks).?.attack);
+    try testing.expectEqual(ChildState.idle, app.resources.getConst(state.SubStateMachine(GameState, ChildState)).?.current);
+
+    app.resources.get(state.StateMachine(GameState)).?.set(.playing);
+    try app.tick(1.0 / 60.0);
+    try testing.expectEqual(ChildState.attacking, app.resources.getConst(state.SubStateMachine(GameState, ChildState)).?.current);
+    try testing.expectEqual(@as(u32, 1), app.resources.getConst(ChildTicks).?.attack);
+
+    app.resources.get(state.StateMachine(GameState)).?.set(.menu);
+    try app.tick(1.0 / 60.0);
+    try testing.expect(app.resources.getConst(state.SubStateMachine(GameState, ChildState)).?.justExited(.attacking));
+    app.resources.get(state.StateMachine(GameState)).?.set(.playing);
+    try app.tick(1.0 / 60.0);
+    try testing.expect(app.resources.getConst(state.SubStateMachine(GameState, ChildState)).?.justEntered(.attacking));
+}
+
+test "state entry cleanup defers entity despawn to the command barrier" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try state.registerState(&app, GameState, .menu);
+    try state.addDespawnOnEnterSystem(&app, GameState, .playing, "test.cleanup.enter_playing");
+    try state.addDespawnOnExitSystem(&app, GameState, .menu, "test.cleanup.exit_menu");
+    const entity = try app.world.spawn();
+    try app.world.set(entity, state.DespawnOnEnter(GameState, .playing), .{});
+    const exiting = try app.world.spawn();
+    try app.world.set(exiting, state.DespawnOnExit(GameState, .menu), .{});
+    app.resources.get(state.StateMachine(GameState)).?.set(.playing);
+    try app.tick(1.0 / 60.0);
+    try testing.expect(!app.world.isAlive(entity));
+    try testing.expect(!app.world.isAlive(exiting));
+}
+
+test "computed state conditions derive state from an independent resource" {
+    const Derived = struct {
+        state: GameState,
+        fn compute(self: *const @This()) GameState {
+            return self.state;
+        }
+    };
+    const Counter = struct { hits: u32 = 0 };
+    const run = struct {
+        fn execute(ctx: *engine.SystemContext) !void {
+            ctx.resources.get(Counter).?.hits += 1;
+        }
+    }.execute;
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.resources.insert(Derived, .{ .state = .playing });
+    try app.resources.insert(Counter, .{});
+    try app.addSystem(.{ .name = "test.computed.playing", .run = run, .run_if = state.inComputedState(GameState, Derived, .playing, Derived.compute) });
+    try app.tick(1.0 / 60.0);
+    try testing.expectEqual(@as(u32, 1), app.resources.getConst(Counter).?.hits);
+}

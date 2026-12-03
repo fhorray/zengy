@@ -147,3 +147,64 @@ test "canonical input edges persist across fixed steps and held frames" {
     try std.testing.expect(!keys.pressed(.key_w));
     try std.testing.expect(keys.justReleased(.key_w));
 }
+
+test "input recording replays ordered key taps, pointer values, and frame timing" {
+    var source: window.InputService = .{};
+    var recording = input.InputRecording.init(std.testing.allocator, &source);
+    defer recording.deinit();
+
+    source.beginFrame();
+    source.injectKey(@backingInt(input.KeyCode.key_w), true);
+    source.injectKey(@backingInt(input.KeyCode.key_w), false);
+    source.injectMouseButton(.left, true);
+    source.injectMouseButton(.left, false);
+    source.injectMouseMove(24, 18);
+    source.injectMouseWheel(0, 1.5);
+    source.injectText("x");
+    try recording.recordFrame(&source, 1.0 / 30.0);
+
+    var target: window.InputService = .{};
+    var playback = recording.playback();
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0 / 30.0), playback.step(&target).?, 1e-6);
+    try std.testing.expect(!target.isKeyDown(@backingInt(input.KeyCode.key_w)));
+    try std.testing.expect(target.wasKeyPressed(@backingInt(input.KeyCode.key_w)));
+    try std.testing.expect(target.wasKeyReleased(@backingInt(input.KeyCode.key_w)));
+    try std.testing.expect(target.wasMouseClicked(.left));
+    try std.testing.expect(target.wasMouseReleased(.left));
+    try std.testing.expectEqual([2]f32{ 24, 18 }, [2]f32{ target.mouse_x, target.mouse_y });
+    try std.testing.expectEqual([2]f32{ 0, 1.5 }, [2]f32{ target.scroll_x, target.scroll_y });
+    try std.testing.expectEqualStrings("x", target.last_text[0..target.last_text_len]);
+    try std.testing.expect(playback.step(&target) == null);
+
+    playback.rewind();
+    var replay_again: window.InputService = .{};
+    try std.testing.expect(playback.step(&replay_again) != null);
+    try std.testing.expect(replay_again.wasKeyPressed(@backingInt(input.KeyCode.key_w)));
+}
+
+test "input recording restores gamepad state without replacing the active backend" {
+    var source: window.InputService = .{};
+    var source_gamepads: input.Gamepads = .{};
+    source_gamepads.slots[0].connected = true;
+    source_gamepads.slots[0].buttons.press(.south);
+    source_gamepads.slots[0].axes[@backingInt(input.GamepadAxis.left_stick_x)] = 0.75;
+    var recording = input.InputRecording.init(std.testing.allocator, &source);
+    defer recording.deinit();
+    try recording.recordFrameWithGamepads(&source, &source_gamepads, 0.02);
+
+    const Backend = struct {
+        fn poll(_: ?*anyopaque, _: *input.Gamepads) void {}
+    };
+    var destination: window.InputService = .{};
+    var destination_gamepads: input.Gamepads = .{};
+    destination_gamepads.backend = .{ .pollFn = Backend.poll };
+    var playback = recording.playback();
+    try std.testing.expect(playback.stepWithGamepads(&destination, &destination_gamepads) != null);
+    try std.testing.expect(destination_gamepads.slots[0].connected);
+    try std.testing.expect(destination_gamepads.slots[0].pressed(.south));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), destination_gamepads.slots[0].axis(.left_stick_x), 1e-6);
+    try std.testing.expect(destination_gamepads.backend != null);
+    try std.testing.expect(destination_gamepads.replay_active);
+    try std.testing.expect(playback.stepWithGamepads(&destination, &destination_gamepads) == null);
+    try std.testing.expect(!destination_gamepads.replay_active);
+}

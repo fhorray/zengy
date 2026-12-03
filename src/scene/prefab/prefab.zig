@@ -78,6 +78,152 @@ pub const Prefab = struct {
         overrides: []const Override,
     };
 
+    /// Entity-level prefab change summary. IDs are owned by this value and freed by `deinit`.
+    pub const Diff = struct {
+        allocator: std.mem.Allocator,
+        added: [][]u8,
+        removed: [][]u8,
+        changed: [][]u8,
+
+        pub fn deinit(self: *Diff) void {
+            for (self.added) |id| self.allocator.free(id);
+            for (self.removed) |id| self.allocator.free(id);
+            for (self.changed) |id| self.allocator.free(id);
+            self.allocator.free(self.added);
+            self.allocator.free(self.removed);
+            self.allocator.free(self.changed);
+        }
+    };
+
+    /// Makes an independent copy suitable for editing or merging.
+    pub fn clone(self: *const Prefab, allocator: std.mem.Allocator) !Prefab {
+        var copy = Prefab.init(allocator);
+        errdefer copy.deinit();
+        const a = copy.arena.allocator();
+        for (self.entities.items) |entity| {
+            try copy.addEntity(entity.local_id, entity.parent);
+            const target = &copy.entities.items[copy.entities.items.len - 1];
+            for (entity.components.items) |blob| try target.components.append(a, try a.dupe(u8, blob));
+            if (entity.nested) |nested| {
+                const overrides = try a.dupe(Override, nested.overrides);
+                for (overrides, 0..) |*ov, i| {
+                    ov.local_id = try a.dupe(u8, nested.overrides[i].local_id);
+                    ov.field = try a.dupe(u8, nested.overrides[i].field);
+                }
+                target.nested = .{ .prefab_name = try a.dupe(u8, nested.prefab_name), .overrides = overrides };
+            }
+        }
+        return copy;
+    }
+
+    /// Computes entity-level additions, removals, and modifications against `base`.
+    pub fn diff(allocator: std.mem.Allocator, base: *const Prefab, target: *const Prefab) !Diff {
+        var added: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (added.items) |v| allocator.free(v);
+            added.deinit(allocator);
+        }
+        var removed: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (removed.items) |v| allocator.free(v);
+            removed.deinit(allocator);
+        }
+        var changed: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (changed.items) |v| allocator.free(v);
+            changed.deinit(allocator);
+        }
+        for (target.entities.items) |entity| {
+            if (base.indexOf(entity.local_id)) |idx| {
+                if (!entityEqual(base.entities.items[idx], entity)) try changed.append(allocator, try allocator.dupe(u8, entity.local_id));
+            } else try added.append(allocator, try allocator.dupe(u8, entity.local_id));
+        }
+        for (base.entities.items) |entity| if (target.indexOf(entity.local_id) == null) {
+            try removed.append(allocator, try allocator.dupe(u8, entity.local_id));
+        };
+        const added_slice = try added.toOwnedSlice(allocator);
+        errdefer {
+            for (added_slice) |v| allocator.free(v);
+            allocator.free(added_slice);
+        }
+        const removed_slice = try removed.toOwnedSlice(allocator);
+        errdefer {
+            for (removed_slice) |v| allocator.free(v);
+            allocator.free(removed_slice);
+        }
+        const changed_slice = try changed.toOwnedSlice(allocator);
+        return .{ .allocator = allocator, .added = added_slice, .removed = removed_slice, .changed = changed_slice };
+    }
+
+    /// Three-way entity merge. Remote edits apply only where local still matches base; local wins
+    /// conflicts. Remote additions are included, and remote deletions remove unchanged local rows.
+    pub fn mergeThreeWay(allocator: std.mem.Allocator, base: *const Prefab, local: *const Prefab, remote: *const Prefab) !Prefab {
+        var merged = try local.clone(allocator);
+        errdefer merged.deinit();
+        for (remote.entities.items) |remote_entity| {
+            const base_idx = base.indexOf(remote_entity.local_id);
+            const local_idx = merged.indexOf(remote_entity.local_id);
+            if (base_idx == null) {
+                if (local_idx == null) try merged.copyEntityFrom(remote_entity);
+            } else if (local_idx) |li| {
+                if (entityEqual(base.entities.items[base_idx.?], merged.entities.items[li]) and
+                    !entityEqual(base.entities.items[base_idx.?], remote_entity))
+                    try merged.replaceEntity(li, remote_entity);
+            }
+        }
+        var base_index = base.entities.items.len;
+        while (base_index > 0) {
+            base_index -= 1;
+            const base_entity = base.entities.items[base_index];
+            if (remote.indexOf(base_entity.local_id) != null) continue;
+            if (merged.indexOf(base_entity.local_id)) |li| {
+                if (entityEqual(base_entity, merged.entities.items[li])) try merged.removeEntity(li);
+            }
+        }
+        return merged;
+    }
+
+    fn copyEntityFrom(self: *Prefab, source: Entity) !void {
+        try self.addEntity(source.local_id, source.parent);
+        const a = self.arena.allocator();
+        const target = &self.entities.items[self.entities.items.len - 1];
+        for (source.components.items) |blob| try target.components.append(a, try a.dupe(u8, blob));
+        if (source.nested) |nested| {
+            const overrides = try a.dupe(Override, nested.overrides);
+            for (overrides, 0..) |*ov, i| {
+                ov.local_id = try a.dupe(u8, nested.overrides[i].local_id);
+                ov.field = try a.dupe(u8, nested.overrides[i].field);
+            }
+            target.nested = .{ .prefab_name = try a.dupe(u8, nested.prefab_name), .overrides = overrides };
+        }
+    }
+
+    fn replaceEntity(self: *Prefab, index: usize, source: Entity) !void {
+        if (source.parent) |parent| if (self.indexOf(parent) == null) return error.UnknownParent;
+        const temp_id = try self.arena.allocator().dupe(u8, source.local_id);
+        const temp_parent = if (source.parent) |p| try self.arena.allocator().dupe(u8, p) else null;
+        var replacement = Entity{ .local_id = temp_id, .parent = temp_parent };
+        const a = self.arena.allocator();
+        for (source.components.items) |blob| try replacement.components.append(a, try a.dupe(u8, blob));
+        if (source.nested) |nested| {
+            const overrides = try a.dupe(Override, nested.overrides);
+            for (overrides, 0..) |*ov, i| {
+                ov.local_id = try a.dupe(u8, nested.overrides[i].local_id);
+                ov.field = try a.dupe(u8, nested.overrides[i].field);
+            }
+            replacement.nested = .{ .prefab_name = try a.dupe(u8, nested.prefab_name), .overrides = overrides };
+        }
+        self.entities.items[index] = replacement;
+    }
+
+    fn removeEntity(self: *Prefab, index: usize) !void {
+        const id = self.entities.items[index].local_id;
+        for (self.entities.items) |entity| if (entity.parent) |parent| {
+            if (std.mem.eql(u8, parent, id)) return error.MergeWouldOrphanChild;
+        };
+        _ = self.entities.orderedRemove(index);
+    }
+
     pub fn init(allocator: std.mem.Allocator) Prefab {
         return .{ .arena = std.heap.ArenaAllocator.init(allocator) };
     }
@@ -128,6 +274,50 @@ pub const Prefab = struct {
         try self.entities.items[idx].components.append(a, blob.items);
     }
 };
+
+fn entityEqual(a: Prefab.Entity, b: Prefab.Entity) bool {
+    if (!std.mem.eql(u8, a.local_id, b.local_id) or a.components.items.len != b.components.items.len or
+        (a.parent == null) != (b.parent == null)) return false;
+    if (a.parent) |parent| if (!std.mem.eql(u8, parent, b.parent.?)) return false;
+    for (a.components.items, b.components.items) |left, right| if (!std.mem.eql(u8, left, right)) return false;
+    if ((a.nested == null) != (b.nested == null)) return false;
+    if (a.nested) |left| {
+        const right = b.nested.?;
+        if (!std.mem.eql(u8, left.prefab_name, right.prefab_name) or left.overrides.len != right.overrides.len) return false;
+        for (left.overrides, right.overrides) |lo, ro| {
+            if (!std.mem.eql(u8, lo.local_id, ro.local_id) or !std.mem.eql(u8, lo.field, ro.field) or lo.stable_id != ro.stable_id or !std.meta.eql(lo.value, ro.value)) return false;
+        }
+    }
+    return true;
+}
+
+test "prefab diff and three way merge preserve local conflicts" {
+    const testing = std.testing;
+    var base = Prefab.init(testing.allocator);
+    defer base.deinit();
+    try base.addEntity("root", null);
+    try base.addEntity("remote_only", "root");
+    try base.entities.items[0].components.append(base.arena.allocator(), try base.arena.allocator().dupe(u8, &.{1}));
+    var local = try base.clone(testing.allocator);
+    defer local.deinit();
+    try local.addEntity("local_only", "root");
+    @constCast(local.entities.items[0].components.items[0])[0] = 2;
+    var remote = try base.clone(testing.allocator);
+    defer remote.deinit();
+    try remote.addEntity("remote_new", "root");
+    @constCast(remote.entities.items[0].components.items[0])[0] = 3;
+
+    var summary = try Prefab.diff(testing.allocator, &base, &remote);
+    defer summary.deinit();
+    try testing.expectEqual(@as(usize, 1), summary.added.len);
+    try testing.expectEqualStrings("remote_new", summary.added[0]);
+
+    var merged = try Prefab.mergeThreeWay(testing.allocator, &base, &local, &remote);
+    defer merged.deinit();
+    try testing.expect(merged.indexOf("local_only") != null);
+    try testing.expect(merged.indexOf("remote_new") != null);
+    try testing.expectEqual(@as(u8, 2), merged.entities.items[0].components.items[0][0]);
+}
 
 /// Handles created by `instantiate`, parallel to `Prefab.entities`.
 pub const Instance = struct {

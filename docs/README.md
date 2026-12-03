@@ -12,6 +12,9 @@ Welcome to the `zengy` documentation. This engine is built around a **minimal he
   - [Package Catalog](../packages/README.md) — all optional packages, including [PocketPy Python](../packages/scripting/python/README.md), [wgpu](../src/renderer/gpu/wgpu/README.md), [2D](../src/renderer/render_2d/README.md), and [3D](../src/renderer/render_3d/README.md)
 - **API Reference**
   - [Core App, ECS, Scheduler, Commands, Events & Diagnostics](api/core-app-and-ecs.md)
+  - [Async Tasks and Parallel Queries](api/async-tasks.md)
+  - [Data Infrastructure](api/data-infrastructure.md)
+  - [Gameplay Foundation](api/gameplay-foundation.md)
   - [Modules, Services & Runtime Reflection](api/modules-services-and-reflection.md)
   - [C ABI Extensions & Native Plugins](api/c-abi-extensions.md)
   - [Optional Packages, Playground & CLI](api/optional-packages.md)

@@ -25,6 +25,8 @@ pub const AssetHandle = packed struct(u64) {
 pub const AssetArtifact = struct {
     kind: []const u8,
     bytes: []u8,
+    /// Optional allocator used by async import results that may be discarded by their handle.
+    owner: ?std.mem.Allocator = null,
 };
 
 /// Callback signature implemented by asset format importers.
@@ -39,6 +41,107 @@ pub const ImporterDescriptor = struct {
     import_fn: ImportFn,
 };
 
+/// Lifecycle state of an asynchronous importer request.
+pub const AssetRequestState = enum { loading, ready, loaded, failed, cancelled };
+
+const AsyncImportContext = struct {
+    allocator: std.mem.Allocator,
+    uri: []u8,
+    source: []u8,
+    import_fn: ImportFn,
+
+    fn deinit(_: std.mem.Allocator, self: *AsyncImportContext) void {
+        self.allocator.free(self.uri);
+        self.allocator.free(self.source);
+    }
+};
+
+fn runAsyncImport(ctx: AsyncImportContext, token: engine.CancellationToken, _: std.Io) anyerror!AssetArtifact {
+    if (token.isCancelled()) return error.Canceled;
+    var artifact = try ctx.import_fn(ctx.allocator, ctx.uri, ctx.source);
+    artifact.owner = ctx.allocator;
+    return artifact;
+}
+
+fn destroyAsyncArtifact(pool_allocator: std.mem.Allocator, artifact: *AssetArtifact) void {
+    const allocator = artifact.owner orelse pool_allocator;
+    allocator.free(artifact.kind);
+    allocator.free(artifact.bytes);
+    artifact.* = undefined;
+}
+
+/// Import request whose output can be polled and committed on the caller thread.
+pub const AssetRequest = struct {
+    allocator: std.mem.Allocator,
+    service: *AssetService,
+    uri: []u8,
+    source_hash: u64,
+    task: engine.TaskHandle(AssetArtifact),
+    state_cache: ?AssetRequestState = null,
+    result_handle: ?AssetHandle = null,
+
+    /// Returns the request state without waiting for worker completion.
+    pub fn state(self: *const AssetRequest) AssetRequestState {
+        if (self.state_cache) |cached_state| return cached_state;
+        return switch (self.task.state()) {
+            .queued, .running => .loading,
+            .succeeded, .taken => .ready,
+            .failed => .failed,
+            .cancelled => .cancelled,
+        };
+    }
+
+    /// Requests cooperative cancellation from the importer task.
+    pub fn cancel(self: *AssetRequest) bool {
+        if (self.state_cache != null) return false;
+        return self.task.cancel();
+    }
+
+    /// Commits a finished import into the asset cache; null means it is still loading.
+    pub fn complete(self: *AssetRequest) !?AssetHandle {
+        if (self.state_cache) |cached_state| {
+            if (cached_state == .loaded) return self.result_handle;
+            return error.RequestAlreadyCompleted;
+        }
+        const task_state = self.task.state();
+        if (task_state == .queued or task_state == .running) return null;
+        const artifact = self.task.take() catch |err| {
+            self.state_cache = if (task_state == .cancelled) .cancelled else .failed;
+            try self.task.deinit();
+            return err;
+        };
+        const handle = self.service.commitImportedArtifact(self.uri, artifact, self.source_hash) catch |err| {
+            self.state_cache = .failed;
+            try self.task.deinit();
+            return err;
+        };
+        try self.task.deinit();
+        self.result_handle = handle;
+        self.state_cache = .loaded;
+        return handle;
+    }
+
+    /// Cancels and joins unfinished work, then releases the handle and copied URI.
+    pub fn deinit(self: *AssetRequest) void {
+        if (self.state_cache == null) {
+            const current = self.task.state();
+            if (current == .queued or current == .running) _ = self.task.cancel();
+            self.task.wait() catch {};
+            if (self.task.state() != .taken) _ = self.task.take() catch {};
+            self.task.deinit() catch {};
+        }
+        self.allocator.free(self.uri);
+        self.* = undefined;
+    }
+};
+
+fn freeArtifact(fallback: std.mem.Allocator, artifact: *AssetArtifact) void {
+    const allocator = artifact.owner orelse fallback;
+    allocator.free(@constCast(artifact.kind));
+    allocator.free(artifact.bytes);
+    artifact.* = undefined;
+}
+
 const AssetSlot = struct {
     uri: []const u8,
     kind: []const u8,
@@ -49,7 +152,23 @@ const AssetSlot = struct {
     alive: bool,
     /// Assets this one was built from (e.g. a material's textures); see `addDependency`.
     dependencies: std.ArrayList(AssetHandle) = .empty,
+    typed_value: ?*anyopaque = null,
+    typed_type_id: u64 = 0,
+    typed_name: ?[]const u8 = null,
+    typed_decode: ?*const fn (std.mem.Allocator, []const u8) anyerror!*anyopaque = null,
+    typed_destroy: ?*const fn (std.mem.Allocator, *anyopaque) void = null,
 };
+
+pub fn TypedAssetHandle(comptime T: type) type {
+    return struct {
+        raw: AssetHandle,
+        pub fn get(self: @This(), service: *const AssetService) ?*const T {
+            return service.getTyped(T, self.raw);
+        }
+    };
+}
+
+const RetiredTyped = struct { value: *anyopaque, destroy: *const fn (std.mem.Allocator, *anyopaque) void };
 
 /// Optional asset registry, importer resolver, and artifact cache.
 pub const AssetService = struct {
@@ -58,6 +177,7 @@ pub const AssetService = struct {
     assets: std.ArrayList(AssetSlot),
     free_indices: std.ArrayList(u32),
     retired_allocs: std.ArrayList([]u8),
+    retired_typed: std.ArrayList(RetiredTyped) = .empty,
     uri_to_index: std.StringHashMapUnmanaged(u32),
 
     pub fn init(allocator: std.mem.Allocator) AssetService {
@@ -76,14 +196,18 @@ pub const AssetService = struct {
             self.allocator.free(buf);
         }
         self.retired_allocs.clearRetainingCapacity();
+        for (self.retired_typed.items) |entry| entry.destroy(self.allocator, entry.value);
+        self.retired_typed.clearRetainingCapacity();
     }
 
     pub fn deinit(self: *AssetService) void {
         self.collectGarbage();
         self.retired_allocs.deinit(self.allocator);
+        self.retired_typed.deinit(self.allocator);
         for (self.assets.items) |slot| {
             if (slot.uri.len > 0) self.allocator.free(slot.uri);
             if (slot.alive) {
+                if (slot.typed_value) |value| slot.typed_destroy.?(self.allocator, value);
                 self.allocator.free(slot.kind);
                 self.allocator.free(slot.bytes);
             }
@@ -158,48 +282,110 @@ pub const AssetService = struct {
 
         const importer = self.resolveImporter(uri) orelse return error.ImporterNotFound;
         const artifact = try importer.import_fn(self.allocator, uri, raw_source);
-        errdefer {
-            self.allocator.free(artifact.kind);
-            self.allocator.free(artifact.bytes);
-        }
+        return self.commitImportedArtifact(uri, artifact, std.hash.Wyhash.hash(0, raw_source));
+    }
 
+    /// Schedules import work on a shared task pool. The request owns copies of source bytes and
+    /// URI, and `complete` publishes the result into this service on the calling thread.
+    pub fn requestImport(self: *AssetService, pool: *engine.TaskPool, uri: []const u8, raw_source: []const u8) !AssetRequest {
+        if (self.uri_to_index.get(uri)) |idx| {
+            if (self.assets.items[idx].alive) return error.AssetAlreadyLoaded;
+        }
+        const importer = self.resolveImporter(uri) orelse return error.ImporterNotFound;
+        const request_uri = try self.allocator.dupe(u8, uri);
+        errdefer self.allocator.free(request_uri);
+        const context_uri = try self.allocator.dupe(u8, uri);
+        errdefer self.allocator.free(context_uri);
+        const context_source = try self.allocator.dupe(u8, raw_source);
+        errdefer self.allocator.free(context_source);
+        const context = AsyncImportContext{
+            .allocator = self.allocator,
+            .uri = context_uri,
+            .source = context_source,
+            .import_fn = importer.import_fn,
+        };
+        const task = try pool.submitOwned(AssetArtifact, context, runAsyncImport, .{ .class = .io }, AsyncImportContext.deinit, destroyAsyncArtifact);
+        return .{ .allocator = self.allocator, .service = self, .uri = request_uri, .source_hash = std.hash.Wyhash.hash(0, raw_source), .task = task };
+    }
+
+    /// Takes ownership of an imported artifact on both success and failure.
+    pub fn commitImportedArtifact(self: *AssetService, uri: []const u8, artifact: AssetArtifact, source_hash: u64) !AssetHandle {
+        var pending = artifact;
+        errdefer freeArtifact(self.allocator, &pending);
+        if (self.uri_to_index.get(uri)) |idx| {
+            const slot = &self.assets.items[idx];
+            if (slot.alive) {
+                freeArtifact(self.allocator, &pending);
+                return .{ .index = idx, .generation = slot.generation };
+            }
+        }
         const uri_copy = try self.allocator.dupe(u8, uri);
         errdefer self.allocator.free(uri_copy);
-
-        const hash = std.hash.Wyhash.hash(0, raw_source);
-        // Reserve every container slot first so no failure can happen after state is modified.
         try self.uri_to_index.ensureUnusedCapacity(self.allocator, 1);
         if (self.free_indices.items.len == 0) try self.assets.ensureUnusedCapacity(self.allocator, 1);
-
         if (self.free_indices.pop()) |reused_idx| {
             const slot = &self.assets.items[reused_idx];
             const gen = if (slot.generation == 0) @as(u32, 1) else slot.generation;
             self.uri_to_index.putAssumeCapacity(uri_copy, reused_idx);
-            slot.* = .{
-                .uri = uri_copy,
-                .kind = artifact.kind,
-                .bytes = artifact.bytes,
-                .content_hash = hash,
-                .version = 1,
-                .generation = gen,
-                .alive = true,
-                .dependencies = slot.dependencies, // emptied by unload; keep its capacity
-            };
+            slot.* = .{ .uri = uri_copy, .kind = pending.kind, .bytes = pending.bytes, .content_hash = source_hash, .version = 1, .generation = gen, .alive = true, .dependencies = slot.dependencies };
+            pending = undefined;
             return .{ .index = reused_idx, .generation = gen };
         }
-
         const idx: u32 = @intCast(self.assets.items.len);
-        self.assets.appendAssumeCapacity(.{
-            .uri = uri_copy,
-            .kind = artifact.kind,
-            .bytes = artifact.bytes,
-            .content_hash = hash,
-            .version = 1,
-            .generation = 1,
-            .alive = true,
-        });
+        self.assets.appendAssumeCapacity(.{ .uri = uri_copy, .kind = pending.kind, .bytes = pending.bytes, .content_hash = source_hash, .version = 1, .generation = 1, .alive = true });
         self.uri_to_index.putAssumeCapacity(uri_copy, idx);
+        pending = undefined;
         return .{ .index = idx, .generation = 1 };
+    }
+
+    /// Loads and decodes an asset into a cached, strongly typed payload. Decoders should return
+    /// values owned by `allocator`; `destroy` releases any nested allocations before storage frees
+    /// the value itself. Reload re-decodes before swapping, so decoder failure leaves the old value.
+    pub fn loadTypedFromBytes(
+        self: *AssetService,
+        comptime T: type,
+        uri: []const u8,
+        raw_source: []const u8,
+        comptime decode: fn (std.mem.Allocator, []const u8) anyerror!T,
+        comptime destroy: fn (std.mem.Allocator, *T) void,
+    ) !TypedAssetHandle(T) {
+        const raw = try self.loadFromBytes(uri, raw_source);
+        const slot = self.getSlotMut(raw).?;
+        const type_id = std.hash.Wyhash.hash(0, @typeName(T));
+        if (slot.typed_value) |existing| {
+            if (slot.typed_type_id != type_id or !std.mem.eql(u8, slot.typed_name.?, @typeName(T))) return error.AssetTypeMismatch;
+            _ = existing;
+            return .{ .raw = raw };
+        }
+        const Adapter = struct {
+            fn decodeErased(allocator: std.mem.Allocator, bytes: []const u8) anyerror!*anyopaque {
+                const value = try allocator.create(T);
+                errdefer allocator.destroy(value);
+                value.* = try decode(allocator, bytes);
+                return value;
+            }
+            fn destroyErased(allocator: std.mem.Allocator, erased_ptr: *anyopaque) void {
+                const value: *T = @ptrCast(@alignCast(erased_ptr));
+                destroy(allocator, value);
+                allocator.destroy(value);
+            }
+        };
+        const value = try Adapter.decodeErased(self.allocator, slot.bytes);
+        slot.typed_value = value;
+        slot.typed_type_id = type_id;
+        slot.typed_name = @typeName(T);
+        slot.typed_decode = Adapter.decodeErased;
+        slot.typed_destroy = Adapter.destroyErased;
+        return .{ .raw = raw };
+    }
+
+    pub fn getTyped(self: *const AssetService, comptime T: type, handle: AssetHandle) ?*const T {
+        if (handle.index >= self.assets.items.len) return null;
+        const slot = &self.assets.items[handle.index];
+        if (!slot.alive or slot.generation != handle.generation or slot.typed_type_id != std.hash.Wyhash.hash(0, @typeName(T)) or
+            slot.typed_name == null or !std.mem.eql(u8, slot.typed_name.?, @typeName(T))) return null;
+        const value = slot.typed_value orelse return null;
+        return @ptrCast(@alignCast(value));
     }
 
     /// Re-imports an existing asset in place, bumping its version while preserving its handle.
@@ -213,11 +399,21 @@ pub const AssetService = struct {
             self.allocator.free(artifact.bytes);
         }
 
+        var replacement_typed: ?*anyopaque = null;
+        errdefer if (replacement_typed) |value| slot.typed_destroy.?(self.allocator, value);
+        if (slot.typed_value != null) replacement_typed = try slot.typed_decode.?(self.allocator, artifact.bytes);
+
         // Reserve both retirement entries before swapping so a failure cannot leave a buffer
         // owned by both the slot and the retired list (double-free) or free the old payload early.
         try self.retired_allocs.ensureUnusedCapacity(self.allocator, 2);
+        if (slot.typed_value != null) try self.retired_typed.ensureUnusedCapacity(self.allocator, 1);
         self.retired_allocs.appendAssumeCapacity(@constCast(slot.kind));
         self.retired_allocs.appendAssumeCapacity(slot.bytes);
+        if (slot.typed_value) |old_value| {
+            self.retired_typed.appendAssumeCapacity(.{ .value = old_value, .destroy = slot.typed_destroy.? });
+            slot.typed_value = replacement_typed;
+            replacement_typed = null;
+        }
         slot.kind = artifact.kind;
         slot.bytes = artifact.bytes;
         slot.content_hash = std.hash.Wyhash.hash(0, new_source);
@@ -232,6 +428,7 @@ pub const AssetService = struct {
     pub fn unload(self: *AssetService, handle: AssetHandle) bool {
         const slot = self.getSlotMut(handle) orelse return false;
         self.retired_allocs.ensureUnusedCapacity(self.allocator, 2) catch return false;
+        if (slot.typed_value != null) self.retired_typed.ensureUnusedCapacity(self.allocator, 1) catch return false;
         self.free_indices.ensureUnusedCapacity(self.allocator, 1) catch return false;
 
         slot.dependencies.clearRetainingCapacity();
@@ -242,6 +439,12 @@ pub const AssetService = struct {
         slot.kind = &.{};
         self.retired_allocs.appendAssumeCapacity(slot.bytes);
         slot.bytes = &.{};
+        if (slot.typed_value) |value| self.retired_typed.appendAssumeCapacity(.{ .value = value, .destroy = slot.typed_destroy.? });
+        slot.typed_value = null;
+        slot.typed_type_id = 0;
+        slot.typed_name = null;
+        slot.typed_decode = null;
+        slot.typed_destroy = null;
         slot.alive = false;
         slot.generation +%= 1;
         if (slot.generation == 0) slot.generation = 1;

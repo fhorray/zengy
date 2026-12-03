@@ -16,6 +16,8 @@ pub fn StateMachine(comptime StateEnum: type) type {
         previous: ?StateEnum = null,
         pending: ?StateEnum = null,
         changed_this_frame: bool = false,
+        guard: ?*const fn (?*anyopaque, StateEnum, StateEnum) bool = null,
+        guard_ctx: ?*anyopaque = null,
 
         /// Initializes the state machine at `initial`.
         pub fn init(initial: StateEnum) Self {
@@ -25,6 +27,12 @@ pub fn StateMachine(comptime StateEnum: type) type {
         /// Queues a transition to `next`, applied at the next `.pre_update` barrier.
         pub fn set(self: *Self, next: StateEnum) void {
             self.pending = next;
+        }
+
+        /// Installs an optional transition guard. A rejected transition is consumed and emits no events.
+        pub fn setGuard(self: *Self, ctx: ?*anyopaque, guard: ?*const fn (?*anyopaque, StateEnum, StateEnum) bool) void {
+            self.guard_ctx = ctx;
+            self.guard = guard;
         }
 
         /// Returns `true` when `current == state`.
@@ -45,15 +53,235 @@ pub fn StateMachine(comptime StateEnum: type) type {
         /// Flushes any pending transition. Returns `true` if the active state changed.
         pub fn applyTransition(self: *Self) bool {
             self.changed_this_frame = false;
-            const next = self.pending orelse return false;
+            const next = self.pending orelse return self.changed_this_frame;
             self.pending = null;
             if (next == self.current) return false;
+            if (self.guard) |guard| if (!guard(self.guard_ctx, self.current, next)) return false;
             self.previous = self.current;
             self.current = next;
             self.changed_this_frame = true;
             return true;
         }
     };
+}
+
+/// Adds a system that runs in `.update` during the frame immediately after `expected` is entered.
+pub fn addOnEnterSystem(app: *engine.App, comptime StateEnum: type, comptime expected: StateEnum, name: []const u8, run: *const fn (ctx: *engine.SystemContext) anyerror!void) !void {
+    try app.addSystem(.{ .name = name, .stage = .update, .run = run, .run_if = justEntered(StateEnum, expected) });
+}
+
+/// Adds a system that runs in `.update` during the frame immediately after `expected` is exited.
+pub fn addOnExitSystem(app: *engine.App, comptime StateEnum: type, comptime expected: StateEnum, name: []const u8, run: *const fn (ctx: *engine.SystemContext) anyerror!void) !void {
+    try app.addSystem(.{ .name = name, .stage = .update, .run = run, .run_if = justExited(StateEnum, expected) });
+}
+
+/// Returns a run condition that is true only for the frame entering `expected`.
+pub fn justEntered(comptime StateEnum: type, comptime expected: StateEnum) engine.RunConditionFn {
+    return struct {
+        fn check(ctx: *const engine.SystemContext) bool {
+            const sm = ctx.resources.getConst(StateMachine(StateEnum)) orelse return false;
+            return sm.justEntered(expected);
+        }
+    }.check;
+}
+
+/// Returns a run condition that is true only for the frame exiting `expected`.
+pub fn justExited(comptime StateEnum: type, comptime expected: StateEnum) engine.RunConditionFn {
+    return struct {
+        fn check(ctx: *const engine.SystemContext) bool {
+            const sm = ctx.resources.getConst(StateMachine(StateEnum)) orelse return false;
+            return sm.justExited(expected);
+        }
+    }.check;
+}
+
+/// Returns a run condition that matches one exact state transition.
+pub fn justTransitioned(comptime StateEnum: type, comptime from: StateEnum, comptime to: StateEnum) engine.RunConditionFn {
+    return struct {
+        fn check(ctx: *const engine.SystemContext) bool {
+            const sm = ctx.resources.getConst(StateMachine(StateEnum)) orelse return false;
+            return sm.changed_this_frame and sm.previous != null and sm.previous.? == from and sm.current == to;
+        }
+    }.check;
+}
+
+/// Adds a system that runs once for the exact `from` to `to` transition.
+pub fn addOnTransitionSystem(app: *engine.App, comptime StateEnum: type, comptime from: StateEnum, comptime to: StateEnum, name: []const u8, run: *const fn (ctx: *engine.SystemContext) anyerror!void) !void {
+    try app.addSystem(.{ .name = name, .stage = .update, .run = run, .run_if = justTransitioned(StateEnum, from, to) });
+}
+
+/// Component tag for entities that should despawn on entry to `expected`.
+pub fn DespawnOnEnter(comptime StateEnum: type, comptime expected: StateEnum) type {
+    return struct {
+        pub const state_type = StateEnum;
+        pub const expected_state = expected;
+    };
+}
+
+/// Component tag for entities that should despawn on exit from `expected`.
+pub fn DespawnOnExit(comptime StateEnum: type, comptime expected: StateEnum) type {
+    return struct {
+        pub const state_type = StateEnum;
+        pub const expected_state = expected;
+    };
+}
+
+/// Adds a deferred despawn system for entities carrying `DespawnOnEnter(StateEnum, expected)`.
+pub fn addDespawnOnEnterSystem(app: *engine.App, comptime StateEnum: type, comptime expected: StateEnum, name: []const u8) !void {
+    const Marker = DespawnOnEnter(StateEnum, expected);
+    const run = struct {
+        fn execute(ctx: *engine.SystemContext) !void {
+            var query = try ctx.query(.{ .read = .{Marker} });
+            defer query.deinit();
+            while (query.next()) |row| try ctx.commands.despawn(row.entity);
+        }
+    }.execute;
+    try app.addSystem(.{ .name = name, .stage = .update, .run = run, .run_if = justEntered(StateEnum, expected) });
+}
+
+/// Adds a deferred despawn system for entities carrying `DespawnOnExit(StateEnum, expected)`.
+pub fn addDespawnOnExitSystem(app: *engine.App, comptime StateEnum: type, comptime expected: StateEnum, name: []const u8) !void {
+    const Marker = DespawnOnExit(StateEnum, expected);
+    const run = struct {
+        fn execute(ctx: *engine.SystemContext) !void {
+            var query = try ctx.query(.{ .read = .{Marker} });
+            defer query.deinit();
+            while (query.next()) |row| try ctx.commands.despawn(row.entity);
+        }
+    }.execute;
+    try app.addSystem(.{ .name = name, .stage = .update, .run = run, .run_if = justExited(StateEnum, expected) });
+}
+
+/// Independent typed child state that is active only under its selected parent state.
+pub fn SubStateMachine(comptime ParentState: type, comptime ChildState: type) type {
+    return struct {
+        /// Parent state that activates this child machine.
+        parent_state: ParentState,
+        /// Current child state, retained while the parent is inactive.
+        current: ChildState,
+        /// Previous child state during a child transition or parent exit.
+        previous: ?ChildState = null,
+        /// Pending child transition; retained until the parent is active.
+        pending: ?ChildState = null,
+        /// True when this frame changed the child state or its active parent boundary.
+        changed_this_frame: bool = false,
+        /// Whether the configured parent state was active at the latest flush.
+        parent_active: bool = false,
+        /// Entry lifecycle flag for the latest flush.
+        entered_this_frame: bool = false,
+        /// Exit lifecycle flag for the latest flush.
+        exited_this_frame: bool = false,
+
+        pub fn init(parent_state: ParentState, initial: ChildState) @This() {
+            return .{ .parent_state = parent_state, .current = initial };
+        }
+
+        pub fn set(self: *@This(), next: ChildState) void {
+            self.pending = next;
+        }
+
+        /// Tests whether this child state belongs to the selected parent and is current.
+        pub fn is(self: *const @This(), parent: ParentState, child: ChildState) bool {
+            return self.parent_state == parent and self.current == child;
+        }
+
+        /// Returns true during the frame this child state becomes active.
+        pub fn justEntered(self: *const @This(), child: ChildState) bool {
+            return self.entered_this_frame and self.current == child;
+        }
+
+        /// Returns true during the frame this child state becomes inactive.
+        pub fn justExited(self: *const @This(), child: ChildState) bool {
+            return self.exited_this_frame and self.previous != null and self.previous.? == child;
+        }
+
+        /// Applies one queued child change when the configured parent is active.
+        pub fn applyTransition(self: *@This(), parent_active: bool) bool {
+            const was_parent_active = self.parent_active;
+            self.changed_this_frame = false;
+            self.entered_this_frame = false;
+            self.exited_this_frame = false;
+            if (self.parent_active != parent_active) {
+                self.parent_active = parent_active;
+                self.changed_this_frame = true;
+                if (parent_active) {
+                    self.previous = null;
+                    self.entered_this_frame = true;
+                } else {
+                    self.previous = self.current;
+                    self.exited_this_frame = true;
+                }
+            }
+            if (!parent_active) return self.changed_this_frame;
+            const next = self.pending orelse return self.changed_this_frame;
+            self.pending = null;
+            if (next == self.current) return self.changed_this_frame;
+            self.previous = if (was_parent_active) self.current else null;
+            self.current = next;
+            self.changed_this_frame = true;
+            self.entered_this_frame = true;
+            self.exited_this_frame = was_parent_active;
+            return self.changed_this_frame;
+        }
+    };
+}
+
+/// Registers a child state machine and advances it after the parent state flush.
+pub fn registerSubState(app: *engine.App, comptime ParentState: type, comptime ChildState: type, parent_state: ParentState, initial: ChildState) !void {
+    const Machine = SubStateMachine(ParentState, ChildState);
+    if (!app.resources.contains(Machine)) try app.resources.insert(Machine, Machine.init(parent_state, initial));
+    const run = struct {
+        fn flush(ctx: *engine.SystemContext) !void {
+            const parent = ctx.resources.getConst(StateMachine(ParentState)) orelse return;
+            const child = ctx.resources.get(Machine) orelse return;
+            if (child.applyTransition(parent.is(child.parent_state))) {
+                if (child.exited_this_frame) if (child.previous) |previous| try ctx.events.post(.{ .name = "state.sub.exited", .payload = @tagName(previous) });
+                if (child.entered_this_frame) try ctx.events.post(.{ .name = "state.sub.entered", .payload = @tagName(child.current) });
+            }
+        }
+    }.flush;
+    try app.addSystem(.{ .name = "state.sub.flush." ++ @typeName(ChildState), .stage = .pre_update, .run = run });
+}
+
+/// Run condition for the frame in which a child state becomes active.
+pub fn justEnteredSubState(comptime ParentState: type, comptime ChildState: type, comptime parent_state: ParentState, comptime child_state: ChildState) engine.RunConditionFn {
+    return struct {
+        fn check(ctx: *const engine.SystemContext) bool {
+            const child = ctx.resources.getConst(SubStateMachine(ParentState, ChildState)) orelse return false;
+            return child.parent_state == parent_state and child.justEntered(child_state);
+        }
+    }.check;
+}
+
+/// Run condition for the frame in which a child state becomes inactive.
+pub fn justExitedSubState(comptime ParentState: type, comptime ChildState: type, comptime parent_state: ParentState, comptime child_state: ChildState) engine.RunConditionFn {
+    return struct {
+        fn check(ctx: *const engine.SystemContext) bool {
+            const child = ctx.resources.getConst(SubStateMachine(ParentState, ChildState)) orelse return false;
+            return child.parent_state == parent_state and child.justExited(child_state);
+        }
+    }.check;
+}
+
+/// Run condition for a specific child state under its parent state.
+pub fn inSubState(comptime ParentState: type, comptime ChildState: type, comptime parent_state: ParentState, comptime child_state: ChildState) engine.RunConditionFn {
+    return struct {
+        fn check(ctx: *const engine.SystemContext) bool {
+            const parent = ctx.resources.getConst(StateMachine(ParentState)) orelse return false;
+            const child = ctx.resources.getConst(SubStateMachine(ParentState, ChildState)) orelse return false;
+            return parent.is(parent_state) and child.is(parent_state, child_state);
+        }
+    }.check;
+}
+
+/// Builds a run condition from a state derived from another resource instead of stored directly.
+pub fn inComputedState(comptime StateEnum: type, comptime Source: type, comptime expected: StateEnum, comptime compute: fn (*const Source) StateEnum) engine.RunConditionFn {
+    return struct {
+        fn check(ctx: *const engine.SystemContext) bool {
+            const source = ctx.resources.getConst(Source) orelse return false;
+            return compute(source) == expected;
+        }
+    }.check;
 }
 
 /// Returns a `RunConditionFn` that evaluates to `true` only when `StateMachine(StateEnum).is(expected)`.

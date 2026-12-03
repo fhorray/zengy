@@ -221,3 +221,47 @@ test "AssetService dependency graph: cycles rejected, dependents invalidated on 
     const again = try svc.loadFromBytes("project://again.raw", "a");
     try testing.expectEqual(@as(usize, 0), svc.dependenciesOf(again).len);
 }
+
+test "async asset import publishes on host and transfers artifact ownership" {
+    const TextImporter = struct {
+        fn import(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {
+            const out = try allocator.dupe(u8, raw);
+            for (out) |*c| c.* = std.ascii.toUpper(c.*);
+            return .{ .kind = try allocator.dupe(u8, "text/async"), .bytes = out };
+        }
+    };
+    var service = assets.AssetService.init(testing.allocator);
+    defer service.deinit();
+    try service.registerImporter(.{ .id = "async", .extension = ".txt", .import_fn = TextImporter.import });
+    var pool = try engine.TaskPool.init(testing.allocator, testing.io, .{});
+    defer pool.deinit();
+    var request = try service.requestImport(&pool, "project://async.txt", "hello");
+    defer request.deinit();
+    try testing.expectEqual(assets.AssetRequestState.loading, request.state());
+    try testing.expectEqual(@as(?assets.AssetHandle, null), try request.complete());
+    try testing.expect(try pool.runOne());
+    const handle = (try request.complete()).?;
+    try testing.expectEqualStrings("HELLO", service.getBytes(handle).?);
+    try testing.expectEqual(assets.AssetRequestState.loaded, request.state());
+}
+
+test "typed asset payloads decode once and refresh atomically on reload" {
+    const NumberImporter = struct {
+        fn import(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {
+            return .{ .kind = try allocator.dupe(u8, "number"), .bytes = try allocator.dupe(u8, raw) };
+        }
+        fn decode(_: std.mem.Allocator, bytes: []const u8) !u32 {
+            return try std.fmt.parseInt(u32, bytes, 10);
+        }
+        fn destroy(_: std.mem.Allocator, _: *u32) void {}
+    };
+    var service = assets.AssetService.init(testing.allocator);
+    defer service.deinit();
+    try service.registerImporter(.{ .id = "number", .extension = ".num", .import_fn = NumberImporter.import });
+    const typed = try service.loadTypedFromBytes(u32, "project://count.num", "7", NumberImporter.decode, NumberImporter.destroy);
+    try testing.expectEqual(@as(u32, 7), typed.get(&service).?.*);
+    try service.reload(typed.raw, "42");
+    try testing.expectEqual(@as(u32, 42), typed.get(&service).?.*);
+    service.collectGarbage();
+    try testing.expectEqual(@as(u32, 42), typed.get(&service).?.*);
+}
