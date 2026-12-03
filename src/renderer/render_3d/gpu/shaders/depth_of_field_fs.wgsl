@@ -11,6 +11,9 @@ struct DepthOfFieldParams {
 fn linear_depth(depth: f32) -> f32 {
     let near = params.quality.y;
     let far = params.quality.z;
+    if (params.dimensions.z > 0.5) {
+        return max(near + depth * (far - near), 1.0e-5);
+    }
     return (near * far) / max(far - depth * (far - near), 1.0e-5);
 }
 

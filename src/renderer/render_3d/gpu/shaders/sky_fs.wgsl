@@ -72,14 +72,16 @@ fn main_1() {
             let _e75 = dir;
             let _e77 = dir;
             let _e87 = global.hdri_rotation;
-            u = (((atan2(_e75.x, -(_e77.z)) / 6.2831855f) + 0.5f) + _e87.x);
+            let rotation = select(0f, _e87.x, global.sky_horizon_mode.w >= 2.5f);
+            u = (((atan2(_e75.x, -(_e77.z)) / 6.2831855f) + 0.5f) + rotation);
             let _e91 = dir;
             v = (acos(clamp(_e91.y, -1f, 1f)) / PI);
             let _e100 = u;
             let _e101 = v;
             let _e104 = textureSampleLevel(zengy_u_sky_hdri_image, zengy_u_sky_hdri_sampler, vec2<f32>(_e100, _e101), 0f);
             let _e106 = global.sun_col_intensity;
-            col = (_e104.xyz * exp2(_e106.w));
+            let exposure = select(1f, exp2(_e106.w), global.sky_horizon_mode.w >= 2.5f);
+            col = (_e104.xyz * exposure);
             let _e111 = col;
             let _e112 = global.hdri_rotation;
             let _e119 = clamp((_e111 * _e112.y), vec3(0f), vec3(65000f));

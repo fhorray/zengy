@@ -53,8 +53,18 @@ pub const ClusterGridFactors = struct {
     }
 };
 
-/// Near and far plane distances recovered from a perspective projection.
-pub const NearFar = struct { near: f32, far: f32 };
+/// Near and far plane distances recovered from a projection matrix.
+pub const NearFar = struct { near: f32, far: f32, orthographic: bool = false };
+
+/// Recovers the depth range and projection type used to linearize `[0, 1]` device depth.
+pub fn depthProjection(clip_from_view: [16]f32) ?NearFar {
+    if (perspectiveNearFar(clip_from_view)) |range| return range;
+    if (@abs(clip_from_view[11]) > 1e-4 or @abs(clip_from_view[10]) < 1e-6) return null;
+    const near = clip_from_view[14] / clip_from_view[10];
+    const far = near - 1.0 / clip_from_view[10];
+    if (!std.math.isFinite(near) or !std.math.isFinite(far) or !(far > near)) return null;
+    return .{ .near = near, .far = far, .orthographic = true };
+}
 
 /// Recovers the near and far planes from a column-major perspective `clip_from_view` matrix.
 /// Returns `null` for non-perspective projections, where the caller must supply its own range.

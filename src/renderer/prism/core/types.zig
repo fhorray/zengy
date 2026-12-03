@@ -47,6 +47,7 @@ pub const BackendCapabilities = struct {
     supports_ray_tracing: bool = false,
     supports_taa: bool = false,
     supports_compute: bool = true,
+    supports_resolution_scale: bool = false,
     max_resolution_scale: f32 = 2.0,
 };
 
@@ -57,6 +58,7 @@ pub const FallbackReason = enum(u8) {
     hybrid_lighting_unsupported = 2,
     taa_unsupported = 3,
     resolution_scale_clamped = 4,
+    resolution_scale_unsupported = 5,
 };
 
 /// Effective configuration resolved against `BackendCapabilities`.
@@ -94,6 +96,12 @@ pub fn resolveViewConfig(
         if (!requested.allow_fallback) return error.UnsupportedRenderFeature;
         eff.anti_aliasing = .fxaa;
         if (eff.fallback_reason == .none) eff.fallback_reason = .taa_unsupported;
+    }
+
+    if (!caps.supports_resolution_scale and @abs(eff.resolution_scale - 1.0) > 1e-6) {
+        if (!requested.allow_fallback) return error.UnsupportedRenderFeature;
+        eff.resolution_scale = 1.0;
+        if (eff.fallback_reason == .none) eff.fallback_reason = .resolution_scale_unsupported;
     }
 
     const clamped = std.math.clamp(eff.resolution_scale, 0.25, caps.max_resolution_scale);
@@ -212,3 +220,15 @@ pub const ViewRegistry = struct {
         return n;
     }
 };
+
+test "unsupported render scale resolves explicitly or is rejected" {
+    const requested = RenderViewSettings{ .resolution_scale = 0.75 };
+    const fallback = try resolveViewConfig(requested, .{});
+    try std.testing.expectEqual(@as(f32, 1.0), fallback.resolution_scale);
+    try std.testing.expectEqual(FallbackReason.resolution_scale_unsupported, fallback.fallback_reason);
+    try std.testing.expectError(error.UnsupportedRenderFeature, resolveViewConfig(.{ .resolution_scale = 0.75, .allow_fallback = false }, .{}));
+
+    const supported = try resolveViewConfig(requested, .{ .supports_resolution_scale = true });
+    try std.testing.expectEqual(@as(f32, 0.75), supported.resolution_scale);
+    try std.testing.expectEqual(FallbackReason.none, supported.fallback_reason);
+}

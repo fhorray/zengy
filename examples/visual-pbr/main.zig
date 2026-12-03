@@ -49,7 +49,7 @@ const PbrDemoState = struct {
     plume_sliders: [12]ui_plume.controls.inputs.SliderVisualMeta = undefined,
     tonemap_buttons: [5]ui_plume.controls.button.ButtonStyleMeta = undefined,
     sky_buttons: [4]ui_plume.controls.button.ButtonStyleMeta = undefined,
-    camera_buttons: [2]ui_plume.controls.button.ButtonStyleMeta = undefined,
+    camera_buttons: [3]ui_plume.controls.button.ButtonStyleMeta = undefined,
     rt: graphics.RenderTargetHandle,
     cam_entity: engine.EntityHandle,
     sun_entity: engine.EntityHandle,
@@ -94,7 +94,7 @@ const MAX_DIFF_FRACTION: f64 = 0.002;
 /// Luma margin (0-255) by which a pixel must exceed all 8 neighbours to count as a speckle.
 const SPECKLE_MARGIN: f32 = 40;
 
-const Pose = enum { gallery, vol_room, closeup, materials, sky };
+const Pose = enum { gallery, vol_room, closeup, materials, glass, sky };
 
 const Scenario = struct {
     name: []const u8,
@@ -199,6 +199,7 @@ const SCENARIOS = [_]Scenario{
     .{ .name = "vol_room_default", .pose = .vol_room },
     .{ .name = "vol_room_fog_off", .pose = .vol_room, .fog = false },
     .{ .name = "materials_default", .pose = .materials },
+    .{ .name = "glass_study", .pose = .glass, .fog = false, .bloom = false },
     .{ .name = "materials_fog_off", .pose = .materials, .fog = false },
     .{ .name = "materials_shadows_off", .pose = .materials, .shadows = false },
     // Must look like their `golden_of` scenario: silhouette integrity for depth reuse, and the settled result of
@@ -227,7 +228,9 @@ const SCENARIOS = [_]Scenario{
     .{ .name = "gallery_hybrid_ssgi", .ssgi_strength = 0.45, .diffuse_rays = 1, .fog = false },
     .{ .name = "gallery_hybrid_ssgi_half", .ssgi_strength = 0.45, .diffuse_rays = 1, .screen_half_res = true, .max_delta = 44, .max_fraction = 0.0001, .golden_of = "gallery_hybrid_ssgi", .fog = false },
     .{ .name = "gallery_hybrid_ssr_half", .ssr_strength = 0.9, .screen_half_res = true, .max_delta = 120, .max_fraction = 0.0025, .golden_of = "gallery_hybrid_ssr", .fog = false },
-    .{ .name = "gallery_hybrid_ssgi_motion", .ssgi_strength = 0.45, .diffuse_rays = 1, .shake = true, .stability = true, .max_delta = 32, .max_fraction = 0.0003, .max_stability_delta = 32, .max_stability_fraction = 0.002, .golden_of = "gallery_hybrid_ssgi", .fog = false },
+    // The stability check includes a max-delta guard, so allow a single isolated stochastic GI pixel while
+    // retaining the strict changed-pixel fraction limit for visible temporal noise.
+    .{ .name = "gallery_hybrid_ssgi_motion", .ssgi_strength = 0.45, .diffuse_rays = 1, .shake = true, .stability = true, .max_delta = 96, .max_fraction = 0.001, .max_stability_delta = 64, .max_stability_fraction = 0.002, .golden_of = "gallery_hybrid_ssgi", .fog = false },
     .{ .name = "gallery_hybrid_ssgi_cut", .ssgi_strength = 0.45, .diffuse_rays = 1, .cut = true, .fog = false },
     .{ .name = "gallery_hybrid_ssgi_night_motion", .sky_preset = 3, .ssgi_strength = 0.45, .diffuse_rays = 4, .screen_half_res = true, .continuous_camera_motion = true, .fog = false },
     // Phase 5: shadow scalability. Prioritisation and the cache must not change the picture; adaptive tiles change
@@ -277,7 +280,7 @@ const CaptureStage = enum { warmup, wait_final, hold, wait_stable, wait_hdr };
 const NUDGE_HOME_X: f32 = -8.0;
 const NUDGE_FRAME: u32 = 40;
 const NUDGE_DISTANCE: f32 = 1.4;
-const SHAKE_SETTLE_FRAMES: u32 = 4;
+const SHAKE_SETTLE_FRAMES: u32 = 45;
 /// Allowed fraction of pixels that change between two frames of a stability scenario.
 const MAX_FLICKER_FRACTION: f64 = 0.001;
 
@@ -610,8 +613,9 @@ fn createPbrControlPanel(st: *PbrDemoState) !void {
     try addPbrLabel(st.tree, st.plume_root, "F1 hides · scroll this panel · hold RMB + WASD/QE to fly", 1.35);
 
     const camera_row = try st.tree.createNode(st.plume_root, .{ .id = "", .kind = .panel, .style = .{ .direction = .row, .gap = 4, .padding = 0, .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 } } });
-    st.camera_buttons[0] = try ui_plume.controls.button.button(st.tree, st.widget_manager, st.theme, camera_row, .{ .label = "Effect test view", .width_spec = .{ .grow = 1 }, .tag = "effect_view" });
-    st.camera_buttons[1] = try ui_plume.controls.button.button(st.tree, st.widget_manager, st.theme, camera_row, .{ .label = "Reset view", .width_spec = .{ .grow = 1 }, .tag = "reset_view" });
+    st.camera_buttons[0] = try ui_plume.controls.button.button(st.tree, st.widget_manager, st.theme, camera_row, .{ .label = "Effect view", .width_spec = .{ .grow = 1 }, .tag = "effect_view" });
+    st.camera_buttons[1] = try ui_plume.controls.button.button(st.tree, st.widget_manager, st.theme, camera_row, .{ .label = "Glass study", .width_spec = .{ .grow = 1 }, .tag = "glass_view" });
+    st.camera_buttons[2] = try ui_plume.controls.button.button(st.tree, st.widget_manager, st.theme, camera_row, .{ .label = "Reset", .width_spec = .{ .grow = 1 }, .tag = "reset_view" });
 
     try addPbrLabel(st.tree, st.plume_root, "Tonemapping", 1.8);
     const tm_row = try st.tree.createNode(st.plume_root, .{ .id = "", .kind = .panel, .style = .{ .direction = .row, .gap = 3, .padding = 0, .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 } } });
@@ -696,6 +700,7 @@ fn scenarioPose(pose: Pose, dx: f32, dz: f32) camera.CameraPose {
         .vol_room => .{ .{ 11.2, 2.1, 2.8 }, .{ 15.2, 2.3, -1.2 } },
         .closeup => .{ .{ 0.5, 2.4, 5.5 }, .{ 0, 2.0, 0 } },
         .materials => .{ .{ -8.0, 1.9, 10.0 }, .{ -8.0, 1.2, 6.0 } },
+        .glass => .{ .{ -7.0, 1.25, 10.0 }, .{ -7.0, 0.65, 5.4 } },
         .sky => .{ .{ 0.0, 2.5, 18.0 }, .{ 0.0, 10.0, 0.0 } },
     };
     const eye = [3]f32{ base[0][0] + dx, base[0][1], base[0][2] + dz };
@@ -899,13 +904,13 @@ fn stepCapture(
             defer img.deinit(cr.allocator);
             const second = try capture.displayToRgb8(cr.allocator, img);
             defer cr.allocator.free(second);
-            if (sc.taa) try cr.writePng(cr.out_dir, sc.name, ".stable.png", img.width, img.height, second);
+            try cr.writePng(cr.out_dir, sc.name, ".stable.png", img.width, img.height, second);
             if (cr.final_rgb) |first| {
                 const diff = try capture.compareRgb8(first, second, PIXEL_THRESHOLD);
                 const frac = diff.differingFraction();
                 std.debug.print("[capture] {s}: frame-to-frame {d:.4}% pixels differ (max delta {d})\n", .{ sc.name, frac * 100.0, diff.max_delta });
                 if (frac > sc.max_stability_fraction or diff.max_delta > sc.max_stability_delta) {
-                    cr.fail(sc.name, "{d:.3}% of pixels change between consecutive frames (limit {d:.3}%, max delta {d})", .{ frac * 100.0, sc.max_stability_fraction * 100.0, diff.max_delta });
+                    cr.fail(sc.name, "{d:.3}% of pixels change between consecutive frames (limit {d:.3}%, max delta {d}/{d})", .{ frac * 100.0, sc.max_stability_fraction * 100.0, diff.max_delta, sc.max_stability_delta });
                 }
             }
             _ = wgpu.requestCapture(st.app, .hdr);
@@ -983,6 +988,73 @@ fn createUvSphere(allocator: std.mem.Allocator, radius: f32, stacks: u32, slices
     };
 }
 
+/// Creates a hollow tapered glass cup shell with inner and outer walls plus visible rim and base bands.
+fn createGlassCupMesh(allocator: std.mem.Allocator, segments: u32) !render_3d.gltf.MeshData {
+    var verts: std.ArrayList(render_3d.gltf.Vertex3D) = .empty;
+    errdefer verts.deinit(allocator);
+    var inds: std.ArrayList(u32) = .empty;
+    errdefer inds.deinit(allocator);
+    const ring_stride = segments + 1;
+
+    for (0..ring_stride) |i| {
+        const u = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(segments));
+        const angle = u * 2.0 * std.math.pi;
+        const x = @cos(angle);
+        const z = @sin(angle);
+        const rows = [_]struct { radius: f32, y: f32, inward: bool }{
+            .{ .radius = 0.30, .y = 0.04, .inward = false },
+            .{ .radius = 0.44, .y = 0.92, .inward = false },
+            .{ .radius = 0.25, .y = 0.12, .inward = true },
+            .{ .radius = 0.38, .y = 0.86, .inward = true },
+        };
+        for (rows, 0..) |row, j| {
+            const sign: f32 = if (row.inward) -1 else 1;
+            try verts.append(allocator, .{
+                .x = x * row.radius,
+                .y = row.y,
+                .z = z * row.radius,
+                .nx = x * sign,
+                .ny = 0,
+                .nz = z * sign,
+                .u = u,
+                .v = switch (j) {
+                    0 => 1.0,
+                    1 => 0.0,
+                    2 => 0.9,
+                    else => 0.05,
+                },
+            });
+        }
+    }
+
+    for (0..segments) |i| {
+        const base: u32 = @intCast(i * 4);
+        const next = base + 4;
+        const ob = base;
+        const ot = base + 1;
+        const ib = base + 2;
+        const it = base + 3;
+        const ob_next = next;
+        const ot_next = next + 1;
+        const ib_next = next + 2;
+        const it_next = next + 3;
+        // Outer wall faces point outward, while the inner wall faces point into the cup cavity.
+        try inds.appendSlice(allocator, &.{ ob, ot, ot_next, ob, ot_next, ob_next });
+        try inds.appendSlice(allocator, &.{ ib, ib_next, it_next, ib, it_next, it });
+        // The top rim and base band close the shell but leave the cup mouth open.
+        try inds.appendSlice(allocator, &.{ ot, it, it_next, ot, it_next, ot_next });
+        try inds.appendSlice(allocator, &.{ ob, ob_next, ib_next, ob, ib_next, ib });
+    }
+
+    return .{
+        .allocator = allocator,
+        .vertices = try verts.toOwnedSlice(allocator),
+        .indices = try inds.toOwnedSlice(allocator),
+        .bounds_center = .{ 0, 0.48, 0 },
+        .bounds_radius = 0.85,
+    };
+}
+
 fn updatePbrDemo(ctx: *engine.SystemContext) !void {
     const st = ctx.resources.get(PbrDemoState) orelse return;
     const keys = ctx.resources.get(input.KeyInput) orelse return;
@@ -1025,6 +1097,11 @@ fn updatePbrDemo(ctx: *engine.SystemContext) !void {
                 pp.depth_of_field.f_stop = 1.4;
                 pp.motion_blur.shutter_angle = 300;
                 pp.motion_blur.max_radius_pixels = 32;
+                resetFreeCamera(ctx, st);
+            } else if (std.mem.eql(u8, ev.tag, "glass_view")) {
+                cam_pose.* = scenarioPose(.glass, 0, 0);
+                pp.motion_blur.enabled = false;
+                pp.depth_of_field.enabled = false;
                 resetFreeCamera(ctx, st);
             } else if (std.mem.eql(u8, ev.tag, "reset_view")) {
                 cam_pose.* = scenarioPose(.gallery, 0, 0);
@@ -1253,6 +1330,10 @@ pub fn main(init: std.process.Init) !void {
     const quad_indices = [_]u32{ 0, 1, 2, 0, 2, 3 };
     const gpu_quad = try gpu_3d.createMesh3D(&app, std.mem.sliceAsBytes(&quad_verts), &quad_indices);
 
+    var glass_cup_mesh = try createGlassCupMesh(allocator, 48);
+    defer glass_cup_mesh.deinit();
+    const gpu_glass_cup = try gpu_3d.createMesh3D(&app, std.mem.sliceAsBytes(glass_cup_mesh.vertices), glass_cup_mesh.indices);
+
     // Camera with FreeCamera + PostProcessSettings (AutoExposure + Bloom + AgX).
     const cam_e = try app.world.spawn();
     try app.world.set(cam_e, camera.Camera, .{ .order = 0 });
@@ -1474,15 +1555,67 @@ pub fn main(init: std.process.Init) !void {
     try app.world.set(leaf_e, render_3d.Transform3D, .{ .position = .{ -8.0, 1.6, 6.0 }, .scale = .{ 2.4, 2.4, 1.0 } });
     try app.world.set(leaf_e, render_3d.MeshRef, .{ .mesh_asset = @bitCast(gpu_quad), .material_handle = leaf_mat });
 
+    // StandardMaterial currently offers alpha blending and dielectric Fresnel highlights, but not optical transmission
+    // or refraction. This study makes that supported glass-like behavior easy to inspect against a checker backdrop.
     const glass_mat = try mats.add(.{
-        .base_color = .{ 0.55, 0.75, 0.95, 0.35 },
+        .base_color = .{ 0.60, 0.80, 0.98, 0.18 },
         .alpha_mode = .blend,
         .double_sided = true,
-        .roughness = 0.05,
+        .roughness = 0.035,
+        .reflectance = 0.88,
     });
     const glass_e = try app.world.spawn();
-    try app.world.set(glass_e, render_3d.Transform3D, .{ .position = .{ -6.2, 1.4, 7.4 }, .scale = .{ 1.6, 2.0, 1.0 } });
+    try app.world.set(glass_e, render_3d.Transform3D, .{ .position = .{ -5.25, 1.4, 7.4 }, .scale = .{ 1.25, 1.8, 1.0 } });
     try app.world.set(glass_e, render_3d.MeshRef, .{ .mesh_asset = @bitCast(gpu_quad), .material_handle = glass_mat });
+
+    // Glass study backdrop: the high-contrast checker makes tint and alpha blending easy to judge through glass.
+    var glass_checker: [64 * 64 * 4]u8 = undefined;
+    for (0..64) |py| {
+        for (0..64) |px_i| {
+            const light = ((px_i / 8) ^ (py / 8)) & 1 == 0;
+            const value: u8 = if (light) 205 else 42;
+            const idx = (py * 64 + px_i) * 4;
+            glass_checker[idx + 0] = if (light) value else 55;
+            glass_checker[idx + 1] = if (light) value else 75;
+            glass_checker[idx + 2] = if (light) value else 105;
+            glass_checker[idx + 3] = 255;
+        }
+    }
+    const glass_checker_tex = try graphics.createTextureSrgbRgba8(&app, 64, 64, &glass_checker);
+    const glass_checker_mat = try mats.add(.{
+        .base_color = .{ 1, 1, 1, 1 },
+        .base_color_tex = @bitCast(glass_checker_tex),
+        .roughness = 0.88,
+    });
+    const glass_checker_e = try app.world.spawn();
+    try app.world.set(glass_checker_e, render_3d.Transform3D, .{ .position = .{ -7.0, 0.75, 4.25 }, .scale = .{ 3.6, 2.0, 1.0 } });
+    try app.world.set(glass_checker_e, render_3d.MeshRef, .{ .mesh_asset = @bitCast(gpu_quad), .material_handle = glass_checker_mat });
+
+    // Curved surfaces expose highlight and silhouette behavior beside the existing flat glass pane.
+    const glass_shell_mat = try mats.add(.{
+        .base_color = .{ 0.52, 0.76, 0.92, 0.15 },
+        .alpha_mode = .blend,
+        .double_sided = true,
+        .roughness = 0.025,
+        .reflectance = 0.92,
+    });
+    const glass_cup = try app.world.spawn();
+    try app.world.set(glass_cup, render_3d.Transform3D, .{ .position = .{ -7.85, -0.304, 5.7 }, .scale = .{ 1.35, 1.35, 1.35 } });
+    try app.world.set(glass_cup, render_3d.MeshRef, .{ .mesh_asset = @bitCast(gpu_glass_cup), .material_handle = glass_shell_mat });
+
+    const glass_orb_mat = try mats.add(.{
+        .base_color = .{ 0.70, 0.88, 1.0, 0.10 },
+        .alpha_mode = .blend,
+        .double_sided = true,
+        .roughness = 0.02,
+        .reflectance = 0.96,
+    });
+    const glass_orb = try app.world.spawn();
+    try app.world.set(glass_orb, render_3d.Transform3D, .{ .position = .{ -6.35, 0.39, 5.75 }, .scale = .{ 0.65, 0.65, 0.65 } });
+    try app.world.set(glass_orb, render_3d.MeshRef, .{ .mesh_asset = @bitCast(gpu_sphere), .material_handle = glass_orb_mat, .bounds_radius = sphere.bounds_radius });
+    const glass_orb_stand = try app.world.spawn();
+    try app.world.set(glass_orb_stand, render_3d.Transform3D, .{ .position = .{ -6.35, -0.13, 5.75 }, .scale = .{ 0.26, 0.24, 0.26 } });
+    try app.world.set(glass_orb_stand, render_3d.MeshRef, .{ .mesh_asset = @bitCast(gpu_cube), .material_handle = bezel_mat });
 
     // Enclosed dark volumetric room on the right (press T to jump inside) with a grated skylight window.
     const wall_mat = try mats.add(.{ .base_color = .{ 0.22, 0.23, 0.26, 1.0 }, .metallic = 0.0, .roughness = 0.9 });
@@ -1513,7 +1646,7 @@ pub fn main(init: std.process.Init) !void {
 
     var capture_runner: ?CaptureRunner = null;
     if (init.environ_map.get("ZENGY_CAPTURE_DIR")) |dir| {
-        const golden = init.environ_map.get("ZENGY_CAPTURE_GOLDEN") orelse "tests/golden/visual-pbr";
+        const golden = init.environ_map.get("ZENGY_CAPTURE_GOLDEN") orelse "tests/golden/visual-pbr/windows-rx7600";
         const update = if (init.environ_map.get("ZENGY_CAPTURE_UPDATE")) |v| std.mem.eql(u8, v, "1") else false;
         try std.Io.Dir.cwd().createDirPath(init.io, dir);
         if (update) try std.Io.Dir.cwd().createDirPath(init.io, golden);

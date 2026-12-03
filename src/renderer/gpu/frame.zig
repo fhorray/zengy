@@ -44,6 +44,14 @@ pub const CaptureSource = struct {
     height: u32,
 };
 
+/// Pixel rectangle occupied by one camera when several views share the presentation surface.
+pub const OutputViewport = struct {
+    x: u32 = 0,
+    y: u32 = 0,
+    width: u32,
+    height: u32,
+};
+
 /// Per-frame data passed to every renderer. Valid only for the duration of the `render` call.
 pub const FrameInput = struct {
     device: gpu.GpuDevice,
@@ -51,6 +59,10 @@ pub const FrameInput = struct {
     /// Textures shared by all renderers; look ids up here and keep your own bind groups.
     textures: *textures.TextureStore,
     target: FrameTarget,
+    /// Optional region of the presentation target used by a camera view. Intermediate targets remain view-sized.
+    output_viewport: ?OutputViewport = null,
+    /// Optional view-local extent for intermediate render targets, distinct from the full output surface size.
+    render_extent: ?[2]u32 = null,
     /// Background color requested by the application (`DrawCommand.clear`) or the provider default.
     clear: gpu.ClearColor,
     /// 2D/UI commands submitted for this frame, in logical (DPI-independent) coordinates.

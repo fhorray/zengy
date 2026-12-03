@@ -1,7 +1,15 @@
 .zig-cache/
 zig-out
 zig-out-fast
-tests/golden/
+tests/golden/*
+!tests/golden/visual-pbr/
+tests/golden/visual-pbr/*
+!tests/golden/visual-pbr/windows-rx7600/
+tests/golden/visual-pbr/windows-rx7600/*
+!tests/golden/visual-pbr/windows-rx7600/README.md
+!tests/golden/visual-pbr/windows-rx7600/manifest.json
+!tests/golden/visual-pbr/windows-rx7600/*.png
+!tests/golden/visual-pbr/windows-rx7600/*.stats.txt
 include/projects/
 *.o
 *.so

@@ -92,10 +92,13 @@ pub const PassDesc = struct {
 pub const CompiledSchedule = struct {
     allocator: std.mem.Allocator,
     order: []usize,
+    owns_order: bool = true,
 
     /// Frees the compiled pass index slice.
     pub fn deinit(self: *CompiledSchedule) void {
-        self.allocator.free(self.order);
+        if (self.owns_order) self.allocator.free(self.order);
+        self.order = &.{};
+        self.owns_order = false;
     }
 };
 
@@ -143,6 +146,44 @@ pub const PassGraph = struct {
         return idx;
     }
 
+    /// Returns a structural fingerprint for caching this graph's compiled schedule.
+    pub fn fingerprint(self: *const PassGraph) u64 {
+        var hasher = std.hash.Wyhash.init(0x5052_4953_4D31);
+        const resource_count: usize = self.resources.items.len;
+        const pass_count: usize = self.passes.items.len;
+        hasher.update(std.mem.asBytes(&resource_count));
+        hasher.update(std.mem.asBytes(&pass_count));
+        for (self.resources.items) |resource| {
+            hashBytes(&hasher, resource.name);
+            hasher.update(&.{ @intFromBool(resource.persistent), @intFromBool(resource.external_initial_state) });
+        }
+        for (self.passes.items) |pass| {
+            hashBytes(&hasher, pass.name);
+            hasher.update(&.{
+                @backingInt(pass.kind),
+                @backingInt(pass.scope),
+                @intFromBool(pass.enabled),
+                @backingInt(pass.failure_policy),
+            });
+            const access_count: usize = pass.accesses.len;
+            const dependency_count: usize = pass.explicit_deps.len;
+            hasher.update(std.mem.asBytes(&access_count));
+            hasher.update(std.mem.asBytes(&dependency_count));
+            for (pass.accesses) |access| {
+                hasher.update(std.mem.asBytes(&access.resource));
+                hasher.update(&.{ @backingInt(access.usage), @backingInt(access.load_op), @backingInt(access.store_op) });
+            }
+            for (pass.explicit_deps) |dependency| hasher.update(std.mem.asBytes(&dependency));
+        }
+        return hasher.final();
+    }
+
+    fn hashBytes(hasher: *std.hash.Wyhash, bytes: []const u8) void {
+        const length: usize = bytes.len;
+        hasher.update(std.mem.asBytes(&length));
+        hasher.update(bytes);
+    }
+
     /// Validates all enabled passes and returns a deterministic topological execution order.
     pub fn compile(self: *const PassGraph, allocator: std.mem.Allocator) GraphError!CompiledSchedule {
         const n = self.passes.items.len;
@@ -158,6 +199,7 @@ pub const PassGraph = struct {
             for (adj) |*list| list.deinit(allocator);
             allocator.free(adj);
         }
+
         for (adj) |*list| list.* = .empty;
 
         const has_writer = try allocator.alloc(bool, rcount);
@@ -234,3 +276,14 @@ pub const PassGraph = struct {
         };
     }
 };
+
+test "PassGraph fingerprint reflects schedule-relevant changes" {
+    var graph = PassGraph.init(std.testing.allocator);
+    defer graph.deinit();
+    const resource = try graph.declareResource(.{ .name = "color" });
+    const writes = [_]PassResourceAccess{.{ .resource = resource, .usage = .write }};
+    _ = try graph.addPass(.{ .name = "write", .kind = .opaque_lighting, .accesses = &writes });
+    const original = graph.fingerprint();
+    graph.passes.items[0].enabled = false;
+    try std.testing.expect(original != graph.fingerprint());
+}

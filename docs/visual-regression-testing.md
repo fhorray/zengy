@@ -7,8 +7,8 @@ and compares it with golden images.
 ## Running
 
 ```sh
-zig build capture-check     # render the scenarios, compare with tests/golden/visual-pbr, exit non-zero on regression
-zig build capture-update    # render the scenarios and refresh the local goldens
+zig build capture-check -Dzengy-profile=desktop     # render the scenarios and compare the RX 7600 profile
+zig build capture-update -Dzengy-profile=desktop    # render the scenarios and refresh the selected profile
 ```
 
 Both need a GPU and a window (the demo runs a normal visual loop). Outputs go to `zig-out/capture/`:
@@ -17,17 +17,21 @@ Both need a GPU and a window (the demo runs a normal visual loop). Outputs go to
 |---|---|
 | `<scenario>.png` | Final frame without the 2D overlay (HUD), as displayed |
 | `<scenario>.hdr.png` | Scene-linear HDR target, Reinhard preview. NaN pixels are magenta, Inf pixels cyan |
+| `<scenario>.stable.png` | Second final frame for scenarios that check frame-to-frame stability |
 | `<scenario>.stats.txt` | `key=value` metrics (see below) |
 | `<scenario>.diff.png` | Written only on failure: red where the frame differs from the golden |
 
 Environment variables read by the demo: `ZENGY_CAPTURE_DIR` (enables capture mode), `ZENGY_CAPTURE_GOLDEN`
-(default `tests/golden/visual-pbr`), `ZENGY_CAPTURE_UPDATE=1` (write goldens instead of comparing),
+(default `tests/golden/visual-pbr/windows-rx7600`), `ZENGY_CAPTURE_UPDATE=1` (write goldens instead of comparing),
 `ZENGY_CAPTURE_FILTER=<text>` (run only scenarios whose name contains the text; with `UPDATE=1` this regenerates just
 those goldens, so one golden can change without rewriting the rest).
 
-Golden images and their statistics are local test baselines and are ignored by Git. Generate a baseline on the
-machine and GPU used for the check with `capture-update`; `capture-check` requires that local baseline. CI builds
-the visual examples but does not run this hardware-specific capture comparison.
+Golden images and their statistics are versioned per adapter profile. The checked-in `windows-rx7600` profile is
+the Windows developer workstation's AMD Radeon RX 7600 baseline; see its `manifest.json` for the recorded provenance.
+Create a separate profile directory and pass it through `ZENGY_CAPTURE_GOLDEN` when recording another GPU, backend,
+or driver. Do not overwrite a different adapter's baseline. After an intentional rendering change, run
+`capture-update`, inspect the PNGs and stats, then commit the refreshed references and update the profile manifest.
+CI builds the visual examples but does not run this hardware-specific capture comparison.
 
 ## What is checked
 
@@ -68,8 +72,8 @@ Open `<scenario>.diff.png` next to `<scenario>.png`, then the matching `.hdr.png
 
 ## Limits to keep in mind
 
-- **Goldens are tied to the GPU and driver that produced them.** Regenerate them on the machine that runs the
-  check; do not compare across vendors. A software Vulkan driver (see `docs/headless-gpu-testing.md`) would give
+- **Goldens are tied to the GPU, backend, driver, and resolution that produced them.** Use the matching profile;
+  do not compare across adapters. A software Vulkan driver (see `docs/headless-gpu-testing.md`) would give
   a vendor-independent baseline but is not wired up yet.
 - The capture size is the window pixel size (1280x720 by default); a different DPI scale fails the size check
   instead of being silently rescaled.

@@ -11,6 +11,35 @@ const graphics = @import("graphics");
 const scene = @import("scene");
 const camera = @import("camera");
 const render_3d = @import("render_3d");
+const pbr = render_3d.pbr;
+
+const ExtractedCameraCapture = struct {
+    frames: usize = 0,
+    ended: usize = 0,
+    camera_keys: [4]u64 = @splat(0),
+    origins: [4][2]u32 = @splat(.{ 0, 0 }),
+    sizes: [4][2]u32 = @splat(.{ 0, 0 }),
+
+    fn begin(raw: *anyopaque, data: *const pbr.ExtractedPbrFrame) anyerror!void {
+        const self: *ExtractedCameraCapture = @ptrCast(@alignCast(raw));
+        const i = self.frames;
+        self.camera_keys[i] = data.camera_key;
+        self.origins[i] = data.viewport_origin;
+        self.sizes[i] = data.viewport_size;
+        self.frames += 1;
+    }
+
+    fn submit(_: *anyopaque, _: u64, _: u64, _: [16]f32, _: [16]f32, _: pbr.StandardMaterial, _: [4]f32) anyerror!void {}
+
+    fn end(raw: *anyopaque) anyerror!void {
+        const self: *ExtractedCameraCapture = @ptrCast(@alignCast(raw));
+        self.ended += 1;
+    }
+
+    fn vtable(self: *ExtractedCameraCapture) pbr.PbrBackendVTable {
+        return .{ .ctx = self, .beginPbrFrame = begin, .submitLitMesh = submit, .endPbrFrame = end };
+    }
+};
 
 test "correlated GGX white furnace stays within the energy bound" {
     const sample_count = 16_384;
@@ -127,7 +156,7 @@ test "gltf.loadGltfFromMemory parses embedded base64 glTF 2.0 triangle" {
     try testing.expect(mesh.bounds_radius > 1.0);
 }
 
-test "Render3D selects highest-priority Camera3D and applies bounds_offset during culling" {
+test "Render3D extracts and submits each active camera view and applies bounds_offset during culling" {
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();
 
@@ -137,11 +166,11 @@ test "Render3D selects highest-priority Camera3D and applies bounds_offset durin
     try app.registerModule(render_3d.module());
 
     const low_cam = try app.world.spawn();
-    try app.world.set(low_cam, camera.Camera, .{ .order = 1 });
+    try app.world.set(low_cam, camera.Camera, .{ .order = 1, .viewport = .{ .physical_position = .{ 0, 0 }, .physical_size = .{ 640, 720 } } });
     try app.world.set(low_cam, camera.Projection, .{ .perspective = .{} });
     try app.world.set(low_cam, camera.CameraPose, camera.CameraPose.lookAt(.{ 0, 0, 500 }, .{ 0, 0, 490 }, .{ 0, 1, 0 }));
     const high_cam = try app.world.spawn();
-    try app.world.set(high_cam, camera.Camera, .{ .order = 10 });
+    try app.world.set(high_cam, camera.Camera, .{ .order = 10, .viewport = .{ .physical_position = .{ 640, 0 }, .physical_size = .{ 640, 720 } } });
     try app.world.set(high_cam, camera.Projection, .{ .perspective = .{} });
     try app.world.set(high_cam, camera.CameraPose, camera.CameraPose.lookAt(.{ 0, 0, 5 }, .{ 0, 0, 0 }, .{ 0, 1, 0 }));
 
@@ -155,12 +184,22 @@ test "Render3D selects highest-priority Camera3D and applies bounds_offset durin
     });
 
     try app.initialize();
+    var capture = ExtractedCameraCapture{};
+    app.resources.get(render_3d.Render3DService).?.setPbrBackend(capture.vtable());
     try app.tick(1.0 / 60.0);
 
     const r3d = app.resources.get(render_3d.Render3DService).?;
     try testing.expectEqual(@as(usize, 2), r3d.active_cameras);
     try testing.expectEqual(@as(usize, 1), r3d.drawCount());
     try testing.expectEqual(@as(usize, 0), r3d.culled_count);
+    try testing.expectEqual(@as(usize, 2), capture.frames);
+    try testing.expectEqual(@as(usize, 2), capture.ended);
+    try testing.expectEqual(@as(u64, @bitCast(low_cam)), capture.camera_keys[0]);
+    try testing.expectEqual(@as(u64, @bitCast(high_cam)), capture.camera_keys[1]);
+    try testing.expectEqual([2]u32{ 0, 0 }, capture.origins[0]);
+    try testing.expectEqual([2]u32{ 640, 0 }, capture.origins[1]);
+    try testing.expectEqual([2]u32{ 640, 720 }, capture.sizes[0]);
+    try testing.expectEqual([2]u32{ 640, 720 }, capture.sizes[1]);
 }
 
 test "Render3D extracts hierarchical LocalTransform3D / GlobalTransform3D meshes" {
@@ -385,6 +424,96 @@ test "Phase 3 atmosphere: physical sky is finite and separates the sun disc from
     try testing.expect(zenith[0] > 0.0 and zenith[2] > 0.0);
 }
 
+test "physical atmosphere uses per-view scattering phase and blocks sunlight behind the planet" {
+    const night = try render_3d.ibl.generatePhysicalAtmosphereEquirectSky(
+        testing.allocator,
+        .{ .kind = .physical, .sun_disk = .none, .observer_altitude_m = 1_500.0 },
+        .{ 0, -1, 0 },
+        .{ 1, 1, 1 },
+        10_000.0,
+        8,
+        2,
+        false,
+    );
+    defer testing.allocator.free(night);
+    for (night[0..8]) |pixel| {
+        try testing.expectEqual(@as(f32, 0.0), pixel[0]);
+        try testing.expectEqual(@as(f32, 0.0), pixel[1]);
+        try testing.expectEqual(@as(f32, 0.0), pixel[2]);
+    }
+}
+
+test "physical atmosphere tracks sun azimuth and scales with light intensity" {
+    const sky = render_3d.pbr.SkyEnvironment{
+        .kind = .physical,
+        .sun_disk = .high_quality,
+        .sun_size = 0.16,
+        .observer_altitude_m = 1_500.0,
+    };
+    const sun_forward = try render_3d.ibl.generatePhysicalAtmosphereEquirectSky(
+        testing.allocator,
+        sky,
+        .{ 0.0, 0.86, -0.51 },
+        .{ 1.0, 0.92, 0.8 },
+        1.0,
+        64,
+        32,
+        true,
+    );
+    defer testing.allocator.free(sun_forward);
+    const sun_rotated = try render_3d.ibl.generatePhysicalAtmosphereEquirectSky(
+        testing.allocator,
+        sky,
+        .{ 0.51, 0.86, 0.0 },
+        .{ 1.0, 0.92, 0.8 },
+        1.0,
+        64,
+        32,
+        true,
+    );
+    defer testing.allocator.free(sun_rotated);
+    const brighter = try render_3d.ibl.generatePhysicalAtmosphereEquirectSky(
+        testing.allocator,
+        sky,
+        .{ 0.0, 0.86, -0.51 },
+        .{ 1.0, 0.92, 0.8 },
+        2.0,
+        64,
+        32,
+        true,
+    );
+    defer testing.allocator.free(brighter);
+
+    const brightestColumn = struct {
+        fn find(pixels: []const [4]f32, width: usize, height: usize) usize {
+            var best_column: usize = 0;
+            var best_luminance: f32 = -1.0;
+            for (0..width) |x| {
+                var column_luminance: f32 = 0.0;
+                for (0..height) |y| {
+                    const px = pixels[y * width + x];
+                    column_luminance += px[0] * 0.2126 + px[1] * 0.7152 + px[2] * 0.0722;
+                }
+                if (column_luminance > best_luminance) {
+                    best_luminance = column_luminance;
+                    best_column = x;
+                }
+            }
+            return best_column;
+        }
+    }.find;
+    const forward_column = brightestColumn(sun_forward, 64, 32);
+    const rotated_column = brightestColumn(sun_rotated, 64, 32);
+    try testing.expectEqual(@as(usize, 16), (rotated_column + 64 - forward_column) % 64);
+
+    // The atmosphere's scattering and sun disc are both proportional to sun intensity.
+    const sun_pixel = 5 * 64 + forward_column;
+    const dim_luminance = sun_forward[sun_pixel][0] * 0.2126 + sun_forward[sun_pixel][1] * 0.7152 + sun_forward[sun_pixel][2] * 0.0722;
+    const bright_luminance = brighter[sun_pixel][0] * 0.2126 + brighter[sun_pixel][1] * 0.7152 + brighter[sun_pixel][2] * 0.0722;
+    try testing.expect(dim_luminance > 0.0);
+    try testing.expectApproxEqRel(dim_luminance * 2.0, bright_luminance, 1e-5);
+}
+
 test "Phase 1 CSM: exponential cascade bounds" {
     const b = render_3d.pbr.calculateCascadeBounds(.{
         .cascade_count = 4,
@@ -447,10 +576,20 @@ test "Forward+ perspectiveNearFar recovers the planes of a camera-layout project
     const nf = render_3d.cluster.perspectiveNearFar(m) orelse return error.TestUnexpectedResult;
     try testing.expectApproxEqRel(n, nf.near, 1e-4);
     try testing.expectApproxEqRel(f, nf.far, 1e-4);
+    const perspective_depth = render_3d.cluster.depthProjection(m) orelse return error.TestUnexpectedResult;
+    try testing.expect(!perspective_depth.orthographic);
 
     // Orthographic projections have no perspective row and must not be interpreted as one.
     m[11] = 0.0;
     try testing.expect(render_3d.cluster.perspectiveNearFar(m) == null);
+    const ortho_near: f32 = -10.0;
+    const ortho_far: f32 = 100.0;
+    m[10] = -1.0 / (ortho_far - ortho_near);
+    m[14] = -ortho_near / (ortho_far - ortho_near);
+    const orthographic_depth = render_3d.cluster.depthProjection(m) orelse return error.TestUnexpectedResult;
+    try testing.expect(orthographic_depth.orthographic);
+    try testing.expectApproxEqRel(ortho_near, orthographic_depth.near, 1e-4);
+    try testing.expectApproxEqRel(ortho_far, orthographic_depth.far, 1e-4);
 }
 
 test "Forward+ budget is shared fairly when every cluster is over the limit" {
@@ -567,12 +706,12 @@ test "RenderQuality defaults keep the established rendering path" {
 }
 
 test "layer masks: lights default to every layer, meshes to layer 0, and overlap needs a shared bit" {
-    const pbr = render_3d.pbr;
-    const light = pbr.PointLight{};
-    try testing.expect(pbr.layersOverlap(light.layers, (pbr.RenderLayers{}).mask));
-    try testing.expect(!pbr.layersOverlap(0b10, 0b01));
-    try testing.expect(pbr.layersOverlap(0b11, 0b10));
+    const pbr_local = render_3d.pbr;
+    const light = pbr_local.PointLight{};
+    try testing.expect(pbr_local.layersOverlap(light.layers, (pbr_local.RenderLayers{}).mask));
+    try testing.expect(!pbr_local.layersOverlap(0b10, 0b01));
+    try testing.expect(pbr_local.layersOverlap(0b11, 0b10));
     // Bits above the 24 usable layers never match.
-    try testing.expect(!pbr.layersOverlap(0xFF00_0000, 0xFF00_0000));
-    try testing.expectEqual(@as(u32, 0x00FF_FFFF), pbr.ALL_LAYERS);
+    try testing.expect(!pbr_local.layersOverlap(0xFF00_0000, 0xFF00_0000));
+    try testing.expectEqual(@as(u32, 0x00FF_FFFF), pbr_local.ALL_LAYERS);
 }

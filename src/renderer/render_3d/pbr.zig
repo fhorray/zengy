@@ -652,6 +652,10 @@ pub const ExtractedPbrFrame = struct {
     gpu_gi: GpuGiInput = .{},
     dynamic_gi: DynamicGiGrid = .{},
     camera_key: u64 = 0,
+    /// Physical-pixel origin of this view in the presentation surface.
+    viewport_origin: [2]u32 = .{ 0, 0 },
+    /// Physical-pixel extent of this view and its intermediate render targets.
+    viewport_size: [2]u32 = .{ 1280, 720 },
     camera_position: [3]f32 = .{ 0, 0, 0 },
     camera_forward: [3]f32 = .{ 0, 0, -1 },
     view_matrix: [16]f32 = .{

@@ -3075,7 +3075,7 @@ fn main_1() {
 }
 
 @fragment 
-fn main(@location(0) v_world_pos: vec3<f32>, @location(1) v_world_normal: vec3<f32>, @location(2) v_uv: vec2<f32>, @location(3) v_light_pos: vec4<f32>, @location(4) v_light_pos_1: vec4<f32>, @location(5) v_light_pos_2: vec4<f32>, @location(6) v_light_pos_3: vec4<f32>, @location(7) v_prev_clip_pos: vec4<f32>, @location(8) v_curr_clip_pos: vec4<f32>, @builtin(position) gl_FragCoord: vec4<f32>, @builtin(front_facing) gl_FrontFacing: bool) -> FragmentOutput {
+fn main(@location(0) v_world_pos: vec3<f32>, @location(1) v_world_normal: vec3<f32>, @location(2) v_uv: vec2<f32>, @location(3) v_light_pos: vec4<f32>, @location(4) v_light_pos_1: vec4<f32>, @location(5) v_light_pos_2: vec4<f32>, @location(6) v_light_pos_3: vec4<f32>, @location(7) v_prev_clip_pos: vec4<f32>, @location(8) v_curr_clip_pos: vec4<f32>, @location(9) motion_history_valid: f32, @builtin(position) gl_FragCoord: vec4<f32>, @builtin(front_facing) gl_FrontFacing: bool) -> FragmentOutput {
     v_world_pos_1 = v_world_pos;
     v_world_normal_1 = v_world_normal;
     v_uv_1 = v_uv;
@@ -3090,11 +3090,11 @@ fn main(@location(0) v_world_pos: vec3<f32>, @location(1) v_world_normal: vec3<f
     let _e168 = out_surface;
     let _e170 = out_diffuse;
     let _e172 = out_specular;
-    let curr_ndc = v_curr_clip_pos.xy / max(abs(v_curr_clip_pos.w), 0.000001);
-    let prev_ndc = v_prev_clip_pos.xy / max(abs(v_prev_clip_pos.w), 0.000001);
+    let curr_ndc = v_curr_clip_pos.xyz / max(v_curr_clip_pos.w, 0.000001);
+    let prev_ndc = v_prev_clip_pos.xyz / max(v_prev_clip_pos.w, 0.000001);
     let curr_uv = vec2<f32>(curr_ndc.x * 0.5 + 0.5, 0.5 - curr_ndc.y * 0.5);
     let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
-    let valid = select(0.0, 1.0, _e166.a >= 0.999);
-    let motion = vec4<f32>(curr_uv - prev_uv, valid, 1.0);
+    let valid = select(0.0, 1.0, motion_history_valid > 0.5 && v_curr_clip_pos.w > 0.000001 && v_prev_clip_pos.w > 0.000001);
+    let motion = vec4<f32>(curr_uv - prev_uv, valid, prev_ndc.z);
     return FragmentOutput(_e166, _e168, _e170, _e172, motion);
 }

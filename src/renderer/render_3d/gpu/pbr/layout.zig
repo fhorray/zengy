@@ -198,6 +198,8 @@ pub const PostFxParams = extern struct {
 /// Uniforms for `taa_resolve_fs.wgsl`.
 pub const TaaParams = extern struct {
     dimensions_blend_history: [4]f32,
+    /// x = current pre-exposure gain divided by the gain used to write the temporal history.
+    history_exposure: [4]f32,
 };
 
 /// Parameters for the motion-vector integration pass.
@@ -240,6 +242,8 @@ pub const QueuedPbrDraw = struct {
     model_matrix: [16]f32,
     prev_model_matrix: [16]f32,
     mvp_matrix: [16]f32,
+    /// True only when a matching object transform exists in the last successfully submitted frame.
+    motion_history_valid: bool,
     material: pbr.StandardMaterial,
     tint: [4]f32,
     layers: u32 = pbr.DEFAULT_LAYER,

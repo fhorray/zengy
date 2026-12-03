@@ -116,6 +116,8 @@ test "PassGraph compiles Forward+ schedule via RecordingBackend and rejects inva
     try svc.executeGraphForView(view, &graph);
     try testing.expectEqual(@as(u64, 1), rec.frames_begun);
     try testing.expectEqual(@as(u64, 1), rec.frames_ended);
+    try testing.expectEqual(@as(u64, 1), svc.schedule_cache_misses);
+    try testing.expectEqual(@as(u64, 0), svc.schedule_cache_hits);
     try testing.expectEqual(@as(usize, 14), rec.recorded_passes.items.len);
     try testing.expectEqualStrings("Shadow", rec.recorded_passes.items[0].pass_name);
     try testing.expectEqual(prism.PassKind.shadows, rec.recorded_passes.items[0].pass_kind);
@@ -138,6 +140,7 @@ test "PassGraph compiles Forward+ schedule via RecordingBackend and rejects inva
     try testing.expectEqualStrings("PostFX", rec.recorded_passes.items[13].pass_name);
 
     var ordered = try svc.beginGraphForView(view, &graph);
+    try testing.expectEqual(@as(u64, 1), svc.schedule_cache_hits);
     try testing.expectError(error.UnexpectedPassKind, ordered.executePass(.post_process));
     ordered.deinit();
     try testing.expectEqual(@as(u64, 2), rec.frames_begun);
@@ -160,6 +163,99 @@ test "PassGraph compiles Forward+ schedule via RecordingBackend and rejects inva
     _ = try bad_cyc.addPass(.{ .name = "A", .explicit_deps = &dep_1 });
     _ = try bad_cyc.addPass(.{ .name = "B", .explicit_deps = &dep_0 });
     try testing.expectError(prism.pass_graph.GraphError.CyclicPassDependency, bad_cyc.compile(testing.allocator));
+}
+
+const DispatchProbe = struct {
+    allocator: std.mem.Allocator,
+    recorded: std.ArrayList(prism.PassKind) = .empty,
+    fallbacks: std.ArrayList(prism.PassKind) = .empty,
+    failing_kind: ?prism.PassKind = null,
+
+    fn deinit(self: *DispatchProbe) void {
+        self.recorded.deinit(self.allocator);
+        self.fallbacks.deinit(self.allocator);
+    }
+
+    fn record(raw: ?*anyopaque, _: prism.RenderViewId, pass: prism.PassDesc) anyerror!void {
+        const self: *DispatchProbe = @ptrCast(@alignCast(raw.?));
+        if (self.failing_kind == pass.kind) return error.TestPassFailure;
+        try self.recorded.append(self.allocator, pass.kind);
+    }
+
+    fn fallback(raw: ?*anyopaque, _: prism.RenderViewId, pass: prism.PassDesc) anyerror!void {
+        const self: *DispatchProbe = @ptrCast(@alignCast(raw.?));
+        try self.fallbacks.append(self.allocator, pass.kind);
+    }
+};
+
+test "Prism dispatch invokes real handlers in compiled order and applies pass failure policies" {
+    var svc = prism.PrismService.init(testing.allocator);
+    defer svc.deinit();
+    var backend = prism.RecordingBackend.init(testing.allocator, .{});
+    defer backend.deinit();
+    svc.setBackend(backend.vtable());
+    const view = try svc.views.createView(64, 64, .{});
+
+    var graph = prism.PassGraph.init(testing.allocator);
+    defer graph.deinit();
+    const post_dep = [_]usize{1};
+    _ = try graph.addPass(.{
+        .name = "post",
+        .kind = .post_process,
+        .explicit_deps = &post_dep,
+        .failure_policy = .fallback,
+    });
+    _ = try graph.addPass(.{ .name = "sky", .kind = .sky });
+    _ = try graph.addPass(.{
+        .name = "disabled",
+        .kind = .opaque_lighting,
+        .enabled = false,
+    });
+    _ = try graph.addPass(.{
+        .name = "optional",
+        .kind = .motion_blur,
+        .failure_policy = .skip_pass,
+    });
+
+    var probe = DispatchProbe{ .allocator = testing.allocator, .failing_kind = .post_process };
+    defer probe.deinit();
+    const handler = prism.PassExecutionHandler{ .ctx = &probe, .record = DispatchProbe.record, .fallback = DispatchProbe.fallback };
+    var execution = try svc.beginGraphForView(view, &graph);
+    defer execution.deinit();
+
+    try testing.expectEqual(prism.PassKind.sky, execution.nextPassKind().?);
+    try testing.expectEqual(prism.PassDispatchResult.recorded, try execution.dispatchNext(handler));
+    try testing.expectEqual(prism.PassDispatchResult.fallback_recorded, try execution.dispatchNext(handler));
+    probe.failing_kind = .motion_blur;
+    try testing.expectEqual(prism.PassDispatchResult.skipped, try execution.dispatchNext(handler));
+    try execution.finish();
+    try testing.expectEqual(@as(?prism.PassKind, null), execution.nextPassKind());
+
+    try testing.expectEqualSlices(prism.PassKind, &.{.sky}, probe.recorded.items);
+    try testing.expectEqualSlices(prism.PassKind, &.{.post_process}, probe.fallbacks.items);
+    try testing.expectEqual(@as(usize, 2), backend.recorded_passes.items.len);
+    try testing.expectEqual(prism.PassKind.sky, backend.recorded_passes.items[0].pass_kind);
+    try testing.expectEqual(prism.PassKind.post_process, backend.recorded_passes.items[1].pass_kind);
+    try testing.expectEqual(prism.pass_graph.PassScope.view, backend.recorded_passes.items[0].scope);
+}
+
+test "Prism abort failure policy leaves graph execution incomplete" {
+    var svc = prism.PrismService.init(testing.allocator);
+    defer svc.deinit();
+    const view = try svc.views.createView(64, 64, .{});
+    var graph = prism.PassGraph.init(testing.allocator);
+    defer graph.deinit();
+    _ = try graph.addPass(.{ .name = "failing", .kind = .sky, .failure_policy = .abort_frame });
+    var probe = DispatchProbe{ .allocator = testing.allocator, .failing_kind = .sky };
+    defer probe.deinit();
+    var execution = try svc.beginGraphForView(view, &graph);
+    defer execution.deinit();
+    try testing.expectError(error.TestPassFailure, execution.dispatchPass(.sky, .{
+        .ctx = &probe,
+        .record = DispatchProbe.record,
+        .fallback = DispatchProbe.fallback,
+    }));
+    try testing.expectError(error.IncompleteGraphSchedule, execution.finish());
 }
 
 const TestCounter = struct { destroyed: usize = 0 };
@@ -326,6 +422,28 @@ test "Stage 03 coordinates, Halton jitter, motion vectors, odd-dim Hi-Z pyramid,
     const s4 = try thm.updateView(vid, 1280, 720, id_m, .{ 25.0, 0, 0 }, .{ 1, 0, 0 }, .{ 0, 0 }, 1.0, false);
     try testing.expect(s4.cut_detected);
     try testing.expectEqual(@as(u64, 1), s4.valid_frames);
+}
+
+test "temporal history rejects depth and normal disocclusion and resets on resize or camera cut" {
+    try testing.expect(!prism.temporal.isDisoccluded(8.0, 8.05, .{ 0, 1, 0 }, .{ 0, 1, 0 }, 0.05, 0.9));
+    try testing.expect(prism.temporal.isDisoccluded(8.0, 10.0, .{ 0, 1, 0 }, .{ 0, 1, 0 }, 0.05, 0.9));
+    try testing.expect(prism.temporal.isDisoccluded(8.0, 8.0, .{ 0, 1, 0 }, .{ 1, 0, 0 }, 0.05, 0.9));
+
+    var manager = prism.TemporalHistoryManager.init(testing.allocator);
+    defer manager.deinit();
+    const view = prism.RenderViewId{ .index = 5, .generation = 2 };
+    const identity = [16]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    const first = try manager.updateView(view, 320, 180, identity, .{ 0, 0, 0 }, .{ 0, 0, -1 }, .{ 0, 0 }, 1.0, false);
+    try testing.expect(first.cut_detected);
+    const steady = try manager.updateView(view, 320, 180, identity, .{ 0.1, 0, 0 }, .{ 0, 0, -1 }, .{ 0, 0 }, 1.0, false);
+    try testing.expect(!steady.cut_detected);
+    try testing.expectEqual(@as(u64, 2), steady.valid_frames);
+    const resized = try manager.updateView(view, 321, 180, identity, .{ 0.1, 0, 0 }, .{ 0, 0, -1 }, .{ 0, 0 }, 1.0, false);
+    try testing.expect(resized.cut_detected);
+    try testing.expectEqual(@as(u64, 1), resized.valid_frames);
+    const turned = try manager.updateView(view, 321, 180, identity, .{ 0.1, 0, 0 }, .{ 1, 0, 0 }, .{ 0, 0 }, 1.0, false);
+    try testing.expect(turned.cut_detected);
+    try testing.expectEqual(@as(u64, 1), turned.valid_frames);
 }
 
 test "Stage 04 shadows (PSSM cascades, texel snapping, PCSS, local atlas, cache) and Stage 05 photometry" {

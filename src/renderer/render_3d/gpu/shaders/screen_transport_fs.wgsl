@@ -269,6 +269,28 @@ fn hash(p_1: vec2<f32>) -> f32 {
     return fract((52.982918f * fract(dot(_e32, vec2<f32>(0.06711056f, 0.00583715f)))));
 }
 
+fn sanitizeTransportDelta(value: vec3<f32>) -> vec3<f32> {
+    if (any(zy_isnan_2(value)) || any(zy_isinf_2(value))) {
+        return vec3<f32>(0.0);
+    }
+    return clamp(value, vec3<f32>(-65000.0), vec3<f32>(65000.0));
+}
+
+fn correlatedSmithOverG1(ndotv_in: f32, ndotl_in: f32, alpha2_in: f32) -> f32 {
+    let ndotv = clamp(ndotv_in, 0.0, 1.0);
+    let ndotl = clamp(ndotl_in, 0.0, 1.0);
+    let alpha2 = clamp(alpha2_in, 0.0, 1.0);
+    if (ndotv <= 0.0 || ndotl <= 0.0) { return 0.0; }
+    let root_v = sqrt(max(ndotv * ndotv * (1.0 - alpha2) + alpha2, 0.0));
+    let root_l = sqrt(max(ndotl * ndotl * (1.0 - alpha2) + alpha2, 0.0));
+    let g1_v = (2.0 * ndotv) / max(ndotv + root_v, 0.001);
+    let lambda_v = ndotl * root_v;
+    let lambda_l = ndotv * root_l;
+    let g2_correlated = (2.0 * ndotv * ndotl) / max(lambda_v + lambda_l, 0.001);
+    // VNDF's PDF cancels G1(V), leaving G2/G1(V) for the correlated Smith PBR BRDF.
+    return g2_correlated / max(g1_v, 0.001);
+}
+
 fn traceRay(origin: vec3<f32>, direction: vec3<f32>) -> Hit {
     var origin_1: vec3<f32>;
     var direction_1: vec3<f32>;
@@ -568,11 +590,6 @@ fn main_1() {
     var ssr_delta: vec3<f32> = vec3(0f);
     var ssgi_delta: vec3<f32> = vec3(0f);
     var hit: Hit;
-    var brdf: vec2<f32>;
-    var fss: vec3<f32>;
-    var ems: f32;
-    var favg: vec3<f32>;
-    var factor: vec3<f32>;
     var reflected: vec3<f32>;
     var local_1: vec3<f32>;
     var tangent: vec3<f32>;
@@ -593,6 +610,8 @@ fn main_1() {
     let trace_px = vec2<i32>(_e30.xy);
     let trace_uv = (vec2<f32>(trace_px) + vec2(0.5)) / vec2<f32>(global_1.output_size.xy);
     px = clamp(vec2<i32>(trace_uv * vec2<f32>(global_1.levels[0].yz)), vec2<i32>(0), vec2<i32>(global_1.levels[0].yz) - vec2<i32>(1));
+    let source_size = vec2<f32>(global_1.levels[0].yz);
+    let source_uv = (vec2<f32>(px) + vec2(0.5)) / source_size;
     let _e34 = px;
     let _e36 = textureLoad(zengy_u_hdr_image, _e34, 0i);
     hdr = _e36.xyz;
@@ -608,10 +627,11 @@ fn main_1() {
     if (((_e48.z < 0f) || (_e52 >= 0.99999f)) || (_e56.x == 0u)) {
         {
             let _e61 = hdr;
-            frag_color = vec4<f32>(_e61.x, _e61.y, _e61.z, 1f);
+            // The resolve target stores a lighting delta, not a copy of the HDR source.
+            frag_color = vec4<f32>(0.0);
             history_color = vec4<f32>(0.0, 0.0, 0.0, depth_1);
             reflection_history_color = vec4<f32>(0.0, 0.0, 0.0, depth_1);
-            guide_color = vec4<f32>(surface_1.xy, depth_1, 0.0);
+            guide_color = vec4<f32>(surface_1.xy, depth_1, -1.0);
             return;
         }
     }
@@ -629,7 +649,8 @@ fn main_1() {
     albedo = _e85;
     let _e87 = px;
     let _e94 = global_1.levels[0];
-    uv_2 = trace_uv;
+    // Use the exact full-resolution texel center sampled for depth and surface metadata.
+    uv_2 = source_uv;
     let _e99 = uv_2;
     let _e100 = depth_1;
     let _e101 = worldAt(_e99, _e100);
@@ -686,18 +707,13 @@ fn main_1() {
                 hit = traceRay(origin_2, reflected_direction);
                 if (hit.confidence > 0.0) {
                     ssr_confidence += hit.confidence * sample_weight;
-                    brdf = textureSampleLevel(zengy_u_brdf_image, zengy_u_brdf_sampler, vec2<f32>(nv, rough), 0.0).xy;
-                    fss = F0_ * brdf.x + vec3(brdf.y);
-                    ems = clamp(1.0 - brdf.x - brdf.y, 0.0, 1.0);
-                    favg = F0_ + (vec3(1.0) - F0_) / 21.0;
-                    factor = fss + (ems * fss * favg) / max(vec3(0.0001), vec3(1.0) - ems * favg);
                     let reflected_color = textureSampleLevel(zengy_u_hdr_image, zengy_u_hdr_sampler, hit.uv, 0.0).xyz;
                     let l_dot_n = max(dot(reflected_direction, N), 0.0);
                     let v_dot_h = max(dot(V, micro_normal), 0.0);
                     let fresnel_ray = F0_ + (vec3(1.0) - F0_) * pow(1.0 - v_dot_h, 5.0);
                     let alpha = max(rough * rough, 0.002);
-                    let g1_l = (2.0 * l_dot_n) / max(l_dot_n + sqrt(alpha * alpha + (1.0 - alpha * alpha) * l_dot_n * l_dot_n), 0.001);
-                    reflected = reflected_color * fresnel_ray * g1_l * oldSpec.w;
+                    let geometry = correlatedSmithOverG1(nv, l_dot_n, alpha * alpha);
+                    reflected = reflected_color * fresnel_ray * geometry * oldSpec.w;
                     ssr_delta += (reflected - oldSpec.xyz) * (hit.confidence * sample_weight * global_1.controls.x * (1.0 - smoothstep(0.15, 0.65, rough)));
                 }
                 sample_index += 1u;
@@ -811,21 +827,23 @@ fn main_1() {
         // SSR samples are surface-stable; keep enough history to hide subpixel motion without lagging camera motion.
         accumulated_ssr = mix(ssr_delta, clamped_reflection, 0.65);
     }
-    result = max(accumulated_ssr + accumulated_ssgi, vec3(0f));
+    accumulated_ssgi = sanitizeTransportDelta(accumulated_ssgi);
+    accumulated_ssr = sanitizeTransportDelta(accumulated_ssr);
+    ssr_confidence = select(0.0, clamp(ssr_confidence, 0.0, 1.0), !zy_isnan(ssr_confidence) && !zy_isinf(ssr_confidence));
+    result = clamp(accumulated_ssr + accumulated_ssgi, vec3<f32>(-65000.0), vec3<f32>(65000.0));
+    if (any(zy_isnan_2(result)) || any(zy_isinf_2(result))) {
+        result = vec3<f32>(0.0);
+        accumulated_ssgi = vec3<f32>(0.0);
+        accumulated_ssr = vec3<f32>(0.0);
+        ssr_confidence = 0.0;
+        guide_color = vec4<f32>(surface_1.xy, depth_1, -1.0);
+    } else {
+        guide_color = vec4<f32>(surface_1.xy, depth_1, rough);
+    }
+    // These attachments store signed deltas; clamp only after HDR is added in the composite pass.
     history_color = vec4<f32>(accumulated_ssgi, depth_1);
     reflection_history_color = vec4<f32>(accumulated_ssr, ssr_confidence);
-    guide_color = vec4<f32>(surface_1.xy, depth_1, 1.0);
-    let _e424 = result;
-    let _e425 = zy_isnan_2(_e424);
-    let _e427 = result;
-    let _e428 = zy_isinf_2(_e427);
-    if (any(_e425) || any(_e428)) {
-        let _e431 = hdr;
-        result = _e431;
-    }
-    let _e432 = result;
-    let _e439 = clamp(_e432, vec3(0f), vec3(65000f));
-    frag_color = vec4<f32>(_e439.x, _e439.y, _e439.z, 1f);
+    frag_color = vec4<f32>(result, 1.0);
     return;
 }
 

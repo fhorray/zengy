@@ -1,5 +1,6 @@
 struct TaaParams {
     dimensions_blend_history: vec4<f32>,
+    history_exposure: vec4<f32>,
 }
 
 struct FragmentOutput {
@@ -23,8 +24,6 @@ var velocity_sampler: sampler;
 var current_depth_texture: texture_depth_2d;
 @group(0) @binding(4)
 var history_depth_texture: texture_2d<f32>;
-@group(0) @binding(35)
-var history_depth_sampler: sampler;
 @group(1) @binding(0)
 var<uniform> params: TaaParams;
 
@@ -54,9 +53,11 @@ fn main(@builtin(position) position: vec4<f32>) -> FragmentOutput {
         return output;
     }
 
-    let previous_depth = textureSampleLevel(history_depth_texture, history_depth_sampler, previous_uv, 0.0).x;
-    let relative_depth_delta = abs(depth - previous_depth) / max(abs(depth), 1e-4);
-    if (relative_depth_delta > 0.02) {
+    let previous_pixel = clamp(vec2<i32>(previous_uv * vec2<f32>(dimensions)), vec2<i32>(0), dimensions - vec2<i32>(1));
+    let previous_depth = textureLoad(history_depth_texture, previous_pixel, 0).x;
+    let expected_previous_depth = velocity.w;
+    let depth_tolerance = max(0.0002, abs(expected_previous_depth) * 0.001);
+    if (abs(previous_depth - expected_previous_depth) > depth_tolerance) {
         return output;
     }
 
@@ -72,7 +73,8 @@ fn main(@builtin(position) position: vec4<f32>) -> FragmentOutput {
     }
 
     let history = textureSampleLevel(history_hdr, history_hdr_sampler, previous_uv, 0.0);
-    let clipped_history = clamp(history.rgb, neighborhood_min, neighborhood_max);
+    let exposure_corrected_history = history.rgb * params.history_exposure.x;
+    let clipped_history = clamp(exposure_corrected_history, neighborhood_min, neighborhood_max);
     let current_weight = clamp(params.dimensions_blend_history.z, 0.0, 1.0);
     output.resolved_hdr = vec4<f32>(mix(clipped_history, current.rgb, current_weight), current.a);
     return output;

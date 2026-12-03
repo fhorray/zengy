@@ -14,6 +14,13 @@ pub const SkyDiffuseSH = struct {
     coeffs: [9][3]f32 = @splat(.{ 0, 0, 0 }),
 };
 
+/// Cardinal diffuse samples used to provide a compact sky model to systems that cannot sample the full environment.
+pub const SkyAmbientSamples = struct {
+    zenith: [3]f32,
+    horizon: [3]f32,
+    ground: [3]f32,
+};
+
 /// Evaluates the 9 real spherical-harmonic basis functions for a normalized direction `n`.
 pub fn evaluateShBasis(n: [3]f32) [9]f32 {
     const x = n[0];
@@ -44,6 +51,15 @@ pub fn evaluateSkyDiffuse(sh: *const SkyDiffuseSH, normal: [3]f32) [3]f32 {
     return .{ @max(out[0], 0.0), @max(out[1], 0.0), @max(out[2], 0.0) };
 }
 
+/// Samples the same diffuse SH used by PBR for compact environment consumers such as Helios GI.
+pub fn sampleSkyAmbient(sh: *const SkyDiffuseSH) SkyAmbientSamples {
+    return .{
+        .zenith = evaluateSkyDiffuse(sh, .{ 0, 1, 0 }),
+        .horizon = evaluateSkyDiffuse(sh, .{ 1, 0, 0 }),
+        .ground = evaluateSkyDiffuse(sh, .{ 0, -1, 0 }),
+    };
+}
+
 /// Maps equirectangular UV `(u, v)` in `[0, 1]^2` to a unit world direction.
 pub fn skyDirectionFromUv(u: f32, v: f32) [3]f32 {
     const phi = (u - 0.5) * 2.0 * std.math.pi;
@@ -64,6 +80,17 @@ fn normalize3(v: [3]f32) [3]f32 {
     const len = @sqrt(dot3(v, v));
     if (len < 1e-6) return .{ 0, 1, 0 };
     return .{ v[0] / len, v[1] / len, v[2] / len };
+}
+
+const ScatteringPhases = struct { rayleigh: f32, mie: f32 };
+
+fn scatteringPhases(view_direction: [3]f32, sun_direction: [3]f32) ScatteringPhases {
+    const mu = std.math.clamp(dot3(view_direction, sun_direction), -1.0, 1.0);
+    const mie_g: f32 = 0.76;
+    return .{
+        .rayleigh = 3.0 / (16.0 * std.math.pi) * (1.0 + mu * mu),
+        .mie = (1.0 - mie_g * mie_g) / (4.0 * std.math.pi * std.math.pow(f32, @max(1.0 + mie_g * mie_g - 2.0 * mie_g * mu, 1e-3), 1.5)),
+    };
 }
 
 /// Generates a linear HDR `[4]f32` equirectangular sky image matching `sky.frag`.
@@ -166,19 +193,14 @@ pub fn fillPhysicalAtmosphereEquirectSky(
     const rayleigh_scale = @max(sky.rayleigh_scale, 0.0) * @max(sky.atmosphere_thickness, 0.0);
     const mie_scale = @max(sky.mie_scale, 0.0) * @max(sky.atmosphere_thickness, 0.0);
     const ozone_scale = @max(sky.ozone_scale, 0.0) * @max(sky.atmosphere_thickness, 0.0);
-    const mu = std.math.clamp(dot3(.{ 0, 1, 0 }, sun_dir), -1.0, 1.0);
-    const rayleigh_phase = 3.0 / (16.0 * std.math.pi) * (1.0 + mu * mu);
-    const mie_g: f32 = 0.76;
-    const mie_phase = (1.0 - mie_g * mie_g) / (4.0 * std.math.pi * std.math.pow(f32, @max(1.0 + mie_g * mie_g - 2.0 * mie_g * mu, 1e-3), 1.5));
     const steps: usize = 12;
-    const sun_horizon = -@sqrt(@max(1.0 - (planet_radius / observer_radius) * (planet_radius / observer_radius), 0.0));
-    const sun_visible = sun_dir[1] > sun_horizon;
 
     for (row_start..@min(row_end, height)) |y| {
         const v = (@as(f32, @floatFromInt(y)) + 0.5) / @as(f32, @floatFromInt(height));
         for (0..width) |x| {
             const u = (@as(f32, @floatFromInt(x)) + 0.5) / @as(f32, @floatFromInt(width));
             const dir = skyDirectionFromUv(u, v);
+            const phases = scatteringPhases(dir, sun_dir);
             const b = dot3(dir, .{ 0, 1, 0 });
             const c = observer_radius * observer_radius - atmosphere_radius * atmosphere_radius;
             const disc = b * b * observer_radius * observer_radius - c;
@@ -194,15 +216,20 @@ pub fn fillPhysicalAtmosphereEquirectSky(
             const ds = view_distance / @as(f32, @floatFromInt(steps));
             for (0..steps) |step| {
                 const distance = (@as(f32, @floatFromInt(step)) + 0.5) * ds;
-                const h2 = @max(observer_radius * observer_radius + distance * distance + 2.0 * observer_radius * distance * b, 0.0);
+                const sample_position = [3]f32{ dir[0] * distance, observer_radius + dir[1] * distance, dir[2] * distance };
+                const h2 = @max(dot3(sample_position, sample_position), 0.0);
                 const altitude = @max(@sqrt(h2) - planet_radius, 0.0);
                 const density_r = @exp(-altitude / 8_000.0) * rayleigh_scale;
                 const density_m = @exp(-altitude / 1_200.0) * mie_scale;
                 const ozone_height = @max(1.0 - @abs(altitude - 25_000.0) / 15_000.0, 0.0) * ozone_scale;
-                const sun_b = sun_dir[1];
                 const sample_radius = planet_radius + altitude;
+                const sample_normal = normalize3(sample_position);
+                const sun_b = dot3(sample_normal, sun_dir);
                 const sun_disc = sun_b * sun_b * sample_radius * sample_radius - (sample_radius * sample_radius - atmosphere_radius * atmosphere_radius);
-                const sun_distance = if (sun_visible and sun_disc > 0.0) -sample_radius * sun_b + @sqrt(sun_disc) else 0.0;
+                const sun_ground_disc = sun_b * sun_b * sample_radius * sample_radius - (sample_radius * sample_radius - planet_radius * planet_radius);
+                const sun_occluded = sun_b < 0.0 and sun_ground_disc >= 0.0;
+                const sun_visible_at_sample = !sun_occluded and sun_disc > 0.0;
+                const sun_distance = if (sun_visible_at_sample) -sample_radius * sun_b + @sqrt(sun_disc) else 0.0;
                 var sun_r: f32 = 0.0;
                 var sun_m: f32 = 0.0;
                 var sun_o: f32 = 0.0;
@@ -222,7 +249,10 @@ pub fn fillPhysicalAtmosphereEquirectSky(
                 for (0..3) |channel| {
                     const extinction = beta_rayleigh[channel] * (view_r + sun_r) + beta_mie[channel] * (view_m + sun_m) + beta_ozone[channel] * (view_o + sun_o);
                     const transmittance = @exp(-@min(extinction, 80.0));
-                    const scatter = beta_rayleigh[channel] * density_r * rayleigh_phase + beta_mie[channel] * density_m * mie_phase;
+                    const scatter = if (sun_visible_at_sample)
+                        beta_rayleigh[channel] * density_r * phases.rayleigh + beta_mie[channel] * density_m * phases.mie
+                    else
+                        0.0;
                     // The renderer's directional-light value is normalized from lux, not solar radiance.
                     // Convert that engine unit to the radiance scale implied by the tabulated per-metre coefficients.
                     radiance[channel] += @max(sun_col[channel], 0.0) * @max(sun_intensity, 0.0) * 24.0 * scatter * transmittance * ds;
@@ -610,4 +640,22 @@ pub fn downsampleEquirectRgba32f(
         }
     }
     return dst;
+}
+
+test "physical sky scattering phase depends on the view direction" {
+    const forward = scatteringPhases(.{ 0, 0, -1 }, .{ 0, 0, -1 });
+    const backward = scatteringPhases(.{ 0, 0, 1 }, .{ 0, 0, -1 });
+    try std.testing.expectApproxEqAbs(forward.rayleigh, backward.rayleigh, 1e-6);
+    try std.testing.expect(forward.mie > backward.mie * 100.0);
+}
+
+test "compact ambient sky samples come from the diffuse IBL SH" {
+    var sh = SkyDiffuseSH{};
+    sh.coeffs[0] = .{ 0.8, 0.4, 0.2 };
+    sh.coeffs[1] = .{ 0.3, 0.1, 0.0 };
+    const samples = sampleSkyAmbient(&sh);
+    try std.testing.expectEqual(evaluateSkyDiffuse(&sh, .{ 0, 1, 0 }), samples.zenith);
+    try std.testing.expectEqual(evaluateSkyDiffuse(&sh, .{ 1, 0, 0 }), samples.horizon);
+    try std.testing.expectEqual(evaluateSkyDiffuse(&sh, .{ 0, -1, 0 }), samples.ground);
+    try std.testing.expect(samples.zenith[0] > samples.ground[0]);
 }

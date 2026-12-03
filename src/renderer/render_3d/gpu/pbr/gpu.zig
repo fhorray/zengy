@@ -172,6 +172,11 @@ pub const Gpu = struct {
     pbr_blend: gpu.RenderPipelineHandle = undefined,
     pbr_reuse: gpu.RenderPipelineHandle = undefined,
     pbr_reuse_double_sided: gpu.RenderPipelineHandle = undefined,
+    pbr_opaque_no_motion: gpu.RenderPipelineHandle = undefined,
+    pbr_double_sided_no_motion: gpu.RenderPipelineHandle = undefined,
+    pbr_blend_no_motion: gpu.RenderPipelineHandle = undefined,
+    pbr_reuse_no_motion: gpu.RenderPipelineHandle = undefined,
+    pbr_reuse_double_sided_no_motion: gpu.RenderPipelineHandle = undefined,
 
     // Pipelines: depth-only.
     shadow_opaque: gpu.RenderPipelineHandle = undefined,
@@ -222,7 +227,7 @@ pub const Gpu = struct {
     pub const Image = struct { texture: gpu.TextureHandle, view: gpu.TextureViewHandle };
 
     /// Colour bytes per sample of the transport lit pass, including HDR motion vectors.
-    pub const screen_color_bytes: u32 = 48;
+    pub const screen_color_bytes: u32 = screen_transport.MIN_PBR_COLOR_ATTACHMENT_BYTES_PER_SAMPLE;
 
     /// Lit-pass variants that also write the screen-transport metadata, plus the Hi-Z reduce and resolve passes.
     pub const Screen = struct {
@@ -460,11 +465,16 @@ pub const Gpu = struct {
 
         // --- lit pass pipelines
         const pbr_pl = try self.newPipelineLayout(&.{ self.l_material, self.l_vs_pbr, self.l_frame, self.l_fs_pbr });
-        self.pbr_opaque = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, false, false, false, false);
-        self.pbr_double_sided = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, false, false, false);
-        self.pbr_blend = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, true, false, false);
-        self.pbr_reuse = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, false, false, true, false);
-        self.pbr_reuse_double_sided = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, false, true, false);
+        self.pbr_opaque = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, false, false, false, false, true);
+        self.pbr_double_sided = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, false, false, false, true);
+        self.pbr_blend = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, true, false, false, true);
+        self.pbr_reuse = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, false, false, true, false, true);
+        self.pbr_reuse_double_sided = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, false, true, false, true);
+        self.pbr_opaque_no_motion = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, false, false, false, false, false);
+        self.pbr_double_sided_no_motion = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, false, false, false, false);
+        self.pbr_blend_no_motion = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, true, false, false, false);
+        self.pbr_reuse_no_motion = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, false, false, true, false, false);
+        self.pbr_reuse_double_sided_no_motion = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, false, true, false, false);
 
         // --- depth-only pipelines
         const shadow_pl = try self.newPipelineLayout(&.{ self.l_empty, self.l_vs_shadow });
@@ -541,7 +551,7 @@ pub const Gpu = struct {
     }
 
     /// `transport` adds the three screen-transport metadata targets (never blended: a blended draw rewrites them as "no data").
-    fn pbrPipeline(self: *Gpu, pl: gpu.PipelineLayoutHandle, vs: gpu.ShaderModuleHandle, fs: gpu.ShaderModuleHandle, double_sided: bool, alpha_blend: bool, depth_equal_ok: bool, transport: bool) !gpu.RenderPipelineHandle {
+    fn pbrPipeline(self: *Gpu, pl: gpu.PipelineLayoutHandle, vs: gpu.ShaderModuleHandle, fs: gpu.ShaderModuleHandle, double_sided: bool, alpha_blend: bool, depth_equal_ok: bool, transport: bool, motion: bool) !gpu.RenderPipelineHandle {
         const hdr_target: gpu.ColorTargetState = .{ .format = hdr_format, .blend = if (alpha_blend) gpu.BlendState.alpha_blend else null };
         const targets = [_]gpu.ColorTargetState{ hdr_target, .{ .format = .rgba16_float }, .{ .format = .rgba32_float }, .{ .format = hdr_format }, .{ .format = hdr_format } };
         const transport_targets = [_]gpu.ColorTargetState{ hdr_target, .{ .format = .rgba32_float }, .{ .format = hdr_format }, .{ .format = hdr_format }, .{ .format = .rgba16_float } };
@@ -553,7 +563,7 @@ pub const Gpu = struct {
             .vertex_entry = "main",
             .fragment_entry = "main",
             .vertex_buffers = &mesh_vertex_buffers,
-            .color_targets = if (transport) &transport_targets else targets[0..2],
+            .color_targets = if (transport) &transport_targets else targets[0..if (motion) 2 else 1],
             // Blended surfaces test depth but do not write it.
             .depth_stencil = .{ .format = depth_format, .depth_write = !alpha_blend, .depth_compare = if (depth_equal_ok) .less_equal else .less },
             .cull_mode = if (double_sided) .none else .back,
@@ -615,7 +625,7 @@ pub const Gpu = struct {
     /// True when the adapter can hold the five colour attachments of the transport lit pass.
     pub fn supportsScreenTransport(self: *const Gpu) bool {
         const limits = self.device.capabilities().limits;
-        return limits.max_color_attachments >= 5 and limits.max_color_attachment_bytes_per_sample >= screen_color_bytes;
+        return screen_transport.supportsPbrColorAttachments(limits.max_color_attachments, limits.max_color_attachment_bytes_per_sample);
     }
 
     /// Builds the screen-transport pipelines the first time a view enables SSR/SSGI.
@@ -654,11 +664,11 @@ pub const Gpu = struct {
         const l_u_reduce = try self.newLayout(&.{ubo(0, @sizeOf(screen_transport.ReduceParams), c)});
         const reduce_pl = try self.newPipelineLayout(&.{ l_reduce_depth, l_reduce_bounds, l_u_reduce });
         self.screen_gpu = .{
-            .pbr_opaque = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, false, false, false, true),
-            .pbr_double_sided = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, false, false, true),
-            .pbr_blend = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, true, false, true),
-            .pbr_reuse = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, false, false, true, true),
-            .pbr_reuse_double_sided = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, false, true, true),
+            .pbr_opaque = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, false, false, false, true, true),
+            .pbr_double_sided = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, false, false, true, true),
+            .pbr_blend = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, true, false, true, true),
+            .pbr_reuse = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, false, false, true, true, true),
+            .pbr_reuse_double_sided = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, false, true, true, true),
             .resolve = try self.newRender(.{
                 .label = "screen transport",
                 .layout = try self.newPipelineLayout(&.{ l_resolve, l_u_resolve }),
@@ -761,11 +771,10 @@ pub const Gpu = struct {
         errdefer self.rollbackTracked(checkpoint);
         const f = frag;
         const l_resolve = try self.newLayout(&.{
-            tex(0, .float, f),       samp(32, .filtering, f),
-            tex(1, .float, f),       samp(33, .filtering, f),
-            tex(2, .float, f),       samp(34, .filtering, f),
-            tex(3, .depth, f),       tex(4, .float, f),
-            samp(35, .filtering, f),
+            tex(0, .float, f), samp(32, .filtering, f),
+            tex(1, .float, f), samp(33, .filtering, f),
+            tex(2, .float, f), samp(34, .filtering, f),
+            tex(3, .depth, f), tex(4, .unfilterable, f),
         });
         const l_u_resolve = try self.newLayout(&.{ubo(0, @sizeOf(layout.TaaParams), f)});
         const resolve_pl = try self.newPipelineLayout(&.{ l_resolve, l_u_resolve });
@@ -777,7 +786,7 @@ pub const Gpu = struct {
             .fragment_shader = fs,
             .vertex_entry = "main",
             .fragment_entry = "main",
-            .color_targets = &.{ .{ .format = hdr_format }, .{ .format = hdr_format } },
+            .color_targets = &.{ .{ .format = hdr_format }, .{ .format = .r32_float } },
         });
         self.taa_gpu = .{
             .resolve = resolve,

@@ -110,6 +110,29 @@ const Fixture = struct {
         for (0..height) |row| @memcpy(tight[row * width * 4 ..][0 .. width * 4], raw[row * pitch ..][0 .. width * 4]);
         return tight;
     }
+
+    /// Records a frame, then reports a failed submit so frame-history rollback paths can be tested.
+    fn recordFrameWithFailedSubmit(self: *Fixture, width: u32, height: u32, format: gpu.TextureFormat) !void {
+        const target = try self.g.createTexture(.{ .width = width, .height = height, .format = format, .usage = .{ .render_attachment = true, .copy_src = true } });
+        defer self.g.destroyTexture(target);
+        const view = try self.g.createTextureView(.{ .texture = target });
+        defer self.g.destroyTextureView(view);
+        var rec = gpu.CommandRecorder.init(self.allocator);
+        defer rec.deinit();
+        var input: frame.FrameInput = .{
+            .device = self.g,
+            .recorder = &rec,
+            .textures = &self.textures,
+            .target = .{ .width = width, .height = height, .dpi_scale = 1, .color_format = format },
+            .clear = .{ .r = 1, .g = 0, .b = 1, .a = 1 },
+            .draw_commands = &.{},
+            .color_target = .{ .view = view },
+        };
+        const renderer = self.renderer.frameRenderer();
+        try renderer.render(renderer.ctx, &input);
+        try rec.finish();
+        if (renderer.frame_result) |notify| notify(renderer.ctx, false);
+    }
 };
 
 fn px(pixels: []const u8, width: u32, x: u32, y: u32) [4]u8 {
@@ -233,6 +256,94 @@ test "PBR executes plugin Prism extensions in its real recorder and resizes the 
     try std.testing.expectEqual(@as(usize, 0), prism_service.views.activeCount());
 }
 
+test "two primary-window camera views render into independent surface viewports" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+
+    var left = sceneFrame(.{ -1.0, 1.5, 5.0 }, 0.5);
+    left.camera_key = 101;
+    left.viewport_origin = .{ 0, 0 };
+    left.viewport_size = .{ 80, 160 };
+    left.directional_lights = &sun;
+    left.post_process.bloom.enabled = false;
+    left.post_process.tonemap_mode = .neutral;
+
+    var right = sceneFrame(.{ 1.0, 1.5, 5.0 }, 0.5);
+    right.camera_key = 202;
+    right.viewport_origin = .{ 80, 0 };
+    right.viewport_size = .{ 80, 160 };
+    right.directional_lights = &sun;
+    right.post_process.bloom.enabled = false;
+    right.post_process.tonemap_mode = .neutral;
+
+    const backend = f.renderer.vtable();
+    const model = math3d.Mat4.identity();
+    try backend.beginPbrFrame(backend.ctx, &left);
+    try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), model.m, left.view_proj, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.6 }, .{ 1, 1, 1, 1 });
+    try backend.endPbrFrame(backend.ctx);
+    try backend.beginPbrFrame(backend.ctx, &right);
+    try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), model.m, right.view_proj, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.6 }, .{ 1, 1, 1, 1 });
+    try backend.endPbrFrame(backend.ctx);
+
+    const pixels = try f.renderFrame(160, 160, .rgba8_unorm);
+    defer std.testing.allocator.free(pixels);
+    for ([_]u32{ 40, 120 }) |center_x| {
+        var lit_pixels: usize = 0;
+        for (20..140) |y| for ((center_x - 32)..(center_x + 32)) |x| {
+            const p = px(pixels, 160, @intCast(x), @intCast(y));
+            if (!(p[0] > 245 and p[1] < 8 and p[2] > 245)) lit_pixels += 1;
+        };
+        try std.testing.expect(lit_pixels > 500);
+    }
+    try std.testing.expectEqual(@as(usize, 1), f.renderer.view_renderers.items.len);
+    try std.testing.expectEqual(@as(?u64, 101), f.renderer.primary_camera_key);
+    try std.testing.expectEqual(@as(u64, 202), f.renderer.view_renderers.items[0].frame_data.camera_key);
+}
+
+test "inactive PBR camera views release their Prism view and GPU targets" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var service = prism.PrismService.init(std.testing.allocator);
+    defer service.deinit();
+    f.renderer.setPrismService(&service);
+    defer f.renderer.clearPrismService(&service);
+
+    var left = sceneFrame(.{ -1.0, 1.5, 5.0 }, 0.5);
+    left.camera_key = 101;
+    left.viewport_origin = .{ 0, 0 };
+    left.viewport_size = .{ 80, 160 };
+    left.post_process.bloom.enabled = false;
+
+    var right = sceneFrame(.{ 1.0, 1.5, 5.0 }, 0.5);
+    right.camera_key = 202;
+    right.viewport_origin = .{ 80, 0 };
+    right.viewport_size = .{ 80, 160 };
+    right.post_process.bloom.enabled = false;
+    right.post_process.quality.screen_transport.ssgi_strength = 0.5;
+
+    const backend = f.renderer.vtable();
+    try backend.beginPbrFrame(backend.ctx, &left);
+    try backend.endPbrFrame(backend.ctx);
+    try backend.beginPbrFrame(backend.ctx, &right);
+    try backend.endPbrFrame(backend.ctx);
+    std.testing.allocator.free(try f.renderFrame(160, 160, .rgba8_unorm));
+    if (f.renderer.view_renderers.items.len != 1 or f.renderer.view_renderers.items[0].screen == null) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(usize, 2), service.views.activeCount());
+    const before_prune = f.device.textures.count();
+
+    // Only the primary camera submits the next frame. The secondary renderer must be destroyed before recording.
+    try backend.beginPbrFrame(backend.ctx, &left);
+    try backend.endPbrFrame(backend.ctx);
+    std.testing.allocator.free(try f.renderFrame(160, 160, .rgba8_unorm));
+
+    try std.testing.expectEqual(@as(usize, 0), f.renderer.view_renderers.items.len);
+    try std.testing.expectEqual(@as(usize, 1), service.views.activeCount());
+    try std.testing.expect(f.device.textures.count() < before_prune);
+}
+
 fn readExposure(f: *Fixture) !f32 {
     const image = f.renderer.gpu.?.exposure;
     const staging = try f.g.createBuffer(.{ .size = 256, .usage = .{ .map_read = true, .copy_dst = true } });
@@ -246,12 +357,49 @@ fn readExposure(f: *Fixture) !f32 {
     return @bitCast(raw[0..4].*);
 }
 
+const MotionVectorStats = struct { valid_pixels: usize = 0, max_motion: f32 = 0 };
+
+fn readMotionVectorStats(f: *Fixture) !MotionVectorStats {
+    const target = f.renderer.motion_vectors orelse return error.MissingMotionVectorTarget;
+    const pitch = gpu.alignedBytesPerRow(target.width * 8);
+    const staging = try f.g.createBuffer(.{ .size = @as(u64, pitch) * target.height, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer f.g.destroyBuffer(staging);
+    var rec = gpu.CommandRecorder.init(f.allocator);
+    defer rec.deinit();
+    try rec.copyTextureToBuffer(.{ .texture = target.texture }, staging, .{ .bytes_per_row = pitch, .rows_per_image = target.height }, .{ .width = target.width, .height = target.height });
+    try f.g.submit(rec.slice());
+    const raw = try f.allocator.alloc(u8, @as(usize, pitch) * target.height);
+    defer f.allocator.free(raw);
+    try f.g.readBufferBlocking(staging, 0, raw);
+
+    var stats: MotionVectorStats = .{};
+    for (0..target.height) |y| {
+        for (0..target.width) |x| {
+            const offset = y * pitch + x * 8;
+            const vx_bits = @as(u16, raw[offset]) | (@as(u16, raw[offset + 1]) << 8);
+            const vy_bits = @as(u16, raw[offset + 2]) | (@as(u16, raw[offset + 3]) << 8);
+            const valid_bits = @as(u16, raw[offset + 4]) | (@as(u16, raw[offset + 5]) << 8);
+            const vx: f32 = @floatCast(@as(f16, @bitCast(vx_bits)));
+            const vy: f32 = @floatCast(@as(f16, @bitCast(vy_bits)));
+            const valid: f32 = @floatCast(@as(f16, @bitCast(valid_bits)));
+            if (valid > 0.5) {
+                stats.valid_pixels += 1;
+                stats.max_motion = @max(stats.max_motion, @max(@abs(vx), @abs(vy)));
+            }
+        }
+    }
+    return stats;
+}
+
 test "TAA resolves GPU motion vectors with a per-view history" {
     var f = try Fixture.init(std.testing.allocator);
     defer f.deinit();
     var service = prism.PrismService.init(std.testing.allocator);
     defer service.deinit();
     service.views.default_settings.anti_aliasing = .taa;
+    var prism_backend = prism.RecordingBackend.init(std.testing.allocator, .{ .supports_taa = true });
+    defer prism_backend.deinit();
+    service.setBackend(prism_backend.vtable());
     f.renderer.setPrismService(&service);
     defer f.renderer.clearPrismService(&service);
 
@@ -273,6 +421,12 @@ test "TAA resolves GPU motion vectors with a per-view history" {
         const mvp = math3d.Mat4.mul(.{ .m = data.view_proj }, model);
         try backend.submitLitMesh(backend.ctx, 0x7472616e736c6174, @bitCast(mesh), model.m, mvp.m, .{ .base_color = .{ 0.75, 0.35, 0.12, 1 }, .roughness = 0.45 }, .{ 1, 1, 1, 1 });
         const pixels = try f.renderFrame(96, 96, .rgba8_unorm);
+        try std.testing.expectEqual(@as(u64, @intCast(frame_index + 1)), f.renderer.taa_resolve_draw_count);
+        if (frame_index == 2) {
+            const motion = try readMotionVectorStats(f);
+            try std.testing.expect(motion.valid_pixels > 0);
+            try std.testing.expect(motion.max_motion > 0.0001);
+        }
         if (last_pixels) |previous| {
             var changed: usize = 0;
             for (pixels, previous) |current, old| if (current != old) {
@@ -283,6 +437,186 @@ test "TAA resolves GPU motion vectors with a per-view history" {
         }
         last_pixels = pixels;
     }
+    const view_id = f.renderer.prism_view orelse return error.MissingTaaView;
+    const effective = try service.resolveView(view_id);
+    try std.testing.expectEqual(prism.AntiAliasingMode.taa, effective.anti_aliasing);
+    try std.testing.expect(f.renderer.taa_color[0] != null and f.renderer.taa_color[1] != null);
+    try std.testing.expect(f.renderer.taa_history_valid);
+}
+
+test "failed frame submit invalidates TAA and screen-transport history" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var service = prism.PrismService.init(std.testing.allocator);
+    defer service.deinit();
+    service.views.default_settings.anti_aliasing = .taa;
+    var backend_recorder = prism.RecordingBackend.init(std.testing.allocator, .{ .supports_taa = true });
+    defer backend_recorder.deinit();
+    service.setBackend(backend_recorder.vtable());
+    f.renderer.setPrismService(&service);
+    defer f.renderer.clearPrismService(&service);
+
+    const backend = f.renderer.vtable();
+    var data = sceneFrame(.{ 0, 2.5, 6.0 }, 1.0);
+    data.post_process.bloom.enabled = false;
+    data.post_process.quality.screen_transport.ssgi_strength = 0.5;
+    try backend.beginPbrFrame(backend.ctx, &data);
+    std.testing.allocator.free(try f.renderFrame(64, 64, .rgba8_unorm));
+    if (f.renderer.screen == null) return error.SkipZigTest;
+    const view_id = f.renderer.prism_view.?;
+    try std.testing.expect(f.renderer.taa_history_valid);
+    try std.testing.expect(f.renderer.screen.?.history_valid);
+
+    try backend.beginPbrFrame(backend.ctx, &data);
+    try f.recordFrameWithFailedSubmit(64, 64, .rgba8_unorm);
+    try std.testing.expect(!f.renderer.taa_history_valid);
+    try std.testing.expect(f.renderer.taa_pending_write == null);
+    try std.testing.expect(!f.renderer.screen.?.history_valid);
+    try std.testing.expect(f.renderer.screen.?.pending_write == null);
+    try std.testing.expect(!(service.views.getView(view_id).?).history_valid);
+}
+
+test "TAA pre-exposure history compensates moderate gain changes and resets large jumps" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var service = prism.PrismService.init(std.testing.allocator);
+    defer service.deinit();
+    service.views.default_settings.anti_aliasing = .taa;
+    var backend_recorder = prism.RecordingBackend.init(std.testing.allocator, .{ .supports_taa = true });
+    defer backend_recorder.deinit();
+    service.setBackend(backend_recorder.vtable());
+    f.renderer.setPrismService(&service);
+    defer f.renderer.clearPrismService(&service);
+
+    const backend = f.renderer.vtable();
+    var data = sceneFrame(.{ 0, 2.5, 6.0 }, 1.0);
+    data.post_process.bloom.enabled = false;
+    data.post_process.auto_exposure.physical.enabled = true;
+
+    data.post_process.auto_exposure.physical.pre_exposure_stops = 0;
+    try backend.beginPbrFrame(backend.ctx, &data);
+    std.testing.allocator.free(try f.renderFrame(48, 48, .rgba8_unorm));
+    const view_id = f.renderer.prism_view.?;
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), f.renderer.taa_history_pre_gain, 1e-5);
+
+    data.post_process.auto_exposure.physical.pre_exposure_stops = 2;
+    try backend.beginPbrFrame(backend.ctx, &data);
+    std.testing.allocator.free(try f.renderFrame(48, 48, .rgba8_unorm));
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), f.renderer.taa_history_pre_gain, 1e-5);
+    const view_key = @as(u64, @bitCast(view_id));
+    const moderate = service.history.entries.get(view_key).?;
+    try std.testing.expect(!moderate.cut_detected);
+    try std.testing.expectEqual(@as(u64, 2), moderate.valid_frames);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), moderate.exposure_scale, 1e-5);
+
+    data.post_process.auto_exposure.physical.pre_exposure_stops = 8;
+    try backend.beginPbrFrame(backend.ctx, &data);
+    std.testing.allocator.free(try f.renderFrame(48, 48, .rgba8_unorm));
+    try std.testing.expectApproxEqAbs(@as(f32, 256.0), f.renderer.taa_history_pre_gain, 1e-4);
+    const large_jump = service.history.entries.get(view_key).?;
+    try std.testing.expect(large_jump.cut_detected);
+    try std.testing.expectEqual(@as(u64, 1), large_jump.valid_frames);
+}
+
+test "temporal and cinematic targets are released after an idle grace period" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var service = prism.PrismService.init(std.testing.allocator);
+    defer service.deinit();
+    service.views.default_settings.anti_aliasing = .taa;
+    var prism_backend = prism.RecordingBackend.init(std.testing.allocator, .{ .supports_taa = true });
+    defer prism_backend.deinit();
+    service.setBackend(prism_backend.vtable());
+    f.renderer.setPrismService(&service);
+    defer f.renderer.clearPrismService(&service);
+
+    var data = sceneFrame(.{ 0, 2.5, 6.0 }, 1.0);
+    data.post_process.depth_of_field.enabled = true;
+    data.post_process.depth_of_field.focus_distance_m = 4.0;
+    data.post_process.bloom.enabled = false;
+    const backend = f.renderer.vtable();
+    try backend.beginPbrFrame(backend.ctx, &data);
+    std.testing.allocator.free(try f.renderFrame(32, 32, .rgba8_unorm));
+    try std.testing.expect(f.renderer.taa_color[0] != null);
+    try std.testing.expect(f.renderer.postfx_scratch[0] != null);
+
+    service.views.getView(f.renderer.prism_view.?).?.settings.anti_aliasing = .none;
+    data.post_process.depth_of_field.enabled = false;
+    for (0..120) |_| {
+        try backend.beginPbrFrame(backend.ctx, &data);
+        std.testing.allocator.free(try f.renderFrame(32, 32, .rgba8_unorm));
+    }
+    try std.testing.expect(f.renderer.taa_color[0] == null);
+    try std.testing.expect(f.renderer.taa_depth[0] == null);
+    try std.testing.expect(f.renderer.postfx_scratch[0] == null);
+}
+
+test "motion vectors are allocated only while an effect consumes them" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    const backend = f.renderer.vtable();
+    var data = sceneFrame(.{ 0, 2.5, 6.0 }, 1.0);
+    data.post_process.bloom.enabled = false;
+
+    try backend.beginPbrFrame(backend.ctx, &data);
+    std.testing.allocator.free(try f.renderFrame(32, 32, .rgba8_unorm));
+    try std.testing.expect(f.renderer.motion_vectors == null);
+
+    data.post_process.motion_blur.enabled = true;
+    try backend.beginPbrFrame(backend.ctx, &data);
+    std.testing.allocator.free(try f.renderFrame(32, 32, .rgba8_unorm));
+    try std.testing.expect(f.renderer.motion_vectors != null);
+
+    data.post_process.motion_blur.enabled = false;
+    try backend.beginPbrFrame(backend.ctx, &data);
+    std.testing.allocator.free(try f.renderFrame(32, 32, .rgba8_unorm));
+    try std.testing.expect(f.renderer.motion_vectors == null);
+}
+
+test "sliced IBL rebuild continues under changing sunlight and orthographic post effects stay finite" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    const backend = f.renderer.vtable();
+    var data = sceneFrame(.{ 0, 2.5, 6.0 }, 1.0);
+    data.sky.kind = .physical;
+    data.post_process.quality.ibl_rebuild_budget = .sliced;
+    data.post_process.bloom.enabled = false;
+    data.post_process.depth_of_field.enabled = true;
+    data.post_process.depth_of_field.focus_distance_m = 5.0;
+
+    var light = sun[0];
+    var saw_mip_progress = false;
+    for (0..28) |frame_index| {
+        light.color[0] = 0.9 + @as(f32, @floatFromInt(frame_index)) * 0.002;
+        data.directional_lights = &.{light};
+        try backend.beginPbrFrame(backend.ctx, &data);
+        std.testing.allocator.free(try f.renderFrame(32, 32, .rgba8_unorm));
+        if (f.renderer.ibl_job) |job| {
+            if (job.stage == .mips and job.next_level >= 2) saw_mip_progress = true;
+        }
+    }
+    try std.testing.expect(saw_mip_progress);
+
+    const near: f32 = -10.0;
+    const far: f32 = 100.0;
+    var projection: [16]f32 = @splat(0);
+    projection[0] = 0.2;
+    projection[5] = 0.2;
+    projection[10] = -1.0 / (far - near);
+    projection[14] = -near / (far - near);
+    data.proj_matrix = projection;
+    data.view_proj = math3d.Mat4.mul(.{ .m = projection }, .{ .m = data.view_matrix }).m;
+    data.post_process.motion_blur.enabled = true;
+    const motion_blur_before = f.renderer.motion_blur_draw_count;
+    const dof_before = f.renderer.depth_of_field_draw_count;
+    for (0..2) |_| {
+        try backend.beginPbrFrame(backend.ctx, &data);
+        const pixels = try f.renderFrame(32, 32, .rgba8_unorm);
+        defer std.testing.allocator.free(pixels);
+        try std.testing.expect(pixels.len == 32 * 32 * 4);
+    }
+    try std.testing.expect(f.renderer.motion_blur_draw_count > motion_blur_before);
+    try std.testing.expect(f.renderer.depth_of_field_draw_count > dof_before);
 }
 
 test "auto exposure stores a higher EV100 for a brighter scene" {
@@ -375,8 +709,6 @@ test "volumetric fog changes the scene for ray march, temporal resolve and froxe
 test "screen transport traces the Hi-Z pyramid and changes indirect lighting" {
     var f = try Fixture.init(std.testing.allocator);
     defer f.deinit();
-    const limits = f.g.capabilities().limits;
-    if (limits.max_color_attachments < 4 or limits.max_color_attachment_bytes_per_sample < 40) return error.SkipZigTest;
     var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.0);
     defer cube.deinit();
     const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
@@ -396,9 +728,13 @@ test "screen transport traces the Hi-Z pyramid and changes indirect lighting" {
         try backend.beginPbrFrame(backend.ctx, data);
         const floor_mvp = math3d.Mat4.mul(math3d.Mat4{ .m = data.view_proj }, floor_model);
         const box_mvp = math3d.Mat4.mul(math3d.Mat4{ .m = data.view_proj }, box_model);
-        try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), floor_model.m, floor_mvp.m, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.05 }, .{ 1, 1, 1, 1 });
-        try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), box_model.m, box_mvp.m, .{ .base_color = .{ 0.9, 0.2, 0.1, 1 }, .roughness = 0.6, .emissive = .{ 2, 0.4, 0.2, 1 } }, .{ 1, 1, 1, 1 });
+        try backend.submitLitMesh(backend.ctx, 0x73637265656e0001, @bitCast(mesh), floor_model.m, floor_mvp.m, .{ .base_color = .{ 0.8, 0.8, 0.8, 1 }, .roughness = 0.05 }, .{ 1, 1, 1, 1 });
+        try backend.submitLitMesh(backend.ctx, 0x73637265656e0002, @bitCast(mesh), box_model.m, box_mvp.m, .{ .base_color = .{ 0.9, 0.2, 0.1, 1 }, .roughness = 0.6, .emissive = .{ 2, 0.4, 0.2, 1 } }, .{ 1, 1, 1, 1 });
         results[i] = try f.renderFrame(96, 96, .rgba8_unorm);
+        if (i == 0 and !f.renderer.gpu.?.supportsScreenTransport()) {
+            std.testing.allocator.free(results[i]);
+            return error.SkipZigTest;
+        }
     }
     defer for (results) |r| std.testing.allocator.free(r);
     try std.testing.expect(f.renderer.screen != null);
@@ -411,6 +747,90 @@ test "screen transport traces the Hi-Z pyramid and changes indirect lighting" {
     // The smooth floor reflects the box, so a visible share of pixels must change, and the frame must stay plausible.
     try std.testing.expect(differing > 200);
     try std.testing.expect(luma(px(results[1], 96, 48, 48)) > 5);
+}
+
+test "Prism dispatch records screen transport, volumetric, and exposure GPU passes in graph order" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var service = prism.PrismService.init(std.testing.allocator);
+    defer service.deinit();
+    var recorder = prism.RecordingBackend.init(std.testing.allocator, .{});
+    defer recorder.deinit();
+    service.setBackend(recorder.vtable());
+    f.renderer.setPrismService(&service);
+    defer f.renderer.clearPrismService(&service);
+
+    var data = sceneFrame(.{ 0, 2.5, 5.0 }, 1.0);
+    data.fog = .{ .enabled = true, .density = 0.02, .volumetric = .{ .enabled = true, .scattering = 0.1 } };
+    data.post_process.quality.screen_transport = .{ .ssr_strength = 0.5, .ssgi_strength = 0.5 };
+    data.post_process.auto_exposure.enabled = true;
+    data.post_process.bloom.enabled = false;
+
+    const backend = f.renderer.vtable();
+    try backend.beginPbrFrame(backend.ctx, &data);
+    std.testing.allocator.free(try f.renderFrame(64, 64, .rgba8_unorm));
+    if (!f.renderer.screen_on) return error.SkipZigTest;
+
+    try std.testing.expectEqual(@as(usize, 3), recorder.recorded_passes.items.len);
+    try std.testing.expectEqual(prism.PassKind.screen_transport, recorder.recorded_passes.items[0].pass_kind);
+    try std.testing.expectEqual(prism.PassKind.volumetric, recorder.recorded_passes.items[1].pass_kind);
+    try std.testing.expectEqual(prism.PassKind.auto_exposure, recorder.recorded_passes.items[2].pass_kind);
+    try std.testing.expect(f.renderer.screen.?.frame_index > 0);
+    try std.testing.expect(f.renderer.vol_frame > 0);
+    try std.testing.expect(!f.renderer.gpu.?.exposure.texture.isNone());
+}
+
+test "screen transport allocates reflection history only while SSR is enabled" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    const backend = f.renderer.vtable();
+    var data = sceneFrame(.{ 0, 2.5, 5.0 }, 1.0);
+    data.directional_lights = &sun;
+    data.post_process.bloom.enabled = false;
+    data.post_process.quality.screen_transport = .{ .ssgi_strength = 0.5 };
+
+    try backend.beginPbrFrame(backend.ctx, &data);
+    std.testing.allocator.free(try f.renderFrame(64, 64, .rgba8_unorm));
+    if (f.renderer.screen == null) return error.SkipZigTest;
+    try std.testing.expect(f.renderer.screen.?.ssr_history[0] != null);
+    try std.testing.expect(f.renderer.screen.?.ssr_history[1] == null);
+
+    data.post_process.quality.screen_transport.ssr_strength = 0.5;
+    try backend.beginPbrFrame(backend.ctx, &data);
+    std.testing.allocator.free(try f.renderFrame(64, 64, .rgba8_unorm));
+    try std.testing.expect(f.renderer.screen.?.ssr_history[1] != null);
+
+    data.post_process.quality.screen_transport.ssr_strength = 0;
+    try backend.beginPbrFrame(backend.ctx, &data);
+    std.testing.allocator.free(try f.renderFrame(64, 64, .rgba8_unorm));
+    try std.testing.expect(f.renderer.screen.?.ssr_history[1] == null);
+}
+
+test "SSR temporal history key invalidates when camera identity changes" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    const backend = f.renderer.vtable();
+    var data = sceneFrame(.{ 0, 2.5, 5.0 }, 1.0);
+    data.camera_key = 101;
+    data.post_process.bloom.enabled = false;
+    data.post_process.quality.screen_transport = .{ .ssr_strength = 0.5, .ssgi_strength = 0.5 };
+
+    try backend.beginPbrFrame(backend.ctx, &data);
+    std.testing.allocator.free(try f.renderFrame(64, 64, .rgba8_unorm));
+    if (f.renderer.screen == null) return error.SkipZigTest;
+    try std.testing.expect(f.renderer.screen.?.history_valid);
+    try std.testing.expect(f.renderer.screen.?.ssr_history[1] != null);
+    const first_key = f.renderer.screen.?.history_key;
+
+    data.camera_key = 202;
+    try backend.beginPbrFrame(backend.ctx, &data);
+    std.testing.allocator.free(try f.renderFrame(64, 64, .rgba8_unorm));
+    try std.testing.expectEqual(@as(usize, 1), f.renderer.view_renderers.items.len);
+    const second_view = f.renderer.view_renderers.items[0];
+    try std.testing.expectEqual(@as(u64, 202), second_view.frame_data.camera_key);
+    try std.testing.expect(second_view.screen.?.history_valid);
+    try std.testing.expect(second_view.screen.?.history_key != first_key);
+    try std.testing.expectEqual(first_key, f.renderer.screen.?.history_key);
 }
 
 const TimingCollector = struct {

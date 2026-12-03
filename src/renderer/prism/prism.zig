@@ -65,8 +65,24 @@ pub const RenderExtensionHook = extensions.RenderExtensionHook;
 pub const PrismBackendVTable = recording_backend.PrismBackendVTable;
 pub const RecordingBackend = recording_backend.RecordingBackend;
 
+/// Result of dispatching a scheduled pass through its production recording handler.
+pub const PassDispatchResult = enum { recorded, skipped, fallback_recorded };
+
+/// Callback pair used by graph execution to record a real pass body and its optional fallback.
+pub const PassExecutionHandler = struct {
+    ctx: ?*anyopaque = null,
+    record: *const fn (ctx: ?*anyopaque, view_id: RenderViewId, pass: PassDesc) anyerror!void,
+    fallback: ?*const fn (ctx: ?*anyopaque, view_id: RenderViewId, pass: PassDesc) anyerror!void = null,
+};
+
 /// Owner ID used when registering `official.render.prism` services.
 pub const MODULE_OWNER_ID: u64 = 2046;
+const MAX_CACHED_SCHEDULES: usize = 16;
+
+const ScheduleCacheEntry = struct {
+    fingerprint: u64,
+    schedule: pass_graph.CompiledSchedule,
+};
 
 /// Feature toggles controlling which passes are active in the default Forward+ graph.
 pub const ForwardPlusGraphOptions = struct {
@@ -91,6 +107,9 @@ pub const PrismService = struct {
     history: TemporalHistoryManager,
     extensions: extensions.ExtensionRegistry,
     retirement: RetirementQueue,
+    schedule_cache: std.ArrayList(ScheduleCacheEntry) = .empty,
+    schedule_cache_hits: u64 = 0,
+    schedule_cache_misses: u64 = 0,
     backend: ?PrismBackendVTable = null,
     frame_epoch: u64 = 0,
     completed_epoch: u64 = 0,
@@ -105,8 +124,7 @@ pub const PrismService = struct {
     /// Opens graph execution using an epoch already allocated by an extension-owned frame.
     pub fn beginGraphForViewAtEpoch(self: *PrismService, view_id: RenderViewId, graph: *const PassGraph, epoch: u64) !GraphExecution {
         if (self.views.getView(view_id) == null) return error.InvalidRenderView;
-        var schedule = try graph.compile(self.allocator);
-        errdefer schedule.deinit();
+        const schedule = try self.cachedSchedule(graph);
         if (epoch > self.frame_epoch) self.frame_epoch = epoch;
         if (self.backend) |backend| try backend.begin_frame(backend.ctx, epoch);
         return .{
@@ -116,6 +134,27 @@ pub const PrismService = struct {
             .schedule = schedule,
             .epoch = epoch,
         };
+    }
+
+    fn cachedSchedule(self: *PrismService, graph: *const PassGraph) !pass_graph.CompiledSchedule {
+        const fingerprint = graph.fingerprint();
+        for (self.schedule_cache.items) |entry| {
+            if (entry.fingerprint == fingerprint) {
+                self.schedule_cache_hits +|= 1;
+                return .{ .allocator = self.allocator, .order = entry.schedule.order, .owns_order = false };
+            }
+        }
+
+        self.schedule_cache_misses +|= 1;
+        var compiled = try graph.compile(self.allocator);
+        errdefer compiled.deinit();
+        // If every cache slot is occupied, keep the temporary schedule owned by this execution instead of
+        // evicting an entry that another in-flight view may currently be borrowing.
+        if (self.schedule_cache.items.len == MAX_CACHED_SCHEDULES) return compiled;
+        try self.schedule_cache.append(self.allocator, .{ .fingerprint = fingerprint, .schedule = compiled });
+        compiled.owns_order = false;
+        const cached = self.schedule_cache.items[self.schedule_cache.items.len - 1].schedule;
+        return .{ .allocator = self.allocator, .order = cached.order, .owns_order = false };
     }
 
     /// Initializes `PrismService`.
@@ -132,6 +171,8 @@ pub const PrismService = struct {
 
     /// Flushes remaining retired resources and releases service storage.
     pub fn deinit(self: *PrismService) void {
+        for (self.schedule_cache.items) |*entry| entry.schedule.deinit();
+        self.schedule_cache.deinit(self.allocator);
         _ = self.retirement.flushAll();
         self.retirement.deinit();
         self.extensions.deinit();
@@ -206,14 +247,48 @@ pub const GraphExecution = struct {
     next_pass: usize = 0,
     finished: bool = false,
 
-    /// Dispatches the next scheduled pass to the backend; the caller records that pass's GPU commands afterward.
+    /// Dispatches a backend event without a renderer handler. Use `dispatchPass` for GPU command recording.
     pub fn executePass(self: *GraphExecution, kind: PassKind) !void {
+        _ = try self.dispatchPass(kind, .{ .record = noopPassHandler });
+    }
+
+    /// Returns the next scheduled pass kind, or null after the compiled schedule has been consumed.
+    pub fn nextPassKind(self: *const GraphExecution) ?PassKind {
+        if (self.finished or self.next_pass >= self.schedule.order.len) return null;
+        return self.graph.passes.items[self.schedule.order[self.next_pass]].kind;
+    }
+
+    /// Dispatches the next compiled pass without requiring the caller to choose its kind.
+    pub fn dispatchNext(self: *GraphExecution, handler: PassExecutionHandler) !PassDispatchResult {
+        const kind = self.nextPassKind() orelse return error.GraphScheduleExhausted;
+        return self.dispatchPass(kind, handler);
+    }
+
+    /// Records the next scheduled pass with its handler, applying the pass failure policy if recording fails.
+    pub fn dispatchPass(self: *GraphExecution, kind: PassKind, handler: PassExecutionHandler) !PassDispatchResult {
         if (self.finished) return error.GraphAlreadyFinished;
         if (self.next_pass >= self.schedule.order.len) return error.GraphScheduleExhausted;
         const pass = self.graph.passes.items[self.schedule.order[self.next_pass]];
         if (pass.kind != kind) return error.UnexpectedPassKind;
-        if (self.service.backend) |backend| try backend.execute_pass(backend.ctx, self.view_id, pass);
+
+        var result: PassDispatchResult = .recorded;
+        handler.record(handler.ctx, self.view_id, pass) catch |record_error| {
+            switch (pass.failure_policy) {
+                .abort_frame => return record_error,
+                .skip_pass => result = .skipped,
+                .fallback => {
+                    const fallback = handler.fallback orelse return error.MissingPassFallbackHandler;
+                    try fallback(handler.ctx, self.view_id, pass);
+                    result = .fallback_recorded;
+                },
+            }
+        };
+
+        if (result != .skipped) {
+            if (self.service.backend) |backend| try backend.execute_pass(backend.ctx, self.view_id, pass);
+        }
         self.next_pass += 1;
+        return result;
     }
 
     /// Completes the schedule and commits the view's temporal frame state.
@@ -237,6 +312,8 @@ pub const GraphExecution = struct {
         self.schedule.deinit();
     }
 };
+
+fn noopPassHandler(_: ?*anyopaque, _: RenderViewId, _: PassDesc) anyerror!void {}
 
 /// Registers a render hook under the stable ID of the plugin currently building in `app`.
 /// The owner cleanup is attached to the app lifecycle, so the hook is revoked on rollback or stop.
