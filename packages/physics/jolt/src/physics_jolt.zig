@@ -511,6 +511,11 @@ pub const CharacterContactInfo = struct {
 };
 
 /// Virtual character controller backed by `JPH::CharacterVirtual`.
+///
+/// Single-owner value semantics: this struct holds a retained reference to the
+/// backend's `ValidityToken`. Call `deinit()` exactly once to destroy the
+/// character (if the backend is still alive) and release the token; do not
+/// copy this struct by value and call `deinit()` twice.
 pub const JoltCharacterController = struct {
     token: *physics.ValidityToken,
     char_id: u64,
@@ -650,15 +655,49 @@ pub const JoltCharacterController = struct {
 };
 
 /// Versioned backend extension service (`"zengy.physics.jolt.character"`, v1).
+///
+/// Stores a `ValidityToken` and `JoltWorld` pointer directly instead of a
+/// `*JoltBackend` pointer so callers can safely check backend liveness without
+/// risking a use-after-free if the backend has been destroyed.
 pub const CharacterExtension = struct {
     version: u32 = CHARACTER_EXTENSION_VERSION,
-    backend: *JoltBackend,
+    validity_token: *physics.ValidityToken,
+    world: *c.JoltWorld,
 
+    /// Creates a `JoltCharacterController` on the associated Jolt world, or
+    /// returns `error.MissingPhysicsBackend` if the backend has been destroyed.
     pub fn createCharacter(self: *CharacterExtension, desc: CharacterDesc) !JoltCharacterController {
-        if (!self.backend.validity_token.isAlive()) return error.MissingPhysicsBackend;
-        return self.backend.createCharacter(desc);
+        if (!self.validity_token.isAlive()) return error.MissingPhysicsBackend;
+        return createCharacterOnWorld(self.world, self.validity_token, desc);
     }
 };
+
+fn createCharacterOnWorld(world: *c.JoltWorld, token: *physics.ValidityToken, desc: CharacterDesc) !JoltCharacterController {
+    if (!token.isAlive()) return error.MissingPhysicsBackend;
+    const cd = c.JoltCharacterDesc{
+        .shape = shapeToC(desc.shape),
+        .position = desc.position,
+        .rotation = desc.rotation,
+        .up = desc.up,
+        .mass = desc.mass,
+        .max_strength = desc.max_strength,
+        .max_slope_angle_rad = desc.max_slope_angle_rad,
+        .character_padding = desc.character_padding,
+        .predictive_contact_distance = desc.predictive_contact_distance,
+        .penetration_recovery_speed = desc.penetration_recovery_speed,
+        .shape_offset = desc.shape_offset,
+        .create_inner_body = desc.create_inner_body,
+        .entity_u64 = @bitCast(desc.entity),
+    };
+    const id = c.jolt_character_create(world, &cd);
+    if (id == 0) return error.BackendFailed;
+    token.retain();
+    return .{
+        .token = token,
+        .char_id = id,
+        .world = world,
+    };
+}
 
 fn lockAxesMask(a: physics.LockedAxes) u8 {
     var m: u8 = 0;
@@ -805,6 +844,7 @@ pub const JoltBackend = struct {
     hooks: physics.PhysicsHooks = .{},
     character_ext: CharacterExtension = undefined,
     validity_token: *physics.ValidityToken,
+    dynamic_plugin_mode: bool = false,
 
     pub fn init() !JoltBackend {
         return initWithConfig(.{});
@@ -826,6 +866,14 @@ pub const JoltBackend = struct {
         };
     }
 
+    /// Initializes a `JoltBackend` configured for C-ABI dynamic plugin loading
+    /// (without registering the Zig-only `CharacterExtension` service).
+    pub fn initForDynamicPlugin(cfg: physics.PhysicsConfig) !JoltBackend {
+        var backend = try initWithConfig(cfg);
+        backend.dynamic_plugin_mode = true;
+        return backend;
+    }
+
     pub fn deinit(self: *JoltBackend) void {
         self.validity_token.invalidate();
         c.jolt_world_destroy(self.world);
@@ -839,7 +887,8 @@ pub const JoltBackend = struct {
     pub fn attachTo(self: *JoltBackend, svc: *physics.PhysicsService) !void {
         self.character_ext = .{
             .version = CHARACTER_EXTENSION_VERSION,
-            .backend = self,
+            .validity_token = self.validity_token,
+            .world = self.world,
         };
         try svc.registerBackend(MODULE_OWNER_ID, &backend_vtable, self);
         errdefer svc.unregisterBackend(MODULE_OWNER_ID) catch {};
@@ -854,33 +903,10 @@ pub const JoltBackend = struct {
     }
 
     pub fn createCharacter(self: *JoltBackend, desc: CharacterDesc) !JoltCharacterController {
-        if (!self.validity_token.isAlive()) return error.MissingPhysicsBackend;
-        const cd = c.JoltCharacterDesc{
-            .shape = shapeToC(desc.shape),
-            .position = desc.position,
-            .rotation = desc.rotation,
-            .up = desc.up,
-            .mass = desc.mass,
-            .max_strength = desc.max_strength,
-            .max_slope_angle_rad = desc.max_slope_angle_rad,
-            .character_padding = desc.character_padding,
-            .predictive_contact_distance = desc.predictive_contact_distance,
-            .penetration_recovery_speed = desc.penetration_recovery_speed,
-            .shape_offset = desc.shape_offset,
-            .create_inner_body = desc.create_inner_body,
-            .entity_u64 = @bitCast(desc.entity),
-        };
-        const id = c.jolt_character_create(self.world, &cd);
-        if (id == 0) return error.BackendFailed;
-        self.validity_token.retain();
-        return .{
-            .token = self.validity_token,
-            .char_id = id,
-            .world = self.world,
-        };
+        return createCharacterOnWorld(self.world, self.validity_token, desc);
     }
 
-    pub fn capabilities(_: *const JoltBackend) physics.BackendCapabilities {
+    pub fn capabilities(self: *const JoltBackend) physics.BackendCapabilities {
         return .{
             .rigid_bodies = true,
             .multiple_colliders = true,
@@ -908,7 +934,7 @@ pub const JoltBackend = struct {
             .shape_assets = true,
             .point_forces = true,
             .body_bounds = true,
-            .character_controller = true,
+            .character_controller = !self.dynamic_plugin_mode,
             .debug_draw = true,
         };
     }

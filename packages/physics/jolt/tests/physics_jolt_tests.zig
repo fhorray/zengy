@@ -885,6 +885,7 @@ test "JoltBackend CharacterVirtual extension service lifecycle, ground detection
     var svc = physics.PhysicsService.init(std.testing.allocator);
     defer svc.deinit();
     try jolt.attachTo(&svc);
+    try std.testing.expect(svc.getCapabilities().character_controller);
 
     const ext = svc.getExtension(physics_jolt.CharacterExtension, physics_jolt.CHARACTER_EXTENSION_NAME, physics_jolt.CHARACTER_EXTENSION_VERSION).?;
     try std.testing.expectEqual(physics_jolt.CHARACTER_EXTENSION_VERSION, ext.version);
@@ -929,7 +930,7 @@ test "JoltBackend CharacterVirtual extension service lifecycle, ground detection
     try std.testing.expect(svc.getExtension(physics_jolt.CharacterExtension, physics_jolt.CHARACTER_EXTENSION_NAME, physics_jolt.CHARACTER_EXTENSION_VERSION) == null);
 }
 
-test "P0-01: C-ABI plugin vtable attaches to engine.physics.backend/5 with contact_hooks and set_hooks" {
+test "P0-01: C-ABI plugin vtable attaches to engine.physics.backend/6 with contact_hooks and set_hooks" {
     var jolt = try physics_jolt.JoltBackend.init();
     defer jolt.deinit();
 
@@ -1315,6 +1316,7 @@ test "P0-01: Dynamic zengy_physics_jolt shared library loads against engine.phys
     const handle = try host.loadSharedLibrary(build_options.jolt_plugin_path);
     try std.testing.expectEqual(engine.abi.AEStatus.ok, host.startPlugin(handle));
     try std.testing.expect(svc.hasBackend());
+    try std.testing.expect(!svc.getCapabilities().character_controller);
 
     const ball_ent = engine.EntityHandle{ .index = 1001, .generation = 1 };
     const ball_h = try svc.createBody(.{
@@ -1454,5 +1456,39 @@ test "P1-01: JoltBackend.updateJoint returns BackendFailed on invalid joint ID a
         .kind = .{ .distance = .{ .min_distance = 1.5, .max_distance = 3.0 } },
     }));
 }
+
+test "P1-01: CharacterExtension.createCharacter returns MissingPhysicsBackend after JoltBackend is removed from ResourceRegistry" {
+    var resources = engine.ResourceRegistry.init(std.testing.allocator);
+    defer resources.deinit();
+
+    var svc = physics.PhysicsService.init(std.testing.allocator);
+    defer svc.deinit();
+
+    try resources.insert(physics_jolt.JoltBackend, try physics_jolt.JoltBackend.init());
+    const backend = resources.get(physics_jolt.JoltBackend).?;
+    try backend.attachTo(&svc);
+
+    const ext_ptr = svc.getExtension(
+        physics_jolt.CharacterExtension,
+        physics_jolt.CHARACTER_EXTENSION_NAME,
+        physics_jolt.CHARACTER_EXTENSION_VERSION,
+    ).?;
+
+    // Borrow a value copy of CharacterExtension and retain its ValidityToken.
+    var ext_copy = ext_ptr.*;
+    ext_copy.validity_token.retain();
+    defer ext_copy.validity_token.release();
+
+    // Unregister from PhysicsService and remove/free JoltBackend from ResourceRegistry.
+    try svc.unregisterBackend(physics_jolt.MODULE_OWNER_ID);
+    try std.testing.expect(resources.remove(physics_jolt.JoltBackend));
+    try std.testing.expect(resources.get(physics_jolt.JoltBackend) == null);
+
+    // Calling createCharacter on the retained extension copy must not UAF and must return MissingPhysicsBackend.
+    try std.testing.expectError(error.MissingPhysicsBackend, ext_copy.createCharacter(.{
+        .position = .{ 0.0, 1.0, 0.0 },
+    }));
+}
+
 
 

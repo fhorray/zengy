@@ -75,7 +75,7 @@ fn pluginLoad(host: *const AEHostApi, out_state: *?*anyopaque) callconv(.c) i32 
     if (!physics.cabi.slotIsCompatible(slot)) return AE_UNSUPPORTED_ABI;
 
     const st = std.heap.c_allocator.create(PluginState) catch return AE_ERROR;
-    st.backend = physics_jolt.JoltBackend.initWithConfig(slot.config.toPhysicsConfig()) catch {
+    st.backend = physics_jolt.JoltBackend.initForDynamicPlugin(slot.config.toPhysicsConfig()) catch {
         std.heap.c_allocator.destroy(st);
         return AE_ERROR;
     };

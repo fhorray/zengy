@@ -221,7 +221,7 @@ pub const PhysicsService = struct {
 
     /// Releases bookkeeping and destroys all bodies, colliders, joints, shapes, and extensions.
     pub fn deinit(self: *PhysicsService) void {
-        self.deinitBodies();
+        self.cleanupActiveBackend();
         for (self.extensions.items) |ext| {
             if (ext.deinit_fn) |dfn| dfn(ext.ptr);
             self.allocator.free(ext.name);
@@ -312,6 +312,39 @@ pub const PhysicsService = struct {
         self.backend_epoch +%= 1;
     }
 
+    /// Centralizes teardown for the currently active Zig or C-ABI backend:
+    /// clears backend solver hooks (and C-ABI hook slots), destroys all bodies/colliders/joints/shapes,
+    /// resets contact hooks and retry/ref-count bookkeeping, unregisters owner extensions, and clears backend references.
+    fn cleanupActiveBackend(self: *PhysicsService) void {
+        if (self.hasPluginBackend()) {
+            if (self.slot.vtable) |vt| {
+                if (self.slot.ctx) |ctx| {
+                    if (vt.set_hooks) |set_hooks_fn| {
+                        const empty_hooks: cabi.Hooks = .{};
+                        set_hooks_fn(ctx, &empty_hooks);
+                    }
+                    cabi.clearHooksForContext(ctx);
+                }
+            }
+        } else if (self.backend) |b| {
+            if (b.vtable.set_hooks) |f| {
+                f(b.context, .{});
+            }
+        }
+
+        const owner_id = self.activeOwnerId();
+        self.deinitBodies();
+        self.contact_hooks.clearRetainingCapacity();
+        if (owner_id != 0) {
+            _ = self.unregisterExtensionsByOwner(owner_id);
+        }
+
+        self.backend = null;
+        self.slot.vtable = null;
+        self.slot.ctx = null;
+        self.slot.owner_id = 0;
+    }
+
     fn destroyBackendBody(self: *PhysicsService, body_id: u64) void {
         if (self.hasPluginBackend()) return cabi.hostDestroyBody(&self.slot, body_id);
         if (self.backend) |b| b.vtable.destroy_body(b.context, body_id);
@@ -356,11 +389,7 @@ pub const PhysicsService = struct {
         if (owner_id == 0 or self.slot.owner_id != owner_id or !self.hasPluginBackend()) {
             return cabi.INVALID_OWNER;
         }
-        self.deinitBodies();
-        _ = self.unregisterExtensionsByOwner(owner_id);
-        self.slot.vtable = null;
-        self.slot.ctx = null;
-        self.slot.owner_id = 0;
+        self.cleanupActiveBackend();
         return cabi.OK;
     }
 
@@ -430,33 +459,18 @@ pub const PhysicsService = struct {
     }
 
     /// Unregisters the active Zig or C-ABI backend only if `owner_id` matches the registered owner.
-    /// Automatically cleans up all backend extensions registered under `owner_id`.
+    /// Automatically cleans up active hooks, bodies/colliders/joints/shapes, and backend extensions registered under `owner_id`.
+    /// Backend lifecycle transitions must occur at a safe scheduler point with no concurrent physics operations in flight.
     pub fn unregisterBackend(self: *PhysicsService, owner_id: u64) capabilities.PhysicsError!void {
         if (owner_id == 0) return error.InvalidBackendOwner;
-        if (self.backend) |b| {
-            if (b.owner_id != owner_id) return error.InvalidBackendOwner;
-            self.deinitBodies();
-            _ = self.unregisterExtensionsByOwner(owner_id);
-            self.backend = null;
-            if (self.slot.owner_id == owner_id and self.slot.vtable == null) {
-                self.slot.owner_id = 0;
-            }
-            return;
-        }
-        if (self.hasPluginBackend()) {
-            if (self.slot.owner_id != owner_id) return error.InvalidBackendOwner;
-            self.deinitBodies();
-            _ = self.unregisterExtensionsByOwner(owner_id);
-            self.slot.vtable = null;
-            self.slot.ctx = null;
-            self.slot.owner_id = 0;
-            return;
-        }
-        return error.MissingPhysicsBackend;
+        if (!self.hasBackend()) return error.MissingPhysicsBackend;
+        if (self.activeOwnerId() != owner_id) return error.InvalidBackendOwner;
+        self.cleanupActiveBackend();
     }
 
     /// Owner-validated atomic backend replacement: validates the new backend before
     /// tearing down the currently active backend.
+    /// Backend lifecycle transitions must occur at a safe scheduler point with no concurrent physics operations in flight.
     pub fn replaceBackend(
         self: *PhysicsService,
         expected_owner_id: u64,
@@ -569,6 +583,8 @@ pub const PhysicsService = struct {
     }
 
     /// Looks up a typed backend extension service by `name` and `version`, verifying `version` and `@sizeOf(T) <= record.size`.
+    /// Returns a temporary borrow valid only while the backend remains attached and within the same scheduler/frame lifecycle;
+    /// callers must not retain the returned pointer across backend detachment, replacement, or cross-frame boundaries.
     pub fn getExtension(self: *const PhysicsService, comptime T: type, name: []const u8, version: u32) ?*T {
         for (self.extensions.items) |ext| {
             if (std.mem.eql(u8, ext.name, name)) {

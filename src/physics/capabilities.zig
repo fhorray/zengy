@@ -132,6 +132,8 @@ pub const PhysicsError = error{
 /// Heap-allocated reference-counted liveness token shared between a physics backend
 /// and dependent extensions (e.g., character controllers) so extensions can safely check
 /// backend liveness even after the backend has been removed and freed.
+/// Backend lifecycle transitions (invalidation, unregister, replace) must occur at a safe
+/// scheduler point with no concurrent physics operations in flight.
 pub const ValidityToken = struct {
     alive: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
     ref_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(1),

@@ -1287,7 +1287,7 @@ test "Phase 1-3: Joint sync, Sleeping/BodyEnabled sync, debug lines, and EventBu
     try std.testing.expectEqual(@as(usize, 1), counts.joint);
 }
 
-test "Phase 1-3: ZengyPhysicsApi C consumer API (engine.physics.c_api/1)" {
+test "Phase 1-3: ZengyPhysicsApi C consumer API (engine.physics.c_api/2)" {
     var mock = MockBackend.init(std.testing.allocator);
     defer mock.deinit();
     mock.caps.sleeping = true;
@@ -1924,4 +1924,131 @@ test "P0-02 & P1-05: ValidityToken reference counting and invalidation" {
     tok.release();
     try std.testing.expect(!tok.isAlive());
     tok.release();
+}
+
+test "P1-02: unregisterBackend, replaceBackend, and deinit all clear active backend hooks" {
+    const HookCb = struct {
+        fn filter(_: *anyopaque, _: engine.EntityHandle, _: engine.EntityHandle) bool {
+            return true;
+        }
+        fn cFilter(_: ?*anyopaque, _: u64, _: u64) callconv(.c) bool {
+            return true;
+        }
+    };
+    var dummy: u8 = 0;
+
+    // 1. unregisterBackend clears hooks on Zig backend and resets contact_hooks.
+    {
+        var mock1 = MockBackend.init(std.testing.allocator);
+        defer mock1.deinit();
+        var svc = physics.PhysicsService.init(std.testing.allocator);
+        defer svc.deinit();
+        try svc.registerBackend(10, MockBackend.vtable(), &mock1);
+        _ = try svc.registerContactHook(100, .{ .filter_contact = HookCb.filter, .context = &dummy });
+        try std.testing.expect(mock1.hooks.filter_contact != null);
+        try std.testing.expectEqual(@as(usize, 1), svc.contact_hooks.items.len);
+
+        try svc.unregisterBackend(10);
+        try std.testing.expect(mock1.hooks.filter_contact == null);
+        try std.testing.expect(mock1.hooks.context == null);
+        try std.testing.expectEqual(@as(usize, 0), svc.contact_hooks.items.len);
+    }
+
+    // 2. replaceBackend clears hooks on old backend before attaching new backend.
+    {
+        var mock1 = MockBackend.init(std.testing.allocator);
+        defer mock1.deinit();
+        var mock2 = MockBackend.init(std.testing.allocator);
+        defer mock2.deinit();
+        var svc = physics.PhysicsService.init(std.testing.allocator);
+        defer svc.deinit();
+        try svc.registerBackend(10, MockBackend.vtable(), &mock1);
+        _ = try svc.registerContactHook(100, .{ .filter_contact = HookCb.filter, .context = &dummy });
+        try std.testing.expect(mock1.hooks.filter_contact != null);
+
+        try svc.replaceBackend(10, 20, MockBackend.vtable(), &mock2);
+        try std.testing.expect(mock1.hooks.filter_contact == null);
+        try std.testing.expect(mock1.hooks.context == null);
+        try std.testing.expect(mock2.hooks.filter_contact == null);
+        try std.testing.expectEqual(@as(usize, 0), svc.contact_hooks.items.len);
+    }
+
+    // 3. deinit clears hooks on active Zig backend.
+    {
+        var mock1 = MockBackend.init(std.testing.allocator);
+        defer mock1.deinit();
+        var svc = physics.PhysicsService.init(std.testing.allocator);
+        try svc.registerBackend(10, MockBackend.vtable(), &mock1);
+        _ = try svc.registerContactHook(100, .{ .filter_contact = HookCb.filter, .context = &dummy });
+        try std.testing.expect(mock1.hooks.filter_contact != null);
+
+        svc.deinit();
+        try std.testing.expect(mock1.hooks.filter_contact == null);
+        try std.testing.expect(mock1.hooks.context == null);
+    }
+
+    // 4. deinit and unregisterBackend clear hooks and C-ABI hook slots on active C-ABI backend.
+    {
+        var mock_c = MockBackend.init(std.testing.allocator);
+        defer mock_c.deinit();
+        const vt = physics.cabi.vtableFor(MockBackend);
+        var svc = physics.PhysicsService.init(std.testing.allocator);
+        svc.bindSlot();
+        try physics.cabi.attachPlugin(&svc.slot, 30, vt, &mock_c);
+        physics.cabi.hostSetHooks(&svc.slot, .{ .filter_contact = HookCb.cFilter, .context = &dummy });
+        try std.testing.expect(mock_c.hooks.filter_contact != null);
+        try std.testing.expect(physics.cabi.hasHooksForContext(&mock_c));
+
+        svc.deinit();
+        try std.testing.expect(mock_c.hooks.filter_contact == null);
+        try std.testing.expect(!physics.cabi.hasHooksForContext(&mock_c));
+    }
+}
+
+test "P2: permanent InvalidDescriptor errors do not queue pending_collider_retries or pending_joint_retries" {
+    var mock = MockBackend.init(std.testing.allocator);
+    defer mock.deinit();
+    mock.caps.multiple_colliders = true;
+    mock.caps.joints = true;
+
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+    try app.registerModule(physics.module());
+    try app.initialize();
+
+    const svc = app.resources.get(physics.PhysicsService).?;
+    try svc.registerBackend(718, MockBackend.vtable(), &mock);
+    defer svc.unregisterBackend(718) catch {};
+
+    const e1 = try app.world.spawn();
+    try app.world.set(e1, LocalTransform3D, .{ .translation = .{ 0, 0, 0 } });
+    try app.world.set(e1, physics.RigidBody, .{ .body_type = .dynamic });
+    try app.world.set(e1, physics.Collider, .{ .shape = .{ .sphere = .{ .radius = 1.0 } } });
+
+    const e2 = try app.world.spawn();
+    try app.world.set(e2, LocalTransform3D, .{ .translation = .{ 2, 0, 0 } });
+    try app.world.set(e2, physics.RigidBody, .{ .body_type = .dynamic });
+    try app.world.set(e2, physics.Collider, .{ .shape = .{ .sphere = .{ .radius = 1.0 } } });
+
+    const je = try app.world.spawn();
+    try app.world.set(je, physics.Joint, .{
+        .body_a = e1,
+        .body_b = e2,
+        .kind = .{ .distance = .{ .min_distance = 1.0, .max_distance = 3.0 } },
+    });
+
+    try app.tickFixed();
+
+    // Invalid collider radius triggers error.InvalidDescriptor -> must not queue retry.
+    try app.world.set(e1, physics.Collider, .{ .shape = .{ .sphere = .{ .radius = -1.0 } } });
+    // Invalid joint min_distance > max_distance triggers error.InvalidDescriptor -> must not queue retry.
+    try app.world.set(je, physics.Joint, .{
+        .body_a = e1,
+        .body_b = e2,
+        .kind = .{ .distance = .{ .min_distance = 5.0, .max_distance = 1.0 } },
+    });
+    try app.tickFixed();
+
+    try std.testing.expect(!svc.pending_collider_retries.contains(e1));
+    try std.testing.expect(!svc.pending_joint_retries.contains(je));
 }

@@ -678,6 +678,10 @@ pub fn attachPlugin(slot: *Slot, owner_id: u64, vt: *const Backend, ctx: *anyopa
 /// Detaches a C-ABI plugin backend only if `owner_id` matches the active owner.
 pub fn detachPlugin(slot: *Slot, owner_id: u64) bool {
     if (owner_id == 0 or slot.owner_id != owner_id) return false;
+    if (slot.detach_fn) |fn_detach| {
+        const hctx = slot.host_ctx orelse return false;
+        return fn_detach(hctx, owner_id) == OK;
+    }
     if (slot.vtable) |vt| {
         if (slot.ctx) |ctx| {
             if (vt.set_hooks) |set_hooks_fn| {
@@ -686,10 +690,6 @@ pub fn detachPlugin(slot: *Slot, owner_id: u64) bool {
             }
             clearHooksForContext(ctx);
         }
-    }
-    if (slot.detach_fn) |fn_detach| {
-        const hctx = slot.host_ctx orelse return false;
-        return fn_detach(hctx, owner_id) == OK;
     }
     slot.vtable = null;
     slot.ctx = null;

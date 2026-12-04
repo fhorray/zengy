@@ -72,6 +72,10 @@ fn normalizeLockedAxes(rb: components.RigidBody, axes: components.LockedAxes) co
     return out;
 }
 
+fn isTransientRetryError(err: anyerror) bool {
+    return err != error.InvalidDescriptor and err != error.InvalidBodyHandle;
+}
+
 fn collectDirtyEntities(ctx: *engine.SystemContext, comptime T: type, set: *std.AutoHashMapUnmanaged(engine.EntityHandle, void), allocator: std.mem.Allocator) !void {
     var q = try ctx.query(.{ .read = .{T}, .changed = .{T} });
     defer q.deinit();
@@ -378,9 +382,14 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                         svc.setBodyVelocityInternal(body_id, saved_vel) catch {
                             ctx.diagnostics.log(.warn, "physics", "failed to restore velocity after collider rebuild") catch {};
                         };
-                    } else |_| {
-                        try svc.pending_collider_retries.put(svc.allocator, e, {});
-                        ctx.diagnostics.log(.warn, "physics", "transactional collider rebuild failed; preserving existing body and queuing retry") catch {};
+                    } else |err| {
+                        if (isTransientRetryError(err)) {
+                            try svc.pending_collider_retries.put(svc.allocator, e, {});
+                            ctx.diagnostics.log(.warn, "physics", "transactional collider rebuild failed; preserving existing body and queuing retry") catch {};
+                        } else {
+                            _ = svc.pending_collider_retries.remove(e);
+                            ctx.diagnostics.log(.warn, "physics", "transactional collider rebuild failed with permanent error; skipping retry") catch {};
+                        }
                     }
                 } else {
                     // Collider removed: tear down body and wait for Collider re-attachment.
@@ -399,9 +408,14 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                         if (ctx.world.getConst(e, components.Collider)) |col| {
                             if (svc.updateColliderInternal(cid, buildColliderUpdate(ctx.world, e, col.*))) |_| {
                                 _ = svc.pending_collider_retries.remove(e);
-                            } else |_| {
-                                try svc.pending_collider_retries.put(svc.allocator, e, {});
-                                ctx.diagnostics.log(.warn, "physics", "updateCollider failed; queuing retry") catch {};
+                            } else |err| {
+                                if (isTransientRetryError(err)) {
+                                    try svc.pending_collider_retries.put(svc.allocator, e, {});
+                                    ctx.diagnostics.log(.warn, "physics", "updateCollider failed; queuing retry") catch {};
+                                } else {
+                                    _ = svc.pending_collider_retries.remove(e);
+                                    ctx.diagnostics.log(.warn, "physics", "updateCollider failed with permanent error; skipping retry") catch {};
+                                }
                             }
                         }
                     }
@@ -551,9 +565,14 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                     if (collider_dirty.contains(ce)) {
                         if (svc.updateColliderInternal(cid, buildColliderUpdate(ctx.world, ce, col.*))) |_| {
                             _ = svc.pending_collider_retries.remove(ce);
-                        } else |_| {
-                            try svc.pending_collider_retries.put(svc.allocator, ce, {});
-                            ctx.diagnostics.log(.warn, "physics", "updateCollider failed on child collider; queuing retry") catch {};
+                        } else |err| {
+                            if (isTransientRetryError(err)) {
+                                try svc.pending_collider_retries.put(svc.allocator, ce, {});
+                                ctx.diagnostics.log(.warn, "physics", "updateCollider failed on child collider; queuing retry") catch {};
+                            } else {
+                                _ = svc.pending_collider_retries.remove(ce);
+                                ctx.diagnostics.log(.warn, "physics", "updateCollider failed on child collider with permanent error; skipping retry") catch {};
+                            }
                         }
                     }
                     continue;
@@ -594,9 +613,14 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                                 try ctx.commands.set(je, components.PhysicsJointHandle, new_jh);
                             }
                         }
-                    } else |_| {
-                        try svc.pending_joint_retries.put(svc.allocator, je, {});
-                        ctx.diagnostics.log(.warn, "physics", "updateJoint failed; queuing retry") catch {};
+                    } else |err| {
+                        if (isTransientRetryError(err)) {
+                            try svc.pending_joint_retries.put(svc.allocator, je, {});
+                            ctx.diagnostics.log(.warn, "physics", "updateJoint failed; queuing retry") catch {};
+                        } else {
+                            _ = svc.pending_joint_retries.remove(je);
+                            ctx.diagnostics.log(.warn, "physics", "updateJoint failed with permanent error; skipping retry") catch {};
+                        }
                     }
                 }
                 continue;
