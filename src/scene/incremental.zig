@@ -54,6 +54,16 @@ pub const GlobalTransform3D = struct {
     m: [16]f32 = identity4,
 };
 
+/// Optional presentation-only world-space 3D matrix (e.g. from physics interpolation)
+/// preferred by renderers over `GlobalTransform3D` without coupling rendering to physics.
+pub const PresentationTransform3D = struct {
+    m: [16]f32 = identity4,
+
+    pub fn fromPosRotScale(pos: [3]f32, rot: [4]f32, scale: [3]f32) PresentationTransform3D {
+        return .{ .m = trs4(.{ .translation = pos, .rotation = rot, .scale = scale }) };
+    }
+};
+
 pub const identity4: [16]f32 = .{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
 
 /// Column-major `a * b` (apply `b` first).

@@ -646,6 +646,7 @@ pub fn main() !void {
     try app.addSystem(.{
         .name = "visual_physics.update",
         .stage = .update,
+        .after_sets = &.{physics.SetInterpolate.name},
         .run = updateVisualPhysicsSystem,
     });
     try app.addSystem(.{

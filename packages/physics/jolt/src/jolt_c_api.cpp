@@ -10,6 +10,7 @@
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
+#include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/CastResult.h>
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
@@ -283,10 +284,14 @@ uint64_t jolt_world_create_body(
     float gravity_scale,
     uint8_t lock_axes_mask,
     bool lock_rotation,
+    bool can_sleep,
+    bool ccd,
     uint8_t shape_kind,
     float dim0,
     float dim1,
     float dim2,
+    const float local_pos[3],
+    const float local_rot[4],
     float friction,
     float restitution,
     bool is_sensor,
@@ -302,6 +307,20 @@ uint64_t jolt_world_create_body(
         shape = new CapsuleShape(std::max(0.01f, dim1), std::max(0.01f, dim0));
     } else {
         shape = new BoxShape(Vec3(std::max(0.01f, dim0), std::max(0.01f, dim1), std::max(0.01f, dim2)));
+    }
+
+    if (local_pos && local_rot) {
+        Quat lq = normalize_quat(local_rot);
+        bool has_offset = (local_pos[0] != 0.0f || local_pos[1] != 0.0f || local_pos[2] != 0.0f ||
+                           std::abs(lq.GetX()) > 1e-5f || std::abs(lq.GetY()) > 1e-5f ||
+                           std::abs(lq.GetZ()) > 1e-5f || std::abs(lq.GetW() - 1.0f) > 1e-5f);
+        if (has_offset) {
+            RotatedTranslatedShapeSettings rt_settings(Vec3(local_pos[0], local_pos[1], local_pos[2]), lq, shape);
+            ShapeSettings::ShapeResult res = rt_settings.Create();
+            if (res.IsValid()) {
+                shape = res.Get();
+            }
+        }
     }
 
     EMotionType motion = EMotionType::Dynamic;
@@ -325,6 +344,8 @@ uint64_t jolt_world_create_body(
     );
     settings.mUserData = entity_u64;
     settings.mAllowDynamicOrKinematic = true;
+    settings.mAllowSleeping = can_sleep;
+    settings.mMotionQuality = ccd ? EMotionQuality::LinearCast : EMotionQuality::Discrete;
     settings.mFriction = friction;
     settings.mRestitution = restitution;
     settings.mIsSensor = is_sensor;

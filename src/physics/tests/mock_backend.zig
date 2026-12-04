@@ -36,6 +36,8 @@ const PairKey = struct {
 const ActivePairInfo = struct {
     entity_a: engine.EntityHandle,
     entity_b: engine.EntityHandle,
+    collider_entity_a: engine.EntityHandle,
+    collider_entity_b: engine.EntityHandle,
 };
 
 pub const MockBackend = struct {
@@ -127,6 +129,12 @@ pub const MockBackend = struct {
         return cbDrainEvents(self, out_events);
     }
 
+    pub fn clearEvents(self: *MockBackend) usize {
+        const dropped = self.pending_events.items.len;
+        self.pending_events.clearRetainingCapacity();
+        return dropped;
+    }
+
     pub fn liveBodyCount(self: *const MockBackend) usize {
         return self.bodies.count();
     }
@@ -206,6 +214,8 @@ pub const MockBackend = struct {
                 self.pending_events.append(self.allocator, .{
                     .entity_a = entry.value_ptr.entity_a,
                     .entity_b = entry.value_ptr.entity_b,
+                    .collider_entity_a = entry.value_ptr.collider_entity_a,
+                    .collider_entity_b = entry.value_ptr.collider_entity_b,
                     .phase = .ended,
                     .is_sensor = pk.is_sensor,
                 }) catch {};
@@ -384,11 +394,17 @@ pub const MockBackend = struct {
                         }
 
                         const is_sensor = bounds_a.is_sensor or bounds_b.is_sensor;
+                        const col_a_ent = if (col_a.desc.entity.index != 0) col_a.desc.entity else ba.entity;
+                        const col_b_ent = if (col_b.desc.entity.index != 0) col_b.desc.entity else bb.entity;
                         const sensor_ent = if (bounds_a.is_sensor) ba.entity else bb.entity;
                         const other_ent = if (bounds_a.is_sensor) bb.entity else ba.entity;
+                        const sensor_col = if (bounds_a.is_sensor) col_a_ent else col_b_ent;
+                        const other_col = if (bounds_a.is_sensor) col_b_ent else col_a_ent;
                         const info: ActivePairInfo = .{
                             .entity_a = if (is_sensor) sensor_ent else ba.entity,
                             .entity_b = if (is_sensor) other_ent else bb.entity,
+                            .collider_entity_a = if (is_sensor) sensor_col else col_a_ent,
+                            .collider_entity_b = if (is_sensor) other_col else col_b_ent,
                         };
                         const pkey: PairKey = .{ .a = id_a, .b = id_b, .is_sensor = is_sensor };
                         const first_this_step = !current_pairs.contains(pkey);
@@ -408,6 +424,8 @@ pub const MockBackend = struct {
                             try self.pending_events.append(self.allocator, .{
                                 .entity_a = info.entity_a,
                                 .entity_b = info.entity_b,
+                                .collider_entity_a = info.collider_entity_a,
+                                .collider_entity_b = info.collider_entity_b,
                                 .phase = .started,
                                 .normal = .{ 0, 1, 0 },
                                 .is_sensor = is_sensor,
@@ -426,6 +444,8 @@ pub const MockBackend = struct {
                 try self.pending_events.append(self.allocator, .{
                     .entity_a = entry.value_ptr.entity_a,
                     .entity_b = entry.value_ptr.entity_b,
+                    .collider_entity_a = entry.value_ptr.collider_entity_a,
+                    .collider_entity_b = entry.value_ptr.collider_entity_b,
                     .phase = .ended,
                     .is_sensor = pk.is_sensor,
                 });
@@ -471,16 +491,46 @@ pub const MockBackend = struct {
     }
 
     fn cbRaycast(ctx: *anyopaque, desc: physics.RaycastDesc) ?physics.RaycastHit {
-        var single: [1]physics.RaycastHit = undefined;
-        const res = cbRaycastAll(ctx, desc, &single);
-        if (res.count == 0) return null;
-        return single[0];
+        const self: *const MockBackend = @ptrCast(@alignCast(ctx));
+        var best: ?physics.RaycastHit = null;
+
+        var it = self.bodies.valueIterator();
+        while (it.next()) |b| {
+            if (desc.filter.exclude_entity) |ex| {
+                if (std.meta.eql(ex, b.entity)) continue;
+            }
+            var cit = self.colliders.valueIterator();
+            while (cit.next()) |col| {
+                if (col.body_id != b.id) continue;
+                const bounds = colliderBounds(b.*, col.*);
+                if (!desc.filter.include_sensors and bounds.is_sensor) continue;
+                if ((bounds.layers.memberships & desc.filter.layers) == 0) continue;
+
+                if (intersectRayAabb(desc.origin, desc.direction, desc.max_distance, bounds.min, bounds.max)) |hit| {
+                    if (best == null or hit.dist < best.?.distance) {
+                        const col_ent = if (col.desc.entity.index != 0) col.desc.entity else b.entity;
+                        best = .{
+                            .entity = b.entity,
+                            .collider_entity = col_ent,
+                            .distance = hit.dist,
+                            .point = .{
+                                desc.origin[0] + desc.direction[0] * hit.dist,
+                                desc.origin[1] + desc.direction[1] * hit.dist,
+                                desc.origin[2] + desc.direction[2] * hit.dist,
+                            },
+                            .normal = hit.normal,
+                        };
+                    }
+                }
+            }
+        }
+        return best;
     }
 
     fn cbRaycastAll(ctx: *anyopaque, desc: physics.RaycastDesc, out_hits: []physics.RaycastHit) physics.RaycastAllResult {
         const self: *const MockBackend = @ptrCast(@alignCast(ctx));
-        var hits_buf: [128]physics.RaycastHit = undefined;
         var total: usize = 0;
+        var written: usize = 0;
 
         var it = self.bodies.valueIterator();
         while (it.next()) |b| {
@@ -497,8 +547,10 @@ pub const MockBackend = struct {
 
                 if (intersectRayAabb(desc.origin, desc.direction, desc.max_distance, bounds.min, bounds.max)) |hit| {
                     if (best_hit == null or hit.dist < best_hit.?.distance) {
+                        const col_ent = if (col.desc.entity.index != 0) col.desc.entity else b.entity;
                         best_hit = .{
                             .entity = b.entity,
+                            .collider_entity = col_ent,
                             .distance = hit.dist,
                             .point = .{
                                 desc.origin[0] + desc.direction[0] * hit.dist,
@@ -511,22 +563,31 @@ pub const MockBackend = struct {
                 }
             }
             if (best_hit) |bh| {
-                if (total < hits_buf.len) {
-                    hits_buf[total] = bh;
-                }
                 total += 1;
+                if (out_hits.len > 0) {
+                    if (written < out_hits.len) {
+                        out_hits[written] = bh;
+                        written += 1;
+                        // Keep `out_hits[0..written]` sorted by ascending distance.
+                        var k = written - 1;
+                        while (k > 0 and out_hits[k].distance < out_hits[k - 1].distance) : (k -= 1) {
+                            const tmp = out_hits[k - 1];
+                            out_hits[k - 1] = out_hits[k];
+                            out_hits[k] = tmp;
+                        }
+                    } else if (bh.distance < out_hits[written - 1].distance) {
+                        out_hits[written - 1] = bh;
+                        var k = written - 1;
+                        while (k > 0 and out_hits[k].distance < out_hits[k - 1].distance) : (k -= 1) {
+                            const tmp = out_hits[k - 1];
+                            out_hits[k - 1] = out_hits[k];
+                            out_hits[k] = tmp;
+                        }
+                    }
+                }
             }
         }
 
-        const usable = @min(total, hits_buf.len);
-        std.mem.sort(physics.RaycastHit, hits_buf[0..usable], {}, struct {
-            fn lessThan(_: void, a: physics.RaycastHit, b: physics.RaycastHit) bool {
-                return a.distance < b.distance;
-            }
-        }.lessThan);
-
-        const written = @min(usable, out_hits.len);
-        for (0..written) |i| out_hits[i] = hits_buf[i];
         return .{
             .count = written,
             .truncated = total > out_hits.len,

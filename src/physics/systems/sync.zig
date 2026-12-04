@@ -59,6 +59,16 @@ fn isUnitScale(scale: [3]f32) bool {
         @abs(scale[2] - 1.0) <= 1e-3;
 }
 
+fn normalizeLockedAxes(rb: components.RigidBody, axes: components.LockedAxes) components.LockedAxes {
+    var out = axes;
+    if (rb.lock_rotation) {
+        out.lock_rotation_x = true;
+        out.lock_rotation_y = true;
+        out.lock_rotation_z = true;
+    }
+    return out;
+}
+
 fn collectDirtyEntities(ctx: *engine.SystemContext, comptime T: type, set: *std.AutoHashMapUnmanaged(engine.EntityHandle, void), allocator: std.mem.Allocator) !void {
     var q = try ctx.query(.{ .read = .{T}, .changed = .{T} });
     defer q.deinit();
@@ -160,12 +170,15 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
         const xf = row.read(LocalTransform3D);
         const e = row.entity;
 
-        if (svc.failed_entities.get(e)) |fail_epoch| {
-            if (fail_epoch == svc.backend_epoch and ctx.world.has(e, components.PhysicsBodyHandle)) continue;
+        if (svc.failed_entities.get(e)) |rec| {
+            const recovered = switch (rec.reason) {
+                .waiting_for_collider => ctx.world.has(e, components.Collider),
+                .invalid_hierarchy_or_scale, .invalid_descriptor => body_dirty.contains(e) or collider_dirty.contains(e) or pose_dirty.contains(e),
+                .backend_failure => false,
+            };
+            if (!recovered and rec.epoch == svc.backend_epoch and ctx.world.has(e, components.PhysicsBodyHandle)) continue;
             _ = svc.failed_entities.remove(e);
-        }
-
-        if (ctx.world.getConst(e, components.PhysicsBodyHandle)) |h| {
+        } else if (ctx.world.getConst(e, components.PhysicsBodyHandle)) |h| {
             if (h.epoch == svc.backend_epoch and h.id == components.PhysicsBodyHandle.failed_id) continue;
         }
 
@@ -174,7 +187,16 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
             // Reject unsupported hierarchy or non-unit scale explicitly rather than creating misaligned bodies.
             if (ctx.world.has(e, scene.Parent) or !isUnitScale(xf.scale)) {
                 ctx.diagnostics.log(.warn, "physics", "RigidBody entity has Parent or non-unit scale (unsupported in Phase 1); skipped") catch {};
-                try svc.failed_entities.put(svc.allocator, e, svc.backend_epoch);
+                try svc.failed_entities.put(svc.allocator, e, .{ .epoch = svc.backend_epoch, .reason = .invalid_hierarchy_or_scale });
+                try ctx.commands.set(e, components.PhysicsBodyHandle, .{
+                    .id = components.PhysicsBodyHandle.failed_id,
+                    .epoch = svc.backend_epoch,
+                });
+                continue;
+            }
+
+            if (!separate_colliders and !ctx.world.has(e, components.Collider)) {
+                try svc.failed_entities.put(svc.allocator, e, .{ .epoch = svc.backend_epoch, .reason = .waiting_for_collider });
                 try ctx.commands.set(e, components.PhysicsBodyHandle, .{
                     .id = components.PhysicsBodyHandle.failed_id,
                     .epoch = svc.backend_epoch,
@@ -184,7 +206,7 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
 
             const mass_props = if (ctx.world.getConst(e, components.MassProperties)) |m| m.* else components.MassProperties{};
             const grav_scale = if (ctx.world.getConst(e, components.GravityScale)) |g| g.* else components.GravityScale{};
-            const locked_axes = if (ctx.world.getConst(e, components.LockedAxes)) |l| l.* else components.LockedAxes{};
+            const locked_axes = normalizeLockedAxes(rb.*, if (ctx.world.getConst(e, components.LockedAxes)) |l| l.* else components.LockedAxes{});
             const ccd = if (ctx.world.getConst(e, components.Ccd)) |c| c.enabled else false;
             const col_desc: ?interface.ColliderDesc = if (!separate_colliders) blk: {
                 break :blk if (ctx.world.getConst(e, components.Collider)) |c| buildColliderDesc(ctx.world, e, c.*) else null;
@@ -199,9 +221,10 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                 .locked_axes = locked_axes,
                 .ccd = ccd,
                 .initial_collider = col_desc,
-            }) catch {
-                ctx.diagnostics.log(.warn, "physics", "createBody failed; entity skipped until PhysicsBodyHandle is removed") catch {};
-                try svc.failed_entities.put(svc.allocator, e, svc.backend_epoch);
+            }) catch |err| {
+                ctx.diagnostics.log(.warn, "physics", "createBody failed; entity skipped until recovered or PhysicsBodyHandle is removed") catch {};
+                const reason: physics_world.FailureReason = if (err == error.InvalidDescriptor) .invalid_descriptor else .backend_failure;
+                try svc.failed_entities.put(svc.allocator, e, .{ .epoch = svc.backend_epoch, .reason = reason });
                 try ctx.commands.set(e, components.PhysicsBodyHandle, .{
                     .id = components.PhysicsBodyHandle.failed_id,
                     .epoch = svc.backend_epoch,
@@ -242,7 +265,7 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
             if (ctx.world.has(e, scene.Parent) or !isUnitScale(xf.scale)) {
                 ctx.diagnostics.log(.warn, "physics", "RigidBody entity gained Parent or non-unit scale at runtime; body destroyed") catch {};
                 svc.destroyBodyInternal(body_id);
-                try svc.failed_entities.put(svc.allocator, e, svc.backend_epoch);
+                try svc.failed_entities.put(svc.allocator, e, .{ .epoch = svc.backend_epoch, .reason = .invalid_hierarchy_or_scale });
                 try ctx.commands.set(e, components.PhysicsBodyHandle, .{
                     .id = components.PhysicsBodyHandle.failed_id,
                     .epoch = svc.backend_epoch,
@@ -253,51 +276,47 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
             // For backends without separate colliders (e.g. Jolt), rebuild the body transactionally
             // when collider or collider-material/layer/sensor components change or are removed.
             if (!separate_colliders and collider_dirty.contains(e)) {
-                const saved_pose = svc.getBodyPoseInternal(body_id) orelse interface.BodyPose{
-                    .pos = xf.translation,
-                    .rot = xf.rotation,
-                };
-                const saved_vel = svc.getBodyVelocityInternal(body_id) orelse
-                    (if (ctx.world.getConst(e, components.Velocity)) |v| v.* else components.Velocity{});
-                const mass_props = if (ctx.world.getConst(e, components.MassProperties)) |m| m.* else components.MassProperties{};
-                const grav_scale = if (ctx.world.getConst(e, components.GravityScale)) |g| g.* else components.GravityScale{};
-                const locked_axes = if (ctx.world.getConst(e, components.LockedAxes)) |l| l.* else components.LockedAxes{};
-                const ccd = if (ctx.world.getConst(e, components.Ccd)) |c| c.enabled else false;
-                const col_desc: ?interface.ColliderDesc = if (ctx.world.getConst(e, components.Collider)) |c|
-                    buildColliderDesc(ctx.world, e, c.*)
-                else
-                    null;
+                if (ctx.world.getConst(e, components.Collider)) |col| {
+                    const saved_pose = svc.getBodyPoseInternal(body_id) orelse interface.BodyPose{
+                        .pos = xf.translation,
+                        .rot = xf.rotation,
+                    };
+                    const saved_vel = svc.getBodyVelocityInternal(body_id) orelse
+                        (if (ctx.world.getConst(e, components.Velocity)) |v| v.* else components.Velocity{});
+                    const mass_props = if (ctx.world.getConst(e, components.MassProperties)) |m| m.* else components.MassProperties{};
+                    const grav_scale = if (ctx.world.getConst(e, components.GravityScale)) |g| g.* else components.GravityScale{};
+                    const locked_axes = normalizeLockedAxes(rb.*, if (ctx.world.getConst(e, components.LockedAxes)) |l| l.* else components.LockedAxes{});
+                    const ccd = if (ctx.world.getConst(e, components.Ccd)) |c| c.enabled else false;
 
-                const new_desc: interface.BodyDesc = .{
-                    .pose = saved_pose,
-                    .entity = e,
-                    .body = rb.*,
-                    .mass_properties = mass_props,
-                    .gravity_scale = grav_scale,
-                    .locked_axes = locked_axes,
-                    .ccd = ccd,
-                    .initial_collider = col_desc,
-                };
+                    const new_desc: interface.BodyDesc = .{
+                        .pose = saved_pose,
+                        .entity = e,
+                        .body = rb.*,
+                        .mass_properties = mass_props,
+                        .gravity_scale = grav_scale,
+                        .locked_axes = locked_axes,
+                        .ccd = ccd,
+                        .initial_collider = buildColliderDesc(ctx.world, e, col.*),
+                    };
 
-                if (validation.validateBodyDesc(new_desc)) {
-                    svc.destroyBodyInternal(body_id);
-                    if (svc.createBody(new_desc)) |new_handle| {
+                    if (svc.replaceBodyInternal(body_id, new_desc)) |new_handle| {
                         body_id = new_handle.id;
                         try ctx.commands.set(e, components.PhysicsBodyHandle, new_handle);
                         svc.setBodyVelocityInternal(body_id, saved_vel) catch {
                             ctx.diagnostics.log(.warn, "physics", "failed to restore velocity after collider rebuild") catch {};
                         };
                     } else |_| {
-                        ctx.diagnostics.log(.warn, "physics", "createBody failed during transactional collider rebuild") catch {};
-                        try svc.failed_entities.put(svc.allocator, e, svc.backend_epoch);
-                        try ctx.commands.set(e, components.PhysicsBodyHandle, .{
-                            .id = components.PhysicsBodyHandle.failed_id,
-                            .epoch = svc.backend_epoch,
-                        });
-                        continue;
+                        ctx.diagnostics.log(.warn, "physics", "transactional collider rebuild failed; preserving existing body") catch {};
                     }
-                } else |_| {
-                    ctx.diagnostics.log(.warn, "physics", "invalid collider update; keeping existing body") catch {};
+                } else {
+                    // Collider removed: tear down body and wait for Collider re-attachment.
+                    svc.destroyBodyInternal(body_id);
+                    try svc.failed_entities.put(svc.allocator, e, .{ .epoch = svc.backend_epoch, .reason = .waiting_for_collider });
+                    try ctx.commands.set(e, components.PhysicsBodyHandle, .{
+                        .id = components.PhysicsBodyHandle.failed_id,
+                        .epoch = svc.backend_epoch,
+                    });
+                    continue;
                 }
             } else if (separate_colliders) {
                 // Attach or update primary collider on the body entity.
@@ -331,7 +350,7 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
             if (has_body_edit) {
                 const mass_props = if (ctx.world.getConst(e, components.MassProperties)) |m| m.* else components.MassProperties{};
                 const grav_scale = if (ctx.world.getConst(e, components.GravityScale)) |g| g.* else components.GravityScale{};
-                const locked_axes = if (ctx.world.getConst(e, components.LockedAxes)) |l| l.* else components.LockedAxes{};
+                const locked_axes = normalizeLockedAxes(rb.*, if (ctx.world.getConst(e, components.LockedAxes)) |l| l.* else components.LockedAxes{});
                 const ccd = if (ctx.world.getConst(e, components.Ccd)) |c| c.enabled else false;
                 svc.updateBodyInternal(body_id, .{
                     .body_type = rb.body_type,
@@ -357,13 +376,19 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
             }
 
             if (rb.body_type == .kinematic) {
-                svc.setKinematicTargetInternal(body_id, .{ .pos = xf.translation, .rot = xf.rotation }, ctx.fixedDeltaSeconds()) catch {
-                    ctx.diagnostics.log(.warn, "physics", "setKinematicTarget failed") catch {};
-                };
-                if (ctx.world.getConst(e, components.Velocity)) |vel| {
-                    svc.setBodyVelocityInternal(body_id, vel.*) catch {
-                        ctx.diagnostics.log(.warn, "physics", "setBodyVelocity failed on kinematic body") catch {};
-                    };
+                switch (rb.kinematic_mode) {
+                    .position_based => {
+                        svc.setKinematicTargetInternal(body_id, .{ .pos = xf.translation, .rot = xf.rotation }, ctx.fixedDeltaSeconds()) catch {
+                            ctx.diagnostics.log(.warn, "physics", "setKinematicTarget failed") catch {};
+                        };
+                    },
+                    .velocity_based => {
+                        if (ctx.world.getConst(e, components.Velocity)) |vel| {
+                            svc.setBodyVelocityInternal(body_id, vel.*) catch {
+                                ctx.diagnostics.log(.warn, "physics", "setBodyVelocity failed on kinematic body") catch {};
+                            };
+                        }
+                    },
                 }
                 continue;
             }
@@ -551,7 +576,12 @@ pub fn physicsEventsSystem(ctx: *engine.SystemContext) !void {
             });
             switch (ev.phase) {
                 .started => if (ev.is_sensor) {
-                    const se: events.SensorEntered = .{ .sensor = ev.entity_a, .other = ev.entity_b };
+                    const se: events.SensorEntered = .{
+                        .sensor = ev.entity_a,
+                        .other = ev.entity_b,
+                        .sensor_collider = ev.collider_entity_a,
+                        .other_collider = ev.collider_entity_b,
+                    };
                     try ctx.events.post(.{
                         .name = "physics.sensor_entered",
                         .payload = std.mem.asBytes(&se),
@@ -561,6 +591,8 @@ pub fn physicsEventsSystem(ctx: *engine.SystemContext) !void {
                     const cs: events.CollisionStarted = .{
                         .entity_a = ev.entity_a,
                         .entity_b = ev.entity_b,
+                        .collider_entity_a = ev.collider_entity_a,
+                        .collider_entity_b = ev.collider_entity_b,
                         .normal = ev.normal,
                         .impulse = ev.impulse,
                     };
@@ -571,7 +603,12 @@ pub fn physicsEventsSystem(ctx: *engine.SystemContext) !void {
                     });
                 },
                 .ended => if (ev.is_sensor) {
-                    const se: events.SensorExited = .{ .sensor = ev.entity_a, .other = ev.entity_b };
+                    const se: events.SensorExited = .{
+                        .sensor = ev.entity_a,
+                        .other = ev.entity_b,
+                        .sensor_collider = ev.collider_entity_a,
+                        .other_collider = ev.collider_entity_b,
+                    };
                     try ctx.events.post(.{
                         .name = "physics.sensor_exited",
                         .payload = std.mem.asBytes(&se),
@@ -581,6 +618,8 @@ pub fn physicsEventsSystem(ctx: *engine.SystemContext) !void {
                     const ce: events.CollisionEnded = .{
                         .entity_a = ev.entity_a,
                         .entity_b = ev.entity_b,
+                        .collider_entity_a = ev.collider_entity_a,
+                        .collider_entity_b = ev.collider_entity_b,
                     };
                     try ctx.events.post(.{
                         .name = "physics.collision_ended",
@@ -594,12 +633,18 @@ pub fn physicsEventsSystem(ctx: *engine.SystemContext) !void {
     }
     if (batch == 16 and last_full) {
         svc.tick_events_overflowed = true;
-        // Drain remaining queued events so they do not stall or leak across ticks, counting dropped ones.
-        while (true) {
-            const extra = @min(svc.drainEvents(&buf), buf.len);
-            if (extra == 0) break;
-            svc.dropped_tick_events += extra;
-            if (extra < buf.len) break;
+        // Prefer O(1) backend queue clear; otherwise cap discard batches so a buggy backend cannot hang the frame.
+        if (svc.clearEvents()) |dropped| {
+            svc.dropped_tick_events += dropped;
+        } else {
+            const max_discard_batches: usize = 64;
+            var d: usize = 0;
+            while (d < max_discard_batches) : (d += 1) {
+                const extra = @min(svc.drainEvents(&buf), buf.len);
+                if (extra == 0) break;
+                svc.dropped_tick_events += extra;
+                if (extra < buf.len) break;
+            }
         }
         ctx.diagnostics.log(.warn, "physics", "physics event drain hit 16-batch cap; excess events dropped") catch {};
     }
@@ -610,6 +655,7 @@ pub fn physicsHookAnchorSystem(_: *engine.SystemContext) !void {}
 
 /// Computes visually interpolated poses in `PhysicsInterpolation.interpolated_pos/rot` during `.update`
 /// using the scheduler's accumulator fraction `ctx.fixedAlpha()`, without overwriting `LocalTransform3D`.
+/// Also updates `scene.incremental.PresentationTransform3D` when present so renderers use the interpolated pose.
 pub fn physicsInterpolateSystem(ctx: *engine.SystemContext) !void {
     const svc = ctx.resources.get(physics_world.PhysicsService) orelse return;
     if (!svc.hasBackend() or !svc.config.interpolation) return;
@@ -635,5 +681,9 @@ pub fn physicsInterpolateSystem(ctx: *engine.SystemContext) !void {
         );
         interp.interpolated_pos = pose.pos;
         interp.interpolated_rot = pose.rot;
+        if (ctx.world.get(row.entity, scene.incremental.PresentationTransform3D)) |pt| {
+            const scale = if (ctx.world.getConst(row.entity, LocalTransform3D)) |lxf| lxf.scale else [3]f32{ 1, 1, 1 };
+            pt.* = scene.incremental.PresentationTransform3D.fromPosRotScale(pose.pos, pose.rot, scale);
+        }
     }
 }

@@ -28,6 +28,7 @@ fn buildModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
 
     _ = try app.registerComponent(LocalTransform3D);
+    _ = try app.registerComponent(scene.incremental.PresentationTransform3D);
     _ = try app.registerComponent(scene.Parent);
     _ = try app.registerComponent(components.RigidBody);
     _ = try app.registerComponent(components.Collider);
@@ -171,8 +172,8 @@ fn buildModule(raw_app: *anyopaque) !void {
         .name = "physics.interpolate",
         .sets = &.{sync.SetInterpolate.name},
         .stage = .update,
-        .reads = accessPair(.{ components.RigidBody, components.PhysicsBodyHandle }, .{physics_world.PhysicsService}),
-        .writes = engine.access.components(.{components.PhysicsInterpolation}),
+        .reads = accessPair(.{ components.RigidBody, components.PhysicsBodyHandle, LocalTransform3D }, .{physics_world.PhysicsService}),
+        .writes = engine.access.components(.{ components.PhysicsInterpolation, scene.incremental.PresentationTransform3D }),
         .run = sync.physicsInterpolateSystem,
     });
 }

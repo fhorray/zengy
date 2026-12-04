@@ -13,9 +13,18 @@ pub const RigidBodyType = enum {
     kinematic,
 };
 
+/// Control authority for kinematic rigid bodies.
+pub const KinematicMode = enum {
+    /// Drives motion from `LocalTransform3D` via `set_kinematic_target` (or `set_pose`).
+    position_based,
+    /// Drives motion from `Velocity` without overwriting velocity from transform targets.
+    velocity_based,
+};
+
 /// Rigid body dynamics configuration attached to an entity.
 pub const RigidBody = struct {
     body_type: RigidBodyType = .dynamic,
+    kinematic_mode: KinematicMode = .position_based,
     linear_damping: f32 = 0.0,
     angular_damping: f32 = 0.05,
     can_sleep: bool = true,

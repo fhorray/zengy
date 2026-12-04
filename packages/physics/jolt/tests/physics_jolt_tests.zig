@@ -248,3 +248,79 @@ test "JoltBackend static -> dynamic transition, CollisionLayers contact filterin
     try svc.step(1.0 / 60.0);
     try std.testing.expectApproxEqAbs(@as(f32, 2.0), (try svc.getPoseHandle(h_kin)).?.pos[1], 0.05);
 }
+
+test "JoltBackend ECS integration: KinematicMode, lock_rotation persistence, CCD on creation, and Collider local offset" {
+    const LocalTransform3D = physics.LocalTransform3D;
+
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+    try app.registerModule(physics.module());
+    try app.registerModule(physics_jolt.module());
+    try app.initialize();
+
+    const svc = app.resources.get(physics.PhysicsService).?;
+
+    // P1-06: Collider local_translation offset shifts shape in Jolt.
+    const offset_ent = try app.world.spawn();
+    try app.world.set(offset_ent, LocalTransform3D, .{ .translation = .{ 0, 0, 0 } });
+    try app.world.set(offset_ent, physics.RigidBody, .{ .body_type = .static });
+    try app.world.set(offset_ent, physics.Collider, .{
+        .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } },
+        .local_translation = .{ 4.0, 0.0, 0.0 },
+    });
+
+    // P1-03: Kinematic position_based with Velocity{0} component still moves via MoveKinematic.
+    const kin_ent = try app.world.spawn();
+    try app.world.set(kin_ent, LocalTransform3D, .{ .translation = .{ 10, 0, 0 } });
+    try app.world.set(kin_ent, physics.RigidBody, .{ .body_type = .kinematic, .kinematic_mode = .position_based });
+    try app.world.set(kin_ent, physics.Collider, .{ .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } } });
+    try app.world.set(kin_ent, physics.Velocity, .{});
+
+    // P1-04: lock_rotation = true persists after MassProperties update.
+    const lock_ent = try app.world.spawn();
+    try app.world.set(lock_ent, LocalTransform3D, .{ .translation = .{ 20, 5, 0 } });
+    try app.world.set(lock_ent, physics.RigidBody, .{ .body_type = .dynamic, .lock_rotation = true });
+    try app.world.set(lock_ent, physics.Collider, .{ .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } } });
+    try app.world.set(lock_ent, physics.GravityScale, .{ .scale = 0.0 });
+
+    // P1-05: CCD enabled from creation prevents tunneling through thin static wall.
+    const wall_ent = try app.world.spawn();
+    try app.world.set(wall_ent, LocalTransform3D, .{ .translation = .{ 30, 0, 0 } });
+    try app.world.set(wall_ent, physics.RigidBody, .{ .body_type = .static });
+    try app.world.set(wall_ent, physics.Collider, .{ .shape = .{ .box = .{ .half_x = 5.0, .half_y = 5.0, .half_z = 0.05 } } });
+
+    const bullet_ent = try app.world.spawn();
+    try app.world.set(bullet_ent, LocalTransform3D, .{ .translation = .{ 30, 0, 1.0 } });
+    try app.world.set(bullet_ent, physics.RigidBody, .{ .body_type = .dynamic });
+    try app.world.set(bullet_ent, physics.Collider, .{ .shape = .{ .sphere = .{ .radius = 0.2 } } });
+    try app.world.set(bullet_ent, physics.GravityScale, .{ .scale = 0.0 });
+    try app.world.set(bullet_ent, physics.Ccd, .{ .enabled = true });
+    try app.world.set(bullet_ent, physics.Velocity, .{ .linear = .{ 0, 0, -200.0 } });
+
+    try app.tickFixed();
+
+    // Verify local offset hit at x = 4.0 and miss at x = 0.0.
+    const hit_offset = try svc.raycast(.{ .origin = .{ 4.0, 5.0, 0.0 }, .direction = .{ 0, -1, 0 }, .max_distance = 10.0 });
+    try std.testing.expect(hit_offset != null);
+    try std.testing.expectEqual(offset_ent, hit_offset.?.entity);
+    const miss_origin = try svc.raycast(.{ .origin = .{ 0.0, 5.0, 0.0 }, .direction = .{ 0, -1, 0 }, .max_distance = 10.0 });
+    try std.testing.expect(miss_origin == null);
+
+    // Verify CCD stopped bullet in front of or at wall (z > -0.5) instead of tunneling to z = -2.33.
+    const bullet_z = app.world.getConst(bullet_ent, LocalTransform3D).?.translation[2];
+    try std.testing.expect(bullet_z > -0.5);
+
+    // Move kinematic entity and step: MoveKinematic sets velocity cleanly without Velocity{0} overwrite.
+    try app.world.set(kin_ent, LocalTransform3D, .{ .translation = .{ 10, 1.0, 0 } });
+    try app.tickFixed();
+    const kin_vel = svc.getBodyVelocityInternal(svc.bodyIdFor(kin_ent).?).?;
+    try std.testing.expect(kin_vel.linear[1] > 10.0);
+
+    // Update MassProperties on lock_ent and apply angular impulse: rotation stays locked!
+    try app.world.set(lock_ent, physics.MassProperties, .{ .mass = 3.0 });
+    try app.tickFixed();
+    try svc.applyImpulseInternal(svc.bodyIdFor(lock_ent).?, .{ 0, 0, 0 }, .{ 10, 10, 10 });
+    try app.tickFixed();
+    const rot = app.world.getConst(lock_ent, LocalTransform3D).?.rotation;
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), rot[3], 1e-4);
+}

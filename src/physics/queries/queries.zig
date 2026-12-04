@@ -24,6 +24,7 @@ pub const RaycastDesc = struct {
 /// Closest or individual hit returned by raycast queries.
 pub const RaycastHit = struct {
     entity: engine.EntityHandle,
+    collider_entity: engine.EntityHandle = .{ .index = 0, .generation = 0 },
     distance: f32,
     point: [3]f32,
     normal: [3]f32,

@@ -167,6 +167,7 @@ pub const RaycastDesc = extern struct {
 
 pub const RaycastHit = extern struct {
     entity: u64,
+    collider_entity: u64 = 0,
     distance: f32,
     point: [3]f32,
     normal: [3]f32,
@@ -183,6 +184,8 @@ pub const OverlapFilter = extern struct {
 pub const CollisionEvent = extern struct {
     entity_a: u64,
     entity_b: u64,
+    collider_entity_a: u64 = 0,
+    collider_entity_b: u64 = 0,
     /// 0 = started, 1 = ended.
     phase: u8,
     is_sensor: u8,
@@ -231,6 +234,7 @@ pub const Backend = extern struct {
         out_truncated: *bool,
     ) callconv(.c) i32 = null,
     drain_events: ?*const fn (ctx: *anyopaque, out_events: [*]CollisionEvent, out_cap: usize) callconv(.c) usize = null,
+    clear_events: ?*const fn (ctx: *anyopaque) callconv(.c) usize = null,
 };
 
 /// Host-controlled attachment point with exclusive ownership, config, and lifecycle callbacks.
@@ -261,12 +265,17 @@ pub fn hasRequiredOps(vt: *const Backend, ctx: ?*anyopaque) bool {
         vt.step != null;
     if (!core_ok) return false;
 
+    // Inseparable lifecycle and velocity groups.
+    if ((vt.create_collider != null) != (vt.destroy_collider != null)) return false;
+    if (vt.update_collider != null and vt.create_collider == null) return false;
+    if ((vt.set_velocity != null) != (vt.get_velocity != null)) return false;
+
     if (vt.get_capabilities) |cap_fn| {
         if (ctx) |c| {
             const caps: capabilities.BackendCapabilities = @bitCast(cap_fn(c));
             if (caps.raycast and vt.raycast == null) return false;
             if (caps.overlap and vt.overlap_sphere == null) return false;
-            if (caps.collision_events and vt.drain_events == null) return false;
+            if ((caps.collision_events or caps.sensors) and vt.drain_events == null) return false;
             // C ABI v3 does not marshal contact_hooks across shared-library boundaries yet.
             if (caps.contact_hooks) return false;
         }
@@ -638,6 +647,7 @@ pub fn vtableFor(comptime B: type) *const Backend {
             }) orelse return false;
             out.* = .{
                 .entity = @bitCast(h.entity),
+                .collider_entity = @bitCast(h.collider_entity),
                 .distance = h.distance,
                 .point = h.point,
                 .normal = h.normal,
@@ -678,6 +688,7 @@ pub fn vtableFor(comptime B: type) *const Backend {
             for (0..written) |i| {
                 out_hits[i] = .{
                     .entity = @bitCast(target_slice[i].entity),
+                    .collider_entity = @bitCast(target_slice[i].collider_entity),
                     .distance = target_slice[i].distance,
                     .point = target_slice[i].point,
                     .normal = target_slice[i].normal,
@@ -738,6 +749,8 @@ pub fn vtableFor(comptime B: type) *const Backend {
                 out_events[i] = .{
                     .entity_a = @bitCast(target_slice[i].entity_a),
                     .entity_b = @bitCast(target_slice[i].entity_b),
+                    .collider_entity_a = @bitCast(target_slice[i].collider_entity_a),
+                    .collider_entity_b = @bitCast(target_slice[i].collider_entity_b),
                     .phase = @intFromEnum(target_slice[i].phase),
                     .is_sensor = @intFromBool(target_slice[i].is_sensor),
                     .normal = target_slice[i].normal,
@@ -745,6 +758,10 @@ pub fn vtableFor(comptime B: type) *const Backend {
                 };
             }
             return n;
+        }
+
+        fn clearEvents(ctx: *anyopaque) callconv(.c) usize {
+            return self(ctx).clearEvents();
         }
     };
 
@@ -770,6 +787,7 @@ pub fn vtableFor(comptime B: type) *const Backend {
         .raycast_all = if (@hasDecl(B, "raycastAll")) Impl.raycastAll else null,
         .overlap_sphere = if (@hasDecl(B, "overlapSphere")) Impl.overlapSphere else null,
         .drain_events = if (@hasDecl(B, "drainEvents")) Impl.drainEvents else null,
+        .clear_events = if (@hasDecl(B, "clearEvents")) Impl.clearEvents else null,
     };
 }
 
@@ -907,6 +925,7 @@ pub fn hostRaycast(slot: *const Slot, desc: queries.RaycastDesc) capabilities.Ph
     if (!f(s.ctx, &c_desc, &out)) return null;
     return .{
         .entity = @bitCast(out.entity),
+        .collider_entity = @bitCast(out.collider_entity),
         .distance = out.distance,
         .point = out.point,
         .normal = out.normal,
@@ -947,6 +966,7 @@ pub fn hostRaycastAll(
     for (0..safe_count) |i| {
         out_hits[i] = .{
             .entity = @bitCast(c_slice[i].entity),
+            .collider_entity = @bitCast(c_slice[i].collider_entity),
             .distance = c_slice[i].distance,
             .point = c_slice[i].point,
             .normal = c_slice[i].normal,
@@ -1008,6 +1028,8 @@ pub fn hostDrainEvents(slot: *const Slot, out_events: []events.CollisionEvent) u
         out_events[i] = .{
             .entity_a = @bitCast(c_slice[i].entity_a),
             .entity_b = @bitCast(c_slice[i].entity_b),
+            .collider_entity_a = @bitCast(c_slice[i].collider_entity_a),
+            .collider_entity_b = @bitCast(c_slice[i].collider_entity_b),
             .phase = if (c_slice[i].phase == 0) .started else .ended,
             .normal = c_slice[i].normal,
             .impulse = c_slice[i].impulse,
@@ -1015,4 +1037,10 @@ pub fn hostDrainEvents(slot: *const Slot, out_events: []events.CollisionEvent) u
         };
     }
     return n;
+}
+
+pub fn hostClearEvents(slot: *const Slot) ?usize {
+    const s = checkedSlot(slot) orelse return null;
+    const f = s.vt.clear_events orelse return null;
+    return f(s.ctx);
 }

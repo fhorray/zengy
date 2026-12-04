@@ -640,8 +640,7 @@ test "C ABI capability consistency, >256 query hits, and contact hook plugin cle
             const s = a.resources.get(physics.PhysicsService).?;
             mock_inst = MockBackend.init(a.allocator);
             try s.registerBackend(912, MockBackend.vtable(), &mock_inst);
-            const owner_id = a.currentPluginOwnerId().?;
-            _ = try s.registerContactHookForApp(a, owner_id, .{
+            _ = try s.registerContactHookForApp(a, .{
                 .context = &dummy_ctx,
                 .filter_contact = struct {
                     fn f(_: *anyopaque, _: engine.EntityHandle, _: engine.EntityHandle) bool {
@@ -665,4 +664,244 @@ test "C ABI capability consistency, >256 query hits, and contact hook plugin cle
     try std.testing.expectEqual(@as(usize, 1), app2.plugin_cleanups.items.len);
     app2.shutdown();
     try std.testing.expectEqual(@as(usize, 0), app2.plugin_cleanups.items.len);
+}
+
+test "Third audit regressions: bounded events, inseparable caps, replaceBackend, raycast >128 & norm, child event, PresentationTransform3D" {
+    // 1. P1-07 & P1-09: Inseparable collider/velocity groups rejected and replaceBackend preserves old backend on failure.
+    const IncompleteColBackend = struct {
+        fn caps(_: *anyopaque) physics.BackendCapabilities {
+            return .{ .rigid_bodies = true };
+        }
+        fn createBody(_: *anyopaque, _: physics.BodyDesc) anyerror!u64 {
+            return 1;
+        }
+        fn destroyBody(_: *anyopaque, _: u64) void {}
+        fn setPose(_: *anyopaque, _: u64, _: physics.BodyPose) void {}
+        fn getPose(_: *anyopaque, _: u64) ?physics.BodyPose {
+            return .{};
+        }
+        fn step(_: *anyopaque, _: f32, _: [3]f32) anyerror!void {}
+        fn createCol(_: *anyopaque, _: u64, _: physics.ColliderDesc) anyerror!u64 {
+            return 1;
+        }
+
+        const vt_no_destroy_col = physics.PhysicsBackendVTable{
+            .capabilities = caps,
+            .create_body = createBody,
+            .destroy_body = destroyBody,
+            .create_collider = createCol,
+            .set_pose = setPose,
+            .get_pose = getPose,
+            .step = step,
+        };
+    };
+
+    var mock = MockBackend.init(std.testing.allocator);
+    defer mock.deinit();
+    var dummy: u8 = 0;
+
+    var svc = physics.PhysicsService.init(std.testing.allocator);
+    defer svc.deinit();
+    try std.testing.expectError(
+        error.IncompleteBackendVTable,
+        svc.registerBackend(100, &IncompleteColBackend.vt_no_destroy_col, &dummy),
+    );
+
+    try svc.registerBackend(100, MockBackend.vtable(), &mock);
+    _ = try svc.createBody(.{ .entity = .{ .index = 1, .generation = 1 } });
+    try std.testing.expectError(
+        error.IncompleteBackendVTable,
+        svc.replaceBackend(100, 101, &IncompleteColBackend.vt_no_destroy_col, &dummy),
+    );
+    // Original backend and its body were preserved!
+    try std.testing.expectEqual(@as(u64, 100), svc.activeOwnerId());
+    try std.testing.expectEqual(@as(usize, 1), mock.liveBodyCount());
+
+    // P2-03: step(-1) clears pending_forces even when validation fails.
+    try svc.applyEntityForce(.{ .index = 1, .generation = 1 }, .{ 10, 0, 0 });
+    try std.testing.expectEqual(@as(usize, 1), svc.pending_forces.count());
+    try std.testing.expectError(error.InvalidDescriptor, svc.step(-1.0));
+    try std.testing.expectEqual(@as(usize, 0), svc.pending_forces.count());
+
+    // 2. P1-11 & P1-12: Closest-hit raycast with >128 hits + non-normalized direction.
+    var i: u32 = 2;
+    while (i <= 145) : (i += 1) {
+        _ = try svc.createBody(.{
+            .entity = .{ .index = i, .generation = 1 },
+            .pose = .{ .pos = .{ 0, 0, -@as(f32, @floatFromInt(i)) * 2.0 } },
+            .body = .{ .body_type = .static },
+            .initial_collider = .{ .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } } },
+        });
+    }
+    // Spawn closest hit LAST at z = -1.5!
+    const closest_ent = engine.EntityHandle{ .index = 999, .generation = 1 };
+    _ = try svc.createBody(.{
+        .entity = closest_ent,
+        .pose = .{ .pos = .{ 0, 0, -1.5 } },
+        .body = .{ .body_type = .static },
+        .initial_collider = .{ .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } } },
+    });
+    const rhit = (try svc.raycast(.{
+        .origin = .{ 0, 0, 0 },
+        .direction = .{ 0, 0, -5.0 },
+        .max_distance = 500.0,
+    })).?;
+    try std.testing.expectEqual(closest_ent, rhit.entity);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), rhit.distance, 0.01);
+
+    // 3. P0-01: Endless event stream terminates via capped discard without hanging.
+    const EndlessEventsBackend = struct {
+        fn caps(_: *anyopaque) physics.BackendCapabilities {
+            return .{ .rigid_bodies = true, .collision_events = true };
+        }
+        fn createBody(_: *anyopaque, _: physics.BodyDesc) anyerror!u64 {
+            return 1;
+        }
+        fn destroyBody(_: *anyopaque, _: u64) void {}
+        fn setPose(_: *anyopaque, _: u64, _: physics.BodyPose) void {}
+        fn getPose(_: *anyopaque, _: u64) ?physics.BodyPose {
+            return .{};
+        }
+        fn step(_: *anyopaque, _: f32, _: [3]f32) anyerror!void {}
+        fn drainEvents(_: *anyopaque, out: []physics.CollisionEvent) usize {
+            for (out) |*ev| {
+                ev.* = .{
+                    .entity_a = .{ .index = 1, .generation = 1 },
+                    .entity_b = .{ .index = 2, .generation = 1 },
+                    .phase = .started,
+                };
+            }
+            return out.len;
+        }
+
+        const vt = physics.PhysicsBackendVTable{
+            .capabilities = caps,
+            .create_body = createBody,
+            .destroy_body = destroyBody,
+            .set_pose = setPose,
+            .get_pose = getPose,
+            .step = step,
+            .drain_events = drainEvents,
+        };
+    };
+
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+    try app.registerModule(physics.module());
+    try app.initialize();
+    const app_svc = app.resources.get(physics.PhysicsService).?;
+    try app_svc.registerBackend(200, &EndlessEventsBackend.vt, &dummy);
+    defer app_svc.unregisterBackend(200) catch {};
+    try app.tickFixed();
+    try std.testing.expect(app_svc.tick_events_overflowed);
+    try std.testing.expect(app_svc.dropped_tick_events > 0);
+}
+
+test "Third audit regressions: child collider event identity, Collider recovery, and PresentationTransform3D" {
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+    try app.registerModule(physics.module());
+
+    var mock = MockBackend.init(std.testing.allocator);
+    defer mock.deinit();
+    try app.initialize();
+    const svc = app.resources.get(physics.PhysicsService).?;
+    try svc.registerBackend(300, MockBackend.vtable(), &mock);
+    defer svc.unregisterBackend(300) catch {};
+
+    // P1-10: Child sensor collider identity preserved in CollisionEvent.
+    const player = try app.world.spawn();
+    try app.world.set(player, LocalTransform3D, .{ .translation = .{ 0, 0, 0 } });
+    try app.world.set(player, physics.RigidBody, .{ .body_type = .kinematic });
+    try app.world.set(player, scene.incremental.PresentationTransform3D, .{});
+
+    const child_sensor = try app.world.spawn();
+    try app.world.set(child_sensor, physics.Collider, .{ .shape = .{ .box = .{ .half_x = 1, .half_y = 1, .half_z = 1 } } });
+    try app.world.set(child_sensor, physics.ColliderOf, .{ .body_entity = player });
+    try app.world.set(child_sensor, physics.Sensor, .{});
+
+    const crate = try app.world.spawn();
+    try app.world.set(crate, LocalTransform3D, .{ .translation = .{ 0, 0, 0 } });
+    try app.world.set(crate, physics.RigidBody, .{ .body_type = .dynamic });
+    try app.world.set(crate, physics.Collider, .{ .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } } });
+    try app.world.set(crate, physics.PhysicsInterpolation, .{});
+    try app.world.set(crate, scene.incremental.PresentationTransform3D, .{});
+
+    try app.tickFixed();
+    try std.testing.expectEqual(@as(usize, 1), svc.tickEvents().len);
+    const ev = svc.tickEvents()[0];
+    try std.testing.expectEqual(player, ev.entity_a);
+    try std.testing.expectEqual(child_sensor, ev.collider_entity_a);
+    try std.testing.expectEqual(child_sensor, ev.participantA().collider_entity);
+
+    // P1-13: physics.interpolate updates PresentationTransform3D!
+    try app.tick(0.008);
+    const pt = app.world.getConst(crate, scene.incremental.PresentationTransform3D).?;
+    const interp = app.world.getConst(crate, physics.PhysicsInterpolation).?;
+    try std.testing.expectApproxEqAbs(interp.interpolated_pos[1], pt.m[13], 1e-4);
+
+    // P1-01 & P1-02: Single-collider backend (no separate_colliders) preserves body on failed rebuild and recovers after Collider re-add.
+    mock.caps.sensors = false;
+    var app2 = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app2.deinit();
+    try app2.registerModule(physics.module());
+    try app2.initialize();
+    const svc2 = app2.resources.get(physics.PhysicsService).?;
+
+    const SingleColBackend = struct {
+        fail_next: bool = false,
+        next_id: u64 = 1,
+        fn caps(_: *anyopaque) physics.BackendCapabilities {
+            return .{ .rigid_bodies = true };
+        }
+        fn createBody(ctx: *anyopaque, desc: physics.BodyDesc) anyerror!u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (desc.initial_collider == null) return error.UnsupportedPhysicsCapability;
+            if (self.fail_next) {
+                self.fail_next = false;
+                return error.BackendFailed;
+            }
+            const id = self.next_id;
+            self.next_id += 1;
+            return id;
+        }
+        fn destroyBody(_: *anyopaque, _: u64) void {}
+        fn setPose(_: *anyopaque, _: u64, _: physics.BodyPose) void {}
+        fn getPose(_: *anyopaque, _: u64) ?physics.BodyPose {
+            return .{};
+        }
+        fn step(_: *anyopaque, _: f32, _: [3]f32) anyerror!void {}
+        const vt = physics.PhysicsBackendVTable{
+            .capabilities = caps,
+            .create_body = createBody,
+            .destroy_body = destroyBody,
+            .set_pose = setPose,
+            .get_pose = getPose,
+            .step = step,
+        };
+    };
+    var sb = SingleColBackend{};
+    try svc2.registerBackend(301, &SingleColBackend.vt, &sb);
+    defer svc2.unregisterBackend(301) catch {};
+
+    const ent = try app2.world.spawn();
+    try app2.world.set(ent, LocalTransform3D, .{});
+    try app2.world.set(ent, physics.RigidBody, .{ .body_type = .dynamic });
+    try app2.world.set(ent, physics.Collider, .{ .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } } });
+    try app2.tickFixed();
+    const orig_id = svc2.bodyIdFor(ent).?;
+
+    // Failed rebuild preserves orig_id!
+    sb.fail_next = true;
+    try app2.world.set(ent, physics.Collider, .{ .shape = .{ .sphere = .{ .radius = 1.0 } } });
+    try app2.tickFixed();
+    try std.testing.expectEqual(orig_id, svc2.bodyIdFor(ent).?);
+
+    // Removing Collider -> waiting_for_collider; re-adding Collider -> recovers automatically!
+    _ = try app2.world.remove(ent, physics.Collider);
+    try app2.tickFixed();
+    try std.testing.expect(svc2.bodyIdFor(ent) == null);
+    try app2.world.set(ent, physics.Collider, .{ .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } } });
+    try app2.tickFixed();
+    try std.testing.expect(svc2.bodyIdFor(ent) != null);
 }
