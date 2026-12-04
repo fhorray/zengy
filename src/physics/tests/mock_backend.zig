@@ -105,6 +105,28 @@ pub const MockBackend = struct {
         return cbStep(self, dt, gravity);
     }
 
+    pub fn raycast(self: *MockBackend, desc: physics.RaycastDesc) ?physics.RaycastHit {
+        return cbRaycast(self, desc);
+    }
+
+    pub fn raycastAll(self: *MockBackend, desc: physics.RaycastDesc, out_hits: []physics.RaycastHit) physics.RaycastAllResult {
+        return cbRaycastAll(self, desc, out_hits);
+    }
+
+    pub fn overlapSphere(
+        self: *MockBackend,
+        center: [3]f32,
+        radius: f32,
+        filter: physics.QueryFilter,
+        out_entities: []engine.EntityHandle,
+    ) physics.OverlapResult {
+        return cbOverlapSphere(self, center, radius, filter, out_entities);
+    }
+
+    pub fn drainEvents(self: *MockBackend, out_events: []physics.CollisionEvent) usize {
+        return cbDrainEvents(self, out_events);
+    }
+
     pub fn liveBodyCount(self: *const MockBackend) usize {
         return self.bodies.count();
     }
@@ -121,34 +143,25 @@ pub const MockBackend = struct {
         };
     }
 
-    fn primaryColliderForBody(self: *const MockBackend, body_id: u64) ?ColliderState {
-        var it = self.colliders.valueIterator();
-        while (it.next()) |col| {
-            if (col.body_id == body_id) return col.*;
-        }
-        return null;
-    }
+    const ColliderBounds = struct {
+        min: [3]f32,
+        max: [3]f32,
+        layers: physics.CollisionLayers,
+        is_sensor: bool,
+    };
 
-    fn bodyBounds(self: *const MockBackend, body: BodyState) struct { min: [3]f32, max: [3]f32, layers: physics.CollisionLayers, is_sensor: bool } {
-        if (self.primaryColliderForBody(body.id)) |col| {
-            const he = halfExtents(col.desc.shape);
-            const c = [3]f32{
-                body.pose.pos[0] + col.desc.local_translation[0],
-                body.pose.pos[1] + col.desc.local_translation[1],
-                body.pose.pos[2] + col.desc.local_translation[2],
-            };
-            return .{
-                .min = .{ c[0] - he[0], c[1] - he[1], c[2] - he[2] },
-                .max = .{ c[0] + he[0], c[1] + he[1], c[2] + he[2] },
-                .layers = col.desc.layers,
-                .is_sensor = col.desc.is_sensor,
-            };
-        }
+    fn colliderBounds(body: BodyState, col: ColliderState) ColliderBounds {
+        const he = halfExtents(col.desc.shape);
+        const c = [3]f32{
+            body.pose.pos[0] + col.desc.local_translation[0],
+            body.pose.pos[1] + col.desc.local_translation[1],
+            body.pose.pos[2] + col.desc.local_translation[2],
+        };
         return .{
-            .min = body.pose.pos,
-            .max = body.pose.pos,
-            .layers = .{},
-            .is_sensor = false,
+            .min = .{ c[0] - he[0], c[1] - he[1], c[2] - he[2] },
+            .max = .{ c[0] + he[0], c[1] + he[1], c[2] + he[2] },
+            .layers = col.desc.layers,
+            .is_sensor = col.desc.is_sensor,
         };
     }
 
@@ -347,49 +360,60 @@ pub const MockBackend = struct {
                 const bb = self.bodies.getPtr(id_b) orelse continue;
                 if (ba.body_type == .static and bb.body_type == .static) continue;
 
-                const bounds_a = self.bodyBounds(ba.*);
-                const bounds_b = self.bodyBounds(bb.*);
-                if (!physics.CollisionLayers.interacts(bounds_a.layers, bounds_b.layers)) continue;
+                var cit_a = self.colliders.valueIterator();
+                while (cit_a.next()) |col_a| {
+                    if (col_a.body_id != id_a) continue;
+                    const bounds_a = colliderBounds(ba.*, col_a.*);
 
-                const overlap_x = @min(bounds_a.max[0], bounds_b.max[0]) - @max(bounds_a.min[0], bounds_b.min[0]);
-                const overlap_y = @min(bounds_a.max[1], bounds_b.max[1]) - @max(bounds_a.min[1], bounds_b.min[1]);
-                const overlap_z = @min(bounds_a.max[2], bounds_b.max[2]) - @max(bounds_a.min[2], bounds_b.min[2]);
-                if (overlap_x <= 0 or overlap_y <= 0 or overlap_z <= 0) continue;
+                    var cit_b = self.colliders.valueIterator();
+                    while (cit_b.next()) |col_b| {
+                        if (col_b.body_id != id_b) continue;
+                        const bounds_b = colliderBounds(bb.*, col_b.*);
 
-                if (self.hooks.filter_contact) |filter_fn| {
-                    if (self.hooks.context) |hctx| {
-                        if (!filter_fn(hctx, ba.entity, bb.entity)) continue;
+                        if (!physics.CollisionLayers.interacts(bounds_a.layers, bounds_b.layers)) continue;
+
+                        const overlap_x = @min(bounds_a.max[0], bounds_b.max[0]) - @max(bounds_a.min[0], bounds_b.min[0]);
+                        const overlap_y = @min(bounds_a.max[1], bounds_b.max[1]) - @max(bounds_a.min[1], bounds_b.min[1]);
+                        const overlap_z = @min(bounds_a.max[2], bounds_b.max[2]) - @max(bounds_a.min[2], bounds_b.min[2]);
+                        if (overlap_x <= 0 or overlap_y <= 0 or overlap_z <= 0) continue;
+
+                        if (self.hooks.filter_contact) |filter_fn| {
+                            if (self.hooks.context) |hctx| {
+                                if (!filter_fn(hctx, ba.entity, bb.entity)) continue;
+                            }
+                        }
+
+                        const is_sensor = bounds_a.is_sensor or bounds_b.is_sensor;
+                        const sensor_ent = if (bounds_a.is_sensor) ba.entity else bb.entity;
+                        const other_ent = if (bounds_a.is_sensor) bb.entity else ba.entity;
+                        const info: ActivePairInfo = .{
+                            .entity_a = if (is_sensor) sensor_ent else ba.entity,
+                            .entity_b = if (is_sensor) other_ent else bb.entity,
+                        };
+                        const pkey: PairKey = .{ .a = id_a, .b = id_b, .is_sensor = is_sensor };
+                        const first_this_step = !current_pairs.contains(pkey);
+                        try current_pairs.put(self.allocator, pkey, info);
+
+                        if (!is_sensor) {
+                            if (ba.body_type == .dynamic and bb.body_type == .static) {
+                                ba.pose.pos[1] += overlap_y;
+                                if (ba.velocity.linear[1] < 0) ba.velocity.linear[1] = 0;
+                            } else if (bb.body_type == .dynamic and ba.body_type == .static) {
+                                bb.pose.pos[1] += overlap_y;
+                                if (bb.velocity.linear[1] < 0) bb.velocity.linear[1] = 0;
+                            }
+                        }
+
+                        if (first_this_step and !self.active_pairs.contains(pkey)) {
+                            try self.pending_events.append(self.allocator, .{
+                                .entity_a = info.entity_a,
+                                .entity_b = info.entity_b,
+                                .phase = .started,
+                                .normal = .{ 0, 1, 0 },
+                                .is_sensor = is_sensor,
+                            });
+                        }
                     }
-                }
-
-                const is_sensor = bounds_a.is_sensor or bounds_b.is_sensor;
-                const sensor_ent = if (bounds_a.is_sensor) ba.entity else bb.entity;
-                const other_ent = if (bounds_a.is_sensor) bb.entity else ba.entity;
-                const info: ActivePairInfo = .{
-                    .entity_a = if (is_sensor) sensor_ent else ba.entity,
-                    .entity_b = if (is_sensor) other_ent else bb.entity,
-                };
-                const pkey: PairKey = .{ .a = id_a, .b = id_b, .is_sensor = is_sensor };
-                try current_pairs.put(self.allocator, pkey, info);
-
-                if (!is_sensor) {
-                    if (ba.body_type == .dynamic and bb.body_type == .static) {
-                        ba.pose.pos[1] += overlap_y;
-                        if (ba.velocity.linear[1] < 0) ba.velocity.linear[1] = 0;
-                    } else if (bb.body_type == .dynamic and ba.body_type == .static) {
-                        bb.pose.pos[1] += overlap_y;
-                        if (bb.velocity.linear[1] < 0) bb.velocity.linear[1] = 0;
-                    }
-                }
-
-                if (!self.active_pairs.contains(pkey)) {
-                    try self.pending_events.append(self.allocator, .{
-                        .entity_a = info.entity_a,
-                        .entity_b = info.entity_b,
-                        .phase = .started,
-                        .normal = .{ 0, 1, 0 },
-                        .is_sensor = is_sensor,
-                    });
                 }
             }
         }
@@ -463,22 +487,32 @@ pub const MockBackend = struct {
             if (desc.filter.exclude_entity) |ex| {
                 if (std.meta.eql(ex, b.entity)) continue;
             }
-            const bounds = self.bodyBounds(b.*);
-            if (!desc.filter.include_sensors and bounds.is_sensor) continue;
-            if ((bounds.layers.memberships & desc.filter.layers) == 0) continue;
+            var best_hit: ?physics.RaycastHit = null;
+            var cit = self.colliders.valueIterator();
+            while (cit.next()) |col| {
+                if (col.body_id != b.id) continue;
+                const bounds = colliderBounds(b.*, col.*);
+                if (!desc.filter.include_sensors and bounds.is_sensor) continue;
+                if ((bounds.layers.memberships & desc.filter.layers) == 0) continue;
 
-            if (intersectRayAabb(desc.origin, desc.direction, desc.max_distance, bounds.min, bounds.max)) |hit| {
+                if (intersectRayAabb(desc.origin, desc.direction, desc.max_distance, bounds.min, bounds.max)) |hit| {
+                    if (best_hit == null or hit.dist < best_hit.?.distance) {
+                        best_hit = .{
+                            .entity = b.entity,
+                            .distance = hit.dist,
+                            .point = .{
+                                desc.origin[0] + desc.direction[0] * hit.dist,
+                                desc.origin[1] + desc.direction[1] * hit.dist,
+                                desc.origin[2] + desc.direction[2] * hit.dist,
+                            },
+                            .normal = hit.normal,
+                        };
+                    }
+                }
+            }
+            if (best_hit) |bh| {
                 if (total < hits_buf.len) {
-                    hits_buf[total] = .{
-                        .entity = b.entity,
-                        .distance = hit.dist,
-                        .point = .{
-                            desc.origin[0] + desc.direction[0] * hit.dist,
-                            desc.origin[1] + desc.direction[1] * hit.dist,
-                            desc.origin[2] + desc.direction[2] * hit.dist,
-                        },
-                        .normal = hit.normal,
-                    };
+                    hits_buf[total] = bh;
                 }
                 total += 1;
             }
@@ -516,27 +550,32 @@ pub const MockBackend = struct {
             if (filter.exclude_entity) |ex| {
                 if (std.meta.eql(ex, b.entity)) continue;
             }
-            const bounds = self.bodyBounds(b.*);
-            if (!filter.include_sensors and bounds.is_sensor) continue;
-            if ((bounds.layers.memberships & filter.layers) == 0) continue;
+            var cit = self.colliders.valueIterator();
+            while (cit.next()) |col| {
+                if (col.body_id != b.id) continue;
+                const bounds = colliderBounds(b.*, col.*);
+                if (!filter.include_sensors and bounds.is_sensor) continue;
+                if ((bounds.layers.memberships & filter.layers) == 0) continue;
 
-            var dist2: f32 = 0;
-            inline for (0..3) |axis| {
-                const v = center[axis];
-                if (v < bounds.min[axis]) {
-                    const d = bounds.min[axis] - v;
-                    dist2 += d * d;
-                } else if (v > bounds.max[axis]) {
-                    const d = v - bounds.max[axis];
-                    dist2 += d * d;
+                var dist2: f32 = 0;
+                inline for (0..3) |axis| {
+                    const v = center[axis];
+                    if (v < bounds.min[axis]) {
+                        const d = bounds.min[axis] - v;
+                        dist2 += d * d;
+                    } else if (v > bounds.max[axis]) {
+                        const d = v - bounds.max[axis];
+                        dist2 += d * d;
+                    }
                 }
-            }
-            if (dist2 <= r2) {
-                if (written < out_entities.len) {
-                    out_entities[written] = b.entity;
-                    written += 1;
+                if (dist2 <= r2) {
+                    if (written < out_entities.len) {
+                        out_entities[written] = b.entity;
+                        written += 1;
+                    }
+                    total += 1;
+                    break;
                 }
-                total += 1;
             }
         }
         return .{

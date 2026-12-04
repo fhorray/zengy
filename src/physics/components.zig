@@ -149,6 +149,8 @@ pub const PhysicsBodyHandle = struct {
     id: u64 = 0,
     /// Backend generation the id belongs to; ids from a replaced backend are discarded and recreated.
     epoch: u32 = 0,
+    /// Per-handle slot generation to reject stale handle reuse after destruction.
+    generation: u32 = 0,
 
     /// Marker id stored after a failed `createBody` so the sync system does not retry every step.
     /// Remove the component to request another attempt.
@@ -160,4 +162,6 @@ pub const PhysicsColliderHandle = struct {
     id: u64 = 0,
     /// Backend generation the id belongs to.
     epoch: u32 = 0,
+    /// Per-handle slot generation to reject stale handle reuse after destruction.
+    generation: u32 = 0,
 };

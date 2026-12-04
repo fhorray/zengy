@@ -28,6 +28,7 @@ fn buildModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
 
     _ = try app.registerComponent(LocalTransform3D);
+    _ = try app.registerComponent(scene.Parent);
     _ = try app.registerComponent(components.RigidBody);
     _ = try app.registerComponent(components.Collider);
     _ = try app.registerComponent(components.ColliderOf);
@@ -51,6 +52,8 @@ fn buildModule(raw_app: *anyopaque) !void {
     try app.world.enableChangeTracking(LocalTransform3D);
     try app.world.enableChangeTracking(components.RigidBody);
     try app.world.enableChangeTracking(components.Collider);
+    try app.world.enableChangeTracking(components.ColliderOf);
+    try app.world.enableChangeTracking(scene.Parent);
     try app.world.enableChangeTracking(components.Velocity);
     try app.world.enableChangeTracking(components.GravityScale);
     try app.world.enableChangeTracking(components.MassProperties);
@@ -86,7 +89,7 @@ fn buildModule(raw_app: *anyopaque) !void {
 
     try app.services.register(.{
         .capability = cabi.CAPABILITY,
-        .major_version = 2,
+        .major_version = cabi.ABI_VERSION,
         .provider_id = "official.physics.noop",
         .owner_id = MODULE_OWNER_ID,
         .exclusive = true,
@@ -186,7 +189,7 @@ pub fn module() engine.Module {
         .descriptor = .{
             .id = "official.physics",
             .version = "0.3.0",
-            .provides_capabilities = &.{ "engine.physics/1", "engine.physics.backend/2" },
+            .provides_capabilities = &.{ "engine.physics/1", "engine.physics.backend/3" },
         },
         .build = buildModule,
         .rollback = stopModule,

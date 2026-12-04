@@ -38,17 +38,23 @@ const c = struct {
         restitution: f32,
         is_sensor: bool,
         layer_memberships: u32,
+        layer_filters: u32,
     ) u64;
     pub extern "c" fn jolt_world_destroy_body(world: *JoltWorld, body_handle: u64) void;
     pub extern "c" fn jolt_world_update_body(
         world: *JoltWorld,
         body_handle: u64,
         body_type: u8,
+        mass: f32,
         linear_damping: f32,
         angular_damping: f32,
         gravity_scale: f32,
+        lock_axes_mask: u8,
+        can_sleep: bool,
+        ccd: bool,
     ) void;
     pub extern "c" fn jolt_world_set_transform(world: *JoltWorld, body_handle: u64, pos: *const [3]f32, rot_quat: *const [4]f32) void;
+    pub extern "c" fn jolt_world_move_kinematic(world: *JoltWorld, body_handle: u64, pos: *const [3]f32, rot_quat: *const [4]f32, dt: f32) void;
     pub extern "c" fn jolt_world_get_transform(world: *JoltWorld, body_handle: u64, out_pos: *[3]f32, out_quat: *[4]f32) bool;
     pub extern "c" fn jolt_world_set_velocity(world: *JoltWorld, body_handle: u64, vel: *const [3]f32, ang_vel: *const [3]f32) void;
     pub extern "c" fn jolt_world_get_velocity(world: *JoltWorld, body_handle: u64, out_vel: *[3]f32, out_ang_vel: *[3]f32) bool;
@@ -117,7 +123,7 @@ pub const JoltBackend = struct {
     pub fn capabilities(_: *const JoltBackend) physics.BackendCapabilities {
         return .{
             .rigid_bodies = true,
-            .sensors = true,
+            .sensors = false,
             .raycast = true,
         };
     }
@@ -174,6 +180,7 @@ pub const JoltBackend = struct {
             col.material.restitution,
             col.is_sensor,
             col.layers.memberships,
+            col.layers.filters,
         );
         if (handle == 0) return error.CreateBodyFailed;
         return handle;
@@ -193,14 +200,22 @@ pub const JoltBackend = struct {
             self.world,
             body_id,
             body_type,
+            update.mass_properties.mass,
             update.linear_damping,
             update.angular_damping,
             update.gravity_scale,
+            lockAxesMask(update.locked_axes),
+            update.can_sleep,
+            update.ccd,
         );
     }
 
     pub fn setPose(self: *JoltBackend, body_id: u64, pose: physics.BodyPose) void {
         c.jolt_world_set_transform(self.world, body_id, &pose.pos, &pose.rot);
+    }
+
+    pub fn setKinematicTarget(self: *JoltBackend, body_id: u64, pose: physics.BodyPose, dt: f32) void {
+        c.jolt_world_move_kinematic(self.world, body_id, &pose.pos, &pose.rot, dt);
     }
 
     pub fn getPose(self: *const JoltBackend, body_id: u64) ?physics.BodyPose {
@@ -287,6 +302,11 @@ pub const JoltBackend = struct {
         self.setPose(body_id, pose);
     }
 
+    fn cbSetKinematicTarget(ctx: *anyopaque, body_id: u64, pose: physics.BodyPose, dt: f32) void {
+        const self: *JoltBackend = @ptrCast(@alignCast(ctx));
+        self.setKinematicTarget(body_id, pose, dt);
+    }
+
     fn cbGetPose(ctx: *anyopaque, body_id: u64) ?physics.BodyPose {
         const self: *const JoltBackend = @ptrCast(@alignCast(ctx));
         return self.getPose(body_id);
@@ -328,6 +348,7 @@ pub const JoltBackend = struct {
         .destroy_body = cbDestroyBody,
         .update_body = cbUpdateBody,
         .set_pose = cbSetPose,
+        .set_kinematic_target = cbSetKinematicTarget,
         .get_pose = cbGetPose,
         .set_velocity = cbSetVelocity,
         .get_velocity = cbGetVelocity,

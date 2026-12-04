@@ -4,6 +4,8 @@
 
 const std = @import("std");
 const engine = @import("engine");
+const scene = @import("scene");
+const LocalTransform3D = scene.incremental.LocalTransform3D;
 const capabilities = @import("../capabilities.zig");
 const components = @import("../components.zig");
 const config_mod = @import("../config.zig");
@@ -41,8 +43,14 @@ pub const PhysicsService = struct {
     live_bodies: std.AutoHashMapUnmanaged(u64, engine.EntityHandle) = .empty,
     /// Authoritative entity -> body id map (visible immediately within the same stage).
     entity_to_body: std.AutoHashMapUnmanaged(engine.EntityHandle, u64) = .empty,
-    /// Authoritative collider entity -> backend collider id map (supports both self and `ColliderOf` entities).
+    /// Per-body-id generation counter incremented whenever a native body id is destroyed.
+    body_generations: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    /// Authoritative collider entity -> backend collider id map.
     entity_to_collider: std.AutoHashMapUnmanaged(engine.EntityHandle, u64) = .empty,
+    /// Authoritative backend collider id -> collider entity map (rejects duplicate backend ids).
+    live_colliders: std.AutoHashMapUnmanaged(u64, engine.EntityHandle) = .empty,
+    /// Per-collider-id generation counter incremented whenever a native collider id is destroyed.
+    collider_generations: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     /// Collider entity -> owning body id so colliders are reaped when their parent body dies.
     collider_to_body: std.AutoHashMapUnmanaged(engine.EntityHandle, u64) = .empty,
     /// Entities whose `createBody` failed in the current epoch so we do not retry every tick.
@@ -51,11 +59,17 @@ pub const PhysicsService = struct {
     last_solver_velocity: std.AutoHashMapUnmanaged(engine.EntityHandle, components.Velocity) = .empty,
     /// Continuous per-tick forces applied across every substep in `step(dt)`.
     pending_forces: std.AutoHashMapUnmanaged(u64, PendingForce) = .empty,
+    /// Reusable dirty sets populated during `physics.sync_in` (avoids per-tick heap churn).
+    dirty_bodies: std.AutoHashMapUnmanaged(engine.EntityHandle, void) = .empty,
+    dirty_poses: std.AutoHashMapUnmanaged(engine.EntityHandle, void) = .empty,
+    dirty_colliders: std.AutoHashMapUnmanaged(engine.EntityHandle, void) = .empty,
     /// Multi-owner contact hooks bridged to the active backend.
     contact_hooks: std.ArrayList(RegisteredContactHook) = .empty,
     next_hook_id: u64 = 1,
     /// Non-destructive per-tick physics event buffer populated by `physics.events`.
     tick_events: std.ArrayList(events.CollisionEvent) = .empty,
+    tick_events_overflowed: bool = false,
+    dropped_tick_events: usize = 0,
     /// Bumped whenever the backend changes or detaches; invalidates handles from the previous backend.
     backend_epoch: u32 = 0,
     skipped_static_count: usize = 0,
@@ -87,11 +101,13 @@ pub const PhysicsService = struct {
         return svc;
     }
 
-    /// Binds `slot` host callbacks to `self` so dynamic C-ABI attach/detach notifies `PhysicsService`.
+    /// Binds `slot` host callbacks and `config` to `self` so dynamic C-ABI attach/detach
+    /// notifies `PhysicsService` and plugins receive the host's `PhysicsConfig`.
     pub fn bindSlot(self: *PhysicsService) void {
         self.slot.host_ctx = self;
         self.slot.attach_fn = hostSlotAttach;
         self.slot.detach_fn = hostSlotDetach;
+        self.slot.config = cabi.Config.fromPhysicsConfig(self.config);
     }
 
     /// Releases bookkeeping and destroys all bodies/colliders still alive on the backend.
@@ -99,11 +115,17 @@ pub const PhysicsService = struct {
         self.deinitBodies();
         self.live_bodies.deinit(self.allocator);
         self.entity_to_body.deinit(self.allocator);
+        self.body_generations.deinit(self.allocator);
         self.entity_to_collider.deinit(self.allocator);
+        self.live_colliders.deinit(self.allocator);
+        self.collider_generations.deinit(self.allocator);
         self.collider_to_body.deinit(self.allocator);
         self.failed_entities.deinit(self.allocator);
         self.last_solver_velocity.deinit(self.allocator);
         self.pending_forces.deinit(self.allocator);
+        self.dirty_bodies.deinit(self.allocator);
+        self.dirty_poses.deinit(self.allocator);
+        self.dirty_colliders.deinit(self.allocator);
         self.contact_hooks.deinit(self.allocator);
         self.tick_events.deinit(self.allocator);
     }
@@ -112,6 +134,7 @@ pub const PhysicsService = struct {
         var col_it = self.entity_to_collider.valueIterator();
         while (col_it.next()) |cid| self.destroyBackendCollider(cid.*);
         self.entity_to_collider.clearRetainingCapacity();
+        self.live_colliders.clearRetainingCapacity();
         self.collider_to_body.clearRetainingCapacity();
 
         var it = self.live_bodies.keyIterator();
@@ -122,6 +145,8 @@ pub const PhysicsService = struct {
         self.last_solver_velocity.clearRetainingCapacity();
         self.pending_forces.clearRetainingCapacity();
         self.tick_events.clearRetainingCapacity();
+        self.tick_events_overflowed = false;
+        self.dropped_tick_events = 0;
         self.backend_epoch +%= 1;
     }
 
@@ -141,7 +166,7 @@ pub const PhysicsService = struct {
         const self: *PhysicsService = @ptrCast(@alignCast(raw_self));
         if (owner_id == 0) return cabi.INVALID_OWNER;
         if (!cabi.isCompatible(vt)) return cabi.FAILED;
-        if (!cabi.hasRequiredOps(vt)) return cabi.INCOMPLETE_VTABLE;
+        if (!cabi.hasRequiredOps(vt, ctx)) return cabi.INCOMPLETE_VTABLE;
         if (self.hasBackend() or self.slot.owner_id != 0) return cabi.ALREADY_ATTACHED;
         self.slot.owner_id = owner_id;
         self.slot.vtable = vt;
@@ -154,7 +179,6 @@ pub const PhysicsService = struct {
         if (owner_id == 0 or self.slot.owner_id != owner_id or !self.hasPluginBackend()) {
             return cabi.INVALID_OWNER;
         }
-        // Destroy all live bodies/colliders and bump `backend_epoch` BEFORE plugin deinit runs.
         self.deinitBodies();
         self.slot.vtable = null;
         self.slot.ctx = null;
@@ -163,7 +187,8 @@ pub const PhysicsService = struct {
     }
 
     /// Exclusively registers a Zig backend under `owner_id`.
-    /// Rejects registration if another Zig or C-ABI backend is already active.
+    /// Rejects registration if another Zig or C-ABI backend is already active,
+    /// or if the backend advertises inconsistent capabilities.
     pub fn registerBackend(
         self: *PhysicsService,
         owner_id: u64,
@@ -171,6 +196,14 @@ pub const PhysicsService = struct {
         backend_ctx: *anyopaque,
     ) capabilities.PhysicsError!void {
         if (owner_id == 0) return error.InvalidBackendOwner;
+        const caps = vtable.capabilities(backend_ctx);
+        if ((caps.raycast and vtable.raycast == null) or
+            (caps.overlap and vtable.overlap_sphere == null) or
+            (caps.collision_events and vtable.drain_events == null) or
+            (caps.contact_hooks and vtable.set_hooks == null))
+        {
+            return error.IncompleteBackendVTable;
+        }
         self.bindSlot();
         if (self.hasBackend()) return error.BackendAlreadyRegistered;
         self.backend = .{
@@ -178,7 +211,6 @@ pub const PhysicsService = struct {
             .vtable = vtable,
             .context = backend_ctx,
         };
-        // Reserve `slot.owner_id` so a dynamic C-ABI plugin cannot overwrite this Zig backend.
         self.slot.owner_id = owner_id;
         self.syncCompositeHooks();
     }
@@ -206,9 +238,7 @@ pub const PhysicsService = struct {
         return error.MissingPhysicsBackend;
     }
 
-    /// Owner-validated backend replacement: verifies `expected_owner_id` owns the current backend
-    /// (or `expected_owner_id == 0` when none is registered), cleans up old bodies, and installs
-    /// the new backend under `new_owner_id`.
+    /// Owner-validated backend replacement.
     pub fn replaceBackend(
         self: *PhysicsService,
         expected_owner_id: u64,
@@ -230,26 +260,22 @@ pub const PhysicsService = struct {
         return self.backend != null or self.hasPluginBackend();
     }
 
-    /// True when a dynamic plugin attached a C-ABI backend through `slot`.
     pub fn hasPluginBackend(self: *const PhysicsService) bool {
         return self.slot.vtable != null and self.slot.ctx != null;
     }
 
-    /// Returns the owner ID of the active backend, or `0` in no-op mode.
     pub fn activeOwnerId(self: *const PhysicsService) u64 {
         if (self.hasPluginBackend()) return self.slot.owner_id;
         if (self.backend) |b| return b.owner_id;
         return 0;
     }
 
-    /// Queries the capabilities advertised by the active backend.
     pub fn getCapabilities(self: *const PhysicsService) capabilities.BackendCapabilities {
         if (self.hasPluginBackend()) return cabi.hostCapabilities(&self.slot);
         if (self.backend) |b| return b.vtable.capabilities(b.context);
         return .{};
     }
 
-    /// Returns true if the active backend supports separate `create_collider` calls.
     pub fn supportsSeparateColliders(self: *const PhysicsService) bool {
         if (self.hasPluginBackend()) {
             const vt = self.slot.vtable orelse return false;
@@ -259,40 +285,66 @@ pub const PhysicsService = struct {
         return false;
     }
 
-    /// Validates a generational `PhysicsBodyHandle` against the active epoch and live map.
+    /// Validates a generational `PhysicsBodyHandle` against `backend_epoch`, per-id `generation`, and `live_bodies`.
     pub fn validateBodyHandle(self: *const PhysicsService, handle: components.PhysicsBodyHandle) capabilities.PhysicsError!u64 {
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         if (handle.id == 0 or handle.id == components.PhysicsBodyHandle.failed_id or handle.epoch != self.backend_epoch) {
             return error.InvalidBodyHandle;
         }
         if (!self.live_bodies.contains(handle.id)) return error.InvalidBodyHandle;
+        const expected_gen = self.body_generations.get(handle.id) orelse 0;
+        if (handle.generation != expected_gen) return error.InvalidBodyHandle;
+        return handle.id;
+    }
+
+    /// Validates a generational `PhysicsColliderHandle` against `backend_epoch`, per-id `generation`, and `live_colliders`.
+    pub fn validateColliderHandle(self: *const PhysicsService, handle: components.PhysicsColliderHandle) capabilities.PhysicsError!u64 {
+        if (!self.hasBackend()) return error.MissingPhysicsBackend;
+        if (handle.id == 0 or handle.epoch != self.backend_epoch) return error.InvalidColliderHandle;
+        if (!self.live_colliders.contains(handle.id)) return error.InvalidColliderHandle;
+        const expected_gen = self.collider_generations.get(handle.id) orelse 0;
+        if (handle.generation != expected_gen) return error.InvalidColliderHandle;
         return handle.id;
     }
 
     /// Returns a current-epoch generational handle for `entity`, if one exists.
     pub fn bodyHandleFor(self: *const PhysicsService, entity: engine.EntityHandle) ?components.PhysicsBodyHandle {
         const id = self.entity_to_body.get(entity) orelse return null;
-        return .{ .id = id, .epoch = self.backend_epoch };
+        return .{
+            .id = id,
+            .generation = self.body_generations.get(id) orelse 0,
+            .epoch = self.backend_epoch,
+        };
     }
 
-    /// Returns the authoritative backend body id for `entity`, if one exists in the current epoch.
+    /// Returns a current-epoch generational collider handle for `entity`, if one exists.
+    pub fn colliderHandleFor(self: *const PhysicsService, entity: engine.EntityHandle) ?components.PhysicsColliderHandle {
+        const id = self.entity_to_collider.get(entity) orelse return null;
+        return .{
+            .id = id,
+            .generation = self.collider_generations.get(id) orelse 0,
+            .epoch = self.backend_epoch,
+        };
+    }
+
     pub fn bodyIdFor(self: *const PhysicsService, entity: engine.EntityHandle) ?u64 {
         return self.entity_to_body.get(entity);
     }
 
-    /// Returns the authoritative backend collider id for `entity`, if one exists.
     pub fn colliderIdFor(self: *const PhysicsService, entity: engine.EntityHandle) ?u64 {
         return self.entity_to_collider.get(entity);
     }
 
-    /// Validates `desc`, rejects duplicate bodies for `desc.entity`, and creates a rigid body.
-    pub fn createBody(self: *PhysicsService, desc: interface.BodyDesc) !u64 {
+    /// Validates `desc`, rejects duplicate entities and duplicate backend ids, and creates a rigid body.
+    pub fn createBody(self: *PhysicsService, desc: interface.BodyDesc) !components.PhysicsBodyHandle {
         try validation.validateBodyDesc(desc);
         if (self.entity_to_body.contains(desc.entity)) return error.BodyAlreadyExists;
 
         const id = try self.createBackendBody(desc);
-        if (id == 0 or id == components.PhysicsBodyHandle.failed_id) {
-            if (id != 0 and id != components.PhysicsBodyHandle.failed_id) self.destroyBackendBody(id);
+        if (id == 0 or id == components.PhysicsBodyHandle.failed_id or self.live_bodies.contains(id)) {
+            if (id != 0 and id != components.PhysicsBodyHandle.failed_id and !self.live_bodies.contains(id)) {
+                self.destroyBackendBody(id);
+            }
             return error.BackendFailed;
         }
         errdefer self.destroyBackendBody(id);
@@ -301,7 +353,11 @@ pub const PhysicsService = struct {
         errdefer _ = self.live_bodies.remove(id);
 
         try self.entity_to_body.put(self.allocator, desc.entity, id);
-        return id;
+        errdefer _ = self.entity_to_body.remove(desc.entity);
+
+        const gen = self.body_generations.get(id) orelse 0;
+        try self.body_generations.put(self.allocator, id, gen);
+        return .{ .id = id, .generation = gen, .epoch = self.backend_epoch };
     }
 
     fn createBackendBody(self: *PhysicsService, desc: interface.BodyDesc) !u64 {
@@ -310,40 +366,49 @@ pub const PhysicsService = struct {
         return error.MissingPhysicsBackend;
     }
 
-    /// Destroys a body and every collider (self or `ColliderOf` child) associated with it.
-    pub fn destroyBody(self: *PhysicsService, body_id: u64) void {
+    /// Allocation-free internal body + child-collider cleanup.
+    pub fn destroyBodyInternal(self: *PhysicsService, body_id: u64) void {
         _ = self.pending_forces.remove(body_id);
         if (self.live_bodies.fetchRemove(body_id)) |kv| {
             const entity = kv.value;
             _ = self.last_solver_velocity.remove(entity);
             _ = self.entity_to_body.remove(entity);
 
-            // Destroy all colliders bound to `body_id` (both primary and `ColliderOf` children).
-            var doomed_cols: std.ArrayList(engine.EntityHandle) = .empty;
-            defer doomed_cols.deinit(self.allocator);
-            var cit = self.collider_to_body.iterator();
-            while (cit.next()) |entry| {
-                if (entry.value_ptr.* == body_id) {
-                    doomed_cols.append(self.allocator, entry.key_ptr.*) catch {};
+            const next_gen = (self.body_generations.get(body_id) orelse 0) +% 1;
+            self.body_generations.put(self.allocator, body_id, next_gen) catch {};
+
+            // Allocation-free loop: find one bound collider at a time and remove it.
+            while (true) {
+                var found_ent: ?engine.EntityHandle = null;
+                var cit = self.collider_to_body.iterator();
+                while (cit.next()) |entry| {
+                    if (entry.value_ptr.* == body_id) {
+                        found_ent = entry.key_ptr.*;
+                        break;
+                    }
                 }
-            }
-            for (doomed_cols.items) |col_ent| {
+                const col_ent = found_ent orelse break;
                 self.destroyColliderForEntity(col_ent);
             }
             self.destroyBackendBody(body_id);
         }
     }
 
-    /// Generational variant of `destroyBody`.
+    /// Generational body destruction.
     pub fn destroyBodyHandle(self: *PhysicsService, handle: components.PhysicsBodyHandle) capabilities.PhysicsError!void {
         const id = try self.validateBodyHandle(handle);
-        self.destroyBody(id);
+        self.destroyBodyInternal(id);
     }
 
-    /// Creates a separate collider attached to `body_id` and records it under `entity`.
-    pub fn createCollider(self: *PhysicsService, entity: engine.EntityHandle, body_id: u64, desc: interface.ColliderDesc) !u64 {
+    /// Creates a separate collider attached to `handle` and records it under `entity`.
+    pub fn createCollider(
+        self: *PhysicsService,
+        entity: engine.EntityHandle,
+        body_handle: components.PhysicsBodyHandle,
+        desc: interface.ColliderDesc,
+    ) !components.PhysicsColliderHandle {
         try validation.validateColliderDesc(desc);
-        if (!self.live_bodies.contains(body_id)) return error.InvalidBodyHandle;
+        const body_id = try self.validateBodyHandle(body_handle);
         if (self.entity_to_collider.contains(entity)) return error.ColliderAlreadyExists;
 
         const cid = if (self.hasPluginBackend())
@@ -353,23 +418,37 @@ pub const PhysicsService = struct {
             break :blk try f(b.context, body_id, desc);
         } else return error.MissingPhysicsBackend;
 
+        if (cid == 0 or self.live_colliders.contains(cid)) {
+            if (cid != 0 and !self.live_colliders.contains(cid)) self.destroyBackendCollider(cid);
+            return error.BackendFailed;
+        }
         errdefer self.destroyBackendCollider(cid);
+
+        try self.live_colliders.put(self.allocator, cid, entity);
+        errdefer _ = self.live_colliders.remove(cid);
         try self.entity_to_collider.put(self.allocator, entity, cid);
         errdefer _ = self.entity_to_collider.remove(entity);
         try self.collider_to_body.put(self.allocator, entity, body_id);
-        return cid;
+
+        const gen = self.collider_generations.get(cid) orelse 0;
+        try self.collider_generations.put(self.allocator, cid, gen);
+        return .{ .id = cid, .generation = gen, .epoch = self.backend_epoch };
     }
 
-    /// Destroys the separate collider attached to `entity`, if any.
+    /// Destroys the separate collider attached to `entity`, bumping its generation.
     pub fn destroyColliderForEntity(self: *PhysicsService, entity: engine.EntityHandle) void {
         _ = self.collider_to_body.remove(entity);
         if (self.entity_to_collider.fetchRemove(entity)) |kv| {
-            self.destroyBackendCollider(kv.value);
+            const cid = kv.value;
+            _ = self.live_colliders.remove(cid);
+            const next_gen = (self.collider_generations.get(cid) orelse 0) +% 1;
+            self.collider_generations.put(self.allocator, cid, next_gen) catch {};
+            self.destroyBackendCollider(cid);
         }
     }
 
-    /// Updates mutable body parameters on the backend, returning `UnsupportedPhysicsCapability` if absent.
-    pub fn updateBody(self: *PhysicsService, body_id: u64, update: interface.BodyUpdate) capabilities.PhysicsError!void {
+    pub fn updateBodyInternal(self: *PhysicsService, body_id: u64, update: interface.BodyUpdate) capabilities.PhysicsError!void {
+        try validation.validateBodyUpdate(update);
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         if (self.hasPluginBackend()) return cabi.hostUpdateBody(&self.slot, body_id, update);
         if (self.backend) |b| {
@@ -380,8 +459,12 @@ pub const PhysicsService = struct {
         return error.MissingPhysicsBackend;
     }
 
-    /// Updates mutable collider parameters on the backend, returning `UnsupportedPhysicsCapability` if absent.
-    pub fn updateCollider(self: *PhysicsService, collider_id: u64, update: interface.ColliderUpdate) capabilities.PhysicsError!void {
+    pub fn updateBodyHandle(self: *PhysicsService, handle: components.PhysicsBodyHandle, update: interface.BodyUpdate) capabilities.PhysicsError!void {
+        const id = try self.validateBodyHandle(handle);
+        try self.updateBodyInternal(id, update);
+    }
+
+    pub fn updateColliderInternal(self: *PhysicsService, collider_id: u64, update: interface.ColliderUpdate) capabilities.PhysicsError!void {
         try validation.validateColliderUpdate(update);
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         if (self.hasPluginBackend()) return cabi.hostUpdateCollider(&self.slot, collider_id, update);
@@ -393,17 +476,50 @@ pub const PhysicsService = struct {
         return error.MissingPhysicsBackend;
     }
 
-    pub fn setBodyPose(self: *PhysicsService, body_id: u64, pose: interface.BodyPose) void {
-        if (self.hasPluginBackend()) return cabi.hostSetPose(&self.slot, body_id, pose);
-        if (self.backend) |b| b.vtable.set_pose(b.context, body_id, pose);
+    pub fn updateColliderHandle(self: *PhysicsService, handle: components.PhysicsColliderHandle, update: interface.ColliderUpdate) capabilities.PhysicsError!void {
+        const id = try self.validateColliderHandle(handle);
+        try self.updateColliderInternal(id, update);
+    }
+
+    pub fn setBodyPoseInternal(self: *PhysicsService, body_id: u64, pose: interface.BodyPose) capabilities.PhysicsError!void {
+        try validation.validatePose(pose);
+        if (!self.hasBackend()) return error.MissingPhysicsBackend;
+        if (self.hasPluginBackend()) {
+            cabi.hostSetPose(&self.slot, body_id, pose);
+            return;
+        }
+        if (self.backend) |b| {
+            b.vtable.set_pose(b.context, body_id, pose);
+            return;
+        }
+        return error.MissingPhysicsBackend;
+    }
+
+    pub fn setKinematicTargetInternal(self: *PhysicsService, body_id: u64, pose: interface.BodyPose, dt: f32) capabilities.PhysicsError!void {
+        try validation.validatePose(pose);
+        try validation.validateDt(dt);
+        if (!self.hasBackend()) return error.MissingPhysicsBackend;
+        if (self.hasPluginBackend()) {
+            cabi.hostSetKinematicTarget(&self.slot, body_id, pose, dt);
+            return;
+        }
+        if (self.backend) |b| {
+            if (b.vtable.set_kinematic_target) |f| {
+                f(b.context, body_id, pose, dt);
+            } else {
+                b.vtable.set_pose(b.context, body_id, pose);
+            }
+            return;
+        }
+        return error.MissingPhysicsBackend;
     }
 
     pub fn setPoseHandle(self: *PhysicsService, handle: components.PhysicsBodyHandle, pose: interface.BodyPose) capabilities.PhysicsError!void {
         const id = try self.validateBodyHandle(handle);
-        self.setBodyPose(id, pose);
+        try self.setBodyPoseInternal(id, pose);
     }
 
-    pub fn getBodyPose(self: *const PhysicsService, body_id: u64) ?interface.BodyPose {
+    pub fn getBodyPoseInternal(self: *const PhysicsService, body_id: u64) ?interface.BodyPose {
         if (self.hasPluginBackend()) return cabi.hostGetPose(&self.slot, body_id);
         if (self.backend) |b| return b.vtable.get_pose(b.context, body_id);
         return null;
@@ -411,10 +527,11 @@ pub const PhysicsService = struct {
 
     pub fn getPoseHandle(self: *const PhysicsService, handle: components.PhysicsBodyHandle) capabilities.PhysicsError!?interface.BodyPose {
         const id = try self.validateBodyHandle(handle);
-        return self.getBodyPose(id);
+        return self.getBodyPoseInternal(id);
     }
 
-    pub fn setBodyVelocity(self: *PhysicsService, body_id: u64, vel: components.Velocity) capabilities.PhysicsError!void {
+    pub fn setBodyVelocityInternal(self: *PhysicsService, body_id: u64, vel: components.Velocity) capabilities.PhysicsError!void {
+        try validation.validateVelocity(vel);
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         if (self.hasPluginBackend()) return cabi.hostSetVelocity(&self.slot, body_id, vel);
         if (self.backend) |b| {
@@ -427,18 +544,20 @@ pub const PhysicsService = struct {
 
     pub fn setVelocityHandle(self: *PhysicsService, handle: components.PhysicsBodyHandle, vel: components.Velocity) capabilities.PhysicsError!void {
         const id = try self.validateBodyHandle(handle);
-        try self.setBodyVelocity(id, vel);
+        try self.setBodyVelocityInternal(id, vel);
     }
 
-    /// Explicit gameplay helper to set an entity's velocity immediately.
-    pub fn setEntityVelocity(self: *PhysicsService, entity: engine.EntityHandle, vel: components.Velocity) capabilities.PhysicsError!void {
+    /// Atomically sets velocity on the backend, updates `last_solver_velocity`, and syncs `Velocity` in `world`.
+    pub fn setEntityVelocity(self: *PhysicsService, world: *engine.World, entity: engine.EntityHandle, vel: components.Velocity) !void {
+        try validation.validateVelocity(vel);
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         const body_id = self.entity_to_body.get(entity) orelse return error.InvalidBodyHandle;
-        try self.setBodyVelocity(body_id, vel);
-        self.last_solver_velocity.put(self.allocator, entity, vel) catch {};
+        try self.setBodyVelocityInternal(body_id, vel);
+        try self.last_solver_velocity.put(self.allocator, entity, vel);
+        try world.set(entity, components.Velocity, vel);
     }
 
-    pub fn getBodyVelocity(self: *const PhysicsService, body_id: u64) ?components.Velocity {
+    pub fn getBodyVelocityInternal(self: *const PhysicsService, body_id: u64) ?components.Velocity {
         if (self.hasPluginBackend()) return cabi.hostGetVelocity(&self.slot, body_id);
         if (self.backend) |b| {
             if (b.vtable.get_velocity) |f| return f(b.context, body_id);
@@ -448,7 +567,7 @@ pub const PhysicsService = struct {
 
     pub fn getVelocityHandle(self: *const PhysicsService, handle: components.PhysicsBodyHandle) capabilities.PhysicsError!?components.Velocity {
         const id = try self.validateBodyHandle(handle);
-        return self.getBodyVelocity(id);
+        return self.getBodyVelocityInternal(id);
     }
 
     fn dispatchBackendForce(self: *PhysicsService, body_id: u64, force: [3]f32, torque: [3]f32) capabilities.PhysicsError!void {
@@ -463,7 +582,8 @@ pub const PhysicsService = struct {
     }
 
     /// Queues a continuous force/torque for the current tick so it acts across all substeps.
-    pub fn applyForce(self: *PhysicsService, body_id: u64, force: [3]f32, torque: [3]f32) capabilities.PhysicsError!void {
+    pub fn applyForceInternal(self: *PhysicsService, body_id: u64, force: [3]f32, torque: [3]f32) capabilities.PhysicsError!void {
+        try validation.validateVec3Pair(force, torque);
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         if (!self.live_bodies.contains(body_id)) return error.InvalidBodyHandle;
         if (self.hasPluginBackend()) {
@@ -487,10 +607,11 @@ pub const PhysicsService = struct {
 
     pub fn applyForceHandle(self: *PhysicsService, handle: components.PhysicsBodyHandle, force: [3]f32, torque: [3]f32) capabilities.PhysicsError!void {
         const id = try self.validateBodyHandle(handle);
-        try self.applyForce(id, force, torque);
+        try self.applyForceInternal(id, force, torque);
     }
 
-    pub fn applyImpulse(self: *PhysicsService, body_id: u64, impulse: [3]f32, angular_impulse: [3]f32) capabilities.PhysicsError!void {
+    pub fn applyImpulseInternal(self: *PhysicsService, body_id: u64, impulse: [3]f32, angular_impulse: [3]f32) capabilities.PhysicsError!void {
+        try validation.validateVec3Pair(impulse, angular_impulse);
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         if (!self.live_bodies.contains(body_id)) return error.InvalidBodyHandle;
         if (self.hasPluginBackend()) return cabi.hostApplyImpulse(&self.slot, body_id, impulse, angular_impulse);
@@ -504,34 +625,52 @@ pub const PhysicsService = struct {
 
     pub fn applyImpulseHandle(self: *PhysicsService, handle: components.PhysicsBodyHandle, impulse: [3]f32, angular_impulse: [3]f32) capabilities.PhysicsError!void {
         const id = try self.validateBodyHandle(handle);
-        try self.applyImpulse(id, impulse, angular_impulse);
+        try self.applyImpulseInternal(id, impulse, angular_impulse);
     }
 
-    /// Convenience helper for gameplay plugins: applies a linear impulse to `entity` if it has a live body.
+    /// Applies a linear impulse to `entity`.
     pub fn applyEntityImpulse(self: *PhysicsService, entity: engine.EntityHandle, impulse: [3]f32) capabilities.PhysicsError!void {
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         const body_id = self.entity_to_body.get(entity) orelse return error.InvalidBodyHandle;
-        try self.applyImpulse(body_id, impulse, .{ 0, 0, 0 });
+        try self.applyImpulseInternal(body_id, impulse, .{ 0, 0, 0 });
     }
 
-    /// Convenience helper for gameplay plugins: applies a linear force to `entity` across all substeps of this tick.
+    /// Applies a linear force to `entity` across all substeps of this tick.
     pub fn applyEntityForce(self: *PhysicsService, entity: engine.EntityHandle, force: [3]f32) capabilities.PhysicsError!void {
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         const body_id = self.entity_to_body.get(entity) orelse return error.InvalidBodyHandle;
-        try self.applyForce(body_id, force, .{ 0, 0, 0 });
+        try self.applyForceInternal(body_id, force, .{ 0, 0, 0 });
     }
 
-    /// Teleports an entity's body directly to `pose` in the backend.
-    pub fn teleportEntity(self: *PhysicsService, entity: engine.EntityHandle, pose: interface.BodyPose) capabilities.PhysicsError!void {
+    /// Atomically teleports `entity` in the backend, updates `LocalTransform3D`, and resets
+    /// `PhysicsInterpolation` history so neither `sync_in` nor interpolation snaps back.
+    pub fn teleport(self: *PhysicsService, world: *engine.World, entity: engine.EntityHandle, pose: interface.BodyPose) !void {
+        try validation.validatePose(pose);
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         const body_id = self.entity_to_body.get(entity) orelse return error.InvalidBodyHandle;
-        self.setBodyPose(body_id, pose);
+        try self.setBodyPoseInternal(body_id, pose);
+        if (world.get(entity, LocalTransform3D)) |xf| {
+            xf.translation = pose.pos;
+            xf.rotation = pose.rot;
+        }
+        if (world.get(entity, components.PhysicsInterpolation)) |interp| {
+            interp.previous_pos = pose.pos;
+            interp.previous_rot = pose.rot;
+            interp.current_pos = pose.pos;
+            interp.current_rot = pose.rot;
+            interp.interpolated_pos = pose.pos;
+            interp.interpolated_rot = pose.rot;
+            interp.initialized = true;
+        }
     }
 
     /// Steps the active backend by `dt` split across `config.simulation_substeps`.
-    /// Pending continuous forces are re-submitted before each substep and cleared afterward.
+    /// Pending continuous forces are cleared even if a substep fails.
     pub fn step(self: *PhysicsService, dt: f32) !void {
+        try validation.validateDt(dt);
         try validation.validateConfig(self.config);
+        errdefer self.pending_forces.clearRetainingCapacity();
+
         const substeps = self.config.simulation_substeps;
         const sub_dt = dt / @as(f32, @floatFromInt(substeps));
         var i: u32 = 0;
@@ -555,7 +694,6 @@ pub const PhysicsService = struct {
         self.last_dt = dt;
     }
 
-    /// Performs a closest-hit world-space raycast.
     pub fn raycast(self: *const PhysicsService, desc: queries.RaycastDesc) capabilities.PhysicsError!?queries.RaycastHit {
         try validation.validateRaycastDesc(desc);
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
@@ -570,7 +708,6 @@ pub const PhysicsService = struct {
         return error.MissingPhysicsBackend;
     }
 
-    /// Performs a multi-hit world-space raycast into a caller-supplied buffer.
     pub fn raycastAll(
         self: *const PhysicsService,
         desc: queries.RaycastDesc,
@@ -589,7 +726,6 @@ pub const PhysicsService = struct {
         return error.UnsupportedPhysicsCapability;
     }
 
-    /// Finds entities whose colliders overlap a sphere, writing into `out_entities`.
     pub fn overlapSphere(
         self: *const PhysicsService,
         center: [3]f32,
@@ -597,7 +733,7 @@ pub const PhysicsService = struct {
         filter: queries.QueryFilter,
         out_entities: []engine.EntityHandle,
     ) capabilities.PhysicsError!queries.OverlapResult {
-        if (!std.math.isFinite(radius) or radius < 0) return error.InvalidDescriptor;
+        try validation.validateOverlapSphere(center, radius);
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         const caps = self.getCapabilities();
         if (!caps.overlap) return error.UnsupportedPhysicsCapability;
@@ -610,8 +746,6 @@ pub const PhysicsService = struct {
         return error.UnsupportedPhysicsCapability;
     }
 
-    /// Drains buffered contact and sensor events from the backend into `out_events`,
-    /// clamping invalid counts returned by external backends.
     pub fn drainEvents(self: *const PhysicsService, out_events: []events.CollisionEvent) usize {
         if (!self.hasBackend() or out_events.len == 0) return 0;
         if (!self.getCapabilities().collision_events) return 0;
@@ -625,8 +759,8 @@ pub const PhysicsService = struct {
         return 0;
     }
 
-    /// Non-destructive view of all physics collision/sensor events recorded during the latest tick.
-    /// Safe to read from `physics.after_step`, `.update`, and render systems without stealing events.
+    /// Non-destructive view of physics events recorded during the latest fixed tick (`.fixed_update`).
+    /// Frame-update consumers should subscribe to `EventBus` (`physics.collision`, `physics.sensor_entered`, etc.).
     pub fn tickEvents(self: *const PhysicsService) []const events.CollisionEvent {
         return self.tick_events.items;
     }
@@ -652,7 +786,25 @@ pub const PhysicsService = struct {
         return .{ .id = id, .owner_id = owner_id };
     }
 
-    /// Unregisters a previously registered contact hook, checking owner match.
+    /// Registers a contact hook AND binds automatic cleanup to `app.registerPluginCleanup`
+    /// so plugin unload/rollback always removes its hooks before context teardown.
+    pub fn registerContactHookForApp(
+        self: *PhysicsService,
+        app: *engine.App,
+        owner_id: u64,
+        hook: interface.ContactHook,
+    ) !interface.ContactHookHandle {
+        const handle = try self.registerContactHook(owner_id, hook);
+        errdefer self.unregisterContactHook(handle) catch {};
+        try app.registerPluginCleanup(self, cleanupPluginHooks);
+        return handle;
+    }
+
+    fn cleanupPluginHooks(raw_self: *anyopaque, owner_id: u64) void {
+        const self: *PhysicsService = @ptrCast(@alignCast(raw_self));
+        _ = self.unregisterContactHooksByOwner(owner_id);
+    }
+
     pub fn unregisterContactHook(self: *PhysicsService, handle: interface.ContactHookHandle) capabilities.PhysicsError!void {
         for (self.contact_hooks.items, 0..) |entry, idx| {
             if (entry.id == handle.id) {
@@ -665,7 +817,6 @@ pub const PhysicsService = struct {
         return error.HookNotFound;
     }
 
-    /// Unregisters every contact hook owned by `owner_id`.
     pub fn unregisterContactHooksByOwner(self: *PhysicsService, owner_id: u64) usize {
         var removed: usize = 0;
         var i: usize = 0;
@@ -717,17 +868,5 @@ pub const PhysicsService = struct {
                 }
             }
         }
-    }
-
-    /// Registers raw backend hooks directly when supported.
-    pub fn setHooks(self: *PhysicsService, hooks: interface.PhysicsHooks) capabilities.PhysicsError!void {
-        if (!self.hasBackend()) return error.MissingPhysicsBackend;
-        if (!self.getCapabilities().contact_hooks) return error.UnsupportedPhysicsCapability;
-        if (self.backend) |b| {
-            const f = b.vtable.set_hooks orelse return error.UnsupportedPhysicsCapability;
-            f(b.context, hooks);
-            return;
-        }
-        return error.UnsupportedPhysicsCapability;
     }
 };

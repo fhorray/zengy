@@ -75,7 +75,7 @@ fn pluginLoad(host: *const AEHostApi, out_state: *?*anyopaque) callconv(.c) i32 
     if (!physics.cabi.slotIsCompatible(slot)) return AE_UNSUPPORTED_ABI;
 
     const st = std.heap.c_allocator.create(PluginState) catch return AE_ERROR;
-    st.backend = physics_jolt.JoltBackend.init() catch {
+    st.backend = physics_jolt.JoltBackend.initWithConfig(slot.config.toPhysicsConfig()) catch {
         std.heap.c_allocator.destroy(st);
         return AE_ERROR;
     };
@@ -93,7 +93,7 @@ fn pluginLoad(host: *const AEHostApi, out_state: *?*anyopaque) callconv(.c) i32 
     };
 
     if (host.log) |log_fn| {
-        log_fn(host.host_context, 1, AEStringView.fromSlice("official.physics.jolt attached to engine.physics.backend/2"));
+        log_fn(host.host_context, 1, AEStringView.fromSlice("official.physics.jolt attached to engine.physics.backend/3"));
     }
 
     out_state.* = st;

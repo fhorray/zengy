@@ -97,14 +97,15 @@ test "P0-01/P0-02/P0-04: Exclusive ownership, C-ABI vtable validation, and dynam
     );
 
     // P0-01: Dynamic attach + body creation + detachPlugin notifies host, destroys bodies, and bumps epoch.
+    m2.caps.contact_hooks = false;
     const c_vt = physics.cabi.vtableFor(MockBackend);
     try physics.cabi.attachPlugin(&svc.slot, 300, c_vt, &m2);
     try std.testing.expect(svc.hasPluginBackend());
 
     const e = engine.EntityHandle{ .index = 1, .generation = 1 };
-    const bid = try svc.createBody(.{ .entity = e });
+    const bh = try svc.createBody(.{ .entity = e });
     const old_handle = svc.bodyHandleFor(e).?;
-    try std.testing.expectEqual(bid, old_handle.id);
+    try std.testing.expectEqual(bh.id, old_handle.id);
     try std.testing.expectEqual(@as(usize, 1), m2.liveBodyCount());
 
     const prev_epoch = svc.backend_epoch;
@@ -198,13 +199,13 @@ test "P1-10/P1-12/P1-13: Descriptor validation, duplicate body rejection, and ex
     );
 
     // P1-12: Duplicate body creation rejected.
-    _ = try svc.createBody(.{ .entity = e });
+    const bh = try svc.createBody(.{ .entity = e });
     try std.testing.expectError(error.BodyAlreadyExists, svc.createBody(.{ .entity = e }));
 
     // P1-10: Missing optional callbacks return UnsupportedPhysicsCapability instead of silent success.
     try std.testing.expectError(error.UnsupportedPhysicsCapability, svc.applyEntityForce(e, .{ 1, 0, 0 }));
     try std.testing.expectError(error.UnsupportedPhysicsCapability, svc.applyEntityImpulse(e, .{ 1, 0, 0 }));
-    try std.testing.expectError(error.UnsupportedPhysicsCapability, svc.setEntityVelocity(e, .{ .linear = .{ 1, 0, 0 } }));
+    try std.testing.expectError(error.UnsupportedPhysicsCapability, svc.setVelocityHandle(bh, .{ .linear = .{ 1, 0, 0 } }));
 }
 
 test "P1-01/P1-02/P1-03: Runtime Velocity edits, static body moves, type transitions, and collider updates" {
@@ -239,8 +240,8 @@ test "P1-01/P1-02/P1-03: Runtime Velocity edits, static body moves, type transit
     // P1-02: Move static body -> backend pose updates.
     try app.world.set(wall, LocalTransform3D, .{ .translation = .{ 5, 0, 0 } });
     try app.tickFixed();
-    const wall_bid = svc.bodyIdFor(wall).?;
-    try std.testing.expectApproxEqAbs(@as(f32, 5.0), svc.getBodyPose(wall_bid).?.pos[0], 0.001);
+    const wall_bh = svc.bodyHandleFor(wall).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), (try svc.getPoseHandle(wall_bh)).?.pos[0], 0.001);
 
     // P1-03: Update collider material/shape at runtime -> reflected in backend.
     try app.world.set(wall, physics.PhysicsMaterial, .{ .friction = 0.9, .restitution = 0.8 });
@@ -455,4 +456,213 @@ test "P1-14/P1-18/P1-19/P1-20/P1-21: Contact hooks ownership, CollisionEventsEna
     try app.world.set(mover, LocalTransform3D, .{ .translation = .{ 0, 0, 0 } });
     try app.tickFixed();
     try std.testing.expectEqual(@as(usize, 0), svc.tickEvents().len);
+}
+
+test "PhysicsService rejects stale generational handles on ID reuse and duplicate backend IDs" {
+    const ReusingBackend = struct {
+        next_id: u64 = 1,
+        reuse_id: ?u64 = null,
+        dup_mode: bool = false,
+
+        fn caps(_: *anyopaque) physics.BackendCapabilities {
+            return .{ .rigid_bodies = true };
+        }
+        fn createBody(ctx: *anyopaque, _: physics.BodyDesc) anyerror!u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.dup_mode) return 1;
+            if (self.reuse_id) |rid| {
+                self.reuse_id = null;
+                return rid;
+            }
+            const id = self.next_id;
+            self.next_id += 1;
+            return id;
+        }
+        fn destroyBody(ctx: *anyopaque, id: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.reuse_id = id;
+        }
+        fn setPose(_: *anyopaque, _: u64, _: physics.BodyPose) void {}
+        fn getPose(_: *anyopaque, _: u64) ?physics.BodyPose {
+            return .{};
+        }
+        fn step(_: *anyopaque, _: f32, _: [3]f32) anyerror!void {}
+
+        const vt = physics.PhysicsBackendVTable{
+            .capabilities = caps,
+            .create_body = createBody,
+            .destroy_body = destroyBody,
+            .set_pose = setPose,
+            .get_pose = getPose,
+            .step = step,
+        };
+    };
+
+    var rb = ReusingBackend{};
+    var svc = physics.PhysicsService.init(std.testing.allocator);
+    defer svc.deinit();
+    try svc.registerBackend(901, &ReusingBackend.vt, &rb);
+
+    const e1 = engine.EntityHandle{ .index = 1, .generation = 1 };
+    const h1 = try svc.createBody(.{ .entity = e1 });
+    try svc.destroyBodyHandle(h1);
+    try std.testing.expectError(error.InvalidBodyHandle, svc.destroyBodyHandle(h1));
+
+    const e2 = engine.EntityHandle{ .index = 2, .generation = 1 };
+    const h2 = try svc.createBody(.{ .entity = e2 });
+    try std.testing.expectEqual(h1.id, h2.id);
+    try std.testing.expect(h1.generation != h2.generation);
+    try std.testing.expectError(error.InvalidBodyHandle, svc.setPoseHandle(h1, .{}));
+
+    rb.dup_mode = true;
+    const e3 = engine.EntityHandle{ .index = 3, .generation = 1 };
+    try std.testing.expectError(error.BackendFailed, svc.createBody(.{ .entity = e3 }));
+}
+
+test "Physics optional component removal, ColliderOf reassignment, multi-collider, teleport, and runtime hierarchy check" {
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+    try app.registerModule(physics.module());
+
+    var mock = MockBackend.init(std.testing.allocator);
+    defer mock.deinit();
+
+    try app.initialize();
+    const svc = app.resources.get(physics.PhysicsService).?;
+    try svc.registerBackend(902, MockBackend.vtable(), &mock);
+    defer svc.unregisterBackend(902) catch {};
+
+    // Dynamic body with GravityScale = 0 -> removing GravityScale restores default 1.0!
+    const e = try app.world.spawn();
+    try app.world.set(e, LocalTransform3D, .{ .translation = .{ 0, 10, 0 } });
+    try app.world.set(e, physics.RigidBody, .{ .body_type = .dynamic });
+    try app.world.set(e, physics.GravityScale, .{ .scale = 0.0 });
+    try app.world.set(e, physics.Velocity, .{});
+    try app.world.set(e, physics.PhysicsInterpolation, .{});
+    try app.tickFixed();
+    try std.testing.expectApproxEqAbs(@as(f32, 10.0), app.world.getConst(e, LocalTransform3D).?.translation[1], 0.001);
+
+    _ = try app.world.remove(e, physics.GravityScale);
+    try app.tickFixed();
+    try std.testing.expect(app.world.getConst(e, LocalTransform3D).?.translation[1] < 10.0);
+
+    // Atomic teleport + setEntityVelocity.
+    try svc.teleport(&app.world, e, .{ .pos = .{ 3, 20, 0 }, .rot = .{ 0, 0, 0, 1 } });
+    try svc.setEntityVelocity(&app.world, e, .{ .linear = .{ 0, 0, 0 }, .angular = .{ 0, 0, 0 } });
+    try std.testing.expectApproxEqAbs(@as(f32, 20.0), app.world.getConst(e, LocalTransform3D).?.translation[1], 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 20.0), (try svc.getPoseHandle(svc.bodyHandleFor(e).?)).?.pos[1], 0.001);
+
+    // Multi-collider + ColliderOf reassignment.
+    const b1 = try app.world.spawn();
+    try app.world.set(b1, LocalTransform3D, .{ .translation = .{ 0, 0, 0 } });
+    try app.world.set(b1, physics.RigidBody, .{ .body_type = .static });
+
+    const b2 = try app.world.spawn();
+    try app.world.set(b2, LocalTransform3D, .{ .translation = .{ 20, 0, 0 } });
+    try app.world.set(b2, physics.RigidBody, .{ .body_type = .static });
+
+    const child_col = try app.world.spawn();
+    try app.world.set(child_col, physics.Collider, .{ .shape = .{ .box = .{ .half_x = 1, .half_y = 1, .half_z = 1 } } });
+    try app.world.set(child_col, physics.ColliderOf, .{ .body_entity = b1 });
+    try app.tickFixed();
+
+    // Raycast at b1 hits b1 via child_col!
+    const hit1 = try svc.raycast(.{ .origin = .{ 0, 5, 0 }, .direction = .{ 0, -1, 0 }, .max_distance = 10.0 });
+    try std.testing.expect(hit1 != null);
+    try std.testing.expectEqual(b1, hit1.?.entity);
+
+    // Reassign child_col to b2 -> raycast at b1 misses, raycast at b2 hits b2!
+    try app.world.set(child_col, physics.ColliderOf, .{ .body_entity = b2 });
+    try app.tickFixed();
+    const miss1 = try svc.raycast(.{ .origin = .{ 0, 5, 0 }, .direction = .{ 0, -1, 0 }, .max_distance = 10.0 });
+    try std.testing.expect(miss1 == null);
+    const hit2 = try svc.raycast(.{ .origin = .{ 20, 5, 0 }, .direction = .{ 0, -1, 0 }, .max_distance = 10.0 });
+    try std.testing.expect(hit2 != null);
+    try std.testing.expectEqual(b2, hit2.?.entity);
+
+    // Runtime Parent addition destroys backend body and marks failed_entities.
+    try app.world.set(e, scene.Parent, .{ .entity = b1 });
+    try app.tickFixed();
+    try std.testing.expect(svc.bodyHandleFor(e) == null);
+    try std.testing.expect(svc.failed_entities.contains(e));
+}
+
+test "C ABI capability consistency, >256 query hits, and contact hook plugin cleanup" {
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(physics.module());
+    try app.initialize();
+    const svc = app.resources.get(physics.PhysicsService).?;
+
+    // Reject C ABI backend advertising contact_hooks = true.
+    var bad_mock = MockBackend.init(std.testing.allocator);
+    defer bad_mock.deinit();
+    const c_vt = physics.cabi.vtableFor(MockBackend);
+    try std.testing.expectError(
+        error.IncompleteBackendVTable,
+        physics.cabi.attachPlugin(&svc.slot, 910, c_vt, &bad_mock),
+    );
+
+    // Attach valid C ABI backend without contact_hooks, test >256 hits in overlapSphere/raycastAll.
+    bad_mock.caps.contact_hooks = false;
+    try physics.cabi.attachPlugin(&svc.slot, 910, c_vt, &bad_mock);
+    defer _ = physics.cabi.detachPlugin(&svc.slot, 910);
+
+    var idx: u32 = 1;
+    while (idx <= 270) : (idx += 1) {
+        _ = try svc.createBody(.{
+            .entity = .{ .index = idx, .generation = 1 },
+            .pose = .{ .pos = .{ 0, 0, 0 } },
+            .body = .{ .body_type = .static },
+            .initial_collider = .{ .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } } },
+        });
+    }
+
+    var hits_buf: [270]engine.EntityHandle = undefined;
+    const ores = try svc.overlapSphere(.{ 0, 0, 0 }, 5.0, .{}, &hits_buf);
+    try std.testing.expectEqual(@as(usize, 270), ores.count);
+    try std.testing.expect(!ores.truncated);
+
+    // Switch to native Zig MockBackend with contact_hooks = true and test registerContactHookForApp inside a real plugin.
+    _ = physics.cabi.detachPlugin(&svc.slot, 910);
+
+    var app2 = engine.App.init(std.testing.allocator, .{});
+    defer app2.deinit();
+    try app2.registerModule(physics.module());
+
+    const HookPlugin = struct {
+        pub const id = "test.contact_hook_plugin";
+
+        var mock_inst: MockBackend = undefined;
+        var dummy_ctx: u8 = 0;
+
+        pub fn build(a: *engine.App) !void {
+            const s = a.resources.get(physics.PhysicsService).?;
+            mock_inst = MockBackend.init(a.allocator);
+            try s.registerBackend(912, MockBackend.vtable(), &mock_inst);
+            const owner_id = a.currentPluginOwnerId().?;
+            _ = try s.registerContactHookForApp(a, owner_id, .{
+                .context = &dummy_ctx,
+                .filter_contact = struct {
+                    fn f(_: *anyopaque, _: engine.EntityHandle, _: engine.EntityHandle) bool {
+                        return true;
+                    }
+                }.f,
+            });
+        }
+        pub fn stop(a: *engine.App) void {
+            if (a.resources.get(physics.PhysicsService)) |s| {
+                s.unregisterBackend(912) catch {};
+            }
+            mock_inst.deinit();
+        }
+    };
+
+    try app2.addPlugin(HookPlugin);
+    try app2.initialize();
+    const svc2 = app2.resources.get(physics.PhysicsService).?;
+    try std.testing.expectEqual(@as(usize, 1), svc2.contact_hooks.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app2.plugin_cleanups.items.len);
+    app2.shutdown();
+    try std.testing.expectEqual(@as(usize, 0), app2.plugin_cleanups.items.len);
 }

@@ -13,6 +13,7 @@ const components = @import("../components.zig");
 const events = @import("../collision/events.zig");
 const interface = @import("../backend/interface.zig");
 const physics_world = @import("../world/physics_world.zig");
+const validation = @import("../validation.zig");
 
 /// Public system set names that gameplay plugins can order against via `before_sets` / `after_sets`.
 pub const SetPrepare = engine.scheduler.SystemSet("physics.prepare");
@@ -58,11 +59,15 @@ fn isUnitScale(scale: [3]f32) bool {
         @abs(scale[2] - 1.0) <= 1e-3;
 }
 
-fn collectChangedEntities(ctx: *engine.SystemContext, comptime T: type, set: *std.AutoHashMapUnmanaged(engine.EntityHandle, void), allocator: std.mem.Allocator) !void {
+fn collectDirtyEntities(ctx: *engine.SystemContext, comptime T: type, set: *std.AutoHashMapUnmanaged(engine.EntityHandle, void), allocator: std.mem.Allocator) !void {
     var q = try ctx.query(.{ .read = .{T}, .changed = .{T} });
     defer q.deinit();
     while (q.next()) |row| {
         try set.put(allocator, row.entity, {});
+    }
+    var removed = ctx.removedSince(T);
+    while (removed.next()) |e| {
+        try set.put(allocator, e, {});
     }
 }
 
@@ -94,9 +99,10 @@ pub fn physicsPrepareSystem(ctx: *engine.SystemContext) !void {
             try doomed.append(svc.allocator, entry.key_ptr.*);
         }
     }
-    for (doomed.items) |id| svc.destroyBody(id);
+    for (doomed.items) |id| svc.destroyBodyInternal(id);
 
-    // Reap separate colliders whose `Collider` component was removed or whose parent body vanished.
+    // Reap separate colliders whose `Collider` component was removed, whose parent body vanished,
+    // or whose `ColliderOf` target was removed/reassigned.
     if (svc.supportsSeparateColliders()) {
         var doomed_colliders: std.ArrayList(engine.EntityHandle) = .empty;
         defer doomed_colliders.deinit(svc.allocator);
@@ -105,11 +111,12 @@ pub fn physicsPrepareSystem(ctx: *engine.SystemContext) !void {
             const e = ent_ptr.*;
             var valid = ctx.world.isAlive(e) and ctx.world.has(e, components.Collider);
             if (valid) {
-                if (ctx.world.getConst(e, components.ColliderOf)) |col_of| {
-                    valid = ctx.world.isAlive(col_of.body_entity) and svc.entity_to_body.contains(col_of.body_entity);
-                } else {
-                    valid = svc.entity_to_body.contains(e);
-                }
+                const expected_body_id: ?u64 = if (ctx.world.getConst(e, components.ColliderOf)) |col_of|
+                    if (ctx.world.isAlive(col_of.body_entity)) svc.entity_to_body.get(col_of.body_entity) else null
+                else
+                    svc.entity_to_body.get(e);
+                const actual_body_id = svc.collider_to_body.get(e);
+                valid = expected_body_id != null and actual_body_id != null and expected_body_id.? == actual_body_id.?;
             }
             if (!valid) {
                 try doomed_colliders.append(svc.allocator, e);
@@ -128,23 +135,23 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
     svc.skipped_static_count = 0;
     const separate_colliders = svc.supportsSeparateColliders();
 
-    var body_dirty: std.AutoHashMapUnmanaged(engine.EntityHandle, void) = .empty;
-    defer body_dirty.deinit(svc.allocator);
-    var pose_dirty: std.AutoHashMapUnmanaged(engine.EntityHandle, void) = .empty;
-    defer pose_dirty.deinit(svc.allocator);
-    var collider_dirty: std.AutoHashMapUnmanaged(engine.EntityHandle, void) = .empty;
-    defer collider_dirty.deinit(svc.allocator);
+    svc.dirty_bodies.clearRetainingCapacity();
+    svc.dirty_poses.clearRetainingCapacity();
+    svc.dirty_colliders.clearRetainingCapacity();
+    const body_dirty = &svc.dirty_bodies;
+    const pose_dirty = &svc.dirty_poses;
+    const collider_dirty = &svc.dirty_colliders;
 
-    try collectChangedEntities(ctx, components.RigidBody, &body_dirty, svc.allocator);
-    try collectChangedEntities(ctx, components.MassProperties, &body_dirty, svc.allocator);
-    try collectChangedEntities(ctx, components.GravityScale, &body_dirty, svc.allocator);
-    try collectChangedEntities(ctx, components.LockedAxes, &body_dirty, svc.allocator);
-    try collectChangedEntities(ctx, components.Ccd, &body_dirty, svc.allocator);
-    try collectChangedEntities(ctx, LocalTransform3D, &pose_dirty, svc.allocator);
-    try collectChangedEntities(ctx, components.Collider, &collider_dirty, svc.allocator);
-    try collectChangedEntities(ctx, components.PhysicsMaterial, &collider_dirty, svc.allocator);
-    try collectChangedEntities(ctx, components.CollisionLayers, &collider_dirty, svc.allocator);
-    try collectChangedEntities(ctx, components.Sensor, &collider_dirty, svc.allocator);
+    try collectDirtyEntities(ctx, components.RigidBody, body_dirty, svc.allocator);
+    try collectDirtyEntities(ctx, components.MassProperties, body_dirty, svc.allocator);
+    try collectDirtyEntities(ctx, components.GravityScale, body_dirty, svc.allocator);
+    try collectDirtyEntities(ctx, components.LockedAxes, body_dirty, svc.allocator);
+    try collectDirtyEntities(ctx, components.Ccd, body_dirty, svc.allocator);
+    try collectDirtyEntities(ctx, LocalTransform3D, pose_dirty, svc.allocator);
+    try collectDirtyEntities(ctx, components.Collider, collider_dirty, svc.allocator);
+    try collectDirtyEntities(ctx, components.PhysicsMaterial, collider_dirty, svc.allocator);
+    try collectDirtyEntities(ctx, components.CollisionLayers, collider_dirty, svc.allocator);
+    try collectDirtyEntities(ctx, components.Sensor, collider_dirty, svc.allocator);
 
     var q = try ctx.query(.{ .read = .{ components.RigidBody, LocalTransform3D } });
     defer q.deinit();
@@ -183,7 +190,7 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                 break :blk if (ctx.world.getConst(e, components.Collider)) |c| buildColliderDesc(ctx.world, e, c.*) else null;
             } else null;
 
-            body_id = svc.createBody(.{
+            const body_handle = svc.createBody(.{
                 .pose = .{ .pos = xf.translation, .rot = xf.rotation },
                 .entity = e,
                 .body = rb.*,
@@ -201,26 +208,24 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                 });
                 continue;
             };
+            body_id = body_handle.id;
 
-            try ctx.commands.set(e, components.PhysicsBodyHandle, .{
-                .id = body_id,
-                .epoch = svc.backend_epoch,
-            });
+            try ctx.commands.set(e, components.PhysicsBodyHandle, body_handle);
 
             if (separate_colliders) {
                 if (ctx.world.getConst(e, components.Collider)) |col| {
-                    const cid = svc.createCollider(e, body_id, buildColliderDesc(ctx.world, e, col.*)) catch 0;
-                    if (cid != 0) {
-                        try ctx.commands.set(e, components.PhysicsColliderHandle, .{
-                            .id = cid,
-                            .epoch = svc.backend_epoch,
-                        });
+                    if (svc.createCollider(e, body_handle, buildColliderDesc(ctx.world, e, col.*))) |col_handle| {
+                        try ctx.commands.set(e, components.PhysicsColliderHandle, col_handle);
+                    } else |_| {
+                        ctx.diagnostics.log(.warn, "physics", "createCollider failed during body creation") catch {};
                     }
                 }
             }
 
             if (ctx.world.getConst(e, components.Velocity)) |vel| {
-                svc.setBodyVelocity(body_id, vel.*) catch {};
+                svc.setBodyVelocityInternal(body_id, vel.*) catch {
+                    ctx.diagnostics.log(.warn, "physics", "setBodyVelocity failed during body creation") catch {};
+                };
                 try svc.last_solver_velocity.put(svc.allocator, e, vel.*);
             }
             if (ctx.world.get(e, components.PhysicsInterpolation)) |interp| {
@@ -233,21 +238,84 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                 interp.initialized = true;
             }
         } else {
-            // Attach or update primary collider on the body entity.
-            if (separate_colliders) {
+            // Runtime check: if Parent or non-unit scale was added after creation, destroy body and mark failed.
+            if (ctx.world.has(e, scene.Parent) or !isUnitScale(xf.scale)) {
+                ctx.diagnostics.log(.warn, "physics", "RigidBody entity gained Parent or non-unit scale at runtime; body destroyed") catch {};
+                svc.destroyBodyInternal(body_id);
+                try svc.failed_entities.put(svc.allocator, e, svc.backend_epoch);
+                try ctx.commands.set(e, components.PhysicsBodyHandle, .{
+                    .id = components.PhysicsBodyHandle.failed_id,
+                    .epoch = svc.backend_epoch,
+                });
+                continue;
+            }
+
+            // For backends without separate colliders (e.g. Jolt), rebuild the body transactionally
+            // when collider or collider-material/layer/sensor components change or are removed.
+            if (!separate_colliders and collider_dirty.contains(e)) {
+                const saved_pose = svc.getBodyPoseInternal(body_id) orelse interface.BodyPose{
+                    .pos = xf.translation,
+                    .rot = xf.rotation,
+                };
+                const saved_vel = svc.getBodyVelocityInternal(body_id) orelse
+                    (if (ctx.world.getConst(e, components.Velocity)) |v| v.* else components.Velocity{});
+                const mass_props = if (ctx.world.getConst(e, components.MassProperties)) |m| m.* else components.MassProperties{};
+                const grav_scale = if (ctx.world.getConst(e, components.GravityScale)) |g| g.* else components.GravityScale{};
+                const locked_axes = if (ctx.world.getConst(e, components.LockedAxes)) |l| l.* else components.LockedAxes{};
+                const ccd = if (ctx.world.getConst(e, components.Ccd)) |c| c.enabled else false;
+                const col_desc: ?interface.ColliderDesc = if (ctx.world.getConst(e, components.Collider)) |c|
+                    buildColliderDesc(ctx.world, e, c.*)
+                else
+                    null;
+
+                const new_desc: interface.BodyDesc = .{
+                    .pose = saved_pose,
+                    .entity = e,
+                    .body = rb.*,
+                    .mass_properties = mass_props,
+                    .gravity_scale = grav_scale,
+                    .locked_axes = locked_axes,
+                    .ccd = ccd,
+                    .initial_collider = col_desc,
+                };
+
+                if (validation.validateBodyDesc(new_desc)) {
+                    svc.destroyBodyInternal(body_id);
+                    if (svc.createBody(new_desc)) |new_handle| {
+                        body_id = new_handle.id;
+                        try ctx.commands.set(e, components.PhysicsBodyHandle, new_handle);
+                        svc.setBodyVelocityInternal(body_id, saved_vel) catch {
+                            ctx.diagnostics.log(.warn, "physics", "failed to restore velocity after collider rebuild") catch {};
+                        };
+                    } else |_| {
+                        ctx.diagnostics.log(.warn, "physics", "createBody failed during transactional collider rebuild") catch {};
+                        try svc.failed_entities.put(svc.allocator, e, svc.backend_epoch);
+                        try ctx.commands.set(e, components.PhysicsBodyHandle, .{
+                            .id = components.PhysicsBodyHandle.failed_id,
+                            .epoch = svc.backend_epoch,
+                        });
+                        continue;
+                    }
+                } else |_| {
+                    ctx.diagnostics.log(.warn, "physics", "invalid collider update; keeping existing body") catch {};
+                }
+            } else if (separate_colliders) {
+                // Attach or update primary collider on the body entity.
                 if (svc.colliderIdFor(e)) |cid| {
                     if (collider_dirty.contains(e)) {
                         if (ctx.world.getConst(e, components.Collider)) |col| {
-                            svc.updateCollider(cid, buildColliderUpdate(ctx.world, e, col.*)) catch {};
+                            svc.updateColliderInternal(cid, buildColliderUpdate(ctx.world, e, col.*)) catch {
+                                ctx.diagnostics.log(.warn, "physics", "updateCollider failed") catch {};
+                            };
                         }
                     }
                 } else if (ctx.world.getConst(e, components.Collider)) |col| {
-                    const cid = svc.createCollider(e, body_id, buildColliderDesc(ctx.world, e, col.*)) catch 0;
-                    if (cid != 0) {
-                        try ctx.commands.set(e, components.PhysicsColliderHandle, .{
-                            .id = cid,
-                            .epoch = svc.backend_epoch,
-                        });
+                    if (svc.bodyHandleFor(e)) |bh| {
+                        if (svc.createCollider(e, bh, buildColliderDesc(ctx.world, e, col.*))) |col_handle| {
+                            try ctx.commands.set(e, components.PhysicsColliderHandle, col_handle);
+                        } else |_| {
+                            ctx.diagnostics.log(.warn, "physics", "createCollider failed") catch {};
+                        }
                     }
                 }
             }
@@ -265,7 +333,7 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                 const grav_scale = if (ctx.world.getConst(e, components.GravityScale)) |g| g.* else components.GravityScale{};
                 const locked_axes = if (ctx.world.getConst(e, components.LockedAxes)) |l| l.* else components.LockedAxes{};
                 const ccd = if (ctx.world.getConst(e, components.Ccd)) |c| c.enabled else false;
-                svc.updateBody(body_id, .{
+                svc.updateBodyInternal(body_id, .{
                     .body_type = rb.body_type,
                     .linear_damping = rb.linear_damping,
                     .angular_damping = rb.angular_damping,
@@ -274,20 +342,28 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                     .locked_axes = locked_axes,
                     .can_sleep = rb.can_sleep,
                     .ccd = ccd,
-                }) catch {};
+                }) catch {
+                    ctx.diagnostics.log(.warn, "physics", "updateBody failed") catch {};
+                };
             }
 
             if (rb.body_type == .static) {
                 if (has_pose_edit) {
-                    svc.setBodyPose(body_id, .{ .pos = xf.translation, .rot = xf.rotation });
+                    svc.setBodyPoseInternal(body_id, .{ .pos = xf.translation, .rot = xf.rotation }) catch {
+                        ctx.diagnostics.log(.warn, "physics", "setBodyPose failed on static body") catch {};
+                    };
                 }
                 continue;
             }
 
             if (rb.body_type == .kinematic) {
-                svc.setBodyPose(body_id, .{ .pos = xf.translation, .rot = xf.rotation });
+                svc.setKinematicTargetInternal(body_id, .{ .pos = xf.translation, .rot = xf.rotation }, ctx.fixedDeltaSeconds()) catch {
+                    ctx.diagnostics.log(.warn, "physics", "setKinematicTarget failed") catch {};
+                };
                 if (ctx.world.getConst(e, components.Velocity)) |vel| {
-                    svc.setBodyVelocity(body_id, vel.*) catch {};
+                    svc.setBodyVelocityInternal(body_id, vel.*) catch {
+                        ctx.diagnostics.log(.warn, "physics", "setBodyVelocity failed on kinematic body") catch {};
+                    };
                 }
                 continue;
             }
@@ -299,7 +375,9 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                 else
                     true;
                 if (changed_from_solver) {
-                    svc.setBodyVelocity(body_id, vel.*) catch {};
+                    svc.setBodyVelocityInternal(body_id, vel.*) catch {
+                        ctx.diagnostics.log(.warn, "physics", "setBodyVelocity failed on dynamic body") catch {};
+                    };
                     try svc.last_solver_velocity.put(svc.allocator, e, vel.*);
                 }
             }
@@ -311,11 +389,14 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
             const zero_force = cef.force[0] == 0 and cef.force[1] == 0 and cef.force[2] == 0;
             const zero_torque = cef.torque[0] == 0 and cef.torque[1] == 0 and cef.torque[2] == 0;
             if (!zero_force or !zero_torque) {
-                svc.applyForce(body_id, cef.force, cef.torque) catch {};
-                if (!cef.persistent) {
-                    const ef = ctx.get(e, components.ExternalForce).?;
-                    ef.force = .{ 0, 0, 0 };
-                    ef.torque = .{ 0, 0, 0 };
+                if (svc.applyForceInternal(body_id, cef.force, cef.torque)) {
+                    if (!cef.persistent) {
+                        const ef = ctx.get(e, components.ExternalForce).?;
+                        ef.force = .{ 0, 0, 0 };
+                        ef.torque = .{ 0, 0, 0 };
+                    }
+                } else |_| {
+                    ctx.diagnostics.log(.warn, "physics", "applyForce failed; ExternalForce retained") catch {};
                 }
             }
         }
@@ -324,10 +405,13 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
             const zero_imp = cei.impulse[0] == 0 and cei.impulse[1] == 0 and cei.impulse[2] == 0;
             const zero_ang = cei.angular_impulse[0] == 0 and cei.angular_impulse[1] == 0 and cei.angular_impulse[2] == 0;
             if (!zero_imp or !zero_ang) {
-                svc.applyImpulse(body_id, cei.impulse, cei.angular_impulse) catch {};
-                const ei = ctx.get(e, components.ExternalImpulse).?;
-                ei.impulse = .{ 0, 0, 0 };
-                ei.angular_impulse = .{ 0, 0, 0 };
+                if (svc.applyImpulseInternal(body_id, cei.impulse, cei.angular_impulse)) {
+                    const ei = ctx.get(e, components.ExternalImpulse).?;
+                    ei.impulse = .{ 0, 0, 0 };
+                    ei.angular_impulse = .{ 0, 0, 0 };
+                } else |_| {
+                    ctx.diagnostics.log(.warn, "physics", "applyImpulse failed; ExternalImpulse retained") catch {};
+                }
             }
         }
     }
@@ -340,19 +424,27 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
             const col = row.read(components.Collider);
             const col_of = row.read(components.ColliderOf);
             const ce = row.entity;
-            const parent_body_id = svc.entity_to_body.get(col_of.body_entity) orelse continue;
+            const parent_handle = svc.bodyHandleFor(col_of.body_entity) orelse continue;
 
             if (svc.colliderIdFor(ce)) |cid| {
-                if (collider_dirty.contains(ce)) {
-                    svc.updateCollider(cid, buildColliderUpdate(ctx.world, ce, col.*)) catch {};
+                const bound_body_id = svc.collider_to_body.get(ce) orelse 0;
+                if (bound_body_id != parent_handle.id) {
+                    svc.destroyColliderForEntity(ce);
+                } else {
+                    if (collider_dirty.contains(ce)) {
+                        svc.updateColliderInternal(cid, buildColliderUpdate(ctx.world, ce, col.*)) catch {
+                            ctx.diagnostics.log(.warn, "physics", "updateCollider failed on child collider") catch {};
+                        };
+                    }
+                    continue;
                 }
-            } else {
-                const cid = svc.createCollider(ce, parent_body_id, buildColliderDesc(ctx.world, ce, col.*)) catch continue;
-                try ctx.commands.set(ce, components.PhysicsColliderHandle, .{
-                    .id = cid,
-                    .epoch = svc.backend_epoch,
-                });
             }
+
+            const col_handle = svc.createCollider(ce, parent_handle, buildColliderDesc(ctx.world, ce, col.*)) catch {
+                ctx.diagnostics.log(.warn, "physics", "createCollider failed on child collider") catch {};
+                continue;
+            };
+            try ctx.commands.set(ce, components.PhysicsColliderHandle, col_handle);
         }
     }
 }
@@ -378,7 +470,7 @@ pub fn physicsSyncOutSystem(ctx: *engine.SystemContext) !void {
         const rb = ctx.world.getConst(e, components.RigidBody) orelse continue;
         if (rb.body_type != .dynamic) continue;
 
-        if (svc.getBodyPose(body_id)) |pose| {
+        if (svc.getBodyPoseInternal(body_id)) |pose| {
             if (ctx.world.get(e, components.PhysicsInterpolation)) |interp| {
                 if (!interp.initialized) {
                     interp.previous_pos = pose.pos;
@@ -407,7 +499,7 @@ pub fn physicsSyncOutSystem(ctx: *engine.SystemContext) !void {
         }
 
         if (ctx.world.getConst(e, components.Velocity)) |vel_const| {
-            if (svc.getBodyVelocity(body_id)) |bv| {
+            if (svc.getBodyVelocityInternal(body_id)) |bv| {
                 try svc.last_solver_velocity.put(svc.allocator, e, bv);
                 if (!std.meta.eql(vel_const.*, bv)) {
                     const vel = ctx.get(e, components.Velocity).?;
@@ -430,13 +522,20 @@ fn entityEventsEnabled(world: *const engine.World, e: engine.EntityHandle) bool 
 pub fn physicsEventsSystem(ctx: *engine.SystemContext) !void {
     const svc = ctx.resources.get(physics_world.PhysicsService) orelse return;
     svc.tick_events.clearRetainingCapacity();
+    svc.tick_events_overflowed = false;
+    svc.dropped_tick_events = 0;
     if (!svc.hasBackend()) return;
 
     var buf: [256]events.CollisionEvent = undefined;
     var batch: usize = 0;
+    var last_full = false;
     while (batch < 16) : (batch += 1) {
         const count = @min(svc.drainEvents(&buf), buf.len);
-        if (count == 0) break;
+        if (count == 0) {
+            last_full = false;
+            break;
+        }
+        last_full = (count == buf.len);
         for (buf[0..count]) |ev| {
             if (!entityEventsEnabled(ctx.world, ev.entity_a) or
                 !entityEventsEnabled(ctx.world, ev.entity_b))
@@ -492,6 +591,17 @@ pub fn physicsEventsSystem(ctx: *engine.SystemContext) !void {
             }
         }
         if (count < buf.len) break;
+    }
+    if (batch == 16 and last_full) {
+        svc.tick_events_overflowed = true;
+        // Drain remaining queued events so they do not stall or leak across ticks, counting dropped ones.
+        while (true) {
+            const extra = @min(svc.drainEvents(&buf), buf.len);
+            if (extra == 0) break;
+            svc.dropped_tick_events += extra;
+            if (extra < buf.len) break;
+        }
+        ctx.diagnostics.log(.warn, "physics", "physics event drain hit 16-batch cap; excess events dropped") catch {};
     }
 }
 

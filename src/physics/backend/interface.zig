@@ -100,6 +100,9 @@ pub const PhysicsBackendVTable = struct {
     get_pose: *const fn (ctx: *anyopaque, body_id: u64) ?BodyPose,
     step: *const fn (ctx: *anyopaque, dt: f32, gravity: [3]f32) anyerror!void,
 
+    /// Optional kinematic sweep target (computes velocity over `dt` rather than teleporting).
+    set_kinematic_target: ?*const fn (ctx: *anyopaque, body_id: u64, pose: BodyPose, dt: f32) void = null,
+
     /// Optional body property update after creation.
     update_body: ?*const fn (ctx: *anyopaque, body_id: u64, update: BodyUpdate) void = null,
 

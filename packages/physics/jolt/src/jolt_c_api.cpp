@@ -16,6 +16,7 @@
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Body/BodyFilter.h>
 #include <Jolt/Physics/Body/BodyLock.h>
+#include <Jolt/Physics/Collision/ContactListener.h>
 
 #include <algorithm>
 #include <cmath>
@@ -132,6 +133,11 @@ inline Quat normalize_quat(const float q[4]) {
 
 } // namespace
 
+struct LayerPair {
+    uint32_t memberships;
+    uint32_t filters;
+};
+
 struct JoltWorld {
     TempAllocatorImpl temp_allocator;
     JobSystemThreadPool job_system;
@@ -139,9 +145,10 @@ struct JoltWorld {
     ObjectVsBroadPhaseLayerFilterImpl obj_vs_bp_filter;
     ObjectLayerPairFilterImpl obj_pair_filter;
     PhysicsSystem physics_system;
-    std::unordered_map<uint32_t, uint32_t> body_layers;
+    std::unordered_map<uint32_t, LayerPair> body_layers;
     std::mutex layer_mutex;
     bool broadphase_dirty = false;
+    ContactListener *contact_listener = nullptr;
 
     JoltWorld(
         uint32_t max_bodies,
@@ -149,22 +156,65 @@ struct JoltWorld {
         uint32_t max_contact_constraints,
         uint32_t worker_threads,
         size_t temp_memory_bytes
-    ) :
-        temp_allocator(static_cast<uint>(std::max<size_t>(1024 * 1024, temp_memory_bytes))),
-        job_system(cMaxPhysicsJobs, cMaxPhysicsBarriers, static_cast<int>(worker_threads))
-    {
-        const uint cNumBodyMutexes = 0;
-        physics_system.Init(
-            std::max<uint>(64, max_bodies),
-            cNumBodyMutexes,
-            std::max<uint>(64, max_body_pairs),
-            std::max<uint>(64, max_contact_constraints),
-            bp_layer_interface,
-            obj_vs_bp_filter,
-            obj_pair_filter
-        );
+    );
+    ~JoltWorld();
+};
+
+namespace {
+
+class LayerContactListener final : public ContactListener {
+public:
+    JoltWorld *world;
+    explicit LayerContactListener(JoltWorld *w) : world(w) {}
+
+    ValidateResult OnContactValidate(
+        const Body &inBody1,
+        const Body &inBody2,
+        RVec3Arg,
+        const CollideShapeResult &
+    ) override {
+        std::lock_guard<std::mutex> lock(world->layer_mutex);
+        auto it1 = world->body_layers.find(inBody1.GetID().GetIndexAndSequenceNumber());
+        auto it2 = world->body_layers.find(inBody2.GetID().GetIndexAndSequenceNumber());
+        LayerPair l1 = (it1 != world->body_layers.end()) ? it1->second : LayerPair{0xFFFFFFFFu, 0xFFFFFFFFu};
+        LayerPair l2 = (it2 != world->body_layers.end()) ? it2->second : LayerPair{0xFFFFFFFFu, 0xFFFFFFFFu};
+        if ((l1.memberships & l2.filters) == 0 || (l2.memberships & l1.filters) == 0) {
+            return ValidateResult::RejectAllContactsForThisBodyPair;
+        }
+        return ValidateResult::AcceptAllContactsForThisBodyPair;
     }
 };
+
+} // namespace
+
+JoltWorld::JoltWorld(
+    uint32_t max_bodies,
+    uint32_t max_body_pairs,
+    uint32_t max_contact_constraints,
+    uint32_t worker_threads,
+    size_t temp_memory_bytes
+) :
+    temp_allocator(static_cast<uint>(std::max<size_t>(1024 * 1024, temp_memory_bytes))),
+    job_system(cMaxPhysicsJobs, cMaxPhysicsBarriers, static_cast<int>(worker_threads))
+{
+    const uint cNumBodyMutexes = 0;
+    physics_system.Init(
+        std::max<uint>(64, max_bodies),
+        cNumBodyMutexes,
+        std::max<uint>(64, max_body_pairs),
+        std::max<uint>(64, max_contact_constraints),
+        bp_layer_interface,
+        obj_vs_bp_filter,
+        obj_pair_filter
+    );
+    contact_listener = new LayerContactListener(this);
+    physics_system.SetContactListener(contact_listener);
+}
+
+JoltWorld::~JoltWorld() {
+    physics_system.SetContactListener(nullptr);
+    delete contact_listener;
+}
 
 namespace {
 
@@ -188,7 +238,7 @@ public:
         if (has_exclude && inBody.GetUserData() == exclude_entity) return false;
         if (!include_sensors && inBody.IsSensor()) return false;
         auto it = world->body_layers.find(inBody.GetID().GetIndexAndSequenceNumber());
-        uint32_t body_layer = (it != world->body_layers.end()) ? it->second : 0xFFFFFFFFu;
+        uint32_t body_layer = (it != world->body_layers.end()) ? it->second.memberships : 0xFFFFFFFFu;
         return (body_layer & layer_mask) != 0;
     }
 };
@@ -240,7 +290,8 @@ uint64_t jolt_world_create_body(
     float friction,
     float restitution,
     bool is_sensor,
-    uint32_t layer_memberships
+    uint32_t layer_memberships,
+    uint32_t layer_filters
 ) {
     if (!world) return 0;
 
@@ -273,6 +324,7 @@ uint64_t jolt_world_create_body(
         layer
     );
     settings.mUserData = entity_u64;
+    settings.mAllowDynamicOrKinematic = true;
     settings.mFriction = friction;
     settings.mRestitution = restitution;
     settings.mIsSensor = is_sensor;
@@ -299,7 +351,7 @@ uint64_t jolt_world_create_body(
 
     {
         std::lock_guard<std::mutex> lock(world->layer_mutex);
-        world->body_layers[id.GetIndexAndSequenceNumber()] = layer_memberships;
+        world->body_layers[id.GetIndexAndSequenceNumber()] = LayerPair{layer_memberships, layer_filters};
     }
 
     world->broadphase_dirty = true;
@@ -323,25 +375,54 @@ void jolt_world_update_body(
     JoltWorld *world,
     uint64_t body_handle,
     uint8_t body_type,
+    float mass,
     float linear_damping,
     float angular_damping,
-    float gravity_scale
+    float gravity_scale,
+    uint8_t lock_axes_mask,
+    bool can_sleep,
+    bool ccd
 ) {
     if (!world) return;
     BodyID id = decode_handle(body_handle);
     if (id.IsInvalid()) return;
     BodyInterface &bi = world->physics_system.GetBodyInterface();
     EMotionType motion = EMotionType::Dynamic;
-    if (body_type == 1) motion = EMotionType::Static;
-    else if (body_type == 2) motion = EMotionType::Kinematic;
+    ObjectLayer layer = Layers::MOVING;
+    if (body_type == 1) {
+        motion = EMotionType::Static;
+        layer = Layers::NON_MOVING;
+    } else if (body_type == 2) {
+        motion = EMotionType::Kinematic;
+    }
     bi.SetMotionType(id, motion, motion == EMotionType::Static ? EActivation::DontActivate : EActivation::Activate);
+    bi.SetObjectLayer(id, layer);
     bi.SetGravityFactor(id, gravity_scale);
+    bi.SetMotionQuality(id, ccd ? EMotionQuality::LinearCast : EMotionQuality::Discrete);
+    world->broadphase_dirty = true;
+
+    EAllowedDOFs dofs = EAllowedDOFs::All;
+    if ((lock_axes_mask & (1u << 0)) != 0) dofs = dofs & ~EAllowedDOFs::TranslationX;
+    if ((lock_axes_mask & (1u << 1)) != 0) dofs = dofs & ~EAllowedDOFs::TranslationY;
+    if ((lock_axes_mask & (1u << 2)) != 0) dofs = dofs & ~EAllowedDOFs::TranslationZ;
+    if ((lock_axes_mask & (1u << 3)) != 0) dofs = dofs & ~EAllowedDOFs::RotationX;
+    if ((lock_axes_mask & (1u << 4)) != 0) dofs = dofs & ~EAllowedDOFs::RotationY;
+    if ((lock_axes_mask & (1u << 5)) != 0) dofs = dofs & ~EAllowedDOFs::RotationZ;
+
     BodyLockWrite lock(world->physics_system.GetBodyLockInterface(), id);
     if (lock.Succeeded()) {
         Body &body = lock.GetBody();
+        body.SetAllowSleeping(can_sleep);
         if (MotionProperties *mp = body.GetMotionPropertiesUnchecked()) {
             mp->SetLinearDamping(linear_damping);
             mp->SetAngularDamping(angular_damping);
+            if (motion == EMotionType::Dynamic) {
+                MassProperties m = body.GetShape()->GetMassProperties();
+                if (mass > 0.0f) {
+                    m.ScaleToMass(mass);
+                }
+                mp->SetMassProperties(dofs, m);
+            }
         }
     }
 }
@@ -352,6 +433,18 @@ void jolt_world_set_transform(JoltWorld *world, uint64_t body_handle, const floa
     if (id.IsInvalid()) return;
     BodyInterface &bi = world->physics_system.GetBodyInterface();
     bi.SetPositionAndRotation(id, RVec3(pos[0], pos[1], pos[2]), normalize_quat(rot_quat), EActivation::Activate);
+}
+
+void jolt_world_move_kinematic(JoltWorld *world, uint64_t body_handle, const float pos[3], const float rot_quat[4], float dt) {
+    if (!world) return;
+    BodyID id = decode_handle(body_handle);
+    if (id.IsInvalid()) return;
+    BodyInterface &bi = world->physics_system.GetBodyInterface();
+    if (dt > 0.0f) {
+        bi.MoveKinematic(id, RVec3(pos[0], pos[1], pos[2]), normalize_quat(rot_quat), dt);
+    } else {
+        bi.SetPositionAndRotation(id, RVec3(pos[0], pos[1], pos[2]), normalize_quat(rot_quat), EActivation::Activate);
+    }
 }
 
 bool jolt_world_get_transform(JoltWorld *world, uint64_t body_handle, float out_pos[3], float out_quat[4]) {

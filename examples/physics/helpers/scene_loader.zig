@@ -119,6 +119,9 @@ pub fn spawnPhysicsBodies(
             });
         }
         try world.set(e, physics.Velocity, .{});
+        if (parseBodyType(b.body_type) == .dynamic) {
+            try world.set(e, physics.PhysicsInterpolation, .{});
+        }
 
         var rec = SpawnedEntity{
             .entity = e,

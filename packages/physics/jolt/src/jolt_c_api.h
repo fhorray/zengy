@@ -42,7 +42,8 @@ uint64_t jolt_world_create_body(
     float friction,
     float restitution,
     bool is_sensor,
-    uint32_t layer_memberships
+    uint32_t layer_memberships,
+    uint32_t layer_filters
 );
 
 void jolt_world_destroy_body(JoltWorld *world, uint64_t body_handle);
@@ -50,12 +51,17 @@ void jolt_world_update_body(
     JoltWorld *world,
     uint64_t body_handle,
     uint8_t body_type,
+    float mass,
     float linear_damping,
     float angular_damping,
-    float gravity_scale
+    float gravity_scale,
+    uint8_t lock_axes_mask,
+    bool can_sleep,
+    bool ccd
 );
 
 void jolt_world_set_transform(JoltWorld *world, uint64_t body_handle, const float pos[3], const float rot_quat[4]);
+void jolt_world_move_kinematic(JoltWorld *world, uint64_t body_handle, const float pos[3], const float rot_quat[4], float dt);
 bool jolt_world_get_transform(JoltWorld *world, uint64_t body_handle, float out_pos[3], float out_quat[4]);
 
 void jolt_world_set_velocity(JoltWorld *world, uint64_t body_handle, const float vel[3], const float ang_vel[3]);

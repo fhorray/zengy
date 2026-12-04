@@ -19,7 +19,7 @@ test "JoltBackend simulates gravity and floor collision" {
         .body = .{ .body_type = .static },
         .initial_collider = .{ .shape = .{ .box = .{ .half_x = 10.0, .half_y = 0.5, .half_z = 10.0 } } },
     });
-    defer svc.destroyBody(floor_id);
+    defer svc.destroyBodyHandle(floor_id) catch {};
 
     const box_ent = engine.EntityHandle{ .index = 2, .generation = 1 };
     const box_id = try svc.createBody(.{
@@ -29,14 +29,14 @@ test "JoltBackend simulates gravity and floor collision" {
         .mass_properties = .{ .mass = 1.0 },
         .initial_collider = .{ .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } } },
     });
-    defer svc.destroyBody(box_id);
+    defer svc.destroyBodyHandle(box_id) catch {};
 
     var i: usize = 0;
     while (i < 120) : (i += 1) {
         try svc.step(1.0 / 60.0);
     }
 
-    const t = svc.getBodyPose(box_id).?;
+    const t = (try svc.getPoseHandle(box_id)).?;
     try std.testing.expect(t.pos[1] < 1.2);
     try std.testing.expect(t.pos[1] > 0.85);
 }
@@ -56,7 +56,7 @@ test "JoltBackend raycast hits static floor and returns entity handle" {
         .body = .{ .body_type = .static },
         .initial_collider = .{ .shape = .{ .box = .{ .half_x = 5.0, .half_y = 0.5, .half_z = 5.0 } } },
     });
-    defer svc.destroyBody(floor_id);
+    defer svc.destroyBodyHandle(floor_id) catch {};
 
     const hit = try svc.raycast(.{
         .origin = .{ 0.0, 5.0, 0.0 },
@@ -86,12 +86,12 @@ test "JoltBackend applyImpulse launches body upward" {
         .mass_properties = .{ .mass = 1.0 },
         .initial_collider = .{ .shape = .{ .sphere = .{ .radius = 0.5 } } },
     });
-    defer svc.destroyBody(sphere_id);
+    defer svc.destroyBodyHandle(sphere_id) catch {};
 
-    try svc.applyImpulse(sphere_id, .{ 0.0, 10.0, 0.0 }, .{ 0.0, 0.0, 0.0 });
+    try svc.applyImpulseHandle(sphere_id, .{ 0.0, 10.0, 0.0 }, .{ 0.0, 0.0, 0.0 });
     try svc.step(1.0 / 60.0);
 
-    const vel = svc.getBodyVelocity(sphere_id).?;
+    const vel = (try svc.getVelocityHandle(sphere_id)).?;
     try std.testing.expect(vel.linear[1] > 5.0);
 }
 
@@ -179,5 +179,72 @@ test "JoltBackend honors raycast filters (exclude_entity, layers, include_sensor
         .initial_collider = .{ .shape = .{ .sphere = .{ .radius = 0.5 } } },
     });
     try svc.step(1.0 / 60.0);
-    try std.testing.expectApproxEqAbs(@as(f32, 5.0), svc.getBodyPose(float_id).?.pos[1], 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), (try svc.getPoseHandle(float_id)).?.pos[1], 0.001);
+}
+
+test "JoltBackend static -> dynamic transition, CollisionLayers contact filtering, and MoveKinematic" {
+    var jolt = try physics_jolt.JoltBackend.init();
+    defer jolt.deinit();
+
+    var svc = physics.PhysicsService.init(std.testing.allocator);
+    defer svc.deinit();
+    try jolt.attachTo(&svc);
+
+    // P0-01: Static body transitions to Dynamic and falls under gravity cleanly.
+    const e_trans = engine.EntityHandle{ .index = 20, .generation = 1 };
+    const h_trans = try svc.createBody(.{
+        .entity = e_trans,
+        .pose = .{ .pos = .{ 0, 10, 0 } },
+        .body = .{ .body_type = .static },
+        .initial_collider = .{ .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } } },
+    });
+    try svc.updateBodyInternal(h_trans.id, .{
+        .body_type = .dynamic,
+        .linear_damping = 0.0,
+        .angular_damping = 0.05,
+        .mass_properties = .{ .mass = 2.0 },
+        .gravity_scale = 1.0,
+        .locked_axes = .{},
+        .can_sleep = true,
+        .ccd = false,
+    });
+    for (0..30) |_| try svc.step(1.0 / 60.0);
+    try std.testing.expect((try svc.getPoseHandle(h_trans)).?.pos[1] < 9.5);
+
+    // P1-15: CollisionLayers contact filtering (ghost passes through floor with disjoint layers).
+    const e_floor = engine.EntityHandle{ .index = 21, .generation = 1 };
+    _ = try svc.createBody(.{
+        .entity = e_floor,
+        .pose = .{ .pos = .{ 10, 0, 0 } },
+        .body = .{ .body_type = .static },
+        .initial_collider = .{
+            .shape = .{ .box = .{ .half_x = 5, .half_y = 0.5, .half_z = 5 } },
+            .layers = .{ .memberships = 0b0001, .filters = 0b0001 },
+        },
+    });
+    const e_ghost = engine.EntityHandle{ .index = 22, .generation = 1 };
+    const h_ghost = try svc.createBody(.{
+        .entity = e_ghost,
+        .pose = .{ .pos = .{ 10, 1.5, 0 } },
+        .body = .{ .body_type = .dynamic },
+        .mass_properties = .{ .mass = 1.0 },
+        .initial_collider = .{
+            .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } },
+            .layers = .{ .memberships = 0b0010, .filters = 0b0010 },
+        },
+    });
+    for (0..90) |_| try svc.step(1.0 / 60.0);
+    try std.testing.expect((try svc.getPoseHandle(h_ghost)).?.pos[1] < -0.5);
+
+    // P1-17: MoveKinematic pushes kinematic body smoothly.
+    const e_kin = engine.EntityHandle{ .index = 23, .generation = 1 };
+    const h_kin = try svc.createBody(.{
+        .entity = e_kin,
+        .pose = .{ .pos = .{ 20, 0, 0 } },
+        .body = .{ .body_type = .kinematic },
+        .initial_collider = .{ .shape = .{ .box = .{ .half_x = 1, .half_y = 0.5, .half_z = 1 } } },
+    });
+    try svc.setKinematicTargetInternal(h_kin.id, .{ .pos = .{ 20, 2.0, 0 } }, 1.0 / 60.0);
+    try svc.step(1.0 / 60.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), (try svc.getPoseHandle(h_kin)).?.pos[1], 0.05);
 }

@@ -97,7 +97,7 @@ const VisualPhysicsState = struct {
     hud2: [160]u8 = @splat(0),
     hud2_len: usize = 0,
 
-    fn deinit(self: *VisualPhysicsState) void {
+    pub fn deinit(self: *VisualPhysicsState) void {
         self.spawned.deinit(self.allocator);
     }
 };
@@ -105,7 +105,7 @@ const VisualPhysicsState = struct {
 fn syncSelectLabel(st: *VisualPhysicsState, idx: usize) void {
     st.scene_select.selected_idx = idx;
     if (st.tree.resolveId(st.scene_select.menu_handles.trigger.node)) |ti| {
-        st.tree.nodes.items[ti].text = scene_loader.SCENE_LABELS[idx];
+        st.tree.setNodeText(ti, scene_loader.SCENE_LABELS[idx]) catch {};
     }
 }
 
@@ -190,9 +190,8 @@ fn triggerSceneAction(st: *VisualPhysicsState, world: *engine.World, svc: *physi
         .sensor => {
             for (st.spawned.items) |rec| {
                 if (std.mem.eql(u8, rec.tagSlice(), "crate")) {
-                    svc.teleportEntity(rec.entity, .{ .pos = rec.start_pos, .rot = .{ 0, 0, 0, 1 } }) catch {};
-                    if (svc.bodyIdFor(rec.entity)) |bid| svc.setBodyVelocity(bid, .{}) catch {};
-                    if (world.get(rec.entity, LocalTransform3D)) |xf| xf.translation = rec.start_pos;
+                    svc.teleport(world, rec.entity, .{ .pos = rec.start_pos, .rot = .{ 0, 0, 0, 1 } }) catch {};
+                    svc.setEntityVelocity(world, rec.entity, .{}) catch {};
                 }
             }
         },
@@ -435,14 +434,6 @@ fn updateVisualPhysicsSystem(ctx: *engine.SystemContext) !void {
         triggerSceneAction(st, ctx.world, svc);
     }
 
-    // Read non-destructive per-tick events populated by `physics.events` (P1-18 fix).
-    for (svc.tickEvents()) |ev| {
-        if (ev.is_sensor) {
-            if (ev.phase == .started) st.sensor_active_hits += 1;
-            if (ev.phase == .ended and st.sensor_active_hits > 0) st.sensor_active_hits -= 1;
-        }
-    }
-
     // Plume UI layout & widget events.
     const px = window_sdl3.pixelSize(st.app);
     const dpi = if (px) |p| (if (p.dpi_scale > 0) p.dpi_scale else 1.0) else 1.0;
@@ -498,6 +489,15 @@ fn updateVisualPhysicsSystem(ctx: *engine.SystemContext) !void {
                 mr.color = if (is_hit) .{ 1.0, 0.95, 0.20, 1.0 } else rec.base_color;
             } else if (st.mode == .sensor and rec.is_sensor) {
                 mr.color = if (st.sensor_active_hits > 0) .{ 0.15, 0.95, 1.0, 0.70 } else rec.base_color;
+            }
+        }
+        if (ctx.world.getConst(rec.entity, physics.PhysicsInterpolation)) |interp| {
+            if (interp.enabled and interp.initialized) {
+                if (ctx.world.get(rec.entity, render_3d.Transform3D)) |rxf| {
+                    rxf.position = interp.interpolated_pos;
+                    rxf.rotation_euler = physics.quatToEuler(interp.interpolated_rot);
+                }
+                continue;
             }
         }
         if (ctx.world.getConst(rec.entity, LocalTransform3D)) |lxf| {
@@ -603,6 +603,16 @@ fn renderVisualPhysicsSystem(ctx: *engine.SystemContext) !void {
     _ = try st.gfx.present(st.rt);
 }
 
+fn onSensorEntered(user_data: ?*anyopaque, _: engine.events.EventEnvelope) void {
+    const st: *VisualPhysicsState = @ptrCast(@alignCast(user_data orelse return));
+    st.sensor_active_hits += 1;
+}
+
+fn onSensorExited(user_data: ?*anyopaque, _: engine.events.EventEnvelope) void {
+    const st: *VisualPhysicsState = @ptrCast(@alignCast(user_data orelse return));
+    if (st.sensor_active_hits > 0) st.sensor_active_hits -= 1;
+}
+
 pub fn main() !void {
     var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
@@ -649,7 +659,9 @@ pub fn main() !void {
 
     const svc = app.resources.get(physics.PhysicsService).?;
     try svc.registerBackend(5010, ReferenceBackend.vtable(), &backend);
-    defer svc.unregisterBackend(5010) catch {};
+    defer if (app.resources.get(physics.PhysicsService)) |s| {
+        s.unregisterBackend(5010) catch {};
+    };
 
     const i_entry = try app.services.getService("engine.input", 1);
     const input_svc: *window.InputService = @ptrCast(@alignCast(@constCast(i_entry.api_ptr)));
@@ -694,6 +706,9 @@ pub fn main() !void {
         .cam_entity = cam_e,
     });
     const st = app.resources.get(VisualPhysicsState).?;
+
+    _ = try app.events.subscribe(5010, "physics.sensor_entered", onSensorEntered, st);
+    _ = try app.events.subscribe(5010, "physics.sensor_exited", onSensorExited, st);
 
     try createPlumePanel(st);
     try loadJsonScene(st, &app.world, 0);
