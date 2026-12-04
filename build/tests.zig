@@ -372,6 +372,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
 
     addModuleTest(b, test_step, "src/physics/tests/physics_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "scene", .mod = scene_mod },
         .{ .name = "physics", .mod = physics_mod },
     }, null);
 

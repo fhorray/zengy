@@ -8,41 +8,35 @@ test "JoltBackend simulates gravity and floor collision" {
     defer jolt.deinit();
 
     var svc = physics.PhysicsService.init(std.testing.allocator);
-    jolt.attachTo(&svc);
+    defer svc.deinit();
+    try jolt.attachTo(&svc);
     try std.testing.expect(svc.hasBackend());
 
-    const vt = svc.backend.?;
-
-    // Static floor at y = 0.0 (top surface at y = 0.5)
     const floor_ent = engine.EntityHandle{ .index = 1, .generation = 1 };
-    const floor_id = try vt.create_body.?(
-        svc.backend_ctx.?,
-        floor_ent,
-        .{ 0.0, 0.0, 0.0 },
-        .{ .body_type = .static },
-        .{ .shape = .{ .box = .{ .half_x = 10.0, .half_y = 0.5, .half_z = 10.0 } } },
-    );
-    defer vt.destroy_body.?(svc.backend_ctx.?, floor_id);
+    const floor_id = try svc.createBody(.{
+        .entity = floor_ent,
+        .pose = .{ .pos = .{ 0.0, 0.0, 0.0 } },
+        .body = .{ .body_type = .static },
+        .initial_collider = .{ .shape = .{ .box = .{ .half_x = 10.0, .half_y = 0.5, .half_z = 10.0 } } },
+    });
+    defer svc.destroyBody(floor_id);
 
-    // Dynamic box at y = 3.0 (half_y = 0.5, so resting center should be ~1.0)
     const box_ent = engine.EntityHandle{ .index = 2, .generation = 1 };
-    const box_id = try vt.create_body.?(
-        svc.backend_ctx.?,
-        box_ent,
-        .{ 0.0, 3.0, 0.0 },
-        .{ .body_type = .dynamic, .mass = 1.0 },
-        .{ .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } } },
-    );
-    defer vt.destroy_body.?(svc.backend_ctx.?, box_id);
+    const box_id = try svc.createBody(.{
+        .entity = box_ent,
+        .pose = .{ .pos = .{ 0.0, 3.0, 0.0 } },
+        .body = .{ .body_type = .dynamic },
+        .mass_properties = .{ .mass = 1.0 },
+        .initial_collider = .{ .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } } },
+    });
+    defer svc.destroyBody(box_id);
 
-    // Step 120 frames at 60 Hz (2 seconds)
     var i: usize = 0;
     while (i < 120) : (i += 1) {
         try svc.step(1.0 / 60.0);
     }
 
-    const t = vt.get_transform.?(svc.backend_ctx.?, box_id).?;
-    // Box should have fallen from 3.0 and come to rest on floor top (0.5 + 0.5 = 1.0)
+    const t = svc.getBodyPose(box_id).?;
     try std.testing.expect(t.pos[1] < 1.2);
     try std.testing.expect(t.pos[1] > 0.85);
 }
@@ -52,19 +46,19 @@ test "JoltBackend raycast hits static floor and returns entity handle" {
     defer jolt.deinit();
 
     var svc = physics.PhysicsService.init(std.testing.allocator);
-    jolt.attachTo(&svc);
+    defer svc.deinit();
+    try jolt.attachTo(&svc);
 
     const floor_ent = engine.EntityHandle{ .index = 77, .generation = 3 };
-    const floor_id = try svc.backend.?.create_body.?(
-        svc.backend_ctx.?,
-        floor_ent,
-        .{ 0.0, 0.0, 0.0 },
-        .{ .body_type = .static },
-        .{ .shape = .{ .box = .{ .half_x = 5.0, .half_y = 0.5, .half_z = 5.0 } } },
-    );
-    defer svc.backend.?.destroy_body.?(svc.backend_ctx.?, floor_id);
+    const floor_id = try svc.createBody(.{
+        .entity = floor_ent,
+        .pose = .{ .pos = .{ 0.0, 0.0, 0.0 } },
+        .body = .{ .body_type = .static },
+        .initial_collider = .{ .shape = .{ .box = .{ .half_x = 5.0, .half_y = 0.5, .half_z = 5.0 } } },
+    });
+    defer svc.destroyBody(floor_id);
 
-    const hit = svc.raycast(.{
+    const hit = try svc.raycast(.{
         .origin = .{ 0.0, 5.0, 0.0 },
         .direction = .{ 0.0, -1.0, 0.0 },
         .max_distance = 10.0,
@@ -81,23 +75,24 @@ test "JoltBackend applyImpulse launches body upward" {
     defer jolt.deinit();
 
     var svc = physics.PhysicsService.init(std.testing.allocator);
-    jolt.attachTo(&svc);
+    defer svc.deinit();
+    try jolt.attachTo(&svc);
 
     const sphere_ent = engine.EntityHandle{ .index = 10, .generation = 1 };
-    const sphere_id = try svc.backend.?.create_body.?(
-        svc.backend_ctx.?,
-        sphere_ent,
-        .{ 0.0, 1.0, 0.0 },
-        .{ .body_type = .dynamic, .mass = 1.0 },
-        .{ .shape = .{ .sphere = .{ .radius = 0.5 } } },
-    );
-    defer svc.backend.?.destroy_body.?(svc.backend_ctx.?, sphere_id);
+    const sphere_id = try svc.createBody(.{
+        .entity = sphere_ent,
+        .pose = .{ .pos = .{ 0.0, 1.0, 0.0 } },
+        .body = .{ .body_type = .dynamic },
+        .mass_properties = .{ .mass = 1.0 },
+        .initial_collider = .{ .shape = .{ .sphere = .{ .radius = 0.5 } } },
+    });
+    defer svc.destroyBody(sphere_id);
 
-    svc.applyImpulse(sphere_id, .{ 0.0, 10.0, 0.0 });
+    svc.applyImpulse(sphere_id, .{ 0.0, 10.0, 0.0 }, .{ 0.0, 0.0, 0.0 });
     try svc.step(1.0 / 60.0);
 
-    const vel = svc.backend.?.get_velocity.?(svc.backend_ctx.?, sphere_id).?;
-    try std.testing.expect(vel.y > 5.0);
+    const vel = svc.getBodyVelocity(sphere_id).?;
+    try std.testing.expect(vel.linear[1] > 5.0);
 }
 
 test "official.physics.jolt module attaches to App and steps in fixed_update" {

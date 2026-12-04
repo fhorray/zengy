@@ -22,6 +22,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const scripting_host_mod = mods.scripting_host_mod;
     const assets_mod = mods.assets_mod;
     const scene_mod = mods.scene_mod;
+    const physics_mod = mods.physics_mod;
     const testing_sdk_mod = mods.testing_sdk_mod;
     const scripting_python_mod = mods.scripting_python_mod;
     const input_mod = mods.input_mod;
@@ -102,6 +103,35 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const run_headless = b.addRunArtifact(headless_exe);
     const run_headless_step = b.step("run-headless", "Run the headless ECS example (1000 entities)");
     run_headless_step.dependOn(&run_headless.step);
+
+    // Headless physics verification scenes (free-fall, explosion plugin, spatial queries)
+    const physics_scenes_mod = b.createModule(.{
+        .root_source_file = b.path("examples/physics/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    physics_scenes_mod.addImport("engine", engine_mod);
+    physics_scenes_mod.addImport("scene", scene_mod);
+    physics_scenes_mod.addImport("physics", physics_mod);
+    const physics_scenes_exe = b.addExecutable(.{
+        .name = "physics-scenes",
+        .root_module = physics_scenes_mod,
+    });
+    b.installArtifact(physics_scenes_exe);
+    const run_physics_scenes = b.addRunArtifact(physics_scenes_exe);
+    b.step("run-physics-scenes", "Run the headless physics verification scenes").dependOn(&run_physics_scenes.step);
+
+    const physics_scenes_test_mod = b.createModule(.{
+        .root_source_file = b.path("examples/physics/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    physics_scenes_test_mod.addImport("engine", engine_mod);
+    physics_scenes_test_mod.addImport("scene", scene_mod);
+    physics_scenes_test_mod.addImport("physics", physics_mod);
+    const physics_scenes_tests = b.addTest(.{ .root_module = physics_scenes_test_mod });
+    const run_physics_scenes_tests = b.addRunArtifact(physics_scenes_tests);
+    b.step("test-physics-scenes", "Run the headless physics scene tests").dependOn(&run_physics_scenes_tests.step);
 
     // Composable gameplay plugin proof: attributes, inventory, navigation, and framework.
     const gameplay_plugins_mod = b.createModule(.{
@@ -621,6 +651,44 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     if (wgpu_missing) |fail| run_visual_3d.step.dependOn(&fail.step);
     const run_visual_3d_step = b.step("run-visual-3d", "Open the Phase E 3D Foundation demo");
     run_visual_3d_step.dependOn(&run_visual_3d.step);
+
+    // Visual 3D Physics Showcase. Run with `zig build run-visual-physics -Dzengy-profile=desktop`.
+    const visual_physics_mod = b.createModule(.{
+        .root_source_file = b.path("examples/physics/visual.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    visual_physics_mod.addImport("zengy", mods.zengy_mod);
+    visual_physics_mod.addImport("engine", engine_mod);
+    visual_physics_mod.addImport("scene", scene_mod);
+    visual_physics_mod.addImport("physics", physics_mod);
+    visual_physics_mod.addImport("window", window_mod);
+    visual_physics_mod.addImport("window_sdl3", window_sdl3_mod);
+    visual_physics_mod.addImport("graphics", graphics_mod);
+    visual_physics_mod.addImport("gpu_3d", gpu_3d_mod);
+    visual_physics_mod.addImport("draw_2d", draw_2d_mod);
+    visual_physics_mod.addImport("input", input_mod);
+    visual_physics_mod.addImport("input_sdl3", input_sdl3_mod);
+    visual_physics_mod.addImport("camera", camera_mod);
+    visual_physics_mod.addImport("render_3d", render_3d_mod);
+    visual_physics_mod.addImport("gizmos", gizmos_mod);
+    visual_physics_mod.addImport("ui_core", ui_core_mod);
+    visual_physics_mod.addImport("ui_widgets", ui_widgets_mod);
+    visual_physics_mod.addImport("ui_plume", ui_plume_mod);
+
+    const visual_physics_exe = b.addExecutable(.{
+        .name = "visual-physics",
+        .root_module = visual_physics_mod,
+    });
+    if (wgpu_missing) |fail| visual_physics_exe.step.dependOn(&fail.step) else b.installArtifact(visual_physics_exe);
+
+    const run_visual_physics = b.addSystemCommand(&.{"zig-out/bin/visual-physics.exe"});
+    run_visual_physics.setCwd(b.path("."));
+    run_visual_physics.step.dependOn(b.getInstallStep());
+    if (wgpu_missing) |fail| run_visual_physics.step.dependOn(&fail.step);
+    const run_visual_physics_step = b.step("run-visual-physics", "Open the 3D Visual Physics Showcase");
+    run_visual_physics_step.dependOn(&run_visual_physics.step);
 
     // Headless Camera & Projection example. Run with `zig build run-camera`.
     const camera_example_mod = b.createModule(.{

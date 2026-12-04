@@ -1,0 +1,225 @@
+//! Backend-neutral vtable contract and data descriptors (`PhysicsBackendVTable`).
+//!
+//! Backends implement the required rigid-body lifecycle + pose + step operations
+//! and declare optional capabilities (`raycast`, `overlap`, `collision_events`, etc.)
+//! via `BackendCapabilities`.
+
+const std = @import("std");
+const engine = @import("engine");
+const capabilities = @import("../capabilities.zig");
+const components = @import("../components.zig");
+const events = @import("../collision/events.zig");
+const queries = @import("../queries/queries.zig");
+
+/// World-space 3D pose with translation and unit quaternion `(x, y, z, w)`.
+pub const BodyPose = struct {
+    pos: [3]f32 = .{ 0, 0, 0 },
+    rot: [4]f32 = .{ 0, 0, 0, 1 },
+};
+
+/// Descriptor passed to `create_collider` or optionally embedded in `BodyDesc`
+/// for legacy single-shape backends.
+pub const ColliderDesc = struct {
+    shape: components.ColliderShape,
+    local_translation: [3]f32 = .{ 0, 0, 0 },
+    local_rotation: [4]f32 = .{ 0, 0, 0, 1 },
+    material: components.PhysicsMaterial = .{},
+    layers: components.CollisionLayers = .{},
+    is_sensor: bool = false,
+};
+
+/// Partial update applied to an existing collider via `update_collider`.
+pub const ColliderUpdate = struct {
+    local_translation: [3]f32 = .{ 0, 0, 0 },
+    local_rotation: [4]f32 = .{ 0, 0, 0, 1 },
+    material: components.PhysicsMaterial = .{},
+    layers: components.CollisionLayers = .{},
+    is_sensor: bool = false,
+};
+
+/// Descriptor passed to `create_body`.
+pub const BodyDesc = struct {
+    entity: engine.EntityHandle,
+    pose: BodyPose = .{},
+    body: components.RigidBody = .{},
+    mass_properties: components.MassProperties = .{},
+    gravity_scale: components.GravityScale = .{},
+    locked_axes: components.LockedAxes = .{},
+    ccd: bool = false,
+    /// Provided only when the backend does not support separate `create_collider`.
+    initial_collider: ?ColliderDesc = null,
+};
+
+/// Mutable body parameters synchronized when ECS components change.
+pub const BodyUpdate = struct {
+    body_type: components.RigidBodyType,
+    linear_damping: f32,
+    angular_damping: f32,
+    mass_properties: components.MassProperties,
+    gravity_scale: f32,
+    locked_axes: components.LockedAxes,
+    can_sleep: bool,
+    ccd: bool,
+};
+
+/// Optional solver-level hooks for filtering or modifying contacts and observing body lifecycle.
+pub const PhysicsHooks = struct {
+    filter_contact: ?*const fn (ctx: *anyopaque, entity_a: engine.EntityHandle, entity_b: engine.EntityHandle) bool = null,
+    modify_contact: ?*const fn (ctx: *anyopaque, entity_a: engine.EntityHandle, entity_b: engine.EntityHandle, normal: *[3]f32) void = null,
+    on_body_created: ?*const fn (ctx: *anyopaque, entity: engine.EntityHandle, body_id: u64) void = null,
+    on_body_destroyed: ?*const fn (ctx: *anyopaque, entity: engine.EntityHandle, body_id: u64) void = null,
+    context: ?*anyopaque = null,
+};
+
+/// Pluggable backend vtable for physics solvers (e.g., Jolt, Rapier, Box2D, or custom Zig solvers).
+///
+/// Core lifecycle, pose, and step functions are required. Optional capabilities (queries,
+/// separate colliders, events, forces, velocities) must match `capabilities(ctx)`.
+pub const PhysicsBackendVTable = struct {
+    /// Returns the bitset of features supported by this backend instance.
+    capabilities: *const fn (ctx: *anyopaque) capabilities.BackendCapabilities,
+
+    /// Required rigid-body lifecycle & pose synchronization.
+    create_body: *const fn (ctx: *anyopaque, desc: BodyDesc) anyerror!u64,
+    destroy_body: *const fn (ctx: *anyopaque, body_id: u64) void,
+    set_pose: *const fn (ctx: *anyopaque, body_id: u64, pose: BodyPose) void,
+    get_pose: *const fn (ctx: *anyopaque, body_id: u64) ?BodyPose,
+    step: *const fn (ctx: *anyopaque, dt: f32, gravity: [3]f32) anyerror!void,
+
+    /// Optional body property update after creation.
+    update_body: ?*const fn (ctx: *anyopaque, body_id: u64, update: BodyUpdate) void = null,
+
+    /// Optional separate collider lifecycle.
+    create_collider: ?*const fn (ctx: *anyopaque, body_id: u64, desc: ColliderDesc) anyerror!u64 = null,
+    destroy_collider: ?*const fn (ctx: *anyopaque, collider_id: u64) void = null,
+    update_collider: ?*const fn (ctx: *anyopaque, collider_id: u64, update: ColliderUpdate) void = null,
+
+    /// Optional dynamics & velocities.
+    set_velocity: ?*const fn (ctx: *anyopaque, body_id: u64, vel: components.Velocity) void = null,
+    get_velocity: ?*const fn (ctx: *anyopaque, body_id: u64) ?components.Velocity = null,
+    apply_force: ?*const fn (ctx: *anyopaque, body_id: u64, force: [3]f32, torque: [3]f32) void = null,
+    apply_impulse: ?*const fn (ctx: *anyopaque, body_id: u64, impulse: [3]f32, angular_impulse: [3]f32) void = null,
+
+    /// Optional spatial queries.
+    raycast: ?*const fn (ctx: *anyopaque, desc: queries.RaycastDesc) ?queries.RaycastHit = null,
+    raycast_all: ?*const fn (ctx: *anyopaque, desc: queries.RaycastDesc, out_hits: []queries.RaycastHit) queries.RaycastAllResult = null,
+    overlap_sphere: ?*const fn (
+        ctx: *anyopaque,
+        center: [3]f32,
+        radius: f32,
+        filter: queries.QueryFilter,
+        out_entities: []engine.EntityHandle,
+    ) queries.OverlapResult = null,
+
+    /// Optional event draining into caller-supplied buffer.
+    drain_events: ?*const fn (ctx: *anyopaque, out_events: []events.CollisionEvent) usize = null,
+
+    /// Optional solver hooks registration.
+    set_hooks: ?*const fn (ctx: *anyopaque, hooks: PhysicsHooks) void = null,
+};
+
+/// Paired vtable, opaque context, and exclusive owner ID.
+pub const BackendInstance = struct {
+    owner_id: u64,
+    vtable: *const PhysicsBackendVTable,
+    context: *anyopaque,
+};
+
+/// Converts XYZ Euler angles (radians) into a unit quaternion `(x, y, z, w)`.
+pub fn eulerToQuat(euler: [3]f32) [4]f32 {
+    const hx = euler[0] * 0.5;
+    const hy = euler[1] * 0.5;
+    const hz = euler[2] * 0.5;
+    const cx = @cos(hx);
+    const sx = @sin(hx);
+    const cy = @cos(hy);
+    const sy = @sin(hy);
+    const cz = @cos(hz);
+    const sz = @sin(hz);
+    return .{
+        sx * cy * cz - cx * sy * sz,
+        cx * sy * cz + sx * cy * sz,
+        cx * cy * sz - sx * sy * cz,
+        cx * cy * cz + sx * sy * sz,
+    };
+}
+
+/// Converts a unit quaternion `(x, y, z, w)` into XYZ Euler angles (radians).
+pub fn quatToEuler(q: [4]f32) [3]f32 {
+    const x = q[0];
+    const y = q[1];
+    const z = q[2];
+    const w = q[3];
+
+    const sinr_cosp = 2.0 * (w * x + y * z);
+    const cosr_cosp = 1.0 - 2.0 * (x * x + y * y);
+    const roll = std.math.atan2(sinr_cosp, cosr_cosp);
+
+    const sinp = 2.0 * (w * y - z * x);
+    const pitch = if (@abs(sinp) >= 1.0)
+        std.math.copysign(@as(f32, std.math.pi / 2.0), sinp)
+    else
+        std.math.asin(sinp);
+
+    const siny_cosp = 2.0 * (w * z + x * y);
+    const cosy_cosp = 1.0 - 2.0 * (y * y + z * z);
+    const yaw = std.math.atan2(siny_cosp, cosy_cosp);
+    return .{ roll, yaw, pitch };
+}
+
+/// Linearly interpolates positions and slerps unit quaternions.
+pub fn interpolatePose(prev: BodyPose, curr: BodyPose, alpha: f32) BodyPose {
+    const t = std.math.clamp(alpha, 0.0, 1.0);
+    const pos = [3]f32{
+        prev.pos[0] + (curr.pos[0] - prev.pos[0]) * t,
+        prev.pos[1] + (curr.pos[1] - prev.pos[1]) * t,
+        prev.pos[2] + (curr.pos[2] - prev.pos[2]) * t,
+    };
+
+    const ax = prev.rot[0];
+    const ay = prev.rot[1];
+    const az = prev.rot[2];
+    const aw = prev.rot[3];
+    var bx = curr.rot[0];
+    var by = curr.rot[1];
+    var bz = curr.rot[2];
+    var bw = curr.rot[3];
+
+    var dot = ax * bx + ay * by + az * bz + aw * bw;
+    if (dot < 0.0) {
+        dot = -dot;
+        bx = -bx;
+        by = -by;
+        bz = -bz;
+        bw = -bw;
+    }
+
+    var rx: f32 = undefined;
+    var ry: f32 = undefined;
+    var rz: f32 = undefined;
+    var rw: f32 = undefined;
+
+    if (dot > 0.9995) {
+        rx = ax + (bx - ax) * t;
+        ry = ay + (by - ay) * t;
+        rz = az + (bz - az) * t;
+        rw = aw + (bw - aw) * t;
+    } else {
+        const theta_0 = std.math.acos(std.math.clamp(dot, -1.0, 1.0));
+        const theta = theta_0 * t;
+        const sin_theta = @sin(theta);
+        const sin_theta_0 = @sin(theta_0);
+        const s0 = @cos(theta) - dot * sin_theta / sin_theta_0;
+        const s1 = sin_theta / sin_theta_0;
+        rx = s0 * ax + s1 * bx;
+        ry = s0 * ay + s1 * by;
+        rz = s0 * az + s1 * bz;
+        rw = s0 * aw + s1 * bw;
+    }
+
+    const len = @sqrt(rx * rx + ry * ry + rz * rz + rw * rw);
+    if (len > 1e-6) {
+        return .{ .pos = pos, .rot = .{ rx / len, ry / len, rz / len, rw / len } };
+    }
+    return .{ .pos = pos, .rot = .{ 0, 0, 0, 1 } };
+}

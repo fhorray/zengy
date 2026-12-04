@@ -2,10 +2,9 @@
 //!
 //! Allows `zengy-runtime` (or any host implementing `include/engine_extension.h`)
 //! to load `zengy_physics_jolt.{dll,so,dylib}` dynamically and attach `JoltBackend`
-//! to the host's `engine.physics.backend/1` C-ABI slot.
+//! exclusively to the host's `engine.physics.backend/2` C-ABI slot.
 
 const std = @import("std");
-const engine = @import("engine");
 const physics = @import("physics");
 const physics_jolt = @import("physics_jolt");
 
@@ -64,7 +63,7 @@ fn pluginLoad(host: *const AEHostApi, out_state: *?*anyopaque) callconv(.c) i32 
     const rc = get_svc(
         host.host_context,
         AEStringView.fromSlice(physics.cabi.CAPABILITY),
-        1,
+        physics.cabi.ABI_VERSION,
         &svc_ptr,
         &svc_size,
     );
@@ -72,7 +71,6 @@ fn pluginLoad(host: *const AEHostApi, out_state: *?*anyopaque) callconv(.c) i32 
         return AE_MISSING_SERVICE;
     }
 
-    // Only plain `extern` types cross the plugin boundary (see physics `cabi.zig`); verify the host speaks our ABI.
     const slot: *physics.cabi.Slot = @ptrCast(@alignCast(@constCast(svc_ptr.?)));
     if (!physics.cabi.slotIsCompatible(slot)) return AE_UNSUPPORTED_ABI;
 
@@ -82,11 +80,20 @@ fn pluginLoad(host: *const AEHostApi, out_state: *?*anyopaque) callconv(.c) i32 
         return AE_ERROR;
     };
     st.slot = slot;
-    slot.ctx = &st.backend;
-    slot.vtable = physics.cabi.vtableFor(physics_jolt.JoltBackend);
+
+    physics.cabi.attachPlugin(
+        slot,
+        physics_jolt.MODULE_OWNER_ID,
+        physics.cabi.vtableFor(physics_jolt.JoltBackend),
+        &st.backend,
+    ) catch {
+        st.backend.deinit();
+        std.heap.c_allocator.destroy(st);
+        return AE_ERROR;
+    };
 
     if (host.log) |log_fn| {
-        log_fn(host.host_context, 1, AEStringView.fromSlice("official.physics.jolt attached to engine.physics/1"));
+        log_fn(host.host_context, 1, AEStringView.fromSlice("official.physics.jolt attached to engine.physics.backend/2"));
     }
 
     out_state.* = st;
@@ -101,8 +108,7 @@ fn pluginStop(_: ?*anyopaque) callconv(.c) void {}
 
 fn pluginUnload(raw_state: ?*anyopaque) callconv(.c) void {
     const st: *PluginState = @ptrCast(@alignCast(raw_state orelse return));
-    st.slot.vtable = null;
-    st.slot.ctx = null;
+    _ = physics.cabi.detachPlugin(st.slot, physics_jolt.MODULE_OWNER_ID);
     st.backend.deinit();
     std.heap.c_allocator.destroy(st);
 }
