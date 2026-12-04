@@ -2469,3 +2469,120 @@ test "P1-02 (audit 5): render_3d.module() auto-initializes GltfRuntimeBridge and
     try svc_ptr.drainEvents(&remaining);
     try std.testing.expectEqual(@as(usize, 1), remaining.items.len);
 }
+
+test "P1-02/P1-03 (audit 8): same texture in sRGB and linear gets distinct GPU handles and preserves ColorSpace on hot reload" {
+    const allocator = std.testing.allocator;
+    var asset_svc = assets.AssetService.init(allocator);
+    defer asset_svc.deinit();
+
+    var mat_reg = try render_3d.pbr.MaterialRegistry.init(allocator);
+    defer mat_reg.deinit();
+
+    const MockHooks = struct {
+        next_gpu_id: u64 = 100,
+        uploaded_color_spaces: std.ArrayList(render_3d.ColorSpace) = .empty,
+        destroyed_textures: std.ArrayList(u64) = .empty,
+
+        fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+            self.uploaded_color_spaces.deinit(alloc);
+            self.destroyed_textures.deinit(alloc);
+        }
+
+        fn uploadMesh(_: *anyopaque, _: *const render_3d.gltf.MeshData) anyerror!u64 {
+            return 1;
+        }
+        fn destroyMesh(_: *anyopaque, _: u64) void {}
+
+        fn uploadTexture(ctx: *anyopaque, _: *const render_3d.gltf.GltfTexture, _: ?*const render_3d.gltf.GltfImage, color_space: render_3d.ColorSpace) anyerror!u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try self.uploaded_color_spaces.append(std.testing.allocator, color_space);
+            const id = self.next_gpu_id;
+            self.next_gpu_id += 1;
+            return id;
+        }
+
+        fn destroyTexture(ctx: *anyopaque, gpu_h: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.destroyed_textures.append(std.testing.allocator, gpu_h) catch {};
+        }
+
+        fn hooks(self: *@This()) render_3d.GpuResourceHooks {
+            return .{
+                .context = self,
+                .upload_mesh = uploadMesh,
+                .destroy_mesh = destroyMesh,
+                .upload_texture = uploadTexture,
+                .destroy_texture = destroyTexture,
+            };
+        }
+    };
+
+    var mock = MockHooks{};
+    defer mock.deinit(allocator);
+
+    var bridge = render_3d.GltfRuntimeBridge.init(allocator);
+    defer bridge.deinit();
+    try bridge.setGpuHooks(mock.hooks());
+
+    var mem_src = assets.MemoryAssetSource.init(allocator);
+    defer mem_src.deinit();
+
+    const gltf_json =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "textures": [ {} ],
+        \\  "materials": [
+        \\    {
+        \\      "pbrMetallicRoughness": {
+        \\        "baseColorTexture": { "index": 0 }
+        \\      },
+        \\      "normalTexture": { "index": 0 }
+        \\    }
+        \\  ]
+        \\}
+    ;
+    try mem_src.put("shared_tex.gltf", gltf_json);
+    try asset_svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    try render_3d.registerGltfLoaders(&asset_svc, render_3d.MODULE_OWNER_ID);
+
+    const scene_h = try asset_svc.load(render_3d.gltf.GltfScene, "memory://shared_tex.gltf");
+    try bridge.uploadScene(&asset_svc, &mat_reg, scene_h.raw);
+
+    const mat_sub = asset_svc.getSubAsset(scene_h.raw, "Material0").?;
+    const mat_handle = bridge.getMaterialHandle(mat_sub).?;
+    const std_mat = mat_reg.getConst(mat_handle).?;
+    try std.testing.expect(std_mat.base_color_tex != 0);
+    try std.testing.expect(std_mat.normal_tex != 0);
+    try std.testing.expect(std_mat.base_color_tex != std_mat.normal_tex);
+
+    const gpu_srgb_1 = bridge.getGpuTextureHandle(std_mat.base_color_tex).?;
+    const gpu_lin_1 = bridge.getGpuTextureHandle(std_mat.normal_tex).?;
+    try std.testing.expect(gpu_srgb_1 != gpu_lin_1);
+    try std.testing.expectEqual(@as(usize, 2), mock.uploaded_color_spaces.items.len);
+    try std.testing.expectEqual(render_3d.ColorSpace.linear, mock.uploaded_color_spaces.items[0]);
+    try std.testing.expectEqual(render_3d.ColorSpace.srgb, mock.uploaded_color_spaces.items[1]);
+
+    // Hot-reload Texture0 via .modified event and verify both ColorSpaces are preserved.
+    const tex_sub = asset_svc.getSubAsset(scene_h.raw, "Texture0").?;
+    try mem_src.put("shared_tex.gltf", gltf_json);
+    _ = try asset_svc.pollHotReload();
+
+    const evs = [_]assets.AssetEvent{.{
+        .kind = .modified,
+        .handle = tex_sub,
+        .uri = "memory://shared_tex.gltf#Texture0",
+        .version = 2,
+    }};
+    bridge.processEvents(&asset_svc, &mat_reg, &evs);
+
+    try std.testing.expectEqual(@as(usize, 4), mock.uploaded_color_spaces.items.len);
+    try std.testing.expectEqual(render_3d.ColorSpace.srgb, mock.uploaded_color_spaces.items[2]);
+    try std.testing.expectEqual(render_3d.ColorSpace.linear, mock.uploaded_color_spaces.items[3]);
+
+    const gpu_srgb_2 = bridge.getGpuTextureHandle(std_mat.base_color_tex).?;
+    const gpu_lin_2 = bridge.getGpuTextureHandle(std_mat.normal_tex).?;
+    try std.testing.expect(gpu_srgb_2 != gpu_srgb_1);
+    try std.testing.expect(gpu_lin_2 != gpu_lin_1);
+    try std.testing.expect(gpu_srgb_2 != gpu_lin_2);
+    try std.testing.expectEqual(@as(usize, 2), mock.destroyed_textures.items.len);
+}

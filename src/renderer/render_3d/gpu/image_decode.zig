@@ -6,6 +6,11 @@
 
 const std = @import("std");
 
+/// Maximum supported image width or height in pixels.
+pub const MAX_IMAGE_DIM: u32 = 16_384;
+/// Maximum decoded RGBA8 buffer size in bytes (256 MiB).
+pub const MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
+
 pub const DecodedImage = struct {
     width: u32,
     height: u32,
@@ -69,6 +74,7 @@ pub fn decodePng(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage 
             const filter = chunk_data[11];
             const interlace = chunk_data[12];
             if (width == 0 or height == 0) return error.InvalidPngDimensions;
+            if (width > MAX_IMAGE_DIM or height > MAX_IMAGE_DIM) return error.ImageTooLarge;
             if (bit_depth != 8) return error.UnsupportedPngBitDepth;
             if (compression != 0 or filter != 0 or interlace != 0) return error.UnsupportedPngFormat;
             ihdr_seen = true;
@@ -97,8 +103,14 @@ pub fn decodePng(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage 
         else => return error.UnsupportedPngColorType,
     };
 
-    const stride: usize = @as(usize, width) * bpp;
-    const expected_raw_len: usize = @as(usize, height) * (1 + stride);
+    const stride = std.math.mul(usize, @as(usize, width), bpp) catch return error.ImageTooLarge;
+    const row_len = std.math.add(usize, 1, stride) catch return error.ImageTooLarge;
+    const expected_raw_len = std.math.mul(usize, @as(usize, height), row_len) catch return error.ImageTooLarge;
+    const pixel_count = std.math.mul(usize, @as(usize, width), @as(usize, height)) catch return error.ImageTooLarge;
+    const rgba_len = std.math.mul(usize, pixel_count, 4) catch return error.ImageTooLarge;
+    if (rgba_len > MAX_DECODED_BYTES or expected_raw_len > MAX_DECODED_BYTES + MAX_IMAGE_DIM) {
+        return error.ImageTooLarge;
+    }
 
     var reader: std.Io.Reader = .fixed(idat_buf.items);
     var window: [std.compress.flate.max_window_len]u8 = undefined;
@@ -108,7 +120,8 @@ pub fn decodePng(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage 
     defer allocator.free(raw);
     try decomp.reader.readSliceAll(raw);
 
-    const unfilt = try allocator.alloc(u8, @as(usize, height) * stride);
+    const unfilt_len = std.math.mul(usize, @as(usize, height), stride) catch return error.ImageTooLarge;
+    const unfilt = try allocator.alloc(u8, unfilt_len);
     defer allocator.free(unfilt);
 
     for (0..height) |y| {
@@ -135,10 +148,8 @@ pub fn decodePng(allocator: std.mem.Allocator, bytes: []const u8) !DecodedImage 
         }
     }
 
-    const rgba = try allocator.alloc(u8, @as(usize, width) * @as(usize, height) * 4);
+    const rgba = try allocator.alloc(u8, rgba_len);
     errdefer allocator.free(rgba);
-
-    const pixel_count = @as(usize, width) * @as(usize, height);
     switch (color_type) {
         0 => {
             for (0..pixel_count) |i| {
@@ -249,4 +260,33 @@ test "decodePng decodes 2x2 RGBA PNG" {
         255, 0, 0, 255, 0, 255, 0, 255,
         0, 0, 255, 255, 255, 255, 255, 255,
     }, decoded.pixels);
+}
+
+test "decodePng rejects malformed IHDR with 0x7FFF_FFFF x 0x7FFF_FFFF dimensions" {
+    const ihdr_data = [_]u8{
+        0x7F, 0xFF, 0xFF, 0xFF, // width = 0x7FFF_FFFF
+        0x7F, 0xFF, 0xFF, 0xFF, // height = 0x7FFF_FFFF
+        8, // bit_depth = 8
+        6, // color_type = RGBA
+        0, // compression
+        0, // filter
+        0, // interlace
+    };
+
+    var png: std.ArrayList(u8) = .empty;
+    defer png.deinit(std.testing.allocator);
+    try png.appendSlice(std.testing.allocator, &png_signature);
+
+    // IHDR
+    try png.appendSlice(std.testing.allocator, &[_]u8{ 0, 0, 0, 13 });
+    try png.appendSlice(std.testing.allocator, "IHDR");
+    try png.appendSlice(std.testing.allocator, &ihdr_data);
+    try png.appendSlice(std.testing.allocator, &[_]u8{ 0, 0, 0, 0 });
+
+    // IEND
+    try png.appendSlice(std.testing.allocator, &[_]u8{ 0, 0, 0, 0 });
+    try png.appendSlice(std.testing.allocator, "IEND");
+    try png.appendSlice(std.testing.allocator, &[_]u8{ 0, 0, 0, 0 });
+
+    try std.testing.expectError(error.ImageTooLarge, decodePng(std.testing.allocator, png.items));
 }
