@@ -459,6 +459,11 @@ pub const BRIDGE_ID_NAMESPACE_BIT: u64 = 0x8000_0000_0000_0000;
 /// Headless-safe runtime bridge mapping glTF `AssetHandle`s to `pbr.MaterialHandle`s,
 /// unique GPU texture IDs, runtime mesh IDs, and `AssetService` GPU residency states,
 /// while reacting to `AssetEvent` hot-reload and unload notifications.
+///
+/// Per-resource transactional guarantee: `acquireMesh`, `acquireTexture`, and
+/// `acquireMaterial` roll back any partial GPU resource uploads and map insertions
+/// via `errdefer` if a subsequent step fails, leaving `GltfRuntimeBridge` and
+/// `MaterialRegistry` in a consistent state.
 pub const GltfRuntimeBridge = struct {
     allocator: std.mem.Allocator,
     gpu_hooks: ?GpuResourceHooks = null,

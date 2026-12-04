@@ -33,6 +33,7 @@ pub const MODULE_OWNER_ID: u64 = 2009;
 const ModuleOwnership = struct {
     owns_render_service: bool,
     owns_material_registry: bool,
+    owns_gltf_bridge: bool,
     owns_ambient_light: bool,
     owns_sky_environment: bool,
     owns_fog_settings: bool,
@@ -74,6 +75,7 @@ pub const ExtractedMeshDraw = struct {
     mesh_asset: u64,
     material_id: u32,
     material_handle: ?pbr.MaterialHandle,
+    resolved_material: ?pbr.StandardMaterial = null,
     bounds_radius: f32 = 0.0,
     layers: u32 = pbr.DEFAULT_LAYER,
 };
@@ -82,6 +84,7 @@ pub const ExtractedMeshDraw = struct {
 pub const ShadowCasterDraw = struct {
     mesh_asset: u64,
     model_matrix: math3d.Mat4,
+    resolved_material: ?pbr.StandardMaterial = null,
     layers: u32 = pbr.DEFAULT_LAYER,
 };
 
@@ -165,9 +168,46 @@ fn rotateDir(
     return .{ rx / len, ry / len, rz / len };
 }
 
+/// Resolves logical bridge texture IDs on a `StandardMaterial` copy to their
+/// backend GPU texture handles via `bridge`, leaving `MaterialRegistry` untouched.
+pub fn resolveMaterialTextures(mat: pbr.StandardMaterial, bridge: ?*const GltfRuntimeBridge) pbr.StandardMaterial {
+    const b = bridge orelse return mat;
+    var resolved = mat;
+    if (resolved.base_color_tex != 0) {
+        resolved.base_color_tex = b.getGpuTextureHandle(resolved.base_color_tex) orelse resolved.base_color_tex;
+    }
+    if (resolved.normal_tex != 0) {
+        resolved.normal_tex = b.getGpuTextureHandle(resolved.normal_tex) orelse resolved.normal_tex;
+    }
+    if (resolved.metallic_roughness_tex != 0) {
+        resolved.metallic_roughness_tex = b.getGpuTextureHandle(resolved.metallic_roughness_tex) orelse resolved.metallic_roughness_tex;
+    }
+    if (resolved.ao_tex != 0) {
+        resolved.ao_tex = b.getGpuTextureHandle(resolved.ao_tex) orelse resolved.ao_tex;
+    }
+    if (resolved.emissive_tex != 0) {
+        resolved.emissive_tex = b.getGpuTextureHandle(resolved.emissive_tex) orelse resolved.emissive_tex;
+    }
+    return resolved;
+}
+
 fn extract3DSystem(ctx: *engine.SystemContext) !void {
     const svc = ctx.resources.get(Render3DService) orelse return;
     svc.active_cameras = 0;
+
+    const mat_reg_opt = ctx.resources.get(pbr.MaterialRegistry);
+    if (ctx.resources.get(GltfRuntimeBridge)) |mut_bridge| {
+        if (ctx.resources.get(assets.AssetService)) |asset_svc| {
+            if (mat_reg_opt) |mat_reg| {
+                var evs: std.ArrayList(assets.AssetEvent) = .empty;
+                defer evs.deinit(svc.allocator);
+                asset_svc.drainEvents(&evs) catch {};
+                if (evs.items.len > 0) {
+                    mut_bridge.processEvents(asset_svc, mat_reg, evs.items);
+                }
+            }
+        }
+    }
 
     const cam_svc = ctx.resources.get(camera.CameraService) orelse return;
     const active = cam_svc.sortedActiveCameras();
@@ -202,6 +242,13 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
         defer mesh_q.deinit();
         while (mesh_q.next()) |row| {
             const m = row.read(MeshRef);
+            if ((m.mesh_asset & BRIDGE_ID_NAMESPACE_BIT) != 0) {
+                if (bridge) |b| {
+                    if (b.gpu_hooks != null and b.getGpuMeshHandle(m.mesh_asset) == null) {
+                        continue;
+                    }
+                }
+            }
             const layers: u32 = if (row.optional(pbr.RenderLayers)) |rl| rl.mask else pbr.DEFAULT_LAYER;
             var model: math3d.Mat4 = undefined;
             var pos: [3]f32 = .{ 0, 0, 0 };
@@ -252,6 +299,14 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 }
             }
 
+            const resolved_material: ?pbr.StandardMaterial = if (mat_reg_opt) |mr|
+                if (m.material_handle) |mh|
+                    if (mr.*.getConst(mh)) |mat| resolveMaterialTextures(mat.*, bridge) else null
+                else
+                    null
+            else
+                null;
+
             if (bounds_radius > 0.0) {
                 const world_radius = bounds_radius * max_scale;
                 const ox = bounds_offset[0];
@@ -267,6 +322,7 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                     try svc.shadow_casters.append(svc.allocator, .{
                         .mesh_asset = resolved_mesh_asset,
                         .model_matrix = model,
+                        .resolved_material = resolved_material,
                         .layers = layers,
                     });
                     continue;
@@ -282,6 +338,7 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 .mesh_asset = resolved_mesh_asset,
                 .material_id = m.material_id,
                 .material_handle = m.material_handle,
+                .resolved_material = resolved_material,
                 .bounds_radius = bounds_radius,
                 .layers = layers,
             });
@@ -494,6 +551,7 @@ fn buildModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
     const owns_render_service = !app.resources.contains(Render3DService);
     const owns_material_registry = !app.resources.contains(pbr.MaterialRegistry);
+    const owns_gltf_bridge = !app.resources.contains(GltfRuntimeBridge);
     const owns_ambient_light = !app.resources.contains(pbr.AmbientLight);
     const owns_sky_environment = !app.resources.contains(pbr.SkyEnvironment);
     const owns_fog_settings = !app.resources.contains(pbr.FogSettings);
@@ -502,6 +560,7 @@ fn buildModule(raw_app: *anyopaque) !void {
         if (owns_fog_settings) _ = app.resources.remove(pbr.FogSettings);
         if (owns_sky_environment) _ = app.resources.remove(pbr.SkyEnvironment);
         if (owns_ambient_light) _ = app.resources.remove(pbr.AmbientLight);
+        if (owns_gltf_bridge) _ = app.resources.remove(GltfRuntimeBridge);
         if (owns_material_registry) _ = app.resources.remove(pbr.MaterialRegistry);
         if (owns_render_service) _ = app.resources.remove(Render3DService);
     };
@@ -522,6 +581,16 @@ fn buildModule(raw_app: *anyopaque) !void {
         try app.resources.insert(pbr.MaterialRegistry, materials);
         transferred = true;
     }
+    if (owns_gltf_bridge) {
+        var bridge = GltfRuntimeBridge.init(app.allocator);
+        var transferred = false;
+        errdefer if (!transferred) bridge.deinit();
+        try app.resources.insert(GltfRuntimeBridge, bridge);
+        transferred = true;
+    }
+    if (app.resources.get(GltfRuntimeBridge)) |bridge| {
+        if (svc.gltf_bridge == null) svc.setGltfBridge(bridge);
+    }
     if (!app.resources.contains(pbr.AmbientLight)) {
         try app.resources.insert(pbr.AmbientLight, .{});
     }
@@ -535,6 +604,7 @@ fn buildModule(raw_app: *anyopaque) !void {
     try app.resources.insert(ModuleOwnership, .{
         .owns_render_service = owns_render_service,
         .owns_material_registry = owns_material_registry,
+        .owns_gltf_bridge = owns_gltf_bridge,
         .owns_ambient_light = owns_ambient_light,
         .owns_sky_environment = owns_sky_environment,
         .owns_fog_settings = owns_fog_settings,
@@ -833,10 +903,15 @@ fn stopModule(raw_app: *anyopaque) void {
     if (app.resources.get(ModuleOwnership)) |ownership| {
         const owns_render_service = ownership.owns_render_service;
         const owns_material_registry = ownership.owns_material_registry;
+        const owns_gltf_bridge = ownership.owns_gltf_bridge;
         const owns_ambient_light = ownership.owns_ambient_light;
         const owns_sky_environment = ownership.owns_sky_environment;
         const owns_fog_settings = ownership.owns_fog_settings;
         _ = app.resources.remove(ModuleOwnership);
+        if (owns_gltf_bridge) {
+            if (app.resources.get(Render3DService)) |svc| svc.setGltfBridge(null);
+            _ = app.resources.remove(GltfRuntimeBridge);
+        }
         if (owns_render_service) _ = app.resources.remove(Render3DService);
         if (owns_material_registry) _ = app.resources.remove(pbr.MaterialRegistry);
         if (owns_ambient_light) _ = app.resources.remove(pbr.AmbientLight);

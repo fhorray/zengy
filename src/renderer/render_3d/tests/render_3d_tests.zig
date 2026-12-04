@@ -2338,3 +2338,98 @@ test "P1-04 (audit 4): hot reload updates live mesh_bounds reflected in Render3D
 
 
 
+
+test "P1-01 (audit 5): extract3DSystem resolves all 5 logical texture IDs while keeping MaterialRegistry logical" {
+    const allocator = std.testing.allocator;
+    var app = engine.App.init(allocator, .{});
+    defer app.deinit();
+
+    try app.registerModule(window.module());
+    try app.registerModule(graphics.module());
+    try app.registerModule(camera.module());
+    try app.registerModule(render_3d.module());
+    try app.tick(1.0 / 60.0);
+
+    var bridge = app.resources.get(render_3d.GltfRuntimeBridge).?;
+    const logical_base: u64 = render_3d.BRIDGE_ID_NAMESPACE_BIT | 101;
+    const logical_norm: u64 = render_3d.BRIDGE_ID_NAMESPACE_BIT | 102;
+    const logical_mr: u64 = render_3d.BRIDGE_ID_NAMESPACE_BIT | 103;
+    const logical_ao: u64 = render_3d.BRIDGE_ID_NAMESPACE_BIT | 104;
+    const logical_emissive: u64 = render_3d.BRIDGE_ID_NAMESPACE_BIT | 105;
+
+    try bridge.gpu_texture_handles.put(allocator, logical_base, 9001);
+    try bridge.gpu_texture_handles.put(allocator, logical_norm, 9002);
+    try bridge.gpu_texture_handles.put(allocator, logical_mr, 9003);
+    try bridge.gpu_texture_handles.put(allocator, logical_ao, 9004);
+    try bridge.gpu_texture_handles.put(allocator, logical_emissive, 9005);
+
+    const mat_reg = app.resources.get(render_3d.pbr.MaterialRegistry).?;
+    const mat_handle = try mat_reg.add(.{
+        .base_color_tex = logical_base,
+        .normal_tex = logical_norm,
+        .metallic_roughness_tex = logical_mr,
+        .ao_tex = logical_ao,
+        .emissive_tex = logical_emissive,
+    });
+
+    const cam_ent = try app.world.spawn();
+    try app.world.set(cam_ent, camera.Camera, .{
+        .target = .primary_window,
+    });
+    try app.world.set(cam_ent, camera.Projection, .{ .perspective = .{} });
+
+    const mesh_ent = try app.world.spawn();
+    try app.world.set(mesh_ent, render_3d.Transform3D, .{});
+    try app.world.set(mesh_ent, render_3d.MeshRef, .{
+        .mesh_asset = 1,
+        .material_handle = mat_handle,
+    });
+
+    try app.tick(1.0 / 60.0);
+
+    const svc = app.resources.get(render_3d.Render3DService).?;
+    try std.testing.expectEqual(@as(usize, 1), svc.extracted_draws.items.len);
+    const resolved = svc.extracted_draws.items[0].resolved_material.?;
+    try std.testing.expectEqual(@as(u64, 9001), resolved.base_color_tex);
+    try std.testing.expectEqual(@as(u64, 9002), resolved.normal_tex);
+    try std.testing.expectEqual(@as(u64, 9003), resolved.metallic_roughness_tex);
+    try std.testing.expectEqual(@as(u64, 9004), resolved.ao_tex);
+    try std.testing.expectEqual(@as(u64, 9005), resolved.emissive_tex);
+
+    // MaterialRegistry must retain the original logical texture IDs for hot reload stability.
+    const stored = mat_reg.getConst(mat_handle).?;
+    try std.testing.expectEqual(logical_base, stored.base_color_tex);
+    try std.testing.expectEqual(logical_norm, stored.normal_tex);
+    try std.testing.expectEqual(logical_mr, stored.metallic_roughness_tex);
+    try std.testing.expectEqual(logical_ao, stored.ao_tex);
+    try std.testing.expectEqual(logical_emissive, stored.emissive_tex);
+}
+
+test "P1-02 (audit 5): render_3d.module() auto-initializes GltfRuntimeBridge and processes AssetEvents in extract3DSystem" {
+    const allocator = std.testing.allocator;
+    var app = engine.App.init(allocator, .{});
+    defer app.deinit();
+
+    const asset_svc = assets.AssetService.init(allocator);
+    try app.resources.insert(assets.AssetService, asset_svc);
+
+    try app.registerModule(window.module());
+    try app.registerModule(graphics.module());
+    try app.registerModule(camera.module());
+    try app.registerModule(render_3d.module());
+    try app.tick(1.0 / 60.0);
+
+    try std.testing.expect(app.resources.contains(render_3d.GltfRuntimeBridge));
+    const svc = app.resources.get(render_3d.Render3DService).?;
+    try std.testing.expect(svc.gltf_bridge != null);
+
+    // Emit an AssetEvent and verify extract3DSystem drains it automatically via bridge.processEvents.
+    const svc_ptr = app.resources.get(assets.AssetService).?;
+    svc_ptr.event_queue.emit(null, .invalidated, .{ .index = 99999, .generation = 1 }, "test/auto_drain.gltf", 1, null);
+
+    try app.tick(1.0 / 60.0);
+    var remaining: std.ArrayList(assets.AssetEvent) = .empty;
+    defer remaining.deinit(allocator);
+    try svc_ptr.drainEvents(&remaining);
+    try std.testing.expectEqual(@as(usize, 0), remaining.items.len);
+}
