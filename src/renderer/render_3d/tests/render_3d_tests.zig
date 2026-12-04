@@ -2396,6 +2396,41 @@ test "P1-01 (audit 5): extract3DSystem resolves all 5 logical texture IDs while 
     try std.testing.expectEqual(@as(u64, 9004), resolved.ao_tex);
     try std.testing.expectEqual(@as(u64, 9005), resolved.emissive_tex);
 
+    // Also verify that submitLitMesh on the PBR backend receives the resolved GPU texture handles.
+    const CaptureBackend = struct {
+        captured_mat: ?render_3d.pbr.StandardMaterial = null,
+        fn begin(_: *anyopaque, _: *const render_3d.pbr.ExtractedPbrFrame) anyerror!void {}
+        fn submit(
+            ctx: *anyopaque,
+            _: u64,
+            _: u64,
+            _: [16]f32,
+            _: [16]f32,
+            material: render_3d.pbr.StandardMaterial,
+            _: [4]f32,
+        ) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.captured_mat = material;
+        }
+        fn end(_: *anyopaque) anyerror!void {}
+    };
+    var cap = CaptureBackend{};
+    svc.setPbrBackend(.{
+        .ctx = &cap,
+        .beginPbrFrame = CaptureBackend.begin,
+        .submitLitMesh = CaptureBackend.submit,
+        .endPbrFrame = CaptureBackend.end,
+    });
+    defer svc.setPbrBackend(null);
+
+    try app.tick(1.0 / 60.0);
+    const submitted = cap.captured_mat.?;
+    try std.testing.expectEqual(@as(u64, 9001), submitted.base_color_tex);
+    try std.testing.expectEqual(@as(u64, 9002), submitted.normal_tex);
+    try std.testing.expectEqual(@as(u64, 9003), submitted.metallic_roughness_tex);
+    try std.testing.expectEqual(@as(u64, 9004), submitted.ao_tex);
+    try std.testing.expectEqual(@as(u64, 9005), submitted.emissive_tex);
+
     // MaterialRegistry must retain the original logical texture IDs for hot reload stability.
     const stored = mat_reg.getConst(mat_handle).?;
     try std.testing.expectEqual(logical_base, stored.base_color_tex);
@@ -2405,7 +2440,7 @@ test "P1-01 (audit 5): extract3DSystem resolves all 5 logical texture IDs while 
     try std.testing.expectEqual(logical_emissive, stored.emissive_tex);
 }
 
-test "P1-02 (audit 5): render_3d.module() auto-initializes GltfRuntimeBridge and processes AssetEvents in extract3DSystem" {
+test "P1-02 (audit 5): render_3d.module() auto-initializes GltfRuntimeBridge and processes AssetEvents via EventBus without draining AssetService" {
     const allocator = std.testing.allocator;
     var app = engine.App.init(allocator, .{});
     defer app.deinit();
@@ -2423,13 +2458,14 @@ test "P1-02 (audit 5): render_3d.module() auto-initializes GltfRuntimeBridge and
     const svc = app.resources.get(render_3d.Render3DService).?;
     try std.testing.expect(svc.gltf_bridge != null);
 
-    // Emit an AssetEvent and verify extract3DSystem drains it automatically via bridge.processEvents.
+    // Emit an AssetEvent with EventBus bound and verify extract3DSystem processes it
+    // without destructively draining AssetService's event_queue.
     const svc_ptr = app.resources.get(assets.AssetService).?;
-    svc_ptr.event_queue.emit(null, .invalidated, .{ .index = 99999, .generation = 1 }, "test/auto_drain.gltf", 1, null);
+    svc_ptr.event_queue.emit(&app.events, .invalidated, .{ .index = 99999, .generation = 1 }, "test/auto_drain.gltf", 1, null);
 
     try app.tick(1.0 / 60.0);
     var remaining: std.ArrayList(assets.AssetEvent) = .empty;
     defer remaining.deinit(allocator);
     try svc_ptr.drainEvents(&remaining);
-    try std.testing.expectEqual(@as(usize, 0), remaining.items.len);
+    try std.testing.expectEqual(@as(usize, 1), remaining.items.len);
 }

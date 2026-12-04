@@ -101,6 +101,8 @@ pub const Render3DService = struct {
     pbr_frame: pbr.ExtractedPbrFrame = .{},
     pbr_backend: ?pbr.PbrBackendVTable = null,
     gltf_bridge: ?*const GltfRuntimeBridge = null,
+    pending_asset_events: std.ArrayList(assets.AssetEvent) = .empty,
+    asset_event_sub_id: ?u64 = null,
     active_cameras: usize,
     culled_count: usize,
     view_proj: math3d.Mat4,
@@ -125,6 +127,42 @@ pub const Render3DService = struct {
         self.spot_lights.deinit(self.allocator);
         self.rect_lights.deinit(self.allocator);
         self.reflection_probes.deinit(self.allocator);
+        for (self.pending_asset_events.items) |ev| {
+            self.allocator.free(ev.uri);
+            if (ev.error_name) |err| self.allocator.free(err);
+        }
+        self.pending_asset_events.deinit(self.allocator);
+    }
+
+    fn onAssetEvent(user_data: ?*anyopaque, env: engine.EventEnvelope) void {
+        const svc: *Render3DService = @ptrCast(@alignCast(user_data orelse return));
+        var it = std.mem.splitScalar(u8, env.payload, '|');
+        const kind_str = it.next() orelse return;
+        const ver_str = it.next() orelse return;
+        const uri_slice = it.next() orelse return;
+        const err_slice = it.next();
+
+        const kind = std.meta.stringToEnum(assets.AssetEventKind, kind_str) orelse return;
+        const version = std.fmt.parseInt(u32, ver_str, 10) catch return;
+        const uri_copy = svc.allocator.dupe(u8, uri_slice) catch return;
+        const err_copy: ?[]const u8 = if (err_slice) |e|
+            svc.allocator.dupe(u8, e) catch {
+                svc.allocator.free(uri_copy);
+                return;
+            }
+        else
+            null;
+
+        svc.pending_asset_events.append(svc.allocator, .{
+            .kind = kind,
+            .handle = @bitCast(env.entity_handle),
+            .uri = uri_copy,
+            .version = version,
+            .error_name = err_copy,
+        }) catch {
+            svc.allocator.free(uri_copy);
+            if (err_copy) |e| svc.allocator.free(e);
+        };
     }
 
     /// Registers an optional PBR rendering backend (`PbrBackendVTable`).
@@ -196,17 +234,19 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
     svc.active_cameras = 0;
 
     const mat_reg_opt = ctx.resources.get(pbr.MaterialRegistry);
-    if (ctx.resources.get(GltfRuntimeBridge)) |mut_bridge| {
-        if (ctx.resources.get(assets.AssetService)) |asset_svc| {
-            if (mat_reg_opt) |mat_reg| {
-                var evs: std.ArrayList(assets.AssetEvent) = .empty;
-                defer evs.deinit(svc.allocator);
-                asset_svc.drainEvents(&evs) catch {};
-                if (evs.items.len > 0) {
-                    mut_bridge.processEvents(asset_svc, mat_reg, evs.items);
+    if (svc.pending_asset_events.items.len > 0) {
+        if (ctx.resources.get(GltfRuntimeBridge)) |mut_bridge| {
+            if (ctx.resources.get(assets.AssetService)) |asset_svc| {
+                if (mat_reg_opt) |mat_reg| {
+                    mut_bridge.processEvents(asset_svc, mat_reg, svc.pending_asset_events.items);
                 }
             }
         }
+        for (svc.pending_asset_events.items) |ev| {
+            svc.allocator.free(ev.uri);
+            if (ev.error_name) |err| svc.allocator.free(err);
+        }
+        svc.pending_asset_events.clearRetainingCapacity();
     }
 
     const cam_svc = ctx.resources.get(camera.CameraService) orelse return;
@@ -529,7 +569,7 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
             const mat_reg = ctx.resources.getConst(pbr.MaterialRegistry);
             try be.beginPbrFrame(be.ctx, &svc.pbr_frame);
             for (svc.extracted_draws.items) |draw| {
-                const mat: pbr.StandardMaterial = if (draw.material_handle) |mh|
+                const mat: pbr.StandardMaterial = draw.resolved_material orelse if (draw.material_handle) |mh|
                     if (mat_reg) |reg| (reg.getConst(mh) orelse &pbr.StandardMaterial{}).* else .{}
                 else
                     .{};
@@ -573,6 +613,9 @@ fn buildModule(raw_app: *anyopaque) !void {
         transferred = true;
     }
     const svc = app.resources.get(Render3DService).?;
+    if (svc.asset_event_sub_id == null) {
+        svc.asset_event_sub_id = try app.events.subscribe(MODULE_OWNER_ID, "assets.event", Render3DService.onAssetEvent, svc);
+    }
 
     if (owns_material_registry) {
         var materials = try pbr.MaterialRegistry.init(app.allocator);
@@ -900,6 +943,12 @@ fn stopModule(raw_app: *anyopaque) void {
         _ = asset_svc.unregisterCodecsByOwner(MODULE_OWNER_ID);
     }
     _ = app.services.unregisterByOwner(MODULE_OWNER_ID);
+    if (app.resources.get(Render3DService)) |svc| {
+        if (svc.asset_event_sub_id) |sub| {
+            _ = app.events.unsubscribe(sub);
+            svc.asset_event_sub_id = null;
+        }
+    }
     if (app.resources.get(ModuleOwnership)) |ownership| {
         const owns_render_service = ownership.owns_render_service;
         const owns_material_registry = ownership.owns_material_registry;

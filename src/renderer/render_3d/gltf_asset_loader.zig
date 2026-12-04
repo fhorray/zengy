@@ -460,8 +460,8 @@ pub const BRIDGE_ID_NAMESPACE_BIT: u64 = 0x8000_0000_0000_0000;
 /// unique GPU texture IDs, runtime mesh IDs, and `AssetService` GPU residency states,
 /// while reacting to `AssetEvent` hot-reload and unload notifications.
 ///
-/// Per-resource transactional guarantee: `acquireMesh`, `acquireTexture`, and
-/// `acquireMaterial` roll back any partial GPU resource uploads and map insertions
+/// Per-resource transactional guarantee: `registerMesh`, `registerTexture`, and
+/// `registerMaterialForScene` roll back any partial GPU resource uploads and map insertions
 /// via `errdefer` if a subsequent step fails, leaving `GltfRuntimeBridge` and
 /// `MaterialRegistry` in a consistent state.
 pub const GltfRuntimeBridge = struct {

@@ -37,6 +37,57 @@ fn submitGizmos(
     try r3d.stageGizmos(params, depth_lines, xray_lines, solid_tris);
 }
 
+/// Concrete `GpuResourceHooks` adapter wiring `GltfRuntimeBridge` to `Renderer3D` and `TextureStore`.
+pub const GltfGpuAdapter = struct {
+    r3d: *Renderer3D,
+    graphics_svc: *graphics.GraphicsDeviceService,
+
+    /// Returns a `GpuResourceHooks` vtable backed by this adapter.
+    pub fn hooks(self: *GltfGpuAdapter) render_3d.GpuResourceHooks {
+        return .{
+            .context = self,
+            .upload_mesh = uploadMesh,
+            .destroy_mesh = destroyMesh,
+            .upload_texture = uploadTexture,
+            .destroy_texture = destroyTexture,
+        };
+    }
+
+    fn uploadMesh(ctx: *anyopaque, mesh: *const render_3d.gltf.MeshData) anyerror!u64 {
+        const self: *GltfGpuAdapter = @ptrCast(@alignCast(ctx));
+        const device = self.graphics_svc.gpu_device orelse return error.MissingGraphicsDevice;
+        const vertex_bytes = std.mem.sliceAsBytes(mesh.vertices);
+        const handle = try self.r3d.createMesh(device, vertex_bytes, mesh.indices);
+        return @as(u64, @bitCast(handle));
+    }
+
+    fn destroyMesh(ctx: *anyopaque, mesh_id: u64) void {
+        const self: *GltfGpuAdapter = @ptrCast(@alignCast(ctx));
+        const device = self.graphics_svc.gpu_device orelse return;
+        self.r3d.destroyMesh(device, @bitCast(mesh_id));
+    }
+
+    fn uploadTexture(
+        ctx: *anyopaque,
+        texture: *const render_3d.gltf.GltfTexture,
+        image: ?*const render_3d.gltf.GltfImage,
+    ) anyerror!u64 {
+        _ = texture;
+        _ = image;
+        const self: *GltfGpuAdapter = @ptrCast(@alignCast(ctx));
+        const device = self.graphics_svc.gpu_device orelse return error.MissingGraphicsDevice;
+        // GltfImage carries encoded byte payloads; upload a 1x1 white RGBA8 placeholder texture.
+        return try self.graphics_svc.textures.createRgba8(device, 1, 1, &[_]u8{ 255, 255, 255, 255 }, false);
+    }
+
+    fn destroyTexture(ctx: *anyopaque, tex_id: u64) void {
+        const self: *GltfGpuAdapter = @ptrCast(@alignCast(ctx));
+        const device = self.graphics_svc.gpu_device orelse return;
+        self.r3d.forgetTexture(device, tex_id);
+        self.graphics_svc.textures.destroy(device, tex_id);
+    }
+};
+
 fn buildModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
     const service = try graphicsService(app);
@@ -51,6 +102,13 @@ fn buildModule(raw_app: *anyopaque) !void {
     errdefer _ = app.resources.remove(PbrRenderer);
     const pbr = app.resources.get(PbrRenderer).?;
     try service.registerRenderer(pbr.frameRenderer());
+
+    try app.resources.insert(GltfGpuAdapter, .{ .r3d = r3d, .graphics_svc = service });
+    errdefer _ = app.resources.remove(GltfGpuAdapter);
+    if (app.resources.get(render_3d.GltfRuntimeBridge)) |bridge| {
+        const adapter = app.resources.get(GltfGpuAdapter).?;
+        bridge.setGpuHooks(adapter.hooks()) catch {};
+    }
 }
 
 fn profilerBegin(ctx: *anyopaque) void {
@@ -137,6 +195,10 @@ fn stopModule(raw_app: *anyopaque) void {
         _ = service.unregisterRenderer("official.render.3d.gpu.world");
         _ = service.unregisterRenderer("official.render.3d.gpu.gizmos");
     } else |_| {}
+    if (app.resources.get(render_3d.GltfRuntimeBridge)) |bridge| {
+        bridge.setGpuHooks(null) catch {};
+    }
+    _ = app.resources.remove(GltfGpuAdapter);
     _ = app.resources.remove(PbrRenderer);
     _ = app.resources.remove(Renderer3D);
 }
