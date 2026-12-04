@@ -70,6 +70,8 @@ pub const PhysicsService = struct {
     body_to_colliders: std.AutoHashMapUnmanaged(u64, std.ArrayList(engine.EntityHandle)) = .empty,
     /// Entities whose `createBody` failed in the current epoch, with recoverable reason.
     failed_entities: std.AutoHashMapUnmanaged(engine.EntityHandle, FailedEntityRecord) = .empty,
+    /// Entities whose transactional collider rebuild failed and should be retried on subsequent ticks.
+    pending_collider_retries: std.AutoHashMapUnmanaged(engine.EntityHandle, void) = .empty,
     /// Last velocity pulled from the solver so gameplay `Velocity` edits can be detected.
     last_solver_velocity: std.AutoHashMapUnmanaged(engine.EntityHandle, components.Velocity) = .empty,
     /// Continuous per-tick forces applied across every substep in `step(dt)`.
@@ -105,7 +107,8 @@ pub const PhysicsService = struct {
         allocator: std.mem.Allocator,
         vtable: *const interface.PhysicsBackendVTable,
         backend_ctx: *anyopaque,
-    ) PhysicsService {
+    ) capabilities.PhysicsError!PhysicsService {
+        try validateBackendVTable(vtable, backend_ctx);
         var svc = PhysicsService.init(allocator);
         svc.backend = .{
             .owner_id = DEFAULT_OWNER_ID,
@@ -139,6 +142,7 @@ pub const PhysicsService = struct {
         while (b2c_it.next()) |list| list.deinit(self.allocator);
         self.body_to_colliders.deinit(self.allocator);
         self.failed_entities.deinit(self.allocator);
+        self.pending_collider_retries.deinit(self.allocator);
         self.last_solver_velocity.deinit(self.allocator);
         self.pending_forces.deinit(self.allocator);
         self.dirty_bodies.deinit(self.allocator);
@@ -166,6 +170,7 @@ pub const PhysicsService = struct {
         self.body_generations.clearRetainingCapacity();
         self.collider_generations.clearRetainingCapacity();
         self.failed_entities.clearRetainingCapacity();
+        self.pending_collider_retries.clearRetainingCapacity();
         self.last_solver_velocity.clearRetainingCapacity();
         self.pending_forces.clearRetainingCapacity();
         self.tick_events.clearRetainingCapacity();
@@ -441,13 +446,24 @@ pub const PhysicsService = struct {
             const entity = kv.value;
             _ = self.last_solver_velocity.remove(entity);
             _ = self.entity_to_body.remove(entity);
+            _ = self.pending_collider_retries.remove(entity);
 
             const next_gen = (self.body_generations.get(body_id) orelse 0) +% 1;
             self.body_generations.put(self.allocator, body_id, next_gen) catch {};
 
-            while (self.body_to_colliders.getPtr(body_id)) |list| {
-                if (list.items.len == 0) break;
-                self.destroyColliderForEntity(list.items[list.items.len - 1]);
+            if (self.body_to_colliders.fetchRemove(body_id)) |bkv| {
+                var list = bkv.value;
+                for (list.items) |col_ent| {
+                    _ = self.collider_to_body.remove(col_ent);
+                    if (self.entity_to_collider.fetchRemove(col_ent)) |ckv| {
+                        const cid = ckv.value;
+                        _ = self.live_colliders.remove(cid);
+                        const c_gen = (self.collider_generations.get(cid) orelse 0) +% 1;
+                        self.collider_generations.put(self.allocator, cid, c_gen) catch {};
+                        self.destroyBackendCollider(cid);
+                    }
+                }
+                list.deinit(self.allocator);
             }
             self.destroyBackendBody(body_id);
         }
@@ -471,7 +487,7 @@ pub const PhysicsService = struct {
         if (self.entity_to_collider.contains(entity)) return error.ColliderAlreadyExists;
 
         var desc_with_entity = desc;
-        if (desc_with_entity.entity.index == 0) desc_with_entity.entity = entity;
+        if (!desc_with_entity.entity.isValid()) desc_with_entity.entity = entity;
 
         const cid = if (self.hasPluginBackend())
             try cabi.hostCreateCollider(&self.slot, body_id, desc_with_entity)
@@ -502,6 +518,12 @@ pub const PhysicsService = struct {
             if (self.body_to_colliders.getPtr(body_id)) |list| {
                 if (list.items.len > 0 and std.meta.eql(list.items[list.items.len - 1], entity)) {
                     _ = list.pop();
+                }
+                if (list.items.len == 0) {
+                    if (self.body_to_colliders.fetchRemove(body_id)) |removed| {
+                        var mut_list = removed.value;
+                        mut_list.deinit(self.allocator);
+                    }
                 }
             }
         }

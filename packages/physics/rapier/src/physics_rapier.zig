@@ -54,7 +54,7 @@ pub const RapierBackend = struct {
     pub fn capabilities(_: *const RapierBackend) physics.BackendCapabilities {
         return .{
             .rigid_bodies = true,
-            .sensors = true,
+            .sensors = false,
         };
     }
 

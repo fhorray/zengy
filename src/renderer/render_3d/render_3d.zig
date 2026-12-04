@@ -188,12 +188,25 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
             var max_scale: f32 = 1.0;
 
             if (row.optional(scene.incremental.PresentationTransform3D)) |pt| {
-                model = .{ .m = pt.m };
-                pos = .{ pt.m[12], pt.m[13], pt.m[14] };
-                const sx = @sqrt(pt.m[0] * pt.m[0] + pt.m[1] * pt.m[1] + pt.m[2] * pt.m[2]);
-                const sy = @sqrt(pt.m[4] * pt.m[4] + pt.m[5] * pt.m[5] + pt.m[6] * pt.m[6]);
-                const sz = @sqrt(pt.m[8] * pt.m[8] + pt.m[9] * pt.m[9] + pt.m[10] * pt.m[10]);
-                max_scale = @max(sx, @max(sy, sz));
+                if (pt.active) {
+                    model = .{ .m = pt.m };
+                    pos = .{ pt.m[12], pt.m[13], pt.m[14] };
+                    const sx = @sqrt(pt.m[0] * pt.m[0] + pt.m[1] * pt.m[1] + pt.m[2] * pt.m[2]);
+                    const sy = @sqrt(pt.m[4] * pt.m[4] + pt.m[5] * pt.m[5] + pt.m[6] * pt.m[6]);
+                    const sz = @sqrt(pt.m[8] * pt.m[8] + pt.m[9] * pt.m[9] + pt.m[10] * pt.m[10]);
+                    max_scale = @max(sx, @max(sy, sz));
+                } else if (row.optional(scene.incremental.GlobalTransform3D)) |gt| {
+                    model = .{ .m = gt.m };
+                    pos = .{ gt.m[12], gt.m[13], gt.m[14] };
+                    const sx = @sqrt(gt.m[0] * gt.m[0] + gt.m[1] * gt.m[1] + gt.m[2] * gt.m[2]);
+                    const sy = @sqrt(gt.m[4] * gt.m[4] + gt.m[5] * gt.m[5] + gt.m[6] * gt.m[6]);
+                    const sz = @sqrt(gt.m[8] * gt.m[8] + gt.m[9] * gt.m[9] + gt.m[10] * gt.m[10]);
+                    max_scale = @max(sx, @max(sy, sz));
+                } else if (row.optional(Transform3D)) |t| {
+                    model = t.toModelMatrix();
+                    pos = t.position;
+                    max_scale = @max(@abs(t.scale[0]), @max(@abs(t.scale[1]), @abs(t.scale[2])));
+                } else continue;
             } else if (row.optional(scene.incremental.GlobalTransform3D)) |gt| {
                 model = .{ .m = gt.m };
                 pos = .{ gt.m[12], gt.m[13], gt.m[14] };

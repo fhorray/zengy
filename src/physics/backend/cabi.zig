@@ -14,9 +14,9 @@ const queries = @import("../queries/queries.zig");
 const interface = @import("interface.zig");
 
 /// Bump when any extern type below changes layout or semantics.
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 4;
 
-/// Capability the host registers (major version 3) and plugins request.
+/// Capability the host registers (major version 4) and plugins request.
 pub const CAPABILITY = "engine.physics.backend";
 
 /// Explicit status codes returned by C-ABI backend callbacks and attachment helpers.
@@ -87,6 +87,7 @@ pub const Transform = extern struct {
 };
 
 pub const ColliderDesc = extern struct {
+    entity: u64 = @bitCast(engine.EntityHandle.invalid),
     /// 0 = box, 1 = sphere, 2 = capsule.
     shape_kind: u8,
     is_sensor: u8,
@@ -250,9 +251,9 @@ pub const Slot = extern struct {
     config: Config = .{},
 };
 
-/// True when `vt` was built against a compatible ABI.
+/// True when `vt` was built against a compatible ABI and exact struct layout.
 pub fn isCompatible(vt: *const Backend) bool {
-    return vt.abi_version == ABI_VERSION and vt.struct_size >= @sizeOf(Backend);
+    return vt.abi_version == ABI_VERSION and vt.struct_size == @sizeOf(Backend);
 }
 
 /// True when `vt` implements every mandatory rigid-body lifecycle, pose, and step callback,
@@ -337,6 +338,7 @@ pub fn detachPlugin(slot: *Slot, owner_id: u64) bool {
 
 pub fn colliderDescToC(c: interface.ColliderDesc) ColliderDesc {
     var d: ColliderDesc = .{
+        .entity = @bitCast(c.entity),
         .shape_kind = 0,
         .is_sensor = @intFromBool(c.is_sensor),
         .dims = .{ 0.5, 0.5, 0.5 },
@@ -366,6 +368,7 @@ pub fn colliderDescToC(c: interface.ColliderDesc) ColliderDesc {
 
 pub fn colliderDescFromC(d: ColliderDesc) interface.ColliderDesc {
     return .{
+        .entity = @bitCast(d.entity),
         .shape = switch (d.shape_kind) {
             0 => .{ .box = .{ .half_x = d.dims[0], .half_y = d.dims[1], .half_z = d.dims[2] } },
             1 => .{ .sphere = .{ .radius = d.dims[0] } },

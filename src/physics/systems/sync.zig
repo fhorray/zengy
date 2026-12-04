@@ -25,11 +25,14 @@ pub const SetEvents = engine.scheduler.SystemSet("physics.events");
 pub const SetAfterStep = engine.scheduler.SystemSet("physics.after_step");
 pub const SetInterpolate = engine.scheduler.SystemSet("physics.interpolate");
 
+const PHYSICS_PRESENTATION_OWNER_ID: u64 = 2012;
+
 fn buildColliderDesc(world: *const engine.World, entity: engine.EntityHandle, col: components.Collider) interface.ColliderDesc {
     const mat = if (world.getConst(entity, components.PhysicsMaterial)) |m| m.* else components.PhysicsMaterial{};
     const layers = if (world.getConst(entity, components.CollisionLayers)) |l| l.* else components.CollisionLayers{};
     const is_sensor = if (world.getConst(entity, components.Sensor)) |s| s.enabled else false;
     return .{
+        .entity = entity,
         .shape = col.shape,
         .local_translation = col.local_translation,
         .local_rotation = col.local_rotation,
@@ -91,6 +94,13 @@ pub fn physicsPrepareSystem(ctx: *engine.SystemContext) !void {
         _ = svc.failed_entities.remove(e);
     }
 
+    var interp_removed = ctx.removedSince(components.PhysicsInterpolation);
+    while (interp_removed.next()) |e| {
+        if (ctx.world.get(e, scene.incremental.PresentationTransform3D)) |pt| {
+            if (pt.owner_id == PHYSICS_PRESENTATION_OWNER_ID) pt.active = false;
+        }
+    }
+
     var doomed: std.ArrayList(u64) = .empty;
     defer doomed.deinit(svc.allocator);
 
@@ -106,6 +116,11 @@ pub fn physicsPrepareSystem(ctx: *engine.SystemContext) !void {
             ctx.world.has(e, LocalTransform3D) and
             valid_handle;
         if (!owned) {
+            if (ctx.world.isAlive(e)) {
+                if (ctx.world.get(e, scene.incremental.PresentationTransform3D)) |pt| {
+                    if (pt.owner_id == PHYSICS_PRESENTATION_OWNER_ID) pt.active = false;
+                }
+            }
             try doomed.append(svc.allocator, entry.key_ptr.*);
         }
     }
@@ -162,6 +177,14 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
     try collectDirtyEntities(ctx, components.PhysicsMaterial, collider_dirty, svc.allocator);
     try collectDirtyEntities(ctx, components.CollisionLayers, collider_dirty, svc.allocator);
     try collectDirtyEntities(ctx, components.Sensor, collider_dirty, svc.allocator);
+    var parent_removed = ctx.removedSince(scene.Parent);
+    while (parent_removed.next()) |e| {
+        try body_dirty.put(svc.allocator, e, {});
+    }
+    var retry_it = svc.pending_collider_retries.keyIterator();
+    while (retry_it.next()) |ep| {
+        try collider_dirty.put(svc.allocator, ep.*, {});
+    }
 
     var q = try ctx.query(.{ .read = .{ components.RigidBody, LocalTransform3D } });
     defer q.deinit();
@@ -301,12 +324,14 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
 
                     if (svc.replaceBodyInternal(body_id, new_desc)) |new_handle| {
                         body_id = new_handle.id;
+                        _ = svc.pending_collider_retries.remove(e);
                         try ctx.commands.set(e, components.PhysicsBodyHandle, new_handle);
                         svc.setBodyVelocityInternal(body_id, saved_vel) catch {
                             ctx.diagnostics.log(.warn, "physics", "failed to restore velocity after collider rebuild") catch {};
                         };
                     } else |_| {
-                        ctx.diagnostics.log(.warn, "physics", "transactional collider rebuild failed; preserving existing body") catch {};
+                        try svc.pending_collider_retries.put(svc.allocator, e, {});
+                        ctx.diagnostics.log(.warn, "physics", "transactional collider rebuild failed; preserving existing body and queuing retry") catch {};
                     }
                 } else {
                     // Collider removed: tear down body and wait for Collider re-attachment.
@@ -493,7 +518,8 @@ pub fn physicsSyncOutSystem(ctx: *engine.SystemContext) !void {
         const body_id = entry.value_ptr.*;
         if (!ctx.world.isAlive(e)) continue;
         const rb = ctx.world.getConst(e, components.RigidBody) orelse continue;
-        if (rb.body_type != .dynamic) continue;
+        const is_vel_kinematic = rb.body_type == .kinematic and rb.kinematic_mode == .velocity_based;
+        if (rb.body_type != .dynamic and !is_vel_kinematic) continue;
 
         if (svc.getBodyPoseInternal(body_id)) |pose| {
             if (ctx.world.get(e, components.PhysicsInterpolation)) |interp| {
@@ -517,18 +543,20 @@ pub fn physicsSyncOutSystem(ctx: *engine.SystemContext) !void {
                     const xf = ctx.get(e, LocalTransform3D).?;
                     xf.translation = pose.pos;
                     xf.rotation = pose.rot;
-                } else {
+                } else if (rb.body_type == .dynamic) {
                     svc.skipped_unchanged_dynamic += 1;
                 }
             }
         }
 
-        if (ctx.world.getConst(e, components.Velocity)) |vel_const| {
-            if (svc.getBodyVelocityInternal(body_id)) |bv| {
-                try svc.last_solver_velocity.put(svc.allocator, e, bv);
-                if (!std.meta.eql(vel_const.*, bv)) {
-                    const vel = ctx.get(e, components.Velocity).?;
-                    vel.* = bv;
+        if (rb.body_type == .dynamic) {
+            if (ctx.world.getConst(e, components.Velocity)) |vel_const| {
+                if (svc.getBodyVelocityInternal(body_id)) |bv| {
+                    try svc.last_solver_velocity.put(svc.allocator, e, bv);
+                    if (!std.meta.eql(vel_const.*, bv)) {
+                        const vel = ctx.get(e, components.Velocity).?;
+                        vel.* = bv;
+                    }
                 }
             }
         }
@@ -658,7 +686,15 @@ pub fn physicsHookAnchorSystem(_: *engine.SystemContext) !void {}
 /// Also updates `scene.incremental.PresentationTransform3D` when present so renderers use the interpolated pose.
 pub fn physicsInterpolateSystem(ctx: *engine.SystemContext) !void {
     const svc = ctx.resources.get(physics_world.PhysicsService) orelse return;
-    if (!svc.hasBackend() or !svc.config.interpolation) return;
+    if (!svc.hasBackend() or !svc.config.interpolation) {
+        var pq = try ctx.query(.{ .write = .{scene.incremental.PresentationTransform3D} });
+        defer pq.deinit();
+        while (pq.next()) |prow| {
+            const pt = prow.write(scene.incremental.PresentationTransform3D);
+            if (pt.owner_id == PHYSICS_PRESENTATION_OWNER_ID) pt.active = false;
+        }
+        return;
+    }
 
     const alpha = ctx.fixedAlpha();
     var q = try ctx.query(.{
@@ -668,12 +704,20 @@ pub fn physicsInterpolateSystem(ctx: *engine.SystemContext) !void {
     defer q.deinit();
     while (q.next()) |row| {
         const rb = row.read(components.RigidBody);
-        if (rb.body_type != .dynamic) continue;
         const bh = row.read(components.PhysicsBodyHandle);
-        if (bh.epoch != svc.backend_epoch or bh.id == 0 or bh.id == components.PhysicsBodyHandle.failed_id) continue;
-
         const interp = row.write(components.PhysicsInterpolation);
-        if (!interp.enabled or !interp.initialized) continue;
+        const valid_dyn = rb.body_type == .dynamic and
+            bh.epoch == svc.backend_epoch and
+            bh.id != 0 and
+            bh.id != components.PhysicsBodyHandle.failed_id and
+            interp.enabled and
+            interp.initialized;
+        if (!valid_dyn) {
+            if (ctx.world.get(row.entity, scene.incremental.PresentationTransform3D)) |pt| {
+                if (pt.owner_id == PHYSICS_PRESENTATION_OWNER_ID) pt.active = false;
+            }
+            continue;
+        }
         const pose = interface.interpolatePose(
             .{ .pos = interp.previous_pos, .rot = interp.previous_rot },
             .{ .pos = interp.current_pos, .rot = interp.current_rot },
@@ -684,6 +728,8 @@ pub fn physicsInterpolateSystem(ctx: *engine.SystemContext) !void {
         if (ctx.world.get(row.entity, scene.incremental.PresentationTransform3D)) |pt| {
             const scale = if (ctx.world.getConst(row.entity, LocalTransform3D)) |lxf| lxf.scale else [3]f32{ 1, 1, 1 };
             pt.* = scene.incremental.PresentationTransform3D.fromPosRotScale(pose.pos, pose.rot, scale);
+            pt.owner_id = PHYSICS_PRESENTATION_OWNER_ID;
+            pt.active = true;
         }
     }
 }

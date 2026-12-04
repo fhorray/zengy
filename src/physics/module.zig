@@ -190,7 +190,7 @@ pub fn module() engine.Module {
         .descriptor = .{
             .id = "official.physics",
             .version = "0.3.0",
-            .provides_capabilities = &.{ "engine.physics/1", "engine.physics.backend/3" },
+            .provides_capabilities = &.{ "engine.physics/1", "engine.physics.backend/4" },
         },
         .build = buildModule,
         .rollback = stopModule,

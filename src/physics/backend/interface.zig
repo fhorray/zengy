@@ -20,7 +20,7 @@ pub const BodyPose = struct {
 /// Descriptor passed to `create_collider` or optionally embedded in `BodyDesc`
 /// for legacy single-shape backends.
 pub const ColliderDesc = struct {
-    entity: engine.EntityHandle = .{ .index = 0, .generation = 0 },
+    entity: engine.EntityHandle = engine.EntityHandle.invalid,
     shape: components.ColliderShape,
     local_translation: [3]f32 = .{ 0, 0, 0 },
     local_rotation: [4]f32 = .{ 0, 0, 0, 1 },

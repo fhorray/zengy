@@ -891,11 +891,13 @@ test "Third audit regressions: child collider event identity, Collider recovery,
     try app2.tickFixed();
     const orig_id = svc2.bodyIdFor(ent).?;
 
-    // Failed rebuild preserves orig_id!
+    // Failed rebuild preserves orig_id AND queues retry so next tick succeeds automatically!
     sb.fail_next = true;
     try app2.world.set(ent, physics.Collider, .{ .shape = .{ .sphere = .{ .radius = 1.0 } } });
     try app2.tickFixed();
     try std.testing.expectEqual(orig_id, svc2.bodyIdFor(ent).?);
+    try app2.tickFixed();
+    try std.testing.expect(svc2.bodyIdFor(ent).? != orig_id);
 
     // Removing Collider -> waiting_for_collider; re-adding Collider -> recovers automatically!
     _ = try app2.world.remove(ent, physics.Collider);
@@ -904,4 +906,141 @@ test "Third audit regressions: child collider event identity, Collider recovery,
     try app2.world.set(ent, physics.Collider, .{ .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } } });
     try app2.tickFixed();
     try std.testing.expect(svc2.bodyIdFor(ent) != null);
+}
+
+test "Fourth audit regressions: C ABI v4 layout, ColliderDesc round-trip, multi-sensor PairKey, index-0 EntityHandle, velocity_based kinematic, PresentationTransform3D invalidation, initWithBackend" {
+    // 1. P0-01: Plugin with older ABI or mismatched struct_size is rejected.
+    var svc = physics.PhysicsService.init(std.testing.allocator);
+    defer svc.deinit();
+    svc.bindSlot();
+    var mock = MockBackend.init(std.testing.allocator);
+    defer mock.deinit();
+    mock.caps.contact_hooks = false;
+
+    var old_vt = physics.cabi.vtableFor(MockBackend).*;
+    old_vt.abi_version = 3;
+    try std.testing.expectError(error.BackendFailed, physics.cabi.attachPlugin(&svc.slot, 400, &old_vt, &mock));
+
+    var wrong_size_vt = physics.cabi.vtableFor(MockBackend).*;
+    wrong_size_vt.struct_size = @sizeOf(physics.cabi.Backend) - 8;
+    try std.testing.expectError(error.BackendFailed, physics.cabi.attachPlugin(&svc.slot, 400, &wrong_size_vt, &mock));
+
+    // 2. P1-02 & P1-04: ColliderDesc preserves EntityHandle (even index = 0) across C ABI.
+    const zero_idx_ent = engine.EntityHandle{ .index = 0, .generation = 1 };
+    const c_col = physics.cabi.colliderDescToC(.{
+        .entity = zero_idx_ent,
+        .shape = .{ .sphere = .{ .radius = 0.75 } },
+    });
+    const rt_col = physics.cabi.colliderDescFromC(c_col);
+    try std.testing.expectEqual(zero_idx_ent, rt_col.entity);
+
+    const zero_ev = physics.CollisionEvent{
+        .entity_a = .{ .index = 5, .generation = 1 },
+        .entity_b = .{ .index = 6, .generation = 1 },
+        .collider_entity_a = zero_idx_ent,
+        .phase = .started,
+    };
+    try std.testing.expectEqual(zero_idx_ent, zero_ev.participantA().collider_entity);
+
+    // 3. P1-08: initWithBackend rejects inconsistent vtables.
+    const BadInitBackend = struct {
+        fn caps(_: *anyopaque) physics.BackendCapabilities {
+            return .{ .rigid_bodies = true, .sensors = true };
+        }
+        fn createBody(_: *anyopaque, _: physics.BodyDesc) anyerror!u64 {
+            return 1;
+        }
+        fn destroyBody(_: *anyopaque, _: u64) void {}
+        fn setPose(_: *anyopaque, _: u64, _: physics.BodyPose) void {}
+        fn getPose(_: *anyopaque, _: u64) ?physics.BodyPose {
+            return .{};
+        }
+        fn step(_: *anyopaque, _: f32, _: [3]f32) anyerror!void {}
+        const vt = physics.PhysicsBackendVTable{
+            .capabilities = caps,
+            .create_body = createBody,
+            .destroy_body = destroyBody,
+            .set_pose = setPose,
+            .get_pose = getPose,
+            .step = step,
+        };
+    };
+    var dummy: u8 = 0;
+    try std.testing.expectError(
+        error.IncompleteBackendVTable,
+        physics.PhysicsService.initWithBackend(std.testing.allocator, &BadInitBackend.vt, &dummy),
+    );
+
+    // 4. P1-03, P1-05, P1-06: Multi-sensor per body, velocity_based kinematic writeback, PresentationTransform3D invalidation.
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+    try app.registerModule(physics.module());
+    try app.initialize();
+    const app_svc = app.resources.get(physics.PhysicsService).?;
+    var m2 = MockBackend.init(std.testing.allocator);
+    defer m2.deinit();
+    try app_svc.registerBackend(401, MockBackend.vtable(), &m2);
+    defer app_svc.unregisterBackend(401) catch {};
+
+    // Body with TWO sensors (attack_sensor at x=0, detect_sensor at x=0..3).
+    const host_body = try app.world.spawn();
+    try app.world.set(host_body, LocalTransform3D, .{ .translation = .{ 0, 0, 0 } });
+    try app.world.set(host_body, physics.RigidBody, .{ .body_type = .static });
+
+    const sensor_a = try app.world.spawn();
+    try app.world.set(sensor_a, physics.Collider, .{ .shape = .{ .box = .{ .half_x = 1, .half_y = 1, .half_z = 1 } } });
+    try app.world.set(sensor_a, physics.ColliderOf, .{ .body_entity = host_body });
+    try app.world.set(sensor_a, physics.Sensor, .{});
+
+    const sensor_b = try app.world.spawn();
+    try app.world.set(sensor_b, physics.Collider, .{
+        .shape = .{ .box = .{ .half_x = 4, .half_y = 1, .half_z = 1 } },
+        .local_translation = .{ 2, 0, 0 },
+    });
+    try app.world.set(sensor_b, physics.ColliderOf, .{ .body_entity = host_body });
+    try app.world.set(sensor_b, physics.Sensor, .{});
+
+    // Velocity-based kinematic body moves from x=0 to x=3 (inside both, then exits sensor_a while staying in sensor_b).
+    const mover = try app.world.spawn();
+    try app.world.set(mover, LocalTransform3D, .{ .translation = .{ 0, 0, 0 } });
+    try app.world.set(mover, physics.RigidBody, .{ .body_type = .kinematic, .kinematic_mode = .velocity_based });
+    try app.world.set(mover, physics.Collider, .{ .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } } });
+    try app.world.set(mover, physics.Velocity, .{ .linear = .{ 60.0, 0, 0 } });
+
+    try app.tickFixed();
+    // Entered BOTH sensors independently -> 2 started events!
+    try std.testing.expectEqual(@as(usize, 2), app_svc.tickEvents().len);
+    // P1-05: velocity_based kinematic synced LocalTransform3D forward!
+    try std.testing.expect(app.world.getConst(mover, LocalTransform3D).?.translation[0] > 0.5);
+
+    // Step 1 more tick so mover reaches x=2.0 (outside sensor_a [-1..1], still inside sensor_b [-2..6]) -> ended event for sensor_a!
+    try app.tickFixed();
+    var exited_a = false;
+    for (app_svc.tickEvents()) |ev| {
+        if (ev.phase == .ended and std.meta.eql(ev.collider_entity_a, sensor_a)) exited_a = true;
+    }
+    try std.testing.expect(exited_a);
+
+    // P1-06: Disabling interpolation or removing RigidBody deactivates PresentationTransform3D.
+    const dyn = try app.world.spawn();
+    try app.world.set(dyn, LocalTransform3D, .{ .translation = .{ 0, 10, 0 } });
+    try app.world.set(dyn, physics.RigidBody, .{ .body_type = .dynamic });
+    try app.world.set(dyn, physics.Collider, .{ .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } } });
+    try app.world.set(dyn, physics.PhysicsInterpolation, .{});
+    try app.world.set(dyn, scene.incremental.PresentationTransform3D, .{ .active = false, .owner_id = physics.MODULE_OWNER_ID });
+    try app.tickFixed();
+    try app.tick(0.008);
+    try std.testing.expect(app.world.getConst(dyn, scene.incremental.PresentationTransform3D).?.active);
+
+    try app.world.set(dyn, physics.PhysicsInterpolation, .{ .enabled = false });
+    try app.tick(0.008);
+    try std.testing.expect(!app.world.getConst(dyn, scene.incremental.PresentationTransform3D).?.active);
+
+    try app.world.set(dyn, physics.PhysicsInterpolation, .{ .enabled = true });
+    try app.tick(0.008);
+    try std.testing.expect(app.world.getConst(dyn, scene.incremental.PresentationTransform3D).?.active);
+
+    _ = try app.world.remove(dyn, physics.RigidBody);
+    try app.tickFixed();
+    try std.testing.expect(!app.world.getConst(dyn, scene.incremental.PresentationTransform3D).?.active);
 }

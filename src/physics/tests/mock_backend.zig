@@ -28,12 +28,14 @@ const ColliderState = struct {
 };
 
 const PairKey = struct {
-    a: u64,
-    b: u64,
+    collider_a: u64,
+    collider_b: u64,
     is_sensor: bool,
 };
 
 const ActivePairInfo = struct {
+    body_a: u64,
+    body_b: u64,
     entity_a: engine.EntityHandle,
     entity_b: engine.EntityHandle,
     collider_entity_a: engine.EntityHandle,
@@ -210,7 +212,7 @@ pub const MockBackend = struct {
         var pit = self.active_pairs.iterator();
         while (pit.next()) |entry| {
             const pk = entry.key_ptr.*;
-            if (pk.a == body_id or pk.b == body_id) {
+            if (entry.value_ptr.body_a == body_id or entry.value_ptr.body_b == body_id) {
                 self.pending_events.append(self.allocator, .{
                     .entity_a = entry.value_ptr.entity_a,
                     .entity_b = entry.value_ptr.entity_b,
@@ -330,9 +332,15 @@ pub const MockBackend = struct {
         self.last_dt = dt;
         self.last_gravity = gravity;
 
-        // 1. Integrate dynamic bodies.
+        // 1. Integrate kinematic velocity and dynamic bodies.
         var it = self.bodies.valueIterator();
         while (it.next()) |b| {
+            if (b.body_type == .kinematic) {
+                b.pose.pos[0] += b.velocity.linear[0] * dt;
+                b.pose.pos[1] += b.velocity.linear[1] * dt;
+                b.pose.pos[2] += b.velocity.linear[2] * dt;
+                continue;
+            }
             if (b.body_type != .dynamic) continue;
             const inv_m = 1.0 / b.mass;
             const ax = gravity[0] * b.gravity_scale + b.accumulated_force[0] * inv_m;
@@ -394,19 +402,21 @@ pub const MockBackend = struct {
                         }
 
                         const is_sensor = bounds_a.is_sensor or bounds_b.is_sensor;
-                        const col_a_ent = if (col_a.desc.entity.index != 0) col_a.desc.entity else ba.entity;
-                        const col_b_ent = if (col_b.desc.entity.index != 0) col_b.desc.entity else bb.entity;
+                        const col_a_ent = if (col_a.desc.entity.isValid()) col_a.desc.entity else ba.entity;
+                        const col_b_ent = if (col_b.desc.entity.isValid()) col_b.desc.entity else bb.entity;
                         const sensor_ent = if (bounds_a.is_sensor) ba.entity else bb.entity;
                         const other_ent = if (bounds_a.is_sensor) bb.entity else ba.entity;
                         const sensor_col = if (bounds_a.is_sensor) col_a_ent else col_b_ent;
                         const other_col = if (bounds_a.is_sensor) col_b_ent else col_a_ent;
                         const info: ActivePairInfo = .{
+                            .body_a = id_a,
+                            .body_b = id_b,
                             .entity_a = if (is_sensor) sensor_ent else ba.entity,
                             .entity_b = if (is_sensor) other_ent else bb.entity,
                             .collider_entity_a = if (is_sensor) sensor_col else col_a_ent,
                             .collider_entity_b = if (is_sensor) other_col else col_b_ent,
                         };
-                        const pkey: PairKey = .{ .a = id_a, .b = id_b, .is_sensor = is_sensor };
+                        const pkey: PairKey = .{ .collider_a = col_a.id, .collider_b = col_b.id, .is_sensor = is_sensor };
                         const first_this_step = !current_pairs.contains(pkey);
                         try current_pairs.put(self.allocator, pkey, info);
 
@@ -508,7 +518,7 @@ pub const MockBackend = struct {
 
                 if (intersectRayAabb(desc.origin, desc.direction, desc.max_distance, bounds.min, bounds.max)) |hit| {
                     if (best == null or hit.dist < best.?.distance) {
-                        const col_ent = if (col.desc.entity.index != 0) col.desc.entity else b.entity;
+                        const col_ent = if (col.desc.entity.isValid()) col.desc.entity else b.entity;
                         best = .{
                             .entity = b.entity,
                             .collider_entity = col_ent,
@@ -547,7 +557,7 @@ pub const MockBackend = struct {
 
                 if (intersectRayAabb(desc.origin, desc.direction, desc.max_distance, bounds.min, bounds.max)) |hit| {
                     if (best_hit == null or hit.dist < best_hit.?.distance) {
-                        const col_ent = if (col.desc.entity.index != 0) col.desc.entity else b.entity;
+                        const col_ent = if (col.desc.entity.isValid()) col.desc.entity else b.entity;
                         best_hit = .{
                             .entity = b.entity,
                             .collider_entity = col_ent,

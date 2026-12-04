@@ -18,8 +18,8 @@ pub const ContactParticipant = struct {
 pub const CollisionEvent = struct {
     entity_a: engine.EntityHandle,
     entity_b: engine.EntityHandle,
-    collider_entity_a: engine.EntityHandle = .{ .index = 0, .generation = 0 },
-    collider_entity_b: engine.EntityHandle = .{ .index = 0, .generation = 0 },
+    collider_entity_a: engine.EntityHandle = engine.EntityHandle.invalid,
+    collider_entity_b: engine.EntityHandle = engine.EntityHandle.invalid,
     phase: CollisionPhase,
     normal: [3]f32 = .{ 0, 0, 0 },
     impulse: f32 = 0,
@@ -28,14 +28,14 @@ pub const CollisionEvent = struct {
     pub fn participantA(self: CollisionEvent) ContactParticipant {
         return .{
             .body_entity = self.entity_a,
-            .collider_entity = if (self.collider_entity_a.index != 0) self.collider_entity_a else self.entity_a,
+            .collider_entity = if (self.collider_entity_a.isValid()) self.collider_entity_a else self.entity_a,
         };
     }
 
     pub fn participantB(self: CollisionEvent) ContactParticipant {
         return .{
             .body_entity = self.entity_b,
-            .collider_entity = if (self.collider_entity_b.index != 0) self.collider_entity_b else self.entity_b,
+            .collider_entity = if (self.collider_entity_b.isValid()) self.collider_entity_b else self.entity_b,
         };
     }
 };
@@ -44,8 +44,8 @@ pub const CollisionEvent = struct {
 pub const CollisionStarted = struct {
     entity_a: engine.EntityHandle,
     entity_b: engine.EntityHandle,
-    collider_entity_a: engine.EntityHandle = .{ .index = 0, .generation = 0 },
-    collider_entity_b: engine.EntityHandle = .{ .index = 0, .generation = 0 },
+    collider_entity_a: engine.EntityHandle = engine.EntityHandle.invalid,
+    collider_entity_b: engine.EntityHandle = engine.EntityHandle.invalid,
     normal: [3]f32 = .{ 0, 0, 0 },
     impulse: f32 = 0,
 };
@@ -54,24 +54,24 @@ pub const CollisionStarted = struct {
 pub const CollisionEnded = struct {
     entity_a: engine.EntityHandle,
     entity_b: engine.EntityHandle,
-    collider_entity_a: engine.EntityHandle = .{ .index = 0, .generation = 0 },
-    collider_entity_b: engine.EntityHandle = .{ .index = 0, .generation = 0 },
+    collider_entity_a: engine.EntityHandle = engine.EntityHandle.invalid,
+    collider_entity_b: engine.EntityHandle = engine.EntityHandle.invalid,
 };
 
 /// Emitted when an entity enters a `Sensor` volume.
 pub const SensorEntered = struct {
     sensor: engine.EntityHandle,
     other: engine.EntityHandle,
-    sensor_collider: engine.EntityHandle = .{ .index = 0, .generation = 0 },
-    other_collider: engine.EntityHandle = .{ .index = 0, .generation = 0 },
+    sensor_collider: engine.EntityHandle = engine.EntityHandle.invalid,
+    other_collider: engine.EntityHandle = engine.EntityHandle.invalid,
 };
 
 /// Emitted when an entity exits a `Sensor` volume.
 pub const SensorExited = struct {
     sensor: engine.EntityHandle,
     other: engine.EntityHandle,
-    sensor_collider: engine.EntityHandle = .{ .index = 0, .generation = 0 },
-    other_collider: engine.EntityHandle = .{ .index = 0, .generation = 0 },
+    sensor_collider: engine.EntityHandle = engine.EntityHandle.invalid,
+    other_collider: engine.EntityHandle = engine.EntityHandle.invalid,
 };
 
 /// Emitted when contact impulse exceeds a threshold.
