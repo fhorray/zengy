@@ -1,77 +1,33 @@
 # Agnostic Physics Roadmap (`zengy`)
 
-This document outlines how the `zengy` physics subsystem will be implemented using an **ECS-first + Plugin** developer experience backed by a **pluggable `PhysicsBackendVTable`** (matching the pattern already used in `src/renderer/gpu/`).
+This document tracks the architecture and implementation phases for `zengy`'s extensible physics subsystem.
 
 ## 1. Architecture Principles
 
-1. **Single ECS Contract:**
-   - Game code (Zig, Lua, or Python) **never** touches raw solver handles or backend-specific types (Jolt, Box2D, etc.).
-   - Developers attach standard ECS components to entities:
-     - `RigidBody` (`dynamic`, `static`, `kinematic`, mass, damping)
-     - `Collider` (`box`, `sphere`, `capsule`, friction, restitution, `is_sensor`, `layer_mask`)
-     - `Velocity`, `ExternalForce`, `GravityScale`
-     - `Transform2D` (from `official.scene`) or `Transform3D` (future 3D scene component)
-2. **Decoupled via `PhysicsBackendVTable`:**
-   - `src/physics/` (`official.physics`, capability `engine.physics/1`) defines the public components, events (`CollisionEvent`), spatial queries (`RaycastDesc` / `RaycastHit`), and `PhysicsBackendVTable`.
-   - Solver backends only implement `PhysicsBackendVTable` and register with `PhysicsService`.
-3. **Deterministic `.fixed_update` Execution:**
-   - The core scheduler (`src/core/scheduler.zig`) already provides a `.fixed_update` stage with a fixed-timestep accumulator (`fixed_dt`).
-   - All physics stepping runs in `.fixed_update`, decoupled from rendering frame rate.
+1. **Capabilities Before Implementations:**
+   - `src/physics/` (`official.physics`, `engine.physics/1`, `engine.physics.backend/2`) defines public ECS components, descriptor validation, spatial queries, collision/sensor events, and `PhysicsBackendVTable`.
+   - Core physics never imports Jolt, Rapier, or any concrete solver.
+2. **Declarative ECS + Authoritative Transform Integration:**
+   - Entities use `scene.incremental.LocalTransform3D` (unit quaternions) alongside `RigidBody`, `Collider` / `ColliderOf`, `Velocity`, `GravityScale`, `MassProperties`, `PhysicsMaterial`, `CollisionLayers`, `Sensor`, `LockedAxes`, `ExternalForce`, `ExternalImpulse`, and `PhysicsInterpolation`.
+   - `PhysicsInterpolation` writes presentation poses (`interpolated_pos` / `interpolated_rot`) from the scheduler's `fixed_alpha` without overwriting `LocalTransform3D`.
+3. **Host-Controlled Ownership & Validation:**
+   - Only one backend may be active at a time (`registerBackend` / `unregisterBackend` / `replaceBackend` and host-bound `cabi.attachPlugin` / `detachPlugin`), with `backend_epoch` invalidation and generational `PhysicsBodyHandle` checks.
 4. **Headless-First:**
-   - Without an attached backend, `src/physics/` compiles with zero C/C++ dependencies and runs as a deterministic no-op for CI and headless simulations.
+   - Without an attached backend, `src/physics/` runs deterministically with zero external C/C++ dependencies.
 
----
+## 2. Fixed & Frame Pipeline
 
-## 2. Package Layout
+- `.fixed_update`: `physics.prepare -> physics.sync_in -> physics.before_step -> physics.step -> physics.sync_out -> physics.events -> physics.after_step`
+- `.update`: `physics.interpolate`
 
-```text
-packages/
-├── physics/          # Public ECS contract, events, PhysicsService, and PhysicsBackendVTable
-├── physics-simple/   # (Phase P2) Lightweight 100% Zig solver (AABB / Sphere / Raycast) for 2D/arcade & CI
-├── physics-box2d/    # (Phase P3) Optional 2D backend using Box2D v3 (C99)
-└── physics-jolt/     # (Phase P3) Optional 3D backend using Jolt Physics
-```
+## 3. Implementation Phases
 
----
-
-## 3. Fixed-Step Pipeline (`.fixed_update`)
-
-Each physics tick will execute 4 ordered stages using scheduler `before` / `after` constraints:
-
-1. **`physics.sync_in` (ECS -> Backend):**
-   - Newly spawned entities with `RigidBody` + `Collider` receive a `PhysicsBodyHandle` via `backend.create_body(...)`.
-   - Removed entities or entities missing `RigidBody` have their backend body destroyed via `backend.destroy_body(...)`.
-   - `kinematic` or manually moved bodies push their `Transform` and `ExternalForce` into the backend.
-2. **`physics.fixed_step` (Simulation):**
-   - Calls `backend.step(fixed_dt, gravity)`.
-3. **`physics.sync_out` (Backend -> ECS):**
-   - `dynamic` bodies write updated positions, rotations, and `Velocity` back to ECS components.
-   - Non-persistent `ExternalForce` components are cleared.
-4. **`physics.emit_events` (Events):**
-   - Contact start/end transitions are pushed to `EventBus` as `CollisionEvent` (`.started` / `.ended`).
-
----
-
-## 4. Backend Portability Rules
-
-To ensure swapping `physics-simple` for `physics-box2d` or `physics-jolt` does not break game logic:
-- **Opaque handles:** only `u64` (`PhysicsBodyHandle`) is exposed in the public API.
-- **Consistent units:** `1.0` unit = `1 meter`, `Y-up` coordinate convention, default gravity `(0, -9.81, 0)`.
-- **Optional extensions:** specialized features (e.g., joints, character controllers) belong in optional sub-vtables (`?*const CharacterControllerVTable`) so lightweight backends are not forced to implement everything.
-
----
-
-## 5. Implementation Phases
-
-- **Phase P1 (Preparation — `feat/physics` branch):**
-  - `src/physics/` skeleton with ECS components, `CollisionEvent`, `RaycastDesc` / `RaycastHit`, `PhysicsBackendVTable`, `PhysicsService`, `module()`, and headless unit tests.
-- **Phase P2 (Pure Zig Solver — `physics-simple`):**
-  - Pure Zig AABB / Sphere / Raycast solver.
-  - Automatic `Transform2D` (`src/scene/`) synchronization.
-  - `visual-physics` demo (falling boxes, ground collision, mouse raycast).
-- **Phase P3 (Optional Native Backends):**
-  - `packages/physics-box2d` (full 2D: polygons, joints, continuous rotation).
-  - `packages/physics/jolt` (full 3D: meshes, capsules, character controller).
-- **Phase P4 (Scripting & CLI):**
-  - Bindings in `scripting-host` / `scripting-python` / `scripting-lua` (`add_force`, `apply_impulse`, `raycast`, `on_collision` callbacks).
-  - CLI catalog integration (`zengy add physics`, `zengy add physics-simple`) and `plugins = ["physics"]` in `game.toml`.
+- **Phase 1 — Physics Core Foundation (Implemented on `feat/physics`):**
+  - Modular `src/physics/` architecture, descriptor validation, `cabi` v2 parity, generational handles, multi-collider `ColliderOf`, incremental change-tracked sync, multi-owner contact hooks, `tickEvents()`, `MockBackend`, and 6 JSON + visual/headless scenes in `examples/physics/`.
+- **Phase 2 — Jolt Backend Expansion (`packages/physics/jolt`):**
+  - `jolt_world_create_ex` honoring `PhysicsConfig`, native quaternions, `gravity_scale`, torque/angular impulses, raycast filters, `PhysicsSystem::Update()` error propagation, plus upcoming separate colliders, convex/mesh shapes, and contact listeners.
+  - `packages/physics/rapier` remains experimental.
+- **Phase 3 — Advanced Queries, Joints & Extensions:**
+  - `shapeCast`, `overlapBox`, mechanical joints, and character controller extension SDK.
+- **Phase 4 — Scripting, Prefabs & Benchmarks:**
+  - Reflection/PocketPy/Lua bindings, prefab serialization, batch synchronization, and 100/1k/10k benchmarks.

@@ -1,8 +1,10 @@
 //! Declarative ECS components for the physics domain.
 //!
-//! Entities participate in physics by combining `scene.LocalTransform3D` with
+//! Entities participate in physics by combining `scene.incremental.LocalTransform3D` with
 //! `RigidBody`, `Collider`, and optional modifiers (`Velocity`, `GravityScale`,
 //! `MassProperties`, `PhysicsMaterial`, `CollisionLayers`, `Sensor`, etc.).
+
+const engine = @import("engine");
 
 /// Simulation integration mode for an entity's rigid body.
 pub const RigidBodyType = enum {
@@ -43,6 +45,12 @@ pub const Collider = struct {
     shape: ColliderShape,
     local_translation: [3]f32 = .{ 0, 0, 0 },
     local_rotation: [4]f32 = .{ 0, 0, 0, 1 },
+};
+
+/// Attaches a child entity's `Collider` (plus material/layers/sensor) to another entity's `RigidBody`.
+/// Enables multi-collider compositions (e.g., player body + head hitbox + ground sensor).
+pub const ColliderOf = struct {
+    body_entity: engine.EntityHandle,
 };
 
 /// Linear (m/s) and angular (rad/s) velocity vector synchronized with the active backend.
@@ -118,13 +126,17 @@ pub const Ccd = struct {
     enabled: bool = true,
 };
 
-/// Stores previous and current fixed-step poses for smooth render interpolation during `.update`.
+/// Stores previous, current, and visually interpolated poses without overwriting `LocalTransform3D`.
 pub const PhysicsInterpolation = struct {
     enabled: bool = true,
+    initialized: bool = false,
     previous_pos: [3]f32 = .{ 0, 0, 0 },
     previous_rot: [4]f32 = .{ 0, 0, 0, 1 },
     current_pos: [3]f32 = .{ 0, 0, 0 },
     current_rot: [4]f32 = .{ 0, 0, 0, 1 },
+    /// Derived presentation pose updated during `.update` for render consumers.
+    interpolated_pos: [3]f32 = .{ 0, 0, 0 },
+    interpolated_rot: [4]f32 = .{ 0, 0, 0, 1 },
 };
 
 /// Opts an entity into collision/sensor event emission when detailed filtering is enabled.

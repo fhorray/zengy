@@ -5,8 +5,7 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .zengy = .{
-            .url = "git+https://github.com/fhorray/zigeng#7940f93c7f39d741539d5355349fb2317fdebde6",
-            .hash = "zengy-0.1.5-QXZEGlmmWQAk6se8A04DXxPCSlLlnwEma13sYo9hh3kv",
+            .path = "../../..",
         },
         .jolt = .{
             .url = "https://github.com/jrouwe/JoltPhysics/archive/refs/tags/v5.7.0.tar.gz",

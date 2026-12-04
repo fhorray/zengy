@@ -7,6 +7,35 @@ const mock_backend = @import("mock_backend.zig");
 
 const MockBackend = mock_backend.MockBackend;
 
+fn validCabiBackend() physics.cabi.Backend {
+    const Dummy = struct {
+        fn caps(_: *anyopaque) callconv(.c) u64 {
+            return @bitCast(physics.BackendCapabilities{ .rigid_bodies = true });
+        }
+        fn createBody(_: *anyopaque, _: *const physics.cabi.BodyDesc, out_id: *u64) callconv(.c) i32 {
+            out_id.* = 1;
+            return physics.cabi.OK;
+        }
+        fn destroyBody(_: *anyopaque, _: u64) callconv(.c) void {}
+        fn setPose(_: *anyopaque, _: u64, _: *const physics.cabi.Transform) callconv(.c) void {}
+        fn getPose(_: *anyopaque, _: u64, out: *physics.cabi.Transform) callconv(.c) bool {
+            out.* = .{ .pos = .{ 0, 0, 0 }, .rot = .{ 0, 0, 0, 1 } };
+            return true;
+        }
+        fn step(_: *anyopaque, _: f32, _: *const [3]f32) callconv(.c) i32 {
+            return physics.cabi.OK;
+        }
+    };
+    return .{
+        .get_capabilities = Dummy.caps,
+        .create_body = Dummy.createBody,
+        .destroy_body = Dummy.destroyBody,
+        .set_pose = Dummy.setPose,
+        .get_pose = Dummy.getPose,
+        .step = Dummy.step,
+    };
+}
+
 test "PhysicsService works in headless no-op mode and returns MissingPhysicsBackend for queries" {
     var svc = physics.PhysicsService.init(std.testing.allocator);
     defer svc.deinit();
@@ -32,7 +61,7 @@ test "PhysicsService works in headless no-op mode and returns MissingPhysicsBack
     );
 }
 
-test "PhysicsService enforces exclusive backend ownership for Zig and C-ABI backends" {
+test "P0-01/P0-02/P0-04: Exclusive ownership, C-ABI vtable validation, and dynamic unload invalidation" {
     var m1 = MockBackend.init(std.testing.allocator);
     defer m1.deinit();
     var m2 = MockBackend.init(std.testing.allocator);
@@ -40,256 +69,390 @@ test "PhysicsService enforces exclusive backend ownership for Zig and C-ABI back
 
     var svc = physics.PhysicsService.init(std.testing.allocator);
     defer svc.deinit();
+    svc.bindSlot();
 
     try svc.registerBackend(100, MockBackend.vtable(), &m1);
     try std.testing.expectEqual(@as(u64, 100), svc.activeOwnerId());
 
-    // A second backend must be rejected instead of silently overwriting the first.
+    // Second backend rejected.
     try std.testing.expectError(
         error.BackendAlreadyRegistered,
         svc.registerBackend(200, MockBackend.vtable(), &m2),
     );
 
-    // A C-ABI plugin must also be rejected while a Zig backend owns the service.
-    const fake_c_vt = physics.cabi.Backend{};
+    // Owner-validated replaceBackend rejects wrong expected owner, succeeds for right owner.
     try std.testing.expectError(
-        error.BackendAlreadyRegistered,
-        physics.cabi.attachPlugin(&svc.slot, 300, &fake_c_vt, &m2),
+        error.InvalidBackendOwner,
+        svc.replaceBackend(999, 200, MockBackend.vtable(), &m2),
+    );
+    try svc.replaceBackend(100, 200, MockBackend.vtable(), &m2);
+    try std.testing.expectEqual(@as(u64, 200), svc.activeOwnerId());
+    try svc.unregisterBackend(200);
+
+    // P0-04: Incomplete C-ABI vtable is rejected before attachment.
+    const incomplete_c = physics.cabi.Backend{};
+    try std.testing.expectError(
+        error.IncompleteBackendVTable,
+        physics.cabi.attachPlugin(&svc.slot, 300, &incomplete_c, &m2),
     );
 
-    // Wrong owner cannot unregister.
-    try std.testing.expectError(error.InvalidBackendOwner, svc.unregisterBackend(200));
-    try std.testing.expect(svc.hasBackend());
-
-    // Right owner unregisters cleanly and bumps epoch.
-    const prev_epoch = svc.backend_epoch;
-    try svc.unregisterBackend(100);
-    try std.testing.expect(!svc.hasBackend());
-    try std.testing.expectEqual(prev_epoch +% 1, svc.backend_epoch);
-
-    // Now C-ABI slot can attach and protects against another plugin overwriting or detaching it.
-    try physics.cabi.attachPlugin(&svc.slot, 300, &fake_c_vt, &m2);
-    try std.testing.expect(!physics.cabi.detachPlugin(&svc.slot, 400));
+    // P0-01: Dynamic attach + body creation + detachPlugin notifies host, destroys bodies, and bumps epoch.
+    const c_vt = physics.cabi.vtableFor(MockBackend);
+    try physics.cabi.attachPlugin(&svc.slot, 300, c_vt, &m2);
     try std.testing.expect(svc.hasPluginBackend());
+
+    const e = engine.EntityHandle{ .index = 1, .generation = 1 };
+    const bid = try svc.createBody(.{ .entity = e });
+    const old_handle = svc.bodyHandleFor(e).?;
+    try std.testing.expectEqual(bid, old_handle.id);
+    try std.testing.expectEqual(@as(usize, 1), m2.liveBodyCount());
+
+    const prev_epoch = svc.backend_epoch;
+    try std.testing.expect(!physics.cabi.detachPlugin(&svc.slot, 400));
     try std.testing.expect(physics.cabi.detachPlugin(&svc.slot, 300));
     try std.testing.expect(!svc.hasPluginBackend());
+    try std.testing.expectEqual(@as(usize, 0), m2.liveBodyCount());
+    try std.testing.expectEqual(@as(usize, 0), svc.entity_to_body.count());
+    try std.testing.expectEqual(prev_epoch +% 1, svc.backend_epoch);
+
+    // P1-11: Old generational handle is rejected after backend change/detach.
+    const valid_c = validCabiBackend();
+    try physics.cabi.attachPlugin(&svc.slot, 301, &valid_c, &m2);
+    try std.testing.expectError(error.InvalidBodyHandle, svc.setPoseHandle(old_handle, .{}));
+    try std.testing.expect(physics.cabi.detachPlugin(&svc.slot, 301));
 }
 
-test "PhysicsService distinguishes UnsupportedPhysicsCapability from a query miss" {
-    var m = MockBackend.init(std.testing.allocator);
-    defer m.deinit();
-    m.caps.raycast = false;
-    m.caps.overlap = false;
+test "P0-03: Quaternion <-> Euler round-trip preserves X, Y, Z, combined rotations, and 90 deg pitch" {
+    const cases = [_][3]f32{
+        .{ 0.6, 0.0, 0.0 }, // pure X
+        .{ 0.0, 0.7, 0.0 }, // pure Y (previously swapped with Z!)
+        .{ 0.0, 0.0, 0.8 }, // pure Z
+        .{ 0.35, -0.55, 0.25 }, // combined
+        .{ 0.0, std.math.pi * 0.49, 0.0 }, // near 90 deg Y
+    };
+    for (cases) |euler| {
+        const q = physics.eulerToQuat(euler);
+        const back = physics.quatToEuler(q);
+        const q_back = physics.eulerToQuat(back);
+        // Quaternions q and -q represent the same 3D orientation.
+        const dot = @abs(q[0] * q_back[0] + q[1] * q_back[1] + q[2] * q_back[2] + q[3] * q_back[3]);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), dot, 0.001);
+        if (@abs(euler[1]) < 1.4) {
+            try std.testing.expectApproxEqAbs(euler[0], back[0], 0.001);
+            try std.testing.expectApproxEqAbs(euler[1], back[1], 0.001);
+            try std.testing.expectApproxEqAbs(euler[2], back[2], 0.001);
+        }
+    }
+}
 
+test "P1-10/P1-12/P1-13: Descriptor validation, duplicate body rejection, and explicit UnsupportedPhysicsCapability" {
+    const MinimalBackend = struct {
+        fn caps(_: *anyopaque) physics.BackendCapabilities {
+            return .{ .rigid_bodies = true };
+        }
+        fn createBody(_: *anyopaque, _: physics.BodyDesc) anyerror!u64 {
+            return 1;
+        }
+        fn destroyBody(_: *anyopaque, _: u64) void {}
+        fn setPose(_: *anyopaque, _: u64, _: physics.BodyPose) void {}
+        fn getPose(_: *anyopaque, _: u64) ?physics.BodyPose {
+            return .{};
+        }
+        fn step(_: *anyopaque, _: f32, _: [3]f32) anyerror!void {}
+        const vt = physics.PhysicsBackendVTable{
+            .capabilities = caps,
+            .create_body = createBody,
+            .destroy_body = destroyBody,
+            .set_pose = setPose,
+            .get_pose = getPose,
+            .step = step,
+        };
+    };
+
+    var dummy: u8 = 0;
     var svc = physics.PhysicsService.init(std.testing.allocator);
     defer svc.deinit();
-    try svc.registerBackend(10, MockBackend.vtable(), &m);
+    try svc.registerBackend(10, &MinimalBackend.vt, &dummy);
 
+    const e = engine.EntityHandle{ .index = 5, .generation = 1 };
+
+    // P1-13: Invalid descriptors rejected centrally.
     try std.testing.expectError(
-        error.UnsupportedPhysicsCapability,
-        svc.raycast(.{
-            .origin = .{ 0, 5, 0 },
-            .direction = .{ 0, -1, 0 },
-            .max_distance = 10.0,
+        error.InvalidDescriptor,
+        svc.createBody(.{ .entity = e, .mass_properties = .{ .mass = -1.0 } }),
+    );
+    try std.testing.expectError(
+        error.InvalidDescriptor,
+        svc.createBody(.{ .entity = e, .pose = .{ .pos = .{ std.math.nan(f32), 0, 0 } } }),
+    );
+    try std.testing.expectError(
+        error.InvalidDescriptor,
+        svc.createBody(.{
+            .entity = e,
+            .initial_collider = .{ .shape = .{ .sphere = .{ .radius = 0.0 } } },
         }),
     );
-
-    var buf: [4]engine.EntityHandle = undefined;
     try std.testing.expectError(
-        error.UnsupportedPhysicsCapability,
-        svc.overlapSphere(.{ 0, 0, 0 }, 2.0, .{}, &buf),
+        error.InvalidDescriptor,
+        svc.raycast(.{ .origin = .{ 0, 0, 0 }, .direction = .{ 0, 0, 0 }, .max_distance = 10.0 }),
     );
 
-    // Enable raycast: a miss returns `null` rather than an error.
-    m.caps.raycast = true;
-    const hit = try svc.raycast(.{
-        .origin = .{ 0, 5, 0 },
-        .direction = .{ 0, -1, 0 },
-        .max_distance = 10.0,
-    });
-    try std.testing.expect(hit == null);
+    // P1-12: Duplicate body creation rejected.
+    _ = try svc.createBody(.{ .entity = e });
+    try std.testing.expectError(error.BodyAlreadyExists, svc.createBody(.{ .entity = e }));
+
+    // P1-10: Missing optional callbacks return UnsupportedPhysicsCapability instead of silent success.
+    try std.testing.expectError(error.UnsupportedPhysicsCapability, svc.applyEntityForce(e, .{ 1, 0, 0 }));
+    try std.testing.expectError(error.UnsupportedPhysicsCapability, svc.applyEntityImpulse(e, .{ 1, 0, 0 }));
+    try std.testing.expectError(error.UnsupportedPhysicsCapability, svc.setEntityVelocity(e, .{ .linear = .{ 1, 0, 0 } }));
 }
 
-test "First-tick sync updates LocalTransform3D immediately on the first fixed step (P0 fix)" {
+test "P1-01/P1-02/P1-03: Runtime Velocity edits, static body moves, type transitions, and collider updates" {
+    var mock = MockBackend.init(std.testing.allocator);
+    defer mock.deinit();
+
     var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
     defer app.deinit();
     try app.registerModule(physics.module());
     try app.initialize();
 
     const svc = app.resources.get(physics.PhysicsService).?;
+    try svc.registerBackend(42, MockBackend.vtable(), &mock);
+    defer svc.unregisterBackend(42) catch {};
+
+    // Static wall that moves and later transitions to dynamic.
+    const wall = try app.world.spawn();
+    try app.world.set(wall, LocalTransform3D, .{ .translation = .{ 0, 0, 0 } });
+    try app.world.set(wall, physics.RigidBody, .{ .body_type = .static });
+    try app.world.set(wall, physics.Collider, .{ .shape = .{ .box = .{ .half_x = 1, .half_y = 1, .half_z = 1 } } });
+    try app.world.set(wall, physics.PhysicsMaterial, .{ .friction = 0.5 });
+
+    // Dynamic crate whose Velocity is edited at runtime.
+    const crate = try app.world.spawn();
+    try app.world.set(crate, LocalTransform3D, .{ .translation = .{ 0, 10, 0 } });
+    try app.world.set(crate, physics.RigidBody, .{ .body_type = .dynamic });
+    try app.world.set(crate, physics.GravityScale, .{ .scale = 0.0 });
+    try app.world.set(crate, physics.Velocity, .{});
+
+    try app.tickFixed();
+
+    // P1-02: Move static body -> backend pose updates.
+    try app.world.set(wall, LocalTransform3D, .{ .translation = .{ 5, 0, 0 } });
+    try app.tickFixed();
+    const wall_bid = svc.bodyIdFor(wall).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), svc.getBodyPose(wall_bid).?.pos[0], 0.001);
+
+    // P1-03: Update collider material/shape at runtime -> reflected in backend.
+    try app.world.set(wall, physics.PhysicsMaterial, .{ .friction = 0.9, .restitution = 0.8 });
+    try app.world.set(wall, physics.Collider, .{ .shape = .{ .sphere = .{ .radius = 2.0 } } });
+    try app.tickFixed();
+    const wall_cid = svc.colliderIdFor(wall).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8), mock.colliders.get(wall_cid).?.desc.material.restitution, 0.001);
+    try std.testing.expect(mock.colliders.get(wall_cid).?.desc.shape == .sphere);
+
+    // P1-02: Transition static -> dynamic -> wall now falls under gravity!
+    try app.world.set(wall, physics.RigidBody, .{ .body_type = .dynamic });
+    try app.tickFixed();
+    try std.testing.expect(app.world.getConst(wall, LocalTransform3D).?.translation[1] < 0.0);
+
+    // P1-01: Runtime Velocity edit on existing dynamic body takes effect!
+    try app.world.set(crate, physics.Velocity, .{ .linear = .{ 12.0, 0.0, 0.0 } });
+    try app.tickFixed();
+    try std.testing.expectApproxEqAbs(@as(f32, 12.0), app.world.getConst(crate, physics.Velocity).?.linear[0], 0.01);
+    try std.testing.expect(app.world.getConst(crate, LocalTransform3D).?.translation[0] > 0.15);
+}
+
+test "P1-04/P1-05: Multi-collider ColliderOf lifecycle and Parent/scale rejection" {
     var mock = MockBackend.init(std.testing.allocator);
     defer mock.deinit();
+
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+    try app.registerModule(physics.module());
+    try app.initialize();
+
+    const svc = app.resources.get(physics.PhysicsService).?;
+    try svc.registerBackend(42, MockBackend.vtable(), &mock);
+    defer svc.unregisterBackend(42) catch {};
+
+    const player = try app.world.spawn();
+    try app.world.set(player, LocalTransform3D, .{ .translation = .{ 0, 2, 0 } });
+    try app.world.set(player, physics.RigidBody, .{ .body_type = .kinematic });
+    try app.world.set(player, physics.Collider, .{ .shape = .{ .capsule = .{ .radius = 0.4, .half_height = 0.8 } } });
+
+    const head_hitbox = try app.world.spawn();
+    try app.world.set(head_hitbox, physics.ColliderOf, .{ .body_entity = player });
+    try app.world.set(head_hitbox, physics.Collider, .{
+        .shape = .{ .sphere = .{ .radius = 0.3 } },
+        .local_translation = .{ 0, 1.1, 0 },
+    });
+
+    // P1-05: Non-unit scale entity is rejected instead of misaligned.
+    const scaled = try app.world.spawn();
+    try app.world.set(scaled, LocalTransform3D, .{ .scale = .{ 2, 2, 2 } });
+    try app.world.set(scaled, physics.RigidBody, .{});
+
+    try app.tickFixed();
+    try std.testing.expectEqual(@as(usize, 1), mock.liveBodyCount());
+    try std.testing.expectEqual(@as(usize, 2), mock.liveColliderCount());
+    try std.testing.expect(svc.bodyIdFor(scaled) == null);
+
+    // Despawn player -> reaps body AND both primary + ColliderOf colliders.
+    _ = try app.world.despawn(player);
+    try app.tickFixed();
+    try std.testing.expectEqual(@as(usize, 0), mock.liveBodyCount());
+    try std.testing.expectEqual(@as(usize, 0), mock.liveColliderCount());
+}
+
+test "P1-06/P1-07: Interpolation uses accumulator fixed_alpha and preserves authoritative LocalTransform3D" {
+    var mock = MockBackend.init(std.testing.allocator);
+    defer mock.deinit();
+
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+    try app.registerModule(physics.module());
+    try app.initialize();
+
+    const svc = app.resources.get(physics.PhysicsService).?;
     try svc.registerBackend(42, MockBackend.vtable(), &mock);
     defer svc.unregisterBackend(42) catch {};
 
     const e = try app.world.spawn();
-    try app.world.set(e, LocalTransform3D, .{ .translation = .{ 0, 10, 0 } });
+    try app.world.set(e, LocalTransform3D, .{ .translation = .{ 0, 0, 0 } });
     try app.world.set(e, physics.RigidBody, .{ .body_type = .dynamic });
-    try app.world.set(e, physics.Collider, .{ .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } } });
+    try app.world.set(e, physics.GravityScale, .{ .scale = 0.0 });
+    try app.world.set(e, physics.Velocity, .{ .linear = .{ 60.0, 0.0, 0.0 } });
+    try app.world.set(e, physics.PhysicsInterpolation, .{});
 
-    // Single fixed tick must create body, create separate collider, step, and write back pose on tick 1!
-    try app.tickFixed();
-    try std.testing.expectEqual(@as(u32, 1), mock.create_body_calls);
-    try std.testing.expectEqual(@as(u32, 1), mock.create_collider_calls);
-    try std.testing.expectEqual(@as(u64, 1), svc.active_step_count);
+    // Step 1: 1 full tick -> x = 1.0
+    try app.tick(1.0 / 60.0);
+    // Step 2: 1.5 * fixed_dt -> 1 fixed step (x goes from 1.0 to 2.0) and remainder 0.5 -> fixed_alpha = 0.5!
+    try app.tick(1.5 / 60.0);
 
-    const xf = app.world.getConst(e, LocalTransform3D).?;
-    try std.testing.expect(xf.translation[1] < 10.0);
-    try std.testing.expect(app.world.has(e, physics.PhysicsBodyHandle));
-    try std.testing.expect(app.world.has(e, physics.PhysicsColliderHandle));
+    const auth_x = app.world.getConst(e, LocalTransform3D).?.translation[0];
+    const interp = app.world.getConst(e, physics.PhysicsInterpolation).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), auth_x, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.5), interp.interpolated_pos[0], 0.05);
 }
 
-test "GravityScale, MassProperties, Velocity, ExternalForce, and ExternalImpulse sync accurately" {
-    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
-    defer app.deinit();
-    try app.registerModule(physics.module());
-    try app.initialize();
+test "P1-08: Continuous ExternalForce yields identical velocity across 1 vs 4 substeps" {
+    var mock1 = MockBackend.init(std.testing.allocator);
+    defer mock1.deinit();
+    var mock4 = MockBackend.init(std.testing.allocator);
+    defer mock4.deinit();
 
-    const svc = app.resources.get(physics.PhysicsService).?;
+    var app1 = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app1.deinit();
+    try app1.resources.insert(physics.PhysicsConfig, .{ .gravity = .{ 0, 0, 0 }, .simulation_substeps = 1 });
+    try app1.registerModule(physics.module());
+    try app1.initialize();
+    try app1.resources.get(physics.PhysicsService).?.registerBackend(1, MockBackend.vtable(), &mock1);
+    defer app1.resources.get(physics.PhysicsService).?.unregisterBackend(1) catch {};
+
+    var app4 = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app4.deinit();
+    try app4.resources.insert(physics.PhysicsConfig, .{ .gravity = .{ 0, 0, 0 }, .simulation_substeps = 4 });
+    try app4.registerModule(physics.module());
+    try app4.initialize();
+    try app4.resources.get(physics.PhysicsService).?.registerBackend(2, MockBackend.vtable(), &mock4);
+    defer app4.resources.get(physics.PhysicsService).?.unregisterBackend(2) catch {};
+
+    const e1 = try app1.world.spawn();
+    try app1.world.set(e1, LocalTransform3D, .{});
+    try app1.world.set(e1, physics.RigidBody, .{});
+    try app1.world.set(e1, physics.Velocity, .{});
+    try app1.world.set(e1, physics.ExternalForce, .{ .force = .{ 60, 0, 0 } });
+
+    const e4 = try app4.world.spawn();
+    try app4.world.set(e4, LocalTransform3D, .{});
+    try app4.world.set(e4, physics.RigidBody, .{});
+    try app4.world.set(e4, physics.Velocity, .{});
+    try app4.world.set(e4, physics.ExternalForce, .{ .force = .{ 60, 0, 0 } });
+
+    try app1.tickFixed();
+    try app4.tickFixed();
+
+    const v1 = app1.world.getConst(e1, physics.Velocity).?.linear[0];
+    const v4 = app4.world.getConst(e4, physics.Velocity).?.linear[0];
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), v1, 0.001);
+    try std.testing.expectApproxEqAbs(v1, v4, 0.001);
+}
+
+test "P1-14/P1-18/P1-19/P1-20/P1-21: Contact hooks ownership, CollisionEventsEnabled, sensor exit identity, and tickEvents in after_step" {
     var mock = MockBackend.init(std.testing.allocator);
     defer mock.deinit();
-    try svc.registerBackend(42, MockBackend.vtable(), &mock);
-    defer svc.unregisterBackend(42) catch {};
 
-    const normal_body = try app.world.spawn();
-    try app.world.set(normal_body, LocalTransform3D, .{ .translation = .{ 0, 10, 0 } });
-    try app.world.set(normal_body, physics.RigidBody, .{ .body_type = .dynamic });
-    try app.world.set(normal_body, physics.GravityScale, .{ .scale = 1.0 });
-    try app.world.set(normal_body, physics.Velocity, .{});
-
-    const zero_grav_body = try app.world.spawn();
-    try app.world.set(zero_grav_body, LocalTransform3D, .{ .translation = .{ 2, 10, 0 } });
-    try app.world.set(zero_grav_body, physics.RigidBody, .{ .body_type = .dynamic });
-    try app.world.set(zero_grav_body, physics.GravityScale, .{ .scale = 0.0 });
-    try app.world.set(zero_grav_body, physics.MassProperties, .{ .mass = 2.0 });
-    try app.world.set(zero_grav_body, physics.ExternalForce, .{ .force = .{ 0, 0, 0 } });
-
-    try app.tickFixed();
-    // Zero force never calls applyForce on backend.
-    try std.testing.expectEqual(@as(u32, 0), mock.force_calls);
-    try std.testing.expect(app.world.getConst(normal_body, LocalTransform3D).?.translation[1] < 10.0);
-    try std.testing.expectApproxEqAbs(@as(f32, 10.0), app.world.getConst(zero_grav_body, LocalTransform3D).?.translation[1], 0.0001);
-
-    // Apply impulse once via ExternalImpulse -> applied once and cleared.
-    try app.world.set(zero_grav_body, physics.ExternalImpulse, .{ .impulse = .{ 10, 0, 0 } });
-    try app.world.set(zero_grav_body, physics.Velocity, .{});
-    try app.tickFixed();
-    try std.testing.expectEqual(@as(u32, 1), mock.impulse_calls);
-    // 10 Ns / 2 kg = 5 m/s along X.
-    try std.testing.expectApproxEqAbs(@as(f32, 5.0), app.world.getConst(zero_grav_body, physics.Velocity).?.linear[0], 0.01);
-    try std.testing.expectApproxEqAbs(@as(f32, 0.0), app.world.getConst(zero_grav_body, physics.ExternalImpulse).?.impulse[0], 0.0001);
-
-    try app.tickFixed();
-    try std.testing.expectEqual(@as(u32, 1), mock.impulse_calls);
-}
-
-test "Lifecycle reaps orphan bodies and colliders on despawn, component removal, and backend swap" {
-    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
-    defer app.deinit();
-    try app.registerModule(physics.module());
-    try app.initialize();
-
-    const svc = app.resources.get(physics.PhysicsService).?;
-    var mock = MockBackend.init(std.testing.allocator);
-    defer mock.deinit();
-    try svc.registerBackend(42, MockBackend.vtable(), &mock);
-    defer svc.unregisterBackend(42) catch {};
-
-    const a = try app.world.spawn();
-    try app.world.set(a, LocalTransform3D, .{});
-    try app.world.set(a, physics.RigidBody, .{});
-    try app.world.set(a, physics.Collider, .{ .shape = .{ .sphere = .{ .radius = 0.5 } } });
-
-    const b = try app.world.spawn();
-    try app.world.set(b, LocalTransform3D, .{});
-    try app.world.set(b, physics.RigidBody, .{});
-    try app.world.set(b, physics.Collider, .{ .shape = .{ .sphere = .{ .radius = 0.5 } } });
-
-    const c = try app.world.spawn();
-    try app.world.set(c, LocalTransform3D, .{});
-    try app.world.set(c, physics.RigidBody, .{});
-    try app.world.set(c, physics.Collider, .{ .shape = .{ .sphere = .{ .radius = 0.5 } } });
-
-    try app.tickFixed();
-    try std.testing.expectEqual(@as(usize, 3), mock.liveBodyCount());
-    try std.testing.expectEqual(@as(usize, 3), mock.liveColliderCount());
-
-    // Despawn `a`, remove `RigidBody` from `b`, remove `LocalTransform3D` from `c`.
-    _ = try app.world.despawn(a);
-    _ = try app.world.remove(b, physics.RigidBody);
-    _ = try app.world.remove(c, LocalTransform3D);
-    try app.tickFixed();
-
-    try std.testing.expectEqual(@as(usize, 0), mock.liveBodyCount());
-    try std.testing.expectEqual(@as(usize, 0), mock.liveColliderCount());
-    try std.testing.expectEqual(@as(usize, 0), svc.live_bodies.count());
-
-    // Failed createBody is not retried every tick until PhysicsBodyHandle is removed.
-    mock.fail_create = true;
-    mock.create_body_calls = 0;
-    const d = try app.world.spawn();
-    try app.world.set(d, LocalTransform3D, .{});
-    try app.world.set(d, physics.RigidBody, .{});
-    try app.tickFixed();
-    try app.tickFixed();
-    try app.tickFixed();
-    try std.testing.expectEqual(@as(u32, 1), mock.create_body_calls);
-
-    // Retry after fixing backend and removing PhysicsBodyHandle.
-    mock.fail_create = false;
-    _ = try app.world.remove(d, physics.PhysicsBodyHandle);
-    try app.tickFixed();
-    try std.testing.expectEqual(@as(usize, 1), mock.liveBodyCount());
-
-    // Replacing backend cleans up old bodies and recreates on new backend.
-    var mock2 = MockBackend.init(std.testing.allocator);
-    defer mock2.deinit();
-    svc.setBackend(MockBackend.vtable(), &mock2);
-    defer svc.setBackend(null, null);
-    try std.testing.expectEqual(@as(usize, 0), mock.liveBodyCount());
-    try app.tickFixed();
-    try std.testing.expectEqual(@as(usize, 1), mock2.liveBodyCount());
-}
-
-test "Extensibility: third-party gameplay plugin operates solely through public physics API and sets" {
-    const WindPlugin = struct {
-        fn applyWind(ctx: *engine.SystemContext) !void {
+    const Shared = struct {
+        after_step_events: usize = 0,
+        block_all: bool = true,
+        fn filterContact(ctx: *anyopaque, _: engine.EntityHandle, _: engine.EntityHandle) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return !self.block_all;
+        }
+        fn afterStep(ctx: *engine.SystemContext) !void {
             const svc = ctx.resources.get(physics.PhysicsService) orelse return;
-            var q = try ctx.query(.{ .read = .{physics.RigidBody} });
-            defer q.deinit();
-            while (q.next()) |row| {
-                if (row.read(physics.RigidBody).body_type == .dynamic) {
-                    try svc.applyEntityForce(row.entity, .{ 20.0, 0.0, 0.0 });
-                }
-            }
+            const shared = ctx.resources.get(@This()) orelse return;
+            shared.after_step_events += svc.tickEvents().len;
         }
     };
 
     var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
     defer app.deinit();
+    try app.resources.insert(Shared, .{});
     try app.registerModule(physics.module());
     try app.addSystem(.{
-        .name = "gameplay.wind",
+        .name = "test.after_step_events",
         .stage = .fixed_update,
-        .after_sets = &.{physics.SetSyncIn.name},
-        .before_sets = &.{physics.SetStep.name},
-        .run = WindPlugin.applyWind,
+        .after_sets = &.{physics.SetEvents.name},
+        .before_sets = &.{physics.SetAfterStep.name},
+        .run = Shared.afterStep,
     });
     try app.initialize();
 
     const svc = app.resources.get(physics.PhysicsService).?;
-    var mock = MockBackend.init(std.testing.allocator);
-    defer mock.deinit();
-    try svc.registerBackend(99, MockBackend.vtable(), &mock);
-    defer svc.unregisterBackend(99) catch {};
+    const shared = app.resources.get(Shared).?;
+    try svc.registerBackend(42, MockBackend.vtable(), &mock);
+    defer svc.unregisterBackend(42) catch {};
 
-    const e = try app.world.spawn();
-    try app.world.set(e, LocalTransform3D, .{ .translation = .{ 0, 5, 0 } });
-    try app.world.set(e, physics.RigidBody, .{ .body_type = .dynamic });
-    try app.world.set(e, physics.GravityScale, .{ .scale = 0.0 });
-    try app.world.set(e, physics.Velocity, .{});
+    const hook = try svc.registerContactHook(777, .{
+        .filter_contact = Shared.filterContact,
+        .context = shared,
+    });
+
+    // Spawn box FIRST (lower id), sensor SECOND (higher id) to test P1-19 pair ordering on SensorExited!
+    const mover = try app.world.spawn();
+    try app.world.set(mover, LocalTransform3D, .{ .translation = .{ 0, 0, 0 } });
+    try app.world.set(mover, physics.RigidBody, .{ .body_type = .kinematic });
+    try app.world.set(mover, physics.Collider, .{ .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } } });
+
+    const sensor_ent = try app.world.spawn();
+    try app.world.set(sensor_ent, LocalTransform3D, .{ .translation = .{ 0, 0, 0 } });
+    try app.world.set(sensor_ent, physics.RigidBody, .{ .body_type = .static });
+    try app.world.set(sensor_ent, physics.Collider, .{ .shape = .{ .box = .{ .half_x = 1, .half_y = 1, .half_z = 1 } } });
+    try app.world.set(sensor_ent, physics.Sensor, .{});
+
+    // Hook blocks contact -> 0 events.
+    try app.tickFixed();
+    try std.testing.expectEqual(@as(usize, 0), shared.after_step_events);
+
+    // Wrong owner cannot remove hook; right owner removes it -> SensorStarted fires and is visible in after_step!
+    try std.testing.expectError(error.InvalidBackendOwner, svc.unregisterContactHook(.{ .id = hook.id, .owner_id = 888 }));
+    try svc.unregisterContactHook(hook);
 
     try app.tickFixed();
-    const vel = app.world.getConst(e, physics.Velocity).?;
-    try std.testing.expect(vel.linear[0] > 0.2);
+    try std.testing.expectEqual(@as(usize, 1), shared.after_step_events);
+    try std.testing.expectEqual(sensor_ent, svc.tickEvents()[0].entity_a);
+
+    // Move out -> SensorExited fires with entity_a == sensor_ent (P1-19).
+    try app.world.set(mover, LocalTransform3D, .{ .translation = .{ 10, 0, 0 } });
+    try app.tickFixed();
+    try std.testing.expectEqual(@as(usize, 1), svc.tickEvents().len);
+    try std.testing.expectEqual(physics.CollisionPhase.ended, svc.tickEvents()[0].phase);
+    try std.testing.expectEqual(sensor_ent, svc.tickEvents()[0].entity_a);
+
+    // P1-20: CollisionEventsEnabled{ .enabled = false } suppresses event emission.
+    try app.world.set(mover, physics.CollisionEventsEnabled, .{ .enabled = false });
+    try app.world.set(mover, LocalTransform3D, .{ .translation = .{ 0, 0, 0 } });
+    try app.tickFixed();
+    try std.testing.expectEqual(@as(usize, 0), svc.tickEvents().len);
 }

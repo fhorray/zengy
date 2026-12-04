@@ -1,12 +1,13 @@
 //! Agnostic Physics Core (`official.physics`).
 //!
-//! Provides declarative ECS physics components, spatial queries, collision events,
-//! capability negotiation, and a pluggable `PhysicsBackendVTable` (`engine.physics/1`,
-//! `engine.physics.backend/2`). Runs in deterministic headless no-op mode when no backend
-//! is attached.
+//! Provides declarative ECS physics components, descriptor validation, spatial queries,
+//! collision events, capability negotiation, and a pluggable `PhysicsBackendVTable`
+//! (`engine.physics/1`, `engine.physics.backend/2`). Runs in deterministic headless no-op
+//! mode when no backend is attached.
 
 pub const config = @import("config.zig");
 pub const capabilities = @import("capabilities.zig");
+pub const validation = @import("validation.zig");
 pub const components = @import("components.zig");
 pub const events = @import("collision/events.zig");
 pub const queries = @import("queries/queries.zig");
@@ -27,6 +28,7 @@ pub const RigidBodyType = components.RigidBodyType;
 pub const RigidBody = components.RigidBody;
 pub const ColliderShape = components.ColliderShape;
 pub const Collider = components.Collider;
+pub const ColliderOf = components.ColliderOf;
 pub const Velocity = components.Velocity;
 pub const ExternalForce = components.ExternalForce;
 pub const ExternalImpulse = components.ExternalImpulse;
@@ -67,6 +69,8 @@ pub const ColliderUpdate = interface.ColliderUpdate;
 pub const BodyDesc = interface.BodyDesc;
 pub const BodyUpdate = interface.BodyUpdate;
 pub const PhysicsHooks = interface.PhysicsHooks;
+pub const ContactHook = interface.ContactHook;
+pub const ContactHookHandle = interface.ContactHookHandle;
 pub const PhysicsBackendVTable = interface.PhysicsBackendVTable;
 pub const BackendInstance = interface.BackendInstance;
 pub const eulerToQuat = interface.eulerToQuat;

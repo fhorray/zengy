@@ -30,6 +30,7 @@ pub const ColliderDesc = struct {
 
 /// Partial update applied to an existing collider via `update_collider`.
 pub const ColliderUpdate = struct {
+    shape: ?components.ColliderShape = null,
     local_translation: [3]f32 = .{ 0, 0, 0 },
     local_rotation: [4]f32 = .{ 0, 0, 0, 1 },
     material: components.PhysicsMaterial = .{},
@@ -69,6 +70,19 @@ pub const PhysicsHooks = struct {
     on_body_created: ?*const fn (ctx: *anyopaque, entity: engine.EntityHandle, body_id: u64) void = null,
     on_body_destroyed: ?*const fn (ctx: *anyopaque, entity: engine.EntityHandle, body_id: u64) void = null,
     context: ?*anyopaque = null,
+};
+
+/// Multi-owner contact hook registered with `PhysicsService.registerContactHook`.
+pub const ContactHook = struct {
+    filter_contact: ?*const fn (ctx: *anyopaque, entity_a: engine.EntityHandle, entity_b: engine.EntityHandle) bool = null,
+    modify_contact: ?*const fn (ctx: *anyopaque, entity_a: engine.EntityHandle, entity_b: engine.EntityHandle, normal: *[3]f32) void = null,
+    context: ?*anyopaque = null,
+};
+
+/// Generational handle identifying a registered contact hook.
+pub const ContactHookHandle = struct {
+    id: u64,
+    owner_id: u64,
 };
 
 /// Pluggable backend vtable for physics solvers (e.g., Jolt, Rapier, Box2D, or custom Zig solvers).
@@ -164,7 +178,8 @@ pub fn quatToEuler(q: [4]f32) [3]f32 {
     const siny_cosp = 2.0 * (w * z + x * y);
     const cosy_cosp = 1.0 - 2.0 * (y * y + z * z);
     const yaw = std.math.atan2(siny_cosp, cosy_cosp);
-    return .{ roll, yaw, pitch };
+    // Intrinsic ZYX / extrinsic XYZ order: X = roll, Y = pitch, Z = yaw.
+    return .{ roll, pitch, yaw };
 }
 
 /// Linearly interpolates positions and slerps unit quaternions.

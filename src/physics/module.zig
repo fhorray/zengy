@@ -1,4 +1,4 @@
-//! `official.physics` module registration and lifecycle wiring.
+//! `official.physics` module registration, change-tracking setup, and scheduler wiring.
 
 const engine = @import("engine");
 const scene = @import("scene");
@@ -12,12 +12,25 @@ const sync = @import("systems/sync.zig");
 /// Owner ID used when registering physics services, components, and systems.
 pub const MODULE_OWNER_ID: u64 = 2012;
 
+fn accessPair(comptime comps: anytype, comptime ress: anytype) []const []const u8 {
+    return comptime blk: {
+        const c = engine.access.components(comps);
+        const r = engine.access.resources(ress);
+        var out: [c.len + r.len][]const u8 = undefined;
+        for (c, 0..) |item, i| out[i] = item;
+        for (r, 0..) |item, i| out[c.len + i] = item;
+        const final = out;
+        break :blk &final;
+    };
+}
+
 fn buildModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
 
     _ = try app.registerComponent(LocalTransform3D);
     _ = try app.registerComponent(components.RigidBody);
     _ = try app.registerComponent(components.Collider);
+    _ = try app.registerComponent(components.ColliderOf);
     _ = try app.registerComponent(components.Velocity);
     _ = try app.registerComponent(components.ExternalForce);
     _ = try app.registerComponent(components.ExternalImpulse);
@@ -33,6 +46,19 @@ fn buildModule(raw_app: *anyopaque) !void {
     _ = try app.registerComponent(components.CollisionEventsEnabled);
     _ = try app.registerComponent(components.PhysicsBodyHandle);
     _ = try app.registerComponent(components.PhysicsColliderHandle);
+
+    // Enable change tracking for incremental sync and removal detection.
+    try app.world.enableChangeTracking(LocalTransform3D);
+    try app.world.enableChangeTracking(components.RigidBody);
+    try app.world.enableChangeTracking(components.Collider);
+    try app.world.enableChangeTracking(components.Velocity);
+    try app.world.enableChangeTracking(components.GravityScale);
+    try app.world.enableChangeTracking(components.MassProperties);
+    try app.world.enableChangeTracking(components.PhysicsMaterial);
+    try app.world.enableChangeTracking(components.CollisionLayers);
+    try app.world.enableChangeTracking(components.Sensor);
+    try app.world.enableChangeTracking(components.LockedAxes);
+    try app.world.enableChangeTracking(components.Ccd);
     try app.world.enableChangeTracking(components.PhysicsBodyHandle);
 
     const cfg: config_mod.PhysicsConfig = if (app.resources.get(config_mod.PhysicsConfig)) |c|
@@ -45,6 +71,7 @@ fn buildModule(raw_app: *anyopaque) !void {
     try app.resources.insert(physics_world.PhysicsService, physics_world.PhysicsService.initWithConfig(app.allocator, cfg));
     errdefer _ = app.resources.remove(physics_world.PhysicsService);
     const svc = app.resources.get(physics_world.PhysicsService).?;
+    svc.bindSlot();
 
     try app.services.register(.{
         .capability = "engine.physics",
@@ -72,6 +99,8 @@ fn buildModule(raw_app: *anyopaque) !void {
         .sets = &.{sync.SetPrepare.name},
         .before_sets = &.{sync.SetSyncIn.name},
         .stage = .fixed_update,
+        .reads = engine.access.components(.{ components.RigidBody, LocalTransform3D, components.Collider, components.ColliderOf, components.PhysicsBodyHandle }),
+        .writes = engine.access.resources(.{physics_world.PhysicsService}),
         .run = sync.physicsPrepareSystem,
     });
     try app.addSystem(.{
@@ -79,6 +108,21 @@ fn buildModule(raw_app: *anyopaque) !void {
         .sets = &.{sync.SetSyncIn.name},
         .before_sets = &.{sync.SetBeforeStep.name},
         .stage = .fixed_update,
+        .reads = engine.access.components(.{
+            components.RigidBody,
+            LocalTransform3D,
+            components.Collider,
+            components.ColliderOf,
+            components.Velocity,
+            components.GravityScale,
+            components.MassProperties,
+            components.PhysicsMaterial,
+            components.CollisionLayers,
+            components.Sensor,
+            components.LockedAxes,
+            components.Ccd,
+        }),
+        .writes = accessPair(.{ components.ExternalForce, components.ExternalImpulse, components.PhysicsInterpolation }, .{physics_world.PhysicsService}),
         .run = sync.physicsSyncInSystem,
     });
     try app.addSystem(.{
@@ -93,6 +137,7 @@ fn buildModule(raw_app: *anyopaque) !void {
         .sets = &.{sync.SetStep.name},
         .before_sets = &.{sync.SetSyncOut.name},
         .stage = .fixed_update,
+        .writes = engine.access.resources(.{physics_world.PhysicsService}),
         .run = sync.physicsStepSystem,
     });
     try app.addSystem(.{
@@ -100,6 +145,8 @@ fn buildModule(raw_app: *anyopaque) !void {
         .sets = &.{sync.SetSyncOut.name},
         .before_sets = &.{sync.SetEvents.name},
         .stage = .fixed_update,
+        .reads = engine.access.components(.{components.RigidBody}),
+        .writes = accessPair(.{ LocalTransform3D, components.Velocity, components.PhysicsInterpolation }, .{physics_world.PhysicsService}),
         .run = sync.physicsSyncOutSystem,
     });
     try app.addSystem(.{
@@ -107,6 +154,8 @@ fn buildModule(raw_app: *anyopaque) !void {
         .sets = &.{sync.SetEvents.name},
         .before_sets = &.{sync.SetAfterStep.name},
         .stage = .fixed_update,
+        .reads = engine.access.components(.{components.CollisionEventsEnabled}),
+        .writes = engine.access.resources(.{physics_world.PhysicsService}),
         .run = sync.physicsEventsSystem,
     });
     try app.addSystem(.{
@@ -119,6 +168,8 @@ fn buildModule(raw_app: *anyopaque) !void {
         .name = "physics.interpolate",
         .sets = &.{sync.SetInterpolate.name},
         .stage = .update,
+        .reads = accessPair(.{ components.RigidBody, components.PhysicsBodyHandle }, .{physics_world.PhysicsService}),
+        .writes = engine.access.components(.{components.PhysicsInterpolation}),
         .run = sync.physicsInterpolateSystem,
     });
 }

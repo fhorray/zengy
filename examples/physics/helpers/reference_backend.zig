@@ -32,13 +32,18 @@ const PairKey = struct {
     is_sensor: bool,
 };
 
+const ActivePairInfo = struct {
+    entity_a: engine.EntityHandle,
+    entity_b: engine.EntityHandle,
+};
+
 pub const ReferenceBackend = struct {
     allocator: std.mem.Allocator,
     next_body_id: u64 = 1,
     next_collider_id: u64 = 1,
     bodies: std.AutoHashMapUnmanaged(u64, BodyState) = .empty,
     colliders: std.AutoHashMapUnmanaged(u64, ColliderState) = .empty,
-    active_pairs: std.AutoHashMapUnmanaged(PairKey, void) = .empty,
+    active_pairs: std.AutoHashMapUnmanaged(PairKey, ActivePairInfo) = .empty,
     pending_events: std.ArrayList(physics.CollisionEvent) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) ReferenceBackend {
@@ -135,6 +140,23 @@ pub const ReferenceBackend = struct {
 
     fn cbDestroyBody(ctx: *anyopaque, body_id: u64) void {
         const self: *ReferenceBackend = @ptrCast(@alignCast(ctx));
+        var dead_pairs: std.ArrayList(PairKey) = .empty;
+        defer dead_pairs.deinit(self.allocator);
+        var pit = self.active_pairs.iterator();
+        while (pit.next()) |entry| {
+            const pk = entry.key_ptr.*;
+            if (pk.a == body_id or pk.b == body_id) {
+                self.pending_events.append(self.allocator, .{
+                    .entity_a = entry.value_ptr.entity_a,
+                    .entity_b = entry.value_ptr.entity_b,
+                    .phase = .ended,
+                    .is_sensor = pk.is_sensor,
+                }) catch {};
+                dead_pairs.append(self.allocator, pk) catch {};
+            }
+        }
+        for (dead_pairs.items) |pk| _ = self.active_pairs.remove(pk);
+
         _ = self.bodies.remove(body_id);
         var dead_cols: std.ArrayList(u64) = .empty;
         defer dead_cols.deinit(self.allocator);
@@ -231,9 +253,9 @@ pub const ReferenceBackend = struct {
             b.velocity.linear[1] *= damp;
             b.velocity.linear[2] *= damp;
 
-            if (!b.locked_axes.lock_translation_x) b.pose.pos[0] += b.velocity.linear[0] * dt;
-            if (!b.locked_axes.lock_translation_y) b.pose.pos[1] += b.velocity.linear[1] * dt;
-            if (!b.locked_axes.lock_translation_z) b.pose.pos[2] += b.velocity.linear[2] * dt;
+            if (!b.locked_axes.lock_translation_x) b.pose.pos[0] += b.velocity.linear[0] * dt else b.velocity.linear[0] = 0;
+            if (!b.locked_axes.lock_translation_y) b.pose.pos[1] += b.velocity.linear[1] * dt else b.velocity.linear[1] = 0;
+            if (!b.locked_axes.lock_translation_z) b.pose.pos[2] += b.velocity.linear[2] * dt else b.velocity.linear[2] = 0;
         }
 
         var ids: std.ArrayList(u64) = .empty;
@@ -242,7 +264,7 @@ pub const ReferenceBackend = struct {
         while (key_it.next()) |k| try ids.append(self.allocator, k.*);
         std.mem.sort(u64, ids.items, {}, std.sort.asc(u64));
 
-        var current_pairs: std.AutoHashMapUnmanaged(PairKey, void) = .empty;
+        var current_pairs: std.AutoHashMapUnmanaged(PairKey, ActivePairInfo) = .empty;
         defer current_pairs.deinit(self.allocator);
 
         for (ids.items, 0..) |id_a, i| {
@@ -261,8 +283,14 @@ pub const ReferenceBackend = struct {
                 if (ox <= 0 or oy <= 0 or oz <= 0) continue;
 
                 const is_sensor = bounds_a.is_sensor or bounds_b.is_sensor;
+                const sensor_ent = if (bounds_a.is_sensor) ba.entity else bb.entity;
+                const other_ent = if (bounds_a.is_sensor) bb.entity else ba.entity;
+                const info: ActivePairInfo = .{
+                    .entity_a = if (is_sensor) sensor_ent else ba.entity,
+                    .entity_b = if (is_sensor) other_ent else bb.entity,
+                };
                 const pkey: PairKey = .{ .a = id_a, .b = id_b, .is_sensor = is_sensor };
-                try current_pairs.put(self.allocator, pkey, {});
+                try current_pairs.put(self.allocator, pkey, info);
 
                 const restitution = @max(bounds_a.restitution, bounds_b.restitution);
                 if (!is_sensor) {
@@ -309,11 +337,9 @@ pub const ReferenceBackend = struct {
                 }
 
                 if (!self.active_pairs.contains(pkey)) {
-                    const sensor_ent = if (bounds_a.is_sensor) ba.entity else bb.entity;
-                    const other_ent = if (bounds_a.is_sensor) bb.entity else ba.entity;
                     try self.pending_events.append(self.allocator, .{
-                        .entity_a = if (is_sensor) sensor_ent else ba.entity,
-                        .entity_b = if (is_sensor) other_ent else bb.entity,
+                        .entity_a = info.entity_a,
+                        .entity_b = info.entity_b,
                         .phase = .started,
                         .normal = .{ 0, 1, 0 },
                         .is_sensor = is_sensor,
@@ -322,25 +348,22 @@ pub const ReferenceBackend = struct {
             }
         }
 
-        var prev_it = self.active_pairs.keyIterator();
-        while (prev_it.next()) |pk| {
-            if (!current_pairs.contains(pk.*)) {
-                const ba = self.bodies.get(pk.a);
-                const bb = self.bodies.get(pk.b);
-                if (ba != null and bb != null) {
-                    try self.pending_events.append(self.allocator, .{
-                        .entity_a = ba.?.entity,
-                        .entity_b = bb.?.entity,
-                        .phase = .ended,
-                        .is_sensor = pk.is_sensor,
-                    });
-                }
+        var prev_it = self.active_pairs.iterator();
+        while (prev_it.next()) |entry| {
+            const pk = entry.key_ptr.*;
+            if (!current_pairs.contains(pk)) {
+                try self.pending_events.append(self.allocator, .{
+                    .entity_a = entry.value_ptr.entity_a,
+                    .entity_b = entry.value_ptr.entity_b,
+                    .phase = .ended,
+                    .is_sensor = pk.is_sensor,
+                });
             }
         }
 
         self.active_pairs.clearRetainingCapacity();
-        var cur_it = current_pairs.keyIterator();
-        while (cur_it.next()) |pk| try self.active_pairs.put(self.allocator, pk.*, {});
+        var cur_it = current_pairs.iterator();
+        while (cur_it.next()) |entry| try self.active_pairs.put(self.allocator, entry.key_ptr.*, entry.value_ptr.*);
     }
 
     fn intersectRayAabb(origin: [3]f32, dir: [3]f32, max_dist: f32, bmin: [3]f32, bmax: [3]f32) ?struct { dist: f32, normal: [3]f32 } {

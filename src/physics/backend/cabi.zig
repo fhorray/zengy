@@ -2,14 +2,16 @@
 //!
 //! Everything crossing a shared-library boundary uses `extern` types and explicit status codes.
 //! Handshake: the host registers `engine.physics.backend` v2 whose API is a `Slot`.
-//! A plugin validates `abi_version` / `struct_size` and calls `attachPlugin` with a non-zero
-//! `owner_id` so two plugins cannot silently overwrite each other and unloading one plugin
-//! cannot detach another plugin's backend.
+//! Plugins validate `abi_version` / `struct_size` and call `attachPlugin` / `detachPlugin`.
+//! When `Slot` is bound to a host `PhysicsService`, `attachPlugin` and `detachPlugin` delegate
+//! to host callbacks so the host validates mandatory vtable operations, destroys live bodies
+//! and bumps `backend_epoch` before the plugin tears down its backend.
 
 const std = @import("std");
 const engine = @import("engine");
 const capabilities = @import("../capabilities.zig");
 const components = @import("../components.zig");
+const events = @import("../collision/events.zig");
 const queries = @import("../queries/queries.zig");
 const interface = @import("interface.zig");
 
@@ -27,6 +29,7 @@ pub const Status = enum(i32) {
     invalid_handle = 3,
     already_attached = 4,
     invalid_owner = 5,
+    incomplete_vtable = 6,
     _,
 };
 
@@ -36,6 +39,7 @@ pub const UNSUPPORTED: i32 = @intFromEnum(Status.unsupported);
 pub const INVALID_HANDLE: i32 = @intFromEnum(Status.invalid_handle);
 pub const ALREADY_ATTACHED: i32 = @intFromEnum(Status.already_attached);
 pub const INVALID_OWNER: i32 = @intFromEnum(Status.invalid_owner);
+pub const INCOMPLETE_VTABLE: i32 = @intFromEnum(Status.incomplete_vtable);
 
 pub const Transform = extern struct {
     pos: [3]f32,
@@ -49,6 +53,21 @@ pub const ColliderDesc = extern struct {
     is_sensor: u8,
     reserved: [2]u8 = .{ 0, 0 },
     /// box: half extents; sphere: [radius]; capsule: [radius, half_height].
+    dims: [3]f32,
+    local_translation: [3]f32,
+    local_rotation: [4]f32,
+    friction: f32,
+    restitution: f32,
+    layer_memberships: u32,
+    layer_filters: u32,
+};
+
+pub const ColliderUpdate = extern struct {
+    has_shape: u8,
+    /// 0 = box, 1 = sphere, 2 = capsule.
+    shape_kind: u8,
+    is_sensor: u8,
+    reserved: u8 = 0,
     dims: [3]f32,
     local_translation: [3]f32,
     local_rotation: [4]f32,
@@ -78,6 +97,19 @@ pub const BodyDesc = extern struct {
     initial_collider: ColliderDesc,
 };
 
+pub const BodyUpdate = extern struct {
+    /// 0 = dynamic, 1 = static, 2 = kinematic.
+    body_type: u8,
+    can_sleep: u8,
+    ccd: u8,
+    lock_axes_mask: u8,
+    mass: f32,
+    center_of_mass: [3]f32,
+    linear_damping: f32,
+    angular_damping: f32,
+    gravity_scale: f32,
+};
+
 pub const Velocity = extern struct {
     linear: [3]f32,
     angular: [3]f32,
@@ -101,15 +133,37 @@ pub const RaycastHit = extern struct {
     normal: [3]f32,
 };
 
+pub const OverlapFilter = extern struct {
+    exclude_entity: u64,
+    has_exclude: u8,
+    include_sensors: u8,
+    reserved: [2]u8 = .{ 0, 0 },
+    layers: u32,
+};
+
+pub const CollisionEvent = extern struct {
+    entity_a: u64,
+    entity_b: u64,
+    /// 0 = started, 1 = ended.
+    phase: u8,
+    is_sensor: u8,
+    reserved: [2]u8 = .{ 0, 0 },
+    normal: [3]f32,
+    impulse: f32,
+};
+
 /// Backend vtable implemented by a dynamic plugin.
+/// `create_body`, `destroy_body`, `set_pose`, `get_pose`, and `step` are mandatory.
 pub const Backend = extern struct {
     abi_version: u32 = ABI_VERSION,
     struct_size: u32 = @sizeOf(Backend),
     get_capabilities: ?*const fn (ctx: *anyopaque) callconv(.c) u64 = null,
     create_body: ?*const fn (ctx: *anyopaque, desc: *const BodyDesc, out_id: *u64) callconv(.c) i32 = null,
     destroy_body: ?*const fn (ctx: *anyopaque, body_id: u64) callconv(.c) void = null,
+    update_body: ?*const fn (ctx: *anyopaque, body_id: u64, update: *const BodyUpdate) callconv(.c) void = null,
     create_collider: ?*const fn (ctx: *anyopaque, body_id: u64, desc: *const ColliderDesc, out_id: *u64) callconv(.c) i32 = null,
     destroy_collider: ?*const fn (ctx: *anyopaque, collider_id: u64) callconv(.c) void = null,
+    update_collider: ?*const fn (ctx: *anyopaque, collider_id: u64, update: *const ColliderUpdate) callconv(.c) void = null,
     set_pose: ?*const fn (ctx: *anyopaque, body_id: u64, xf: *const Transform) callconv(.c) void = null,
     get_pose: ?*const fn (ctx: *anyopaque, body_id: u64, out: *Transform) callconv(.c) bool = null,
     set_velocity: ?*const fn (ctx: *anyopaque, body_id: u64, vel: *const Velocity) callconv(.c) void = null,
@@ -118,15 +172,37 @@ pub const Backend = extern struct {
     apply_impulse: ?*const fn (ctx: *anyopaque, body_id: u64, impulse: *const [3]f32, angular_impulse: *const [3]f32) callconv(.c) void = null,
     step: ?*const fn (ctx: *anyopaque, dt: f32, gravity: *const [3]f32) callconv(.c) i32 = null,
     raycast: ?*const fn (ctx: *anyopaque, desc: *const RaycastDesc, out: *RaycastHit) callconv(.c) bool = null,
+    raycast_all: ?*const fn (
+        ctx: *anyopaque,
+        desc: *const RaycastDesc,
+        out_hits: [*]RaycastHit,
+        out_cap: usize,
+        out_count: *usize,
+        out_truncated: *bool,
+    ) callconv(.c) i32 = null,
+    overlap_sphere: ?*const fn (
+        ctx: *anyopaque,
+        center: *const [3]f32,
+        radius: f32,
+        filter: *const OverlapFilter,
+        out_entities: [*]u64,
+        out_cap: usize,
+        out_count: *usize,
+        out_truncated: *bool,
+    ) callconv(.c) i32 = null,
+    drain_events: ?*const fn (ctx: *anyopaque, out_events: [*]CollisionEvent, out_cap: usize) callconv(.c) usize = null,
 };
 
-/// Host-owned attachment point with explicit exclusive ownership tracking.
+/// Host-controlled attachment point with exclusive ownership and lifecycle callbacks.
 pub const Slot = extern struct {
     abi_version: u32 = ABI_VERSION,
     struct_size: u32 = @sizeOf(Slot),
     owner_id: u64 = 0,
     vtable: ?*const Backend = null,
     ctx: ?*anyopaque = null,
+    host_ctx: ?*anyopaque = null,
+    attach_fn: ?*const fn (host_ctx: *anyopaque, owner_id: u64, vt: *const Backend, ctx: *anyopaque) callconv(.c) i32 = null,
+    detach_fn: ?*const fn (host_ctx: *anyopaque, owner_id: u64) callconv(.c) i32 = null,
 };
 
 /// True when `vt` was built against a compatible ABI.
@@ -134,16 +210,42 @@ pub fn isCompatible(vt: *const Backend) bool {
     return vt.abi_version == ABI_VERSION and vt.struct_size >= @sizeOf(Backend);
 }
 
+/// True when `vt` implements every mandatory rigid-body lifecycle, pose, and step callback.
+pub fn hasRequiredOps(vt: *const Backend) bool {
+    return vt.create_body != null and
+        vt.destroy_body != null and
+        vt.set_pose != null and
+        vt.get_pose != null and
+        vt.step != null;
+}
+
 /// Plugin-side check of the slot handed out by the host.
 pub fn slotIsCompatible(slot: *const Slot) bool {
     return slot.abi_version == ABI_VERSION and slot.struct_size == @sizeOf(Slot);
 }
 
+fn statusToError(rc: i32) capabilities.PhysicsError {
+    return switch (rc) {
+        ALREADY_ATTACHED => error.BackendAlreadyRegistered,
+        INVALID_OWNER => error.InvalidBackendOwner,
+        INCOMPLETE_VTABLE => error.IncompleteBackendVTable,
+        UNSUPPORTED => error.UnsupportedPhysicsCapability,
+        else => error.BackendFailed,
+    };
+}
+
 /// Exclusively attaches a C-ABI plugin backend to `slot`.
-/// Fails with `error.BackendAlreadyRegistered` if another backend is already active.
+/// Validates ABI compatibility, mandatory vtable callbacks, and exclusive ownership.
 pub fn attachPlugin(slot: *Slot, owner_id: u64, vt: *const Backend, ctx: *anyopaque) capabilities.PhysicsError!void {
     if (owner_id == 0) return error.InvalidBackendOwner;
     if (!slotIsCompatible(slot) or !isCompatible(vt)) return error.BackendFailed;
+    if (!hasRequiredOps(vt)) return error.IncompleteBackendVTable;
+    if (slot.attach_fn) |fn_attach| {
+        const hctx = slot.host_ctx orelse return error.BackendFailed;
+        const rc = fn_attach(hctx, owner_id, vt, ctx);
+        if (rc != OK) return statusToError(rc);
+        return;
+    }
     if (slot.owner_id != 0 or slot.vtable != null or slot.ctx != null) {
         return error.BackendAlreadyRegistered;
     }
@@ -153,9 +255,14 @@ pub fn attachPlugin(slot: *Slot, owner_id: u64, vt: *const Backend, ctx: *anyopa
 }
 
 /// Detaches a C-ABI plugin backend only if `owner_id` matches the active owner.
-/// Returns true if detached, false if `slot` was owned by someone else or empty.
+/// Notifies the host (when bound) so all live bodies/colliders are destroyed and `backend_epoch`
+/// is bumped before the plugin tears down its backend state.
 pub fn detachPlugin(slot: *Slot, owner_id: u64) bool {
     if (owner_id == 0 or slot.owner_id != owner_id) return false;
+    if (slot.detach_fn) |fn_detach| {
+        const hctx = slot.host_ctx orelse return false;
+        return fn_detach(hctx, owner_id) == OK;
+    }
     slot.vtable = null;
     slot.ctx = null;
     slot.owner_id = 0;
@@ -207,6 +314,51 @@ pub fn colliderDescFromC(d: ColliderDesc) interface.ColliderDesc {
         .material = .{ .friction = d.friction, .restitution = d.restitution },
         .layers = .{ .memberships = d.layer_memberships, .filters = d.layer_filters },
         .is_sensor = d.is_sensor != 0,
+    };
+}
+
+pub fn colliderUpdateToC(u: interface.ColliderUpdate) ColliderUpdate {
+    var out: ColliderUpdate = .{
+        .has_shape = @intFromBool(u.shape != null),
+        .shape_kind = 0,
+        .is_sensor = @intFromBool(u.is_sensor),
+        .dims = .{ 0, 0, 0 },
+        .local_translation = u.local_translation,
+        .local_rotation = u.local_rotation,
+        .friction = u.material.friction,
+        .restitution = u.material.restitution,
+        .layer_memberships = u.layers.memberships,
+        .layer_filters = u.layers.filters,
+    };
+    if (u.shape) |s| switch (s) {
+        .box => |b| {
+            out.shape_kind = 0;
+            out.dims = .{ b.half_x, b.half_y, b.half_z };
+        },
+        .sphere => |sp| {
+            out.shape_kind = 1;
+            out.dims = .{ sp.radius, 0, 0 };
+        },
+        .capsule => |cap| {
+            out.shape_kind = 2;
+            out.dims = .{ cap.radius, cap.half_height, 0 };
+        },
+    };
+    return out;
+}
+
+pub fn colliderUpdateFromC(u: ColliderUpdate) interface.ColliderUpdate {
+    return .{
+        .shape = if (u.has_shape != 0) switch (u.shape_kind) {
+            0 => .{ .box = .{ .half_x = u.dims[0], .half_y = u.dims[1], .half_z = u.dims[2] } },
+            1 => .{ .sphere = .{ .radius = u.dims[0] } },
+            else => .{ .capsule = .{ .radius = u.dims[0], .half_height = u.dims[1] } },
+        } else null,
+        .local_translation = u.local_translation,
+        .local_rotation = u.local_rotation,
+        .material = .{ .friction = u.friction, .restitution = u.restitution },
+        .layers = .{ .memberships = u.layer_memberships, .filters = u.layer_filters },
+        .is_sensor = u.is_sensor != 0,
     };
 }
 
@@ -294,6 +446,44 @@ pub fn bodyDescFromC(d: BodyDesc) interface.BodyDesc {
     };
 }
 
+pub fn bodyUpdateToC(u: interface.BodyUpdate) BodyUpdate {
+    return .{
+        .body_type = switch (u.body_type) {
+            .dynamic => 0,
+            .static => 1,
+            .kinematic => 2,
+        },
+        .can_sleep = @intFromBool(u.can_sleep),
+        .ccd = @intFromBool(u.ccd),
+        .lock_axes_mask = lockAxesMask(u.locked_axes),
+        .mass = u.mass_properties.mass,
+        .center_of_mass = u.mass_properties.center_of_mass,
+        .linear_damping = u.linear_damping,
+        .angular_damping = u.angular_damping,
+        .gravity_scale = u.gravity_scale,
+    };
+}
+
+pub fn bodyUpdateFromC(u: BodyUpdate) interface.BodyUpdate {
+    return .{
+        .body_type = switch (u.body_type) {
+            0 => .dynamic,
+            1 => .static,
+            else => .kinematic,
+        },
+        .linear_damping = u.linear_damping,
+        .angular_damping = u.angular_damping,
+        .mass_properties = .{
+            .mass = u.mass,
+            .center_of_mass = u.center_of_mass,
+        },
+        .gravity_scale = u.gravity_scale,
+        .locked_axes = lockAxesFromMask(u.lock_axes_mask),
+        .can_sleep = u.can_sleep != 0,
+        .ccd = u.ccd != 0,
+    };
+}
+
 fn velocityToC(v: components.Velocity) Velocity {
     return .{ .linear = v.linear, .angular = v.angular };
 }
@@ -325,6 +515,10 @@ pub fn vtableFor(comptime B: type) *const Backend {
             self(ctx).destroyBody(body_id);
         }
 
+        fn updateBody(ctx: *anyopaque, body_id: u64, update: *const BodyUpdate) callconv(.c) void {
+            self(ctx).updateBody(body_id, bodyUpdateFromC(update.*));
+        }
+
         fn createCollider(ctx: *anyopaque, body_id: u64, desc: *const ColliderDesc, out_id: *u64) callconv(.c) i32 {
             out_id.* = self(ctx).createCollider(body_id, colliderDescFromC(desc.*)) catch return FAILED;
             return OK;
@@ -332,6 +526,10 @@ pub fn vtableFor(comptime B: type) *const Backend {
 
         fn destroyCollider(ctx: *anyopaque, collider_id: u64) callconv(.c) void {
             self(ctx).destroyCollider(collider_id);
+        }
+
+        fn updateCollider(ctx: *anyopaque, collider_id: u64, update: *const ColliderUpdate) callconv(.c) void {
+            self(ctx).updateCollider(collider_id, colliderUpdateFromC(update.*));
         }
 
         fn setPose(ctx: *anyopaque, body_id: u64, xf: *const Transform) callconv(.c) void {
@@ -389,6 +587,81 @@ pub fn vtableFor(comptime B: type) *const Backend {
             };
             return true;
         }
+
+        fn raycastAll(
+            ctx: *anyopaque,
+            desc: *const RaycastDesc,
+            out_hits: [*]RaycastHit,
+            out_cap: usize,
+            out_count: *usize,
+            out_truncated: *bool,
+        ) callconv(.c) i32 {
+            var tmp: [256]queries.RaycastHit = undefined;
+            const limit = @min(out_cap, tmp.len);
+            const res = self(ctx).raycastAll(.{
+                .origin = desc.origin,
+                .direction = desc.direction,
+                .max_distance = desc.max_distance,
+                .filter = .{
+                    .exclude_entity = if (desc.has_exclude != 0) @bitCast(desc.exclude_entity) else null,
+                    .layers = desc.layers,
+                    .include_sensors = desc.include_sensors != 0,
+                },
+            }, tmp[0..limit]);
+            const written = @min(res.count, limit);
+            for (0..written) |i| {
+                out_hits[i] = .{
+                    .entity = @bitCast(tmp[i].entity),
+                    .distance = tmp[i].distance,
+                    .point = tmp[i].point,
+                    .normal = tmp[i].normal,
+                };
+            }
+            out_count.* = written;
+            out_truncated.* = res.truncated or (out_cap > tmp.len);
+            return OK;
+        }
+
+        fn overlapSphere(
+            ctx: *anyopaque,
+            center: *const [3]f32,
+            radius: f32,
+            filter: *const OverlapFilter,
+            out_entities: [*]u64,
+            out_cap: usize,
+            out_count: *usize,
+            out_truncated: *bool,
+        ) callconv(.c) i32 {
+            var tmp: [256]engine.EntityHandle = undefined;
+            const limit = @min(out_cap, tmp.len);
+            const res = self(ctx).overlapSphere(center.*, radius, .{
+                .exclude_entity = if (filter.has_exclude != 0) @bitCast(filter.exclude_entity) else null,
+                .layers = filter.layers,
+                .include_sensors = filter.include_sensors != 0,
+            }, tmp[0..limit]);
+            const written = @min(res.count, limit);
+            for (0..written) |i| out_entities[i] = @bitCast(tmp[i]);
+            out_count.* = written;
+            out_truncated.* = res.truncated or (out_cap > tmp.len);
+            return OK;
+        }
+
+        fn drainEvents(ctx: *anyopaque, out_events: [*]CollisionEvent, out_cap: usize) callconv(.c) usize {
+            var tmp: [256]events.CollisionEvent = undefined;
+            const limit = @min(out_cap, tmp.len);
+            const n = @min(self(ctx).drainEvents(tmp[0..limit]), limit);
+            for (0..n) |i| {
+                out_events[i] = .{
+                    .entity_a = @bitCast(tmp[i].entity_a),
+                    .entity_b = @bitCast(tmp[i].entity_b),
+                    .phase = @intFromEnum(tmp[i].phase),
+                    .is_sensor = @intFromBool(tmp[i].is_sensor),
+                    .normal = tmp[i].normal,
+                    .impulse = tmp[i].impulse,
+                };
+            }
+            return n;
+        }
     };
 
     return &.{
@@ -397,8 +670,10 @@ pub fn vtableFor(comptime B: type) *const Backend {
         .get_capabilities = Impl.getCapabilities,
         .create_body = if (@hasDecl(B, "createBody")) Impl.createBody else null,
         .destroy_body = if (@hasDecl(B, "destroyBody")) Impl.destroyBody else null,
+        .update_body = if (@hasDecl(B, "updateBody")) Impl.updateBody else null,
         .create_collider = if (@hasDecl(B, "createCollider")) Impl.createCollider else null,
         .destroy_collider = if (@hasDecl(B, "destroyCollider")) Impl.destroyCollider else null,
+        .update_collider = if (@hasDecl(B, "updateCollider")) Impl.updateCollider else null,
         .set_pose = if (@hasDecl(B, "setPose")) Impl.setPose else null,
         .get_pose = if (@hasDecl(B, "getPose")) Impl.getPose else null,
         .set_velocity = if (@hasDecl(B, "setVelocity")) Impl.setVelocity else null,
@@ -407,6 +682,9 @@ pub fn vtableFor(comptime B: type) *const Backend {
         .apply_impulse = if (@hasDecl(B, "applyImpulse")) Impl.applyImpulse else null,
         .step = if (@hasDecl(B, "step")) Impl.step else null,
         .raycast = if (@hasDecl(B, "raycast")) Impl.raycast else null,
+        .raycast_all = if (@hasDecl(B, "raycastAll")) Impl.raycastAll else null,
+        .overlap_sphere = if (@hasDecl(B, "overlapSphere")) Impl.overlapSphere else null,
+        .drain_events = if (@hasDecl(B, "drainEvents")) Impl.drainEvents else null,
     };
 }
 
@@ -427,7 +705,7 @@ pub fn hostCapabilities(slot: *const Slot) capabilities.BackendCapabilities {
     return @bitCast(f(s.ctx));
 }
 
-pub fn hostCreateBody(slot: *const Slot, desc: interface.BodyDesc) !u64 {
+pub fn hostCreateBody(slot: *const Slot, desc: interface.BodyDesc) capabilities.PhysicsError!u64 {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.create_body orelse return error.UnsupportedPhysicsCapability;
     const c_desc = bodyDescToC(desc);
@@ -441,7 +719,14 @@ pub fn hostDestroyBody(slot: *const Slot, body_id: u64) void {
     if (s.vt.destroy_body) |f| f(s.ctx, body_id);
 }
 
-pub fn hostCreateCollider(slot: *const Slot, body_id: u64, desc: interface.ColliderDesc) !u64 {
+pub fn hostUpdateBody(slot: *const Slot, body_id: u64, update: interface.BodyUpdate) capabilities.PhysicsError!void {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.update_body orelse return error.UnsupportedPhysicsCapability;
+    const c_up = bodyUpdateToC(update);
+    f(s.ctx, body_id, &c_up);
+}
+
+pub fn hostCreateCollider(slot: *const Slot, body_id: u64, desc: interface.ColliderDesc) capabilities.PhysicsError!u64 {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.create_collider orelse return error.UnsupportedPhysicsCapability;
     const c_desc = colliderDescToC(desc);
@@ -453,6 +738,13 @@ pub fn hostCreateCollider(slot: *const Slot, body_id: u64, desc: interface.Colli
 pub fn hostDestroyCollider(slot: *const Slot, collider_id: u64) void {
     const s = checkedSlot(slot) orelse return;
     if (s.vt.destroy_collider) |f| f(s.ctx, collider_id);
+}
+
+pub fn hostUpdateCollider(slot: *const Slot, collider_id: u64, update: interface.ColliderUpdate) capabilities.PhysicsError!void {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.update_collider orelse return error.UnsupportedPhysicsCapability;
+    const c_up = colliderUpdateToC(update);
+    f(s.ctx, collider_id, &c_up);
 }
 
 pub fn hostSetPose(slot: *const Slot, body_id: u64, pose: interface.BodyPose) void {
@@ -471,12 +763,11 @@ pub fn hostGetPose(slot: *const Slot, body_id: u64) ?interface.BodyPose {
     return .{ .pos = out.pos, .rot = out.rot };
 }
 
-pub fn hostSetVelocity(slot: *const Slot, body_id: u64, vel: components.Velocity) void {
-    const s = checkedSlot(slot) orelse return;
-    if (s.vt.set_velocity) |f| {
-        const v = velocityToC(vel);
-        f(s.ctx, body_id, &v);
-    }
+pub fn hostSetVelocity(slot: *const Slot, body_id: u64, vel: components.Velocity) capabilities.PhysicsError!void {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.set_velocity orelse return error.UnsupportedPhysicsCapability;
+    const v = velocityToC(vel);
+    f(s.ctx, body_id, &v);
 }
 
 pub fn hostGetVelocity(slot: *const Slot, body_id: u64) ?components.Velocity {
@@ -487,23 +778,25 @@ pub fn hostGetVelocity(slot: *const Slot, body_id: u64) ?components.Velocity {
     return velocityFromC(out);
 }
 
-pub fn hostApplyForce(slot: *const Slot, body_id: u64, force: [3]f32, torque: [3]f32) void {
-    const s = checkedSlot(slot) orelse return;
-    if (s.vt.apply_force) |f| f(s.ctx, body_id, &force, &torque);
+pub fn hostApplyForce(slot: *const Slot, body_id: u64, force: [3]f32, torque: [3]f32) capabilities.PhysicsError!void {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.apply_force orelse return error.UnsupportedPhysicsCapability;
+    f(s.ctx, body_id, &force, &torque);
 }
 
-pub fn hostApplyImpulse(slot: *const Slot, body_id: u64, impulse: [3]f32, angular_impulse: [3]f32) void {
-    const s = checkedSlot(slot) orelse return;
-    if (s.vt.apply_impulse) |f| f(s.ctx, body_id, &impulse, &angular_impulse);
+pub fn hostApplyImpulse(slot: *const Slot, body_id: u64, impulse: [3]f32, angular_impulse: [3]f32) capabilities.PhysicsError!void {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.apply_impulse orelse return error.UnsupportedPhysicsCapability;
+    f(s.ctx, body_id, &impulse, &angular_impulse);
 }
 
 pub fn hostStep(slot: *const Slot, dt: f32, gravity: [3]f32) !void {
-    const s = checkedSlot(slot) orelse return;
-    const f = s.vt.step orelse return;
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.step orelse return error.IncompleteBackendVTable;
     if (f(s.ctx, dt, &gravity) != OK) return error.BackendFailed;
 }
 
-pub fn hostRaycast(slot: *const Slot, desc: queries.RaycastDesc) !?queries.RaycastHit {
+pub fn hostRaycast(slot: *const Slot, desc: queries.RaycastDesc) capabilities.PhysicsError!?queries.RaycastHit {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.raycast orelse return error.UnsupportedPhysicsCapability;
     const c_desc: RaycastDesc = .{
@@ -523,4 +816,81 @@ pub fn hostRaycast(slot: *const Slot, desc: queries.RaycastDesc) !?queries.Rayca
         .point = out.point,
         .normal = out.normal,
     };
+}
+
+pub fn hostRaycastAll(
+    slot: *const Slot,
+    desc: queries.RaycastDesc,
+    out_hits: []queries.RaycastHit,
+) capabilities.PhysicsError!queries.RaycastAllResult {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.raycast_all orelse return error.UnsupportedPhysicsCapability;
+    const c_desc: RaycastDesc = .{
+        .origin = desc.origin,
+        .direction = desc.direction,
+        .max_distance = desc.max_distance,
+        .exclude_entity = if (desc.filter.exclude_entity) |e| @bitCast(e) else 0,
+        .has_exclude = @intFromBool(desc.filter.exclude_entity != null),
+        .include_sensors = @intFromBool(desc.filter.include_sensors),
+        .layers = desc.filter.layers,
+    };
+    var tmp: [256]RaycastHit = undefined;
+    const cap = @min(out_hits.len, tmp.len);
+    var count: usize = 0;
+    var truncated: bool = false;
+    if (f(s.ctx, &c_desc, &tmp, cap, &count, &truncated) != OK) return error.BackendFailed;
+    const safe_count = @min(count, cap);
+    for (0..safe_count) |i| {
+        out_hits[i] = .{
+            .entity = @bitCast(tmp[i].entity),
+            .distance = tmp[i].distance,
+            .point = tmp[i].point,
+            .normal = tmp[i].normal,
+        };
+    }
+    return .{ .count = safe_count, .truncated = truncated or (out_hits.len > tmp.len and count == cap) };
+}
+
+pub fn hostOverlapSphere(
+    slot: *const Slot,
+    center: [3]f32,
+    radius: f32,
+    filter: queries.QueryFilter,
+    out_entities: []engine.EntityHandle,
+) capabilities.PhysicsError!queries.OverlapResult {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.overlap_sphere orelse return error.UnsupportedPhysicsCapability;
+    const c_filter: OverlapFilter = .{
+        .exclude_entity = if (filter.exclude_entity) |e| @bitCast(e) else 0,
+        .has_exclude = @intFromBool(filter.exclude_entity != null),
+        .include_sensors = @intFromBool(filter.include_sensors),
+        .layers = filter.layers,
+    };
+    var tmp: [256]u64 = undefined;
+    const cap = @min(out_entities.len, tmp.len);
+    var count: usize = 0;
+    var truncated: bool = false;
+    if (f(s.ctx, &center, radius, &c_filter, &tmp, cap, &count, &truncated) != OK) return error.BackendFailed;
+    const safe_count = @min(count, cap);
+    for (0..safe_count) |i| out_entities[i] = @bitCast(tmp[i]);
+    return .{ .count = safe_count, .truncated = truncated };
+}
+
+pub fn hostDrainEvents(slot: *const Slot, out_events: []events.CollisionEvent) usize {
+    const s = checkedSlot(slot) orelse return 0;
+    const f = s.vt.drain_events orelse return 0;
+    var tmp: [256]CollisionEvent = undefined;
+    const cap = @min(out_events.len, tmp.len);
+    const n = @min(f(s.ctx, &tmp, cap), cap);
+    for (0..n) |i| {
+        out_events[i] = .{
+            .entity_a = @bitCast(tmp[i].entity_a),
+            .entity_b = @bitCast(tmp[i].entity_b),
+            .phase = if (tmp[i].phase == 0) .started else .ended,
+            .normal = tmp[i].normal,
+            .impulse = tmp[i].impulse,
+            .is_sensor = tmp[i].is_sensor != 0,
+        };
+    }
+    return n;
 }

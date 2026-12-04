@@ -33,6 +33,11 @@ const PairKey = struct {
     is_sensor: bool,
 };
 
+const ActivePairInfo = struct {
+    entity_a: engine.EntityHandle,
+    entity_b: engine.EntityHandle,
+};
+
 pub const MockBackend = struct {
     allocator: std.mem.Allocator,
     next_body_id: u64 = 1,
@@ -53,11 +58,13 @@ pub const MockBackend = struct {
         .raycast = true,
         .overlap = true,
         .collision_events = true,
+        .contact_hooks = true,
     },
     bodies: std.AutoHashMapUnmanaged(u64, BodyState) = .empty,
     colliders: std.AutoHashMapUnmanaged(u64, ColliderState) = .empty,
-    active_pairs: std.AutoHashMapUnmanaged(PairKey, void) = .empty,
+    active_pairs: std.AutoHashMapUnmanaged(PairKey, ActivePairInfo) = .empty,
     pending_events: std.ArrayList(physics.CollisionEvent) = .empty,
+    hooks: physics.PhysicsHooks = .{},
 
     pub fn init(allocator: std.mem.Allocator) MockBackend {
         return .{ .allocator = allocator };
@@ -76,6 +83,26 @@ pub const MockBackend = struct {
 
     pub fn capabilities(self: *const MockBackend) physics.BackendCapabilities {
         return self.caps;
+    }
+
+    pub fn createBody(self: *MockBackend, desc: physics.BodyDesc) anyerror!u64 {
+        return cbCreateBody(self, desc);
+    }
+
+    pub fn destroyBody(self: *MockBackend, body_id: u64) void {
+        cbDestroyBody(self, body_id);
+    }
+
+    pub fn setPose(self: *MockBackend, body_id: u64, pose: physics.BodyPose) void {
+        cbSetPose(self, body_id, pose);
+    }
+
+    pub fn getPose(self: *MockBackend, body_id: u64) ?physics.BodyPose {
+        return cbGetPose(self, body_id);
+    }
+
+    pub fn step(self: *MockBackend, dt: f32, gravity: [3]f32) anyerror!void {
+        return cbStep(self, dt, gravity);
     }
 
     pub fn liveBodyCount(self: *const MockBackend) usize {
@@ -156,6 +183,24 @@ pub const MockBackend = struct {
     fn cbDestroyBody(ctx: *anyopaque, body_id: u64) void {
         const self: *MockBackend = @ptrCast(@alignCast(ctx));
         self.destroy_body_calls += 1;
+
+        var dead_pairs: std.ArrayList(PairKey) = .empty;
+        defer dead_pairs.deinit(self.allocator);
+        var pit = self.active_pairs.iterator();
+        while (pit.next()) |entry| {
+            const pk = entry.key_ptr.*;
+            if (pk.a == body_id or pk.b == body_id) {
+                self.pending_events.append(self.allocator, .{
+                    .entity_a = entry.value_ptr.entity_a,
+                    .entity_b = entry.value_ptr.entity_b,
+                    .phase = .ended,
+                    .is_sensor = pk.is_sensor,
+                }) catch {};
+                dead_pairs.append(self.allocator, pk) catch {};
+            }
+        }
+        for (dead_pairs.items) |pk| _ = self.active_pairs.remove(pk);
+
         _ = self.bodies.remove(body_id);
 
         var to_remove: std.ArrayList(u64) = .empty;
@@ -200,6 +245,18 @@ pub const MockBackend = struct {
         const self: *MockBackend = @ptrCast(@alignCast(ctx));
         self.destroy_collider_calls += 1;
         _ = self.colliders.remove(collider_id);
+    }
+
+    fn cbUpdateCollider(ctx: *anyopaque, collider_id: u64, update: physics.ColliderUpdate) void {
+        const self: *MockBackend = @ptrCast(@alignCast(ctx));
+        if (self.colliders.getPtr(collider_id)) |c| {
+            if (update.shape) |s| c.desc.shape = s;
+            c.desc.local_translation = update.local_translation;
+            c.desc.local_rotation = update.local_rotation;
+            c.desc.material = update.material;
+            c.desc.layers = update.layers;
+            c.desc.is_sensor = update.is_sensor;
+        }
     }
 
     fn cbSetPose(ctx: *anyopaque, body_id: u64, pose: physics.BodyPose) void {
@@ -269,9 +326,9 @@ pub const MockBackend = struct {
             b.velocity.linear[1] *= damp;
             b.velocity.linear[2] *= damp;
 
-            if (!b.locked_axes.lock_translation_x) b.pose.pos[0] += b.velocity.linear[0] * dt;
-            if (!b.locked_axes.lock_translation_y) b.pose.pos[1] += b.velocity.linear[1] * dt;
-            if (!b.locked_axes.lock_translation_z) b.pose.pos[2] += b.velocity.linear[2] * dt;
+            if (!b.locked_axes.lock_translation_x) b.pose.pos[0] += b.velocity.linear[0] * dt else b.velocity.linear[0] = 0;
+            if (!b.locked_axes.lock_translation_y) b.pose.pos[1] += b.velocity.linear[1] * dt else b.velocity.linear[1] = 0;
+            if (!b.locked_axes.lock_translation_z) b.pose.pos[2] += b.velocity.linear[2] * dt else b.velocity.linear[2] = 0;
         }
 
         // 2. Pairwise AABB contact resolution and event generation.
@@ -281,7 +338,7 @@ pub const MockBackend = struct {
         while (key_it.next()) |k| try ids.append(self.allocator, k.*);
         std.mem.sort(u64, ids.items, {}, std.sort.asc(u64));
 
-        var current_pairs: std.AutoHashMapUnmanaged(PairKey, void) = .empty;
+        var current_pairs: std.AutoHashMapUnmanaged(PairKey, ActivePairInfo) = .empty;
         defer current_pairs.deinit(self.allocator);
 
         for (ids.items, 0..) |id_a, i| {
@@ -299,12 +356,23 @@ pub const MockBackend = struct {
                 const overlap_z = @min(bounds_a.max[2], bounds_b.max[2]) - @max(bounds_a.min[2], bounds_b.min[2]);
                 if (overlap_x <= 0 or overlap_y <= 0 or overlap_z <= 0) continue;
 
+                if (self.hooks.filter_contact) |filter_fn| {
+                    if (self.hooks.context) |hctx| {
+                        if (!filter_fn(hctx, ba.entity, bb.entity)) continue;
+                    }
+                }
+
                 const is_sensor = bounds_a.is_sensor or bounds_b.is_sensor;
+                const sensor_ent = if (bounds_a.is_sensor) ba.entity else bb.entity;
+                const other_ent = if (bounds_a.is_sensor) bb.entity else ba.entity;
+                const info: ActivePairInfo = .{
+                    .entity_a = if (is_sensor) sensor_ent else ba.entity,
+                    .entity_b = if (is_sensor) other_ent else bb.entity,
+                };
                 const pkey: PairKey = .{ .a = id_a, .b = id_b, .is_sensor = is_sensor };
-                try current_pairs.put(self.allocator, pkey, {});
+                try current_pairs.put(self.allocator, pkey, info);
 
                 if (!is_sensor) {
-                    // Resolve vertical floor/stacking overlap simply along Y if dynamic hits static or vice-versa.
                     if (ba.body_type == .dynamic and bb.body_type == .static) {
                         ba.pose.pos[1] += overlap_y;
                         if (ba.velocity.linear[1] < 0) ba.velocity.linear[1] = 0;
@@ -315,11 +383,9 @@ pub const MockBackend = struct {
                 }
 
                 if (!self.active_pairs.contains(pkey)) {
-                    const sensor_ent = if (bounds_a.is_sensor) ba.entity else bb.entity;
-                    const other_ent = if (bounds_a.is_sensor) bb.entity else ba.entity;
                     try self.pending_events.append(self.allocator, .{
-                        .entity_a = if (is_sensor) sensor_ent else ba.entity,
-                        .entity_b = if (is_sensor) other_ent else bb.entity,
+                        .entity_a = info.entity_a,
+                        .entity_b = info.entity_b,
                         .phase = .started,
                         .normal = .{ 0, 1, 0 },
                         .is_sensor = is_sensor,
@@ -328,27 +394,24 @@ pub const MockBackend = struct {
             }
         }
 
-        // Emit ended events for separated pairs.
-        var prev_it = self.active_pairs.keyIterator();
-        while (prev_it.next()) |pk| {
-            if (!current_pairs.contains(pk.*)) {
-                const ba = self.bodies.get(pk.a);
-                const bb = self.bodies.get(pk.b);
-                if (ba != null and bb != null) {
-                    try self.pending_events.append(self.allocator, .{
-                        .entity_a = ba.?.entity,
-                        .entity_b = bb.?.entity,
-                        .phase = .ended,
-                        .is_sensor = pk.is_sensor,
-                    });
-                }
+        // Emit ended events for separated pairs using recorded sensor/other entity order.
+        var prev_it = self.active_pairs.iterator();
+        while (prev_it.next()) |entry| {
+            const pk = entry.key_ptr.*;
+            if (!current_pairs.contains(pk)) {
+                try self.pending_events.append(self.allocator, .{
+                    .entity_a = entry.value_ptr.entity_a,
+                    .entity_b = entry.value_ptr.entity_b,
+                    .phase = .ended,
+                    .is_sensor = pk.is_sensor,
+                });
             }
         }
 
         self.active_pairs.clearRetainingCapacity();
-        var cur_it = current_pairs.keyIterator();
-        while (cur_it.next()) |pk| {
-            try self.active_pairs.put(self.allocator, pk.*, {});
+        var cur_it = current_pairs.iterator();
+        while (cur_it.next()) |entry| {
+            try self.active_pairs.put(self.allocator, entry.key_ptr.*, entry.value_ptr.*);
         }
     }
 
@@ -494,6 +557,11 @@ pub const MockBackend = struct {
         return n;
     }
 
+    fn cbSetHooks(ctx: *anyopaque, hooks: physics.PhysicsHooks) void {
+        const self: *MockBackend = @ptrCast(@alignCast(ctx));
+        self.hooks = hooks;
+    }
+
     const vtable_impl = physics.PhysicsBackendVTable{
         .capabilities = cbCapabilities,
         .create_body = cbCreateBody,
@@ -501,6 +569,7 @@ pub const MockBackend = struct {
         .update_body = cbUpdateBody,
         .create_collider = cbCreateCollider,
         .destroy_collider = cbDestroyCollider,
+        .update_collider = cbUpdateCollider,
         .set_pose = cbSetPose,
         .get_pose = cbGetPose,
         .set_velocity = cbSetVelocity,
@@ -512,5 +581,6 @@ pub const MockBackend = struct {
         .raycast_all = cbRaycastAll,
         .overlap_sphere = cbOverlapSphere,
         .drain_events = cbDrainEvents,
+        .set_hooks = cbSetHooks,
     };
 };

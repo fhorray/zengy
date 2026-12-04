@@ -683,7 +683,8 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
     if (wgpu_missing) |fail| visual_physics_exe.step.dependOn(&fail.step) else b.installArtifact(visual_physics_exe);
 
-    const run_visual_physics = b.addSystemCommand(&.{"zig-out/bin/visual-physics.exe"});
+    const visual_physics_bin = if (target.result.os.tag == .windows) "zig-out/bin/visual-physics.exe" else "zig-out/bin/visual-physics";
+    const run_visual_physics = b.addSystemCommand(&.{visual_physics_bin});
     run_visual_physics.setCwd(b.path("."));
     run_visual_physics.step.dependOn(b.getInstallStep());
     if (wgpu_missing) |fail| run_visual_physics.step.dependOn(&fail.step);

@@ -56,6 +56,8 @@ pub const SystemContext = struct {
     diagnostics: *diagnostics_mod.Diagnostics,
     dt: f32,
     fixed_dt: f32,
+    /// Interpolation fraction `[0, 1]` from the scheduler's fixed-step accumulator.
+    fixed_alpha: f32 = 0.0,
     /// Change-detection clock value of this system's run (0 outside scheduled runs).
     tick: u64 = 0,
     /// `.added`/`.changed` threshold: the tick at which this system last ran.
@@ -67,6 +69,10 @@ pub const SystemContext = struct {
 
     pub fn fixedDeltaSeconds(self: *const SystemContext) f32 {
         return self.fixed_dt;
+    }
+
+    pub fn fixedAlpha(self: *const SystemContext) f32 {
+        return self.fixed_alpha;
     }
 
     pub fn query(self: *SystemContext, comptime spec: anytype) !world_mod.Query(spec) {
@@ -1010,6 +1016,7 @@ pub const Scheduler = struct {
         try self.validateFixedTimestep();
         ctx.dt = @floatCast(self.fixed_dt);
         ctx.fixed_dt = @floatCast(self.fixed_dt);
+        ctx.fixed_alpha = 1.0;
         self.advanceSkippedStage(.pre_update, ctx.world.tick);
         self.advanceSkippedStage(.update, ctx.world.tick);
         self.advanceSkippedStage(.post_update, ctx.world.tick);
@@ -1043,6 +1050,10 @@ pub const Scheduler = struct {
             self.accumulator = 0.0;
         }
 
+        ctx.fixed_alpha = if (self.fixed_dt > 0.0)
+            std.math.clamp(@as(f32, @floatCast(self.accumulator / self.fixed_dt)), 0.0, 1.0)
+        else
+            0.0;
         ctx.dt = @floatCast(frame_dt);
         try self.runStage(.update, ctx);
         try self.runStage(.post_update, ctx);

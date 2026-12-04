@@ -1,14 +1,18 @@
 # `official.physics` (`src/physics`)
 
-Agnostic, ECS-first physics contract for `zengy`.
+Agnostic, ECS-first physics core for `zengy`.
 
-## Design
+## Layout
 
-- **Body lifecycle:** `PhysicsService` tracks every body it creates and destroys it (via `destroy_body`) when the entity despawns, loses `RigidBody`, or the backend is replaced (`PhysicsBodyHandle.epoch` invalidates old ids). Failed creates store `PhysicsBodyHandle.failed_id` and are not retried until that component is removed. The full initial pose (including rotation) is pushed after creation.
-- **Fewer backend crossings:** zero `ExternalForce` is never forwarded to the backend, and only kinematic bodies receive transform pushes each step.
-- **ECS-first API:** Games attach `RigidBody`, `Collider`, `Velocity`, `ExternalForce`, and `GravityScale` to entities.
-- **Deterministic `.fixed_update`:** `physics.module()` registers `physics.fixed_step` in the scheduler's `.fixed_update` stage.
-- **Pluggable backends (`PhysicsBackendVTable`):** Backends (such as `physics-simple`, `physics-box2d`, or `physics-jolt`) implement `PhysicsBackendVTable` and attach to `PhysicsService` (`engine.physics/1`) without changing game code.
-- **Headless-safe:** When no backend is attached, `PhysicsService` operates as a deterministic no-op with zero external dependencies.
+- `physics.zig` — Public facade re-exporting all contracts, components, queries, events, and systems.
+- `module.zig` — Registers components (with ECS change tracking), `PhysicsConfig`, `PhysicsService` (`engine.physics/1`), `cabi.Slot` (`engine.physics.backend/2`), and ordered systems with explicit `reads`/`writes` access declarations.
+- `config.zig` — `PhysicsConfig` (gravity, capacities, substeps, worker threads, interpolation).
+- `capabilities.zig` — `BackendCapabilities` bitset and explicit `PhysicsError` taxonomy.
+- `validation.zig` — Central descriptor validation (`validateBodyDesc`, `validateColliderDesc`, `validateRaycastDesc`, `validateConfig`).
+- `components.zig` — Declarative components (`RigidBody`, `Collider`, `ColliderOf`, `Velocity`, `ExternalForce`, `ExternalImpulse`, `GravityScale`, `MassProperties`, `PhysicsMaterial`, `CollisionLayers`, `Sensor`, `LockedAxes`, `Sleeping`, `Ccd`, `PhysicsInterpolation`, `CollisionEventsEnabled`, `PhysicsBodyHandle`, `PhysicsColliderHandle`).
+- `backend/interface.zig` — `PhysicsBackendVTable`, `ContactHook`, quaternion/Euler helpers, and pose interpolation.
+- `backend/cabi.zig` — Versioned C ABI v2 (`engine.physics.backend/2`) with mandatory vtable validation and host-controlled attach/detach callbacks.
+- `world/physics_world.zig` — `PhysicsService` with exclusive backend ownership, generational handle validation, substep-invariant continuous forces, multi-owner contact hooks, and non-destructive per-tick event storage.
+- `systems/sync.zig` — Public system sets (`physics.prepare`, `physics.sync_in`, `physics.before_step`, `physics.step`, `physics.sync_out`, `physics.events`, `physics.after_step`, `physics.interpolate`).
 
-See [docs/roadmap/physics.md](../../../docs/roadmap/physics.md) for the full implementation roadmap.
+See [docs/roadmap/physics.md](../../../docs/roadmap/physics.md) for the multi-phase roadmap.

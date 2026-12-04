@@ -170,7 +170,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     });
     prefab_mod.addImport("engine", engine_mod);
 
-    const physics_mod = b.createModule(.{
+    const physics_mod = b.addModule("physics", .{
         .root_source_file = b.path("src/physics/physics.zig"),
         .target = target,
         .optimize = optimize,

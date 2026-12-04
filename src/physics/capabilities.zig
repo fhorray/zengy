@@ -47,6 +47,16 @@ pub const PhysicsError = error{
     BackendAlreadyRegistered,
     /// Attempted to unregister or replace a backend using a mismatched `owner_id`.
     InvalidBackendOwner,
+    /// A C-ABI or Zig backend did not supply all mandatory vtable operations.
+    IncompleteBackendVTable,
+    /// Attempted to create a duplicate body on an entity that already owns one.
+    BodyAlreadyExists,
+    /// Attempted to create a duplicate primary collider on an entity that already owns one.
+    ColliderAlreadyExists,
+    /// Descriptor values failed sanity validation (NaN, Inf, negative radius/mass, zero direction, etc.).
+    InvalidDescriptor,
+    /// Supplied contact hook handle was not found.
+    HookNotFound,
     /// Caller-supplied output slice was smaller than the number of available results.
     BufferTooSmall,
     /// The underlying backend returned an internal failure.

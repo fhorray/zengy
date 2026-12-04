@@ -24,6 +24,7 @@ the other rows are exposed for legitimate provider, native dependency, or focuse
 | Module | Class | Catalog name |
 |---|---|---|
 | `engine` | sdk | |
+| `physics` | sdk | |
 | `zengy` | sdk | |
 | `zengy_testing` | sdk | |
 

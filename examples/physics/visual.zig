@@ -191,7 +191,7 @@ fn triggerSceneAction(st: *VisualPhysicsState, world: *engine.World, svc: *physi
             for (st.spawned.items) |rec| {
                 if (std.mem.eql(u8, rec.tagSlice(), "crate")) {
                     svc.teleportEntity(rec.entity, .{ .pos = rec.start_pos, .rot = .{ 0, 0, 0, 1 } }) catch {};
-                    if (svc.bodyIdFor(rec.entity)) |bid| svc.setBodyVelocity(bid, .{});
+                    if (svc.bodyIdFor(rec.entity)) |bid| svc.setBodyVelocity(bid, .{}) catch {};
                     if (world.get(rec.entity, LocalTransform3D)) |xf| xf.translation = rec.start_pos;
                 }
             }
@@ -435,10 +435,8 @@ fn updateVisualPhysicsSystem(ctx: *engine.SystemContext) !void {
         triggerSceneAction(st, ctx.world, svc);
     }
 
-    // Drain sensor/collision events for visual color feedback.
-    var ev_buf: [64]physics.CollisionEvent = undefined;
-    const ev_count = svc.drainEvents(&ev_buf);
-    for (ev_buf[0..ev_count]) |ev| {
+    // Read non-destructive per-tick events populated by `physics.events` (P1-18 fix).
+    for (svc.tickEvents()) |ev| {
         if (ev.is_sensor) {
             if (ev.phase == .started) st.sensor_active_hits += 1;
             if (ev.phase == .ended and st.sensor_active_hits > 0) st.sensor_active_hits -= 1;
