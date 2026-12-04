@@ -1044,3 +1044,53 @@ test "Fourth audit regressions: C ABI v4 layout, ColliderDesc round-trip, multi-
     try app.tickFixed();
     try std.testing.expect(!app.world.getConst(dyn, scene.incremental.PresentationTransform3D).?.active);
 }
+
+test "Fifth audit regressions: PhysicsInterpolation removal in update, PresentationTransform3D ownership, and scheduler access" {
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+    try app.registerModule(physics.module());
+    try app.initialize();
+    const svc = app.resources.get(physics.PhysicsService).?;
+    var mock = MockBackend.init(std.testing.allocator);
+    defer mock.deinit();
+    try svc.registerBackend(501, MockBackend.vtable(), &mock);
+    defer svc.unregisterBackend(501) catch {};
+
+    // P1-01: Removing PhysicsInterpolation deactivates PresentationTransform3D in .update even without a fixed tick.
+    const dyn = try app.world.spawn();
+    try app.world.set(dyn, LocalTransform3D, .{ .translation = .{ 0, 5, 0 } });
+    try app.world.set(dyn, physics.RigidBody, .{ .body_type = .dynamic });
+    try app.world.set(dyn, physics.Collider, .{ .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } } });
+    try app.world.set(dyn, physics.PhysicsInterpolation, .{});
+    try app.world.set(dyn, scene.incremental.PresentationTransform3D, .{});
+
+    try app.tickFixed();
+    try app.tick(0.004);
+    try std.testing.expect(app.world.getConst(dyn, scene.incremental.PresentationTransform3D).?.active);
+    try std.testing.expectEqual(physics.MODULE_OWNER_ID, app.world.getConst(dyn, scene.incremental.PresentationTransform3D).?.owner_id);
+
+    _ = try app.world.remove(dyn, physics.PhysicsInterpolation);
+    // Advance only .update (dt < fixed_dt so no fixed tick runs).
+    try app.tick(0.004);
+    try std.testing.expect(!app.world.getConst(dyn, scene.incremental.PresentationTransform3D).?.active);
+
+    // P1-02: PresentationTransform3D owned by another non-zero system is never overwritten or stolen.
+    const foreign_owner: u64 = 9999;
+    const foreign = try app.world.spawn();
+    try app.world.set(foreign, LocalTransform3D, .{ .translation = .{ 1, 2, 3 } });
+    try app.world.set(foreign, physics.RigidBody, .{ .body_type = .dynamic });
+    try app.world.set(foreign, physics.Collider, .{ .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } } });
+    try app.world.set(foreign, physics.PhysicsInterpolation, .{});
+    const sentinel = scene.incremental.PresentationTransform3D{
+        .m = .{ 42, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 },
+        .active = true,
+        .owner_id = foreign_owner,
+    };
+    try app.world.set(foreign, scene.incremental.PresentationTransform3D, sentinel);
+
+    try app.tickFixed();
+    try app.tick(0.004);
+    const foreign_pt = app.world.getConst(foreign, scene.incremental.PresentationTransform3D).?;
+    try std.testing.expectEqual(foreign_owner, foreign_pt.owner_id);
+    try std.testing.expectEqual(@as(f32, 42), foreign_pt.m[0]);
+}

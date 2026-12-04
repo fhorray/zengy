@@ -63,6 +63,7 @@ fn buildModule(raw_app: *anyopaque) !void {
     try app.world.enableChangeTracking(components.Sensor);
     try app.world.enableChangeTracking(components.LockedAxes);
     try app.world.enableChangeTracking(components.Ccd);
+    try app.world.enableChangeTracking(components.PhysicsInterpolation);
     try app.world.enableChangeTracking(components.PhysicsBodyHandle);
 
     const cfg: config_mod.PhysicsConfig = if (app.resources.get(config_mod.PhysicsConfig)) |c|
@@ -103,8 +104,8 @@ fn buildModule(raw_app: *anyopaque) !void {
         .sets = &.{sync.SetPrepare.name},
         .before_sets = &.{sync.SetSyncIn.name},
         .stage = .fixed_update,
-        .reads = engine.access.components(.{ components.RigidBody, LocalTransform3D, components.Collider, components.ColliderOf, components.PhysicsBodyHandle }),
-        .writes = engine.access.resources(.{physics_world.PhysicsService}),
+        .reads = engine.access.components(.{ components.RigidBody, LocalTransform3D, components.Collider, components.ColliderOf, components.PhysicsBodyHandle, components.PhysicsInterpolation }),
+        .writes = accessPair(.{scene.incremental.PresentationTransform3D}, .{physics_world.PhysicsService}),
         .run = sync.physicsPrepareSystem,
     });
     try app.addSystem(.{
@@ -115,6 +116,8 @@ fn buildModule(raw_app: *anyopaque) !void {
         .reads = engine.access.components(.{
             components.RigidBody,
             LocalTransform3D,
+            scene.Parent,
+            components.PhysicsBodyHandle,
             components.Collider,
             components.ColliderOf,
             components.Velocity,

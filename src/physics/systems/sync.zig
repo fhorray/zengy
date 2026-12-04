@@ -696,6 +696,19 @@ pub fn physicsInterpolateSystem(ctx: *engine.SystemContext) !void {
         return;
     }
 
+    var interp_removed = ctx.removedSince(components.PhysicsInterpolation);
+    while (interp_removed.next()) |e| {
+        if (ctx.world.get(e, scene.incremental.PresentationTransform3D)) |pt| {
+            if (pt.owner_id == PHYSICS_PRESENTATION_OWNER_ID) pt.active = false;
+        }
+    }
+    var rb_removed = ctx.removedSince(components.RigidBody);
+    while (rb_removed.next()) |e| {
+        if (ctx.world.get(e, scene.incremental.PresentationTransform3D)) |pt| {
+            if (pt.owner_id == PHYSICS_PRESENTATION_OWNER_ID) pt.active = false;
+        }
+    }
+
     const alpha = ctx.fixedAlpha();
     var q = try ctx.query(.{
         .read = .{ components.RigidBody, components.PhysicsBodyHandle },
@@ -726,6 +739,7 @@ pub fn physicsInterpolateSystem(ctx: *engine.SystemContext) !void {
         interp.interpolated_pos = pose.pos;
         interp.interpolated_rot = pose.rot;
         if (ctx.world.get(row.entity, scene.incremental.PresentationTransform3D)) |pt| {
+            if (pt.owner_id != 0 and pt.owner_id != PHYSICS_PRESENTATION_OWNER_ID) continue;
             const scale = if (ctx.world.getConst(row.entity, LocalTransform3D)) |lxf| lxf.scale else [3]f32{ 1, 1, 1 };
             pt.* = scene.incremental.PresentationTransform3D.fromPosRotScale(pose.pos, pose.rot, scale);
             pt.owner_id = PHYSICS_PRESENTATION_OWNER_ID;

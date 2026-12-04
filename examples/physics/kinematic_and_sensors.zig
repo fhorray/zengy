@@ -92,3 +92,28 @@ pub fn run(allocator: std.mem.Allocator) !void {
 test "kinematic_and_sensors: kinematic lift and non-blocking sensor events" {
     try run(std.testing.allocator);
 }
+
+test "kinematic_and_sensors: ReferenceBackend velocity-based kinematic integration" {
+    var backend = ReferenceBackend.init(std.testing.allocator);
+    defer backend.deinit();
+
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+
+    try app.registerModule(physics.module());
+    try app.initialize();
+
+    const svc = app.resources.get(physics.PhysicsService).?;
+    try svc.registerBackend(5005, ReferenceBackend.vtable(), &backend);
+    defer svc.unregisterBackend(5005) catch {};
+
+    const mover = try app.world.spawn();
+    try app.world.set(mover, LocalTransform3D, .{ .translation = .{ 0, 0, 0 } });
+    try app.world.set(mover, physics.RigidBody, .{ .body_type = .kinematic, .kinematic_mode = .velocity_based });
+    try app.world.set(mover, physics.Collider, .{ .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } } });
+    try app.world.set(mover, physics.Velocity, .{ .linear = .{ 6.0, 0, 0 } });
+
+    try app.tickFixed();
+    const pos_x = app.world.getConst(mover, LocalTransform3D).?.translation[0];
+    try std.testing.expectApproxEqAbs(@as(f32, 0.1), pos_x, 1e-4);
+}

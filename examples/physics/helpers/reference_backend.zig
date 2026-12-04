@@ -232,6 +232,12 @@ pub const ReferenceBackend = struct {
 
         var it = self.bodies.valueIterator();
         while (it.next()) |b| {
+            if (b.body_type == .kinematic) {
+                b.pose.pos[0] += b.velocity.linear[0] * dt;
+                b.pose.pos[1] += b.velocity.linear[1] * dt;
+                b.pose.pos[2] += b.velocity.linear[2] * dt;
+                continue;
+            }
             if (b.body_type != .dynamic) continue;
             const inv_m = 1.0 / b.mass;
             b.velocity.linear[0] += (gravity[0] * b.gravity_scale + b.force[0] * inv_m) * dt;
