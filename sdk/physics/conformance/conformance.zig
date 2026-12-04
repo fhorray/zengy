@@ -29,7 +29,9 @@ pub fn run(
     try testJoints(vtable, ctx);
     try testContactModification(vtable, ctx);
     try testDebugDraw(vtable, ctx);
-    _ = allocator;
+    try testShapeAssetsAndStaleHandles(allocator, vtable, ctx);
+    try testPointForceSubstepConsistency(allocator, vtable, ctx);
+    try testExtensionOwnershipAndVersioning(allocator, vtable, ctx);
 }
 
 /// Verifies that every advertised capability bit has matching non-null vtable callbacks.
@@ -557,4 +559,204 @@ pub fn testDebugDraw(
     var lines: [64]physics.DebugLine = undefined;
     const count = vtable.debug_draw.?(ctx, &lines);
     try testing.expect(count > 0);
+}
+
+/// Validates `ShapeInUse` reference counting and stale `PhysicsShapeHandle` rejection in shape queries.
+pub fn testShapeAssetsAndStaleHandles(
+    allocator: std.mem.Allocator,
+    vtable: *const physics.PhysicsBackendVTable,
+    ctx: *anyopaque,
+) !void {
+    const caps = vtable.capabilities(ctx);
+    if (!caps.shape_assets) return;
+
+    var svc = physics.PhysicsService.init(allocator);
+    defer svc.deinit();
+    try svc.registerBackend(9101, vtable, ctx);
+    defer svc.unregisterBackend(9101) catch {};
+
+    const sh = try svc.createShape(.{
+        .convex_hull = .{
+            .points = &.{
+                .{ 0, 0, 0 },
+                .{ 1, 0, 0 },
+                .{ 0, 1, 0 },
+                .{ 0, 0, 1 },
+            },
+        },
+    });
+
+    const ent = makeEntity(9501);
+    if (caps.multiple_colliders) {
+        const bh = try svc.createBody(.{ .entity = ent });
+        defer svc.destroyBodyHandle(bh) catch {};
+        const ch = try svc.createCollider(ent, bh, .{ .shape = .{ .asset = sh } });
+        try testing.expectError(error.ShapeInUse, svc.destroyShape(sh));
+
+        if (vtable.update_collider != null) {
+            try svc.updateColliderHandle(ch, .{ .shape = .{ .sphere = .{ .radius = 0.5 } } });
+        } else {
+            svc.destroyColliderForEntity(ent);
+        }
+        try svc.destroyShape(sh);
+    } else {
+        const bh = try svc.createBody(.{
+            .entity = ent,
+            .initial_collider = .{ .shape = .{ .asset = sh } },
+        });
+        try testing.expectError(error.ShapeInUse, svc.destroyShape(sh));
+        try svc.destroyBodyHandle(bh);
+        try svc.destroyShape(sh);
+    }
+
+    if (caps.shape_cast) {
+        try testing.expectError(error.InvalidShapeHandle, svc.shapeCast(.{
+            .shape = .{ .asset = sh },
+            .origin = .{ 0, 0, 0 },
+            .direction = .{ 0, -1, 0 },
+            .max_distance = 10.0,
+        }));
+    }
+    if (caps.shape_cast_all) {
+        var cast_hits: [4]physics.ShapeCastHit = undefined;
+        try testing.expectError(error.InvalidShapeHandle, svc.shapeCastAll(.{
+            .shape = .{ .asset = sh },
+            .origin = .{ 0, 0, 0 },
+            .direction = .{ 0, -1, 0 },
+            .max_distance = 10.0,
+        }, &cast_hits));
+    }
+    if (caps.overlap and vtable.overlap_shape != null) {
+        var ov_hits: [4]physics.OverlapHit = undefined;
+        try testing.expectError(error.InvalidShapeHandle, svc.overlapShape(.{
+            .shape = .{ .asset = sh },
+            .position = .{ 0, 0, 0 },
+        }, &ov_hits));
+    }
+    if (caps.intersects) {
+        try testing.expectError(error.InvalidShapeHandle, svc.intersects(.{ .asset = sh }, .{}, .{}));
+    }
+}
+
+/// Validates `applyForceAtPoint` consistency across multiple simulation substeps.
+pub fn testPointForceSubstepConsistency(
+    allocator: std.mem.Allocator,
+    vtable: *const physics.PhysicsBackendVTable,
+    ctx: *anyopaque,
+) !void {
+    const caps = vtable.capabilities(ctx);
+    if (!caps.point_forces or vtable.get_velocity == null) return;
+
+    const dt: f32 = 1.0 / 60.0;
+    const force = [3]f32{ 12.0, 0.0, 0.0 };
+    const point = [3]f32{ 0.0, 0.5, 0.0 };
+
+    // Single-substep baseline.
+    var vx_single: f32 = 0.0;
+    {
+        var svc = physics.PhysicsService.initWithConfig(allocator, .{
+            .simulation_substeps = 1,
+            .gravity = .{ 0, 0, 0 },
+        });
+        defer svc.deinit();
+        try svc.registerBackend(9102, vtable, ctx);
+        defer svc.unregisterBackend(9102) catch {};
+
+        const bh = try svc.createBody(.{
+            .entity = makeEntity(9601),
+            .pose = .{ .pos = .{ 0, 0, 0 } },
+            .body = .{ .body_type = .dynamic, .linear_damping = 0.0, .angular_damping = 0.0 },
+            .initial_collider = .{ .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } } },
+        });
+        defer svc.destroyBodyHandle(bh) catch {};
+
+        try svc.applyForceAtPointHandle(bh, force, point);
+        try svc.step(dt);
+        const vel = (try svc.getVelocityHandle(bh)) orelse return error.TestUnexpectedResult;
+        vx_single = vel.linear[0];
+        try testing.expect(vx_single > 0.0);
+    }
+
+    // Multi-substep run must produce consistent total impulse and clear queued forces after step.
+    {
+        var svc = physics.PhysicsService.initWithConfig(allocator, .{
+            .simulation_substeps = 4,
+            .gravity = .{ 0, 0, 0 },
+        });
+        defer svc.deinit();
+        try svc.registerBackend(9103, vtable, ctx);
+        defer svc.unregisterBackend(9103) catch {};
+
+        const bh = try svc.createBody(.{
+            .entity = makeEntity(9602),
+            .pose = .{ .pos = .{ 0, 0, 0 } },
+            .body = .{ .body_type = .dynamic, .linear_damping = 0.0, .angular_damping = 0.0 },
+            .initial_collider = .{ .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } } },
+        });
+        defer svc.destroyBodyHandle(bh) catch {};
+
+        try svc.applyForceAtPointHandle(bh, force, point);
+        try svc.step(dt);
+        const vel1 = (try svc.getVelocityHandle(bh)) orelse return error.TestUnexpectedResult;
+        try testing.expectApproxEqAbs(vx_single, vel1.linear[0], 0.02);
+
+        // Second step without new force must not accelerate further.
+        try svc.step(dt);
+        const vel2 = (try svc.getVelocityHandle(bh)) orelse return error.TestUnexpectedResult;
+        try testing.expect(vel2.linear[0] <= vel1.linear[0] + 1e-4);
+    }
+}
+
+/// Validates `registerExtension` owner enforcement, version matching, and backend-detach cleanup.
+pub fn testExtensionOwnershipAndVersioning(
+    allocator: std.mem.Allocator,
+    vtable: *const physics.PhysicsBackendVTable,
+    ctx: *anyopaque,
+) !void {
+    const DummyExt = struct {
+        value: u32 = 123,
+        deinit_called: *bool,
+
+        fn onDeinit(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.deinit_called.* = true;
+        }
+    };
+
+    var deinit_called = false;
+    var ext = DummyExt{ .deinit_called = &deinit_called };
+
+    var svc = physics.PhysicsService.init(allocator);
+    defer svc.deinit();
+
+    // Registering without an active backend owner must fail.
+    try testing.expectError(
+        error.InvalidBackendOwner,
+        svc.registerExtension(9104, "conformance.ext", 1, &ext, @sizeOf(DummyExt), DummyExt.onDeinit),
+    );
+
+    try svc.registerBackend(9104, vtable, ctx);
+    errdefer svc.unregisterBackend(9104) catch {};
+
+    // Mismatched owner must be rejected.
+    try testing.expectError(
+        error.InvalidBackendOwner,
+        svc.registerExtension(9999, "conformance.ext", 1, &ext, @sizeOf(DummyExt), DummyExt.onDeinit),
+    );
+
+    try svc.registerExtension(9104, "conformance.ext", 2, &ext, @sizeOf(DummyExt), DummyExt.onDeinit);
+    try testing.expectError(
+        error.ExtensionAlreadyRegistered,
+        svc.registerExtension(9104, "conformance.ext", 2, &ext, @sizeOf(DummyExt), DummyExt.onDeinit),
+    );
+
+    // Version mismatch returns null; matching version returns typed pointer.
+    try testing.expect(svc.getExtension(DummyExt, "conformance.ext", 1) == null);
+    const resolved = svc.getExtension(DummyExt, "conformance.ext", 2) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 123), resolved.value);
+
+    // Detaching backend must invoke extension deinit and remove it.
+    try svc.unregisterBackend(9104);
+    try testing.expect(deinit_called);
+    try testing.expect(svc.getExtension(DummyExt, "conformance.ext", 2) == null);
 }

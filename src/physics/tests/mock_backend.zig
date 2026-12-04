@@ -191,6 +191,10 @@ pub const MockBackend = struct {
         return cbDrainEvents(self, out_events);
     }
 
+    pub fn setHooks(self: *MockBackend, hooks: physics.PhysicsHooks) void {
+        cbSetHooks(self, hooks);
+    }
+
     pub fn clearEvents(self: *MockBackend) usize {
         const dropped = self.pending_events.items.len;
         self.pending_events.clearRetainingCapacity();
@@ -334,7 +338,7 @@ pub const MockBackend = struct {
         _ = self.colliders.remove(collider_id);
     }
 
-    fn cbUpdateCollider(ctx: *anyopaque, collider_id: u64, update: physics.ColliderUpdate) void {
+    fn cbUpdateCollider(ctx: *anyopaque, collider_id: u64, update: physics.ColliderUpdate) anyerror!void {
         const self: *MockBackend = @ptrCast(@alignCast(ctx));
         if (self.colliders.getPtr(collider_id)) |c| {
             if (update.shape) |s| c.desc.shape = s;

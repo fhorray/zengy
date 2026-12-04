@@ -299,7 +299,7 @@ const c = struct {
         is_sensor: bool,
         layer_memberships: u32,
         layer_filters: u32,
-    ) void;
+    ) bool;
 
     pub extern "c" fn jolt_world_set_transform(world: *JoltWorld, body_handle: u64, pos: *const [3]f32, rot_quat: *const [4]f32) void;
     pub extern "c" fn jolt_world_move_kinematic(world: *JoltWorld, body_handle: u64, pos: *const [3]f32, rot_quat: *const [4]f32, dt: f32) void;
@@ -429,7 +429,7 @@ const c = struct {
 
     pub extern "c" fn jolt_world_create_joint(world: *JoltWorld, body_a_handle: u64, body_b_handle: u64, desc: *const JoltJointDesc) u64;
     pub extern "c" fn jolt_world_destroy_joint(world: *JoltWorld, joint_id: u64) void;
-    pub extern "c" fn jolt_world_update_joint(world: *JoltWorld, joint_id: u64, desc: *const JoltJointDesc) void;
+    pub extern "c" fn jolt_world_update_joint(world: *JoltWorld, joint_id: u64, desc: *const JoltJointDesc) bool;
     pub extern "c" fn jolt_world_is_joint_broken(world: *JoltWorld, joint_id: u64, out_broken: *bool) bool;
 
     pub extern "c" fn jolt_world_debug_draw(world: *JoltWorld, out_lines: [*]JoltDebugLine, out_cap: usize) usize;
@@ -512,17 +512,22 @@ pub const CharacterContactInfo = struct {
 
 /// Virtual character controller backed by `JPH::CharacterVirtual`.
 pub const JoltCharacterController = struct {
+    backend: *JoltBackend,
+    expected_epoch: u32,
+    char_id: u64,
     world: *c.JoltWorld,
-    id: u64,
 
     pub fn deinit(self: *JoltCharacterController) void {
-        if (self.id != 0) {
-            c.jolt_character_destroy(self.world, self.id);
-            self.id = 0;
+        if (self.char_id != 0 and self.backend.isAlive(self.expected_epoch)) {
+            c.jolt_character_destroy(self.world, self.char_id);
         }
+        self.char_id = 0;
     }
 
-    pub fn update(self: *JoltCharacterController, dt: f32, gravity: [3]f32, settings: CharacterUpdateSettings) void {
+    pub fn update(self: *JoltCharacterController, dt: f32, gravity: [3]f32, settings: CharacterUpdateSettings) !void {
+        if (self.char_id == 0 or !self.backend.isAlive(self.expected_epoch)) {
+            return error.MissingPhysicsBackend;
+        }
         const cs = c.JoltCharacterUpdateSettings{
             .stick_to_floor_step_down = settings.stick_to_floor_step_down,
             .walk_stairs_step_up = settings.walk_stairs_step_up,
@@ -531,41 +536,48 @@ pub const JoltCharacterController = struct {
             .walk_stairs_cos_angle_forward_contact = settings.walk_stairs_cos_angle_forward_contact,
             .walk_stairs_step_down_extra = settings.walk_stairs_step_down_extra,
         };
-        c.jolt_character_update(self.world, self.id, dt, &gravity, &cs);
+        c.jolt_character_update(self.world, self.char_id, dt, &gravity, &cs);
     }
 
     pub fn setPosition(self: *JoltCharacterController, pos: [3]f32) void {
-        c.jolt_character_set_position(self.world, self.id, &pos);
+        if (self.char_id == 0 or !self.backend.isAlive(self.expected_epoch)) return;
+        c.jolt_character_set_position(self.world, self.char_id, &pos);
     }
 
     pub fn getPosition(self: *const JoltCharacterController) [3]f32 {
         var pos: [3]f32 = .{ 0, 0, 0 };
-        _ = c.jolt_character_get_position(self.world, self.id, &pos);
+        if (self.char_id == 0 or !self.backend.isAlive(self.expected_epoch)) return pos;
+        _ = c.jolt_character_get_position(self.world, self.char_id, &pos);
         return pos;
     }
 
     pub fn setRotation(self: *JoltCharacterController, rot: [4]f32) void {
-        c.jolt_character_set_rotation(self.world, self.id, &rot);
+        if (self.char_id == 0 or !self.backend.isAlive(self.expected_epoch)) return;
+        c.jolt_character_set_rotation(self.world, self.char_id, &rot);
     }
 
     pub fn getRotation(self: *const JoltCharacterController) [4]f32 {
         var rot: [4]f32 = .{ 0, 0, 0, 1 };
-        _ = c.jolt_character_get_rotation(self.world, self.id, &rot);
+        if (self.char_id == 0 or !self.backend.isAlive(self.expected_epoch)) return rot;
+        _ = c.jolt_character_get_rotation(self.world, self.char_id, &rot);
         return rot;
     }
 
     pub fn setLinearVelocity(self: *JoltCharacterController, vel: [3]f32) void {
-        c.jolt_character_set_linear_velocity(self.world, self.id, &vel);
+        if (self.char_id == 0 or !self.backend.isAlive(self.expected_epoch)) return;
+        c.jolt_character_set_linear_velocity(self.world, self.char_id, &vel);
     }
 
     pub fn getLinearVelocity(self: *const JoltCharacterController) [3]f32 {
         var vel: [3]f32 = .{ 0, 0, 0 };
-        _ = c.jolt_character_get_linear_velocity(self.world, self.id, &vel);
+        if (self.char_id == 0 or !self.backend.isAlive(self.expected_epoch)) return vel;
+        _ = c.jolt_character_get_linear_velocity(self.world, self.char_id, &vel);
         return vel;
     }
 
     pub fn getGroundState(self: *const JoltCharacterController) CharacterGroundState {
-        const raw = c.jolt_character_get_ground_state(self.world, self.id);
+        if (self.char_id == 0 or !self.backend.isAlive(self.expected_epoch)) return .in_air;
+        const raw = c.jolt_character_get_ground_state(self.world, self.char_id);
         return switch (raw) {
             0 => .on_ground,
             1 => .on_steep_ground,
@@ -580,38 +592,47 @@ pub const JoltCharacterController = struct {
 
     pub fn getGroundNormal(self: *const JoltCharacterController) [3]f32 {
         var n: [3]f32 = .{ 0, 1, 0 };
-        _ = c.jolt_character_get_ground_normal(self.world, self.id, &n);
+        if (self.char_id == 0 or !self.backend.isAlive(self.expected_epoch)) return n;
+        _ = c.jolt_character_get_ground_normal(self.world, self.char_id, &n);
         return n;
     }
 
     pub fn getGroundPosition(self: *const JoltCharacterController) [3]f32 {
         var p: [3]f32 = .{ 0, 0, 0 };
-        _ = c.jolt_character_get_ground_position(self.world, self.id, &p);
+        if (self.char_id == 0 or !self.backend.isAlive(self.expected_epoch)) return p;
+        _ = c.jolt_character_get_ground_position(self.world, self.char_id, &p);
         return p;
     }
 
     pub fn getGroundVelocity(self: *const JoltCharacterController) [3]f32 {
         var v: [3]f32 = .{ 0, 0, 0 };
-        _ = c.jolt_character_get_ground_velocity(self.world, self.id, &v);
+        if (self.char_id == 0 or !self.backend.isAlive(self.expected_epoch)) return v;
+        _ = c.jolt_character_get_ground_velocity(self.world, self.char_id, &v);
         return v;
     }
 
     pub fn getGroundEntity(self: *const JoltCharacterController) engine.EntityHandle {
-        return @bitCast(c.jolt_character_get_ground_entity(self.world, self.id));
+        if (self.char_id == 0 or !self.backend.isAlive(self.expected_epoch)) return engine.EntityHandle.invalid;
+        return @bitCast(c.jolt_character_get_ground_entity(self.world, self.char_id));
     }
 
-    pub fn setShape(self: *JoltCharacterController, shape: physics.ColliderShape, max_penetration_depth: f32) bool {
+    pub fn setShape(self: *JoltCharacterController, shape: physics.ColliderShape, max_penetration_depth: f32) !bool {
+        if (self.char_id == 0 or !self.backend.isAlive(self.expected_epoch)) {
+            return error.MissingPhysicsBackend;
+        }
         const cs = shapeToC(shape);
-        return c.jolt_character_set_shape(self.world, self.id, &cs, max_penetration_depth);
+        return c.jolt_character_set_shape(self.world, self.char_id, &cs, max_penetration_depth);
     }
 
     pub fn getContactCount(self: *const JoltCharacterController) usize {
-        return c.jolt_character_get_contact_count(self.world, self.id);
+        if (self.char_id == 0 or !self.backend.isAlive(self.expected_epoch)) return 0;
+        return c.jolt_character_get_contact_count(self.world, self.char_id);
     }
 
     pub fn getContact(self: *const JoltCharacterController, index: usize) ?CharacterContactInfo {
+        if (self.char_id == 0 or !self.backend.isAlive(self.expected_epoch)) return null;
         var info: c.JoltCharacterContactInfo = undefined;
-        if (!c.jolt_character_get_contact(self.world, self.id, index, &info)) return null;
+        if (!c.jolt_character_get_contact(self.world, self.char_id, index, &info)) return null;
         return .{
             .entity = @bitCast(info.entity),
             .collider_entity = @bitCast(info.collider_entity),
@@ -776,11 +797,15 @@ fn jointToC(joint: physics.Joint) c.JoltJointDesc {
     return d;
 }
 
+var next_backend_epoch = std.atomic.Value(u32).init(1);
+
 /// JoltPhysics backend implementing `physics.PhysicsBackendVTable`.
 pub const JoltBackend = struct {
     world: *c.JoltWorld,
     hooks: physics.PhysicsHooks = .{},
     character_ext: CharacterExtension = undefined,
+    alive: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
+    epoch: std.atomic.Value(u32) = std.atomic.Value(u32).init(1),
 
     pub fn init() !JoltBackend {
         return initWithConfig(.{});
@@ -794,11 +819,21 @@ pub const JoltBackend = struct {
             cfg.worker_threads orelse 0,
             cfg.temporary_memory_bytes,
         ) orelse return error.JoltInitFailed;
-        return .{ .world = w };
+        return .{
+            .world = w,
+            .alive = std.atomic.Value(bool).init(true),
+            .epoch = std.atomic.Value(u32).init(next_backend_epoch.fetchAdd(1, .acq_rel)),
+        };
     }
 
     pub fn deinit(self: *JoltBackend) void {
+        self.alive.store(false, .release);
+        _ = self.epoch.fetchAdd(1, .acq_rel);
         c.jolt_world_destroy(self.world);
+    }
+
+    pub fn isAlive(self: *const JoltBackend, expected_epoch: u32) bool {
+        return self.alive.load(.acquire) and self.epoch.load(.acquire) == expected_epoch;
     }
 
     pub fn vtable() *const physics.PhysicsBackendVTable {
@@ -813,14 +848,17 @@ pub const JoltBackend = struct {
         try svc.registerBackend(MODULE_OWNER_ID, &backend_vtable, self);
         errdefer svc.unregisterBackend(MODULE_OWNER_ID) catch {};
         try svc.registerExtension(
-            CHARACTER_EXTENSION_NAME,
             MODULE_OWNER_ID,
+            CHARACTER_EXTENSION_NAME,
+            CHARACTER_EXTENSION_VERSION,
             &self.character_ext,
             @sizeOf(CharacterExtension),
+            null,
         );
     }
 
     pub fn createCharacter(self: *JoltBackend, desc: CharacterDesc) !JoltCharacterController {
+        if (!self.alive.load(.acquire)) return error.MissingPhysicsBackend;
         const cd = c.JoltCharacterDesc{
             .shape = shapeToC(desc.shape),
             .position = desc.position,
@@ -838,7 +876,12 @@ pub const JoltBackend = struct {
         };
         const id = c.jolt_character_create(self.world, &cd);
         if (id == 0) return error.BackendFailed;
-        return .{ .world = self.world, .id = id };
+        return .{
+            .backend = self,
+            .expected_epoch = self.epoch.load(.acquire),
+            .char_id = id,
+            .world = self.world,
+        };
     }
 
     pub fn capabilities(_: *const JoltBackend) physics.BackendCapabilities {
@@ -989,13 +1032,13 @@ pub const JoltBackend = struct {
         c.jolt_world_destroy_collider(self.world, collider_id);
     }
 
-    pub fn updateCollider(self: *JoltBackend, collider_id: u64, update: physics.ColliderUpdate) void {
+    pub fn updateCollider(self: *JoltBackend, collider_id: u64, update: physics.ColliderUpdate) !void {
         var c_shape: c.JoltShapeDesc = undefined;
         const has_shape = update.shape != null;
         if (update.shape) |s| {
             c_shape = shapeToC(s);
         }
-        c.jolt_world_update_collider(
+        if (!c.jolt_world_update_collider(
             self.world,
             collider_id,
             has_shape,
@@ -1007,7 +1050,7 @@ pub const JoltBackend = struct {
             update.is_sensor,
             update.layers.memberships,
             update.layers.filters,
-        );
+        )) return error.BackendFailed;
     }
 
     pub fn createShape(self: *JoltBackend, desc: physics.ShapeAssetDesc) !u64 {
@@ -1435,7 +1478,7 @@ pub const JoltBackend = struct {
 
     pub fn updateJoint(self: *JoltBackend, joint_id: u64, joint: physics.Joint) void {
         const jd = jointToC(joint);
-        c.jolt_world_update_joint(self.world, joint_id, &jd);
+        _ = c.jolt_world_update_joint(self.world, joint_id, &jd);
     }
 
     pub fn isJointBroken(self: *const JoltBackend, joint_id: u64) ?bool {
@@ -1601,9 +1644,9 @@ pub const JoltBackend = struct {
         self.destroyCollider(collider_id);
     }
 
-    fn cbUpdateCollider(ctx: *anyopaque, collider_id: u64, update: physics.ColliderUpdate) void {
+    fn cbUpdateCollider(ctx: *anyopaque, collider_id: u64, update: physics.ColliderUpdate) anyerror!void {
         const self: *JoltBackend = @ptrCast(@alignCast(ctx));
-        self.updateCollider(collider_id, update);
+        try self.updateCollider(collider_id, update);
     }
 
     fn cbCreateShape(ctx: *anyopaque, desc: physics.ShapeAssetDesc) anyerror!u64 {

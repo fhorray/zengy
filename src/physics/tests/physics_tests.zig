@@ -594,17 +594,18 @@ test "C ABI capability consistency, >256 query hits, and contact hook plugin cle
     try app.initialize();
     const svc = app.resources.get(physics.PhysicsService).?;
 
-    // Reject C ABI backend advertising contact_hooks = true.
+    // Reject C ABI backend advertising contact_hooks = true when set_hooks is null.
     var bad_mock = MockBackend.init(std.testing.allocator);
     defer bad_mock.deinit();
     const c_vt = physics.cabi.vtableFor(MockBackend);
+    var missing_hooks_vt = c_vt.*;
+    missing_hooks_vt.set_hooks = null;
     try std.testing.expectError(
         error.IncompleteBackendVTable,
-        physics.cabi.attachPlugin(&svc.slot, 910, c_vt, &bad_mock),
+        physics.cabi.attachPlugin(&svc.slot, 910, &missing_hooks_vt, &bad_mock),
     );
 
-    // Attach valid C ABI backend without contact_hooks, test >256 hits in overlapSphere/raycastAll.
-    bad_mock.caps.contact_hooks = false;
+    // Attach valid C ABI backend with contact_hooks + set_hooks, test >256 hits in overlapSphere/raycastAll.
     try physics.cabi.attachPlugin(&svc.slot, 910, c_vt, &bad_mock);
     defer _ = physics.cabi.detachPlugin(&svc.slot, 910);
 
@@ -1139,20 +1140,22 @@ test "Phase 1-3: Capability requirements, shape assets, cylinder validation, and
     }));
     try physics.validation.validateShape(.{ .cylinder = .{ .radius = 0.5, .half_height = 1.0 } });
 
-    // Destroy shape bumps generation and invalidates old handle.
+    // Destroy shape fails while referenced, then succeeds once body/collider is destroyed.
+    try std.testing.expectError(error.ShapeInUse, svc.destroyShape(sh));
+    try svc.destroyBodyHandle(bh);
     try svc.destroyShape(sh);
     try std.testing.expectError(error.InvalidShapeHandle, svc.validateShapeHandle(sh));
 
     // Backend Extension Services + automatic cleanup on unregisterBackend.
     const DummyExt = struct { value: u32 = 123 };
     var ext = DummyExt{};
-    try svc.registerExtension("mock.custom", 700, &ext, @sizeOf(DummyExt));
-    try std.testing.expectError(error.ExtensionAlreadyRegistered, svc.registerExtension("mock.custom", 700, &ext, @sizeOf(DummyExt)));
-    const got = svc.getExtension(DummyExt, "mock.custom").?;
+    try svc.registerExtension(700, "mock.custom", 1, &ext, @sizeOf(DummyExt), null);
+    try std.testing.expectError(error.ExtensionAlreadyRegistered, svc.registerExtension(700, "mock.custom", 1, &ext, @sizeOf(DummyExt), null));
+    const got = svc.getExtension(DummyExt, "mock.custom", 1).?;
     try std.testing.expectEqual(@as(u32, 123), got.value);
 
     try svc.unregisterBackend(700);
-    try std.testing.expect(svc.getExtension(DummyExt, "mock.custom") == null);
+    try std.testing.expect(svc.getExtension(DummyExt, "mock.custom", 1) == null);
 }
 
 test "Phase 1-3: Joint sync, Sleeping/BodyEnabled sync, debug lines, and EventBus events" {
@@ -1345,3 +1348,380 @@ test "Phase 1-3: ZengyPhysicsApi C consumer API (engine.physics.c_api/1)" {
     try std.testing.expectEqual(ent_bits, overlap_hits[0].entity);
 }
 
+test "P0-01: C-ABI contact_hooks capability compatibility and marshaling" {
+    var mock = MockBackend.init(std.testing.allocator);
+    defer mock.deinit();
+
+    var svc = physics.PhysicsService.init(std.testing.allocator);
+    defer svc.deinit();
+    svc.bindSlot();
+
+    const vt = physics.cabi.vtableFor(MockBackend);
+    try std.testing.expect(physics.cabi.hasRequiredOps(vt, &mock));
+    try physics.cabi.attachPlugin(&svc.slot, 710, vt, &mock);
+    try std.testing.expect(svc.getCapabilities().contact_hooks);
+
+    const HookCtx = struct {
+        called: bool = false,
+        fn filter(raw: *anyopaque, _: engine.EntityHandle, _: engine.EntityHandle) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.called = true;
+            return false;
+        }
+    };
+    var hook_ctx = HookCtx{};
+    const hh = try svc.registerContactHook(800, .{
+        .filter_contact = HookCtx.filter,
+        .context = &hook_ctx,
+    });
+    defer svc.unregisterContactHook(hh) catch {};
+
+    try std.testing.expect(mock.hooks.filter_contact != null);
+    try std.testing.expect(mock.hooks.context != null);
+    try std.testing.expect(!mock.hooks.filter_contact.?(mock.hooks.context.?, .{ .index = 1, .generation = 0 }, .{ .index = 2, .generation = 0 }));
+    try std.testing.expect(hook_ctx.called);
+}
+
+test "P1-04: applyForceAtPoint and applyTorque multi-substep consistency" {
+    const ForceProbeBackend = struct {
+        force_at_point_calls: u32 = 0,
+        torque_calls: u32 = 0,
+        impulse_at_point_calls: u32 = 0,
+
+        fn cbCaps(_: *anyopaque) physics.BackendCapabilities {
+            return .{ .rigid_bodies = true, .point_forces = true };
+        }
+        fn cbCreateBody(_: *anyopaque, _: physics.BodyDesc) anyerror!u64 {
+            return 1;
+        }
+        fn cbDestroyBody(_: *anyopaque, _: u64) void {}
+        fn cbSetPose(_: *anyopaque, _: u64, _: physics.BodyPose) void {}
+        fn cbGetPose(_: *anyopaque, _: u64) ?physics.BodyPose {
+            return .{};
+        }
+        fn cbStep(_: *anyopaque, _: f32, _: [3]f32) anyerror!void {}
+        fn cbApplyForceAtPoint(ctx: *anyopaque, _: u64, _: [3]f32, _: [3]f32) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.force_at_point_calls += 1;
+        }
+        fn cbApplyImpulseAtPoint(ctx: *anyopaque, _: u64, _: [3]f32, _: [3]f32) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.impulse_at_point_calls += 1;
+        }
+        fn cbApplyTorque(ctx: *anyopaque, _: u64, _: [3]f32) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.torque_calls += 1;
+        }
+        fn cbGetPointVelocity(_: *anyopaque, _: u64, _: [3]f32) ?[3]f32 {
+            return .{ 0, 0, 0 };
+        }
+
+        const vtable_impl = physics.PhysicsBackendVTable{
+            .capabilities = cbCaps,
+            .create_body = cbCreateBody,
+            .destroy_body = cbDestroyBody,
+            .set_pose = cbSetPose,
+            .get_pose = cbGetPose,
+            .step = cbStep,
+            .apply_force_at_point = cbApplyForceAtPoint,
+            .apply_impulse_at_point = cbApplyImpulseAtPoint,
+            .apply_torque = cbApplyTorque,
+            .get_point_velocity = cbGetPointVelocity,
+        };
+    };
+
+    var probe = ForceProbeBackend{};
+    var svc = physics.PhysicsService.initWithConfig(std.testing.allocator, .{ .simulation_substeps = 4 });
+    defer svc.deinit();
+    try svc.registerBackend(711, &ForceProbeBackend.vtable_impl, &probe);
+
+    const bh = try svc.createBody(.{ .entity = .{ .index = 1, .generation = 0 } });
+    try svc.applyForceAtPointHandle(bh, .{ 10, 0, 0 }, .{ 0, 1, 0 });
+    try svc.applyTorqueHandle(bh, .{ 0, 5, 0 });
+    try svc.applyImpulseAtPointHandle(bh, .{ 2, 0, 0 }, .{ 0, 1, 0 });
+
+    try std.testing.expectEqual(@as(u32, 0), probe.force_at_point_calls);
+    try std.testing.expectEqual(@as(u32, 0), probe.torque_calls);
+    try std.testing.expectEqual(@as(u32, 1), probe.impulse_at_point_calls);
+
+    try svc.step(1.0 / 60.0);
+    try std.testing.expectEqual(@as(u32, 4), probe.force_at_point_calls);
+    try std.testing.expectEqual(@as(u32, 4), probe.torque_calls);
+    try std.testing.expectEqual(@as(u32, 1), probe.impulse_at_point_calls);
+
+    // Cleared after step.
+    try svc.step(1.0 / 60.0);
+    try std.testing.expectEqual(@as(u32, 4), probe.force_at_point_calls);
+    try std.testing.expectEqual(@as(u32, 4), probe.torque_calls);
+}
+
+test "P1-05 & P1-06: ShapeInUse ref-counting and stale shape handle rejection in spatial queries" {
+    const QueryShapeBackend = struct {
+        next_shape_id: u64 = 1,
+        next_body_id: u64 = 1,
+        next_col_id: u64 = 1,
+
+        fn cbCaps(_: *anyopaque) physics.BackendCapabilities {
+            return .{
+                .rigid_bodies = true,
+                .multiple_colliders = true,
+                .shape_assets = true,
+                .shape_cast = true,
+                .shape_cast_all = true,
+                .overlap = true,
+                .intersects = true,
+            };
+        }
+        fn cbCreateBody(ctx: *anyopaque, _: physics.BodyDesc) anyerror!u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const id = self.next_body_id;
+            self.next_body_id += 1;
+            return id;
+        }
+        fn cbDestroyBody(_: *anyopaque, _: u64) void {}
+        fn cbCreateCollider(ctx: *anyopaque, _: u64, _: physics.ColliderDesc) anyerror!u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const id = self.next_col_id;
+            self.next_col_id += 1;
+            return id;
+        }
+        fn cbDestroyCollider(_: *anyopaque, _: u64) void {}
+        fn cbUpdateCollider(_: *anyopaque, _: u64, _: physics.ColliderUpdate) anyerror!void {}
+        fn cbCreateShape(ctx: *anyopaque, _: physics.ShapeAssetDesc) anyerror!u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const id = self.next_shape_id;
+            self.next_shape_id += 1;
+            return id;
+        }
+        fn cbDestroyShape(_: *anyopaque, _: u64) void {}
+        fn cbSetPose(_: *anyopaque, _: u64, _: physics.BodyPose) void {}
+        fn cbGetPose(_: *anyopaque, _: u64) ?physics.BodyPose {
+            return .{};
+        }
+        fn cbStep(_: *anyopaque, _: f32, _: [3]f32) anyerror!void {}
+        fn cbShapeCast(_: *anyopaque, _: physics.ShapeCastDesc) ?physics.ShapeCastHit {
+            return null;
+        }
+        fn cbShapeCastAll(_: *anyopaque, _: physics.ShapeCastDesc, _: []physics.ShapeCastHit) physics.ShapeCastAllResult {
+            return .{ .count = 0, .truncated = false };
+        }
+        fn cbOverlapSphere(_: *anyopaque, _: [3]f32, _: f32, _: physics.QueryFilter, _: []physics.OverlapHit) physics.OverlapResult {
+            return .{ .count = 0, .truncated = false };
+        }
+        fn cbOverlapShape(_: *anyopaque, _: physics.OverlapShapeDesc, _: []physics.OverlapHit) physics.OverlapResult {
+            return .{ .count = 0, .truncated = false };
+        }
+        fn cbIntersects(_: *anyopaque, _: physics.ColliderShape, _: physics.ShapeTransform, _: physics.QueryFilter) bool {
+            return false;
+        }
+
+        const vtable_impl = physics.PhysicsBackendVTable{
+            .capabilities = cbCaps,
+            .create_body = cbCreateBody,
+            .destroy_body = cbDestroyBody,
+            .create_collider = cbCreateCollider,
+            .destroy_collider = cbDestroyCollider,
+            .update_collider = cbUpdateCollider,
+            .create_shape = cbCreateShape,
+            .destroy_shape = cbDestroyShape,
+            .set_pose = cbSetPose,
+            .get_pose = cbGetPose,
+            .step = cbStep,
+            .shape_cast = cbShapeCast,
+            .shape_cast_all = cbShapeCastAll,
+            .overlap_sphere = cbOverlapSphere,
+            .overlap_shape = cbOverlapShape,
+            .intersects = cbIntersects,
+        };
+    };
+
+    var backend = QueryShapeBackend{};
+    var svc = physics.PhysicsService.init(std.testing.allocator);
+    defer svc.deinit();
+    try svc.registerBackend(712, &QueryShapeBackend.vtable_impl, &backend);
+
+    const sh = try svc.createShape(.{ .convex_hull = .{ .points = &.{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } } } });
+    const ent = engine.EntityHandle{ .index = 10, .generation = 0 };
+    const bh = try svc.createBody(.{ .entity = ent });
+    const ch = try svc.createCollider(ent, bh, .{ .shape = .{ .asset = sh } });
+
+    try std.testing.expectError(error.ShapeInUse, svc.destroyShape(sh));
+
+    // Replacing collider shape with a primitive releases the shape reference.
+    try svc.updateColliderHandle(ch, .{ .shape = .{ .sphere = .{ .radius = 0.5 } } });
+    try svc.destroyShape(sh);
+
+    // Stale handle must be rejected by spatial queries.
+    try std.testing.expectError(error.InvalidShapeHandle, svc.shapeCast(.{
+        .shape = .{ .asset = sh },
+        .origin = .{ 0, 0, 0 },
+        .direction = .{ 0, -1, 0 },
+        .max_distance = 10.0,
+    }));
+    var cast_hits: [4]physics.ShapeCastHit = undefined;
+    try std.testing.expectError(error.InvalidShapeHandle, svc.shapeCastAll(.{
+        .shape = .{ .asset = sh },
+        .origin = .{ 0, 0, 0 },
+        .direction = .{ 0, -1, 0 },
+        .max_distance = 10.0,
+    }, &cast_hits));
+    var ov_hits: [4]physics.OverlapHit = undefined;
+    try std.testing.expectError(error.InvalidShapeHandle, svc.overlapShape(.{
+        .shape = .{ .asset = sh },
+        .position = .{ 0, 0, 0 },
+    }, &ov_hits));
+    try std.testing.expectError(error.InvalidShapeHandle, svc.intersects(.{ .asset = sh }, .{}, .{}));
+}
+
+test "P1-08: Joint endpoint change rebuilds joint and updates handle" {
+    var mock = MockBackend.init(std.testing.allocator);
+    defer mock.deinit();
+    mock.caps.joints = true;
+
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+    try app.registerModule(physics.module());
+    try app.initialize();
+
+    const svc = app.resources.get(physics.PhysicsService).?;
+    try svc.registerBackend(713, MockBackend.vtable(), &mock);
+    defer svc.unregisterBackend(713) catch {};
+
+    const a = try app.world.spawn();
+    try app.world.set(a, LocalTransform3D, .{ .translation = .{ 0, 0, 0 } });
+    try app.world.set(a, physics.RigidBody, .{ .body_type = .dynamic });
+    try app.world.set(a, physics.Collider, .{ .shape = .{ .sphere = .{ .radius = 0.5 } } });
+
+    const b = try app.world.spawn();
+    try app.world.set(b, LocalTransform3D, .{ .translation = .{ 2, 0, 0 } });
+    try app.world.set(b, physics.RigidBody, .{ .body_type = .dynamic });
+    try app.world.set(b, physics.Collider, .{ .shape = .{ .sphere = .{ .radius = 0.5 } } });
+
+    const c = try app.world.spawn();
+    try app.world.set(c, LocalTransform3D, .{ .translation = .{ 4, 0, 0 } });
+    try app.world.set(c, physics.RigidBody, .{ .body_type = .dynamic });
+    try app.world.set(c, physics.Collider, .{ .shape = .{ .sphere = .{ .radius = 0.5 } } });
+
+    const je = try app.world.spawn();
+    try app.world.set(je, physics.Joint, .{
+        .body_a = a,
+        .body_b = b,
+        .kind = .{ .fixed = .{} },
+    });
+    try app.tickFixed();
+
+    const old_jh = app.world.getConst(je, physics.PhysicsJointHandle).?.*;
+    try std.testing.expectEqual(@as(usize, 1), mock.joints.count());
+    const c_body_id = svc.bodyIdFor(c).?;
+
+    // Reassign endpoint body_b from b to c.
+    app.world.get(je, physics.Joint).?.body_b = c;
+    try app.tickFixed();
+
+    const new_jh = app.world.getConst(je, physics.PhysicsJointHandle).?.*;
+    try std.testing.expect(new_jh.id != old_jh.id);
+    try std.testing.expectError(error.InvalidJointHandle, svc.validateJointHandle(old_jh));
+    try std.testing.expectEqual(@as(usize, 1), mock.joints.count());
+    try std.testing.expectEqual(c_body_id, svc.joint_bodies.get(new_jh.id).?.body_b);
+}
+
+test "P1-11: registerExtension owner, version, deinit_fn, and epoch enforcement" {
+    var mock = MockBackend.init(std.testing.allocator);
+    defer mock.deinit();
+
+    var svc = physics.PhysicsService.init(std.testing.allocator);
+    defer svc.deinit();
+
+    const Ext = struct {
+        val: u32 = 42,
+        deinit_called: *bool,
+        fn deinitCb(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.deinit_called.* = true;
+        }
+    };
+    var deinit_called = false;
+    var ext = Ext{ .deinit_called = &deinit_called };
+
+    // Must have an active backend with matching owner_id.
+    try std.testing.expectError(error.InvalidBackendOwner, svc.registerExtension(714, "ext.test", 1, &ext, @sizeOf(Ext), Ext.deinitCb));
+
+    try svc.registerBackend(714, MockBackend.vtable(), &mock);
+    try std.testing.expectError(error.InvalidBackendOwner, svc.registerExtension(999, "ext.test", 1, &ext, @sizeOf(Ext), Ext.deinitCb));
+
+    const epoch_before = svc.extension_epoch;
+    try svc.registerExtension(714, "ext.test", 2, &ext, @sizeOf(Ext), Ext.deinitCb);
+    try std.testing.expectEqual(epoch_before + 1, svc.extension_epoch);
+
+    // Version mismatch returns null; matching version returns pointer.
+    try std.testing.expect(svc.getExtension(Ext, "ext.test", 1) == null);
+    try std.testing.expectEqual(@as(u32, 42), svc.getExtension(Ext, "ext.test", 2).?.val);
+
+    try svc.unregisterBackend(714);
+    try std.testing.expect(deinit_called);
+    try std.testing.expectEqual(epoch_before + 2, svc.extension_epoch);
+    try std.testing.expect(svc.getExtension(Ext, "ext.test", 2) == null);
+}
+
+test "P1-12 & P2: cApiSetPose / cApiSetVelocity ECS sync and tristate raycast" {
+    var mock = MockBackend.init(std.testing.allocator);
+    defer mock.deinit();
+    mock.caps.raycast = true;
+
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+    try app.registerModule(physics.module());
+    try app.initialize();
+
+    const svc = app.resources.get(physics.PhysicsService).?;
+    try svc.registerBackend(715, MockBackend.vtable(), &mock);
+    defer svc.unregisterBackend(715) catch {};
+
+    const c_api = try app.services.getTyped(physics.cabi.ZengyPhysicsApi, physics.cabi.C_API_CAPABILITY, 1);
+
+    const e = try app.world.spawn();
+    try app.world.set(e, LocalTransform3D, .{ .translation = .{ 0, 5, 0 } });
+    try app.world.set(e, physics.RigidBody, .{ .body_type = .dynamic });
+    try app.world.set(e, physics.Collider, .{ .shape = .{ .sphere = .{ .radius = 0.5 } } });
+    try app.world.set(e, physics.Velocity, .{ .linear = .{ 0, 0, 0 } });
+    try app.world.set(e, physics.PhysicsInterpolation, .{});
+    try app.tickFixed();
+
+    const ent_bits: u64 = @bitCast(e);
+    const new_pose = physics.cabi.Transform{ .pos = .{ 10, 20, 30 }, .rot = .{ 0, 0, 0, 1 } };
+    const new_vel = physics.cabi.Velocity{ .linear = .{ 7, 0, 0 }, .angular = .{ 0, 0, 0 } };
+    try std.testing.expectEqual(physics.cabi.OK, c_api.set_pose.?(c_api.context, ent_bits, &new_pose));
+    try std.testing.expectEqual(physics.cabi.OK, c_api.set_velocity.?(c_api.context, ent_bits, &new_vel));
+
+    // ECS components are immediately synchronized, so sync_in on the next tick preserves C-API values.
+    try app.tickFixed();
+    var out_vel: physics.cabi.Velocity = undefined;
+    try std.testing.expect(c_api.get_velocity.?(c_api.context, ent_bits, &out_vel));
+    try std.testing.expectApproxEqAbs(@as(f32, 7.0), out_vel.linear[0], 0.01);
+    const lxf = app.world.getConst(e, LocalTransform3D).?;
+    try std.testing.expect(lxf.translation[0] > 10.0);
+
+    // Tristate raycast: 0 = hit, 1 = miss, < 0 = error.
+    var hit: physics.cabi.RaycastHit = undefined;
+    const miss_ray = physics.cabi.RaycastDesc{
+        .origin = .{ -100, 100, -100 },
+        .direction = .{ 0, 1, 0 },
+        .max_distance = 10.0,
+        .exclude_entity = 0,
+        .has_exclude = 0,
+        .include_sensors = 0,
+        .layers = 0xFFFF_FFFF,
+    };
+    try std.testing.expectEqual(physics.cabi.QUERY_MISS, c_api.raycast.?(c_api.context, &miss_ray, &hit));
+
+    const bad_ray = physics.cabi.RaycastDesc{
+        .origin = .{ 0, 0, 0 },
+        .direction = .{ 0, 0, 0 },
+        .max_distance = 10.0,
+        .exclude_entity = 0,
+        .has_exclude = 0,
+        .include_sensors = 0,
+        .layers = 0xFFFF_FFFF,
+    };
+    try std.testing.expect(c_api.raycast.?(c_api.context, &bad_ray, &hit) < 0);
+}

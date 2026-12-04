@@ -93,7 +93,7 @@ fn pluginLoad(host: *const AEHostApi, out_state: *?*anyopaque) callconv(.c) i32 
     };
 
     if (host.log) |log_fn| {
-        log_fn(host.host_context, 1, AEStringView.fromSlice("official.physics.jolt attached to engine.physics.backend/4"));
+        log_fn(host.host_context, 1, AEStringView.fromSlice("official.physics.jolt attached to engine.physics.backend/5"));
     }
 
     out_state.* = st;

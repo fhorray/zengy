@@ -23,7 +23,7 @@ typedef struct ZengyPhysicsApi {
     uint32_t abi_version;
     uint32_t struct_size;
     void *context;
-    bool (*raycast)(void *ctx, const ZengyPhysicsRaycastDesc *desc, ZengyPhysicsRaycastHit *out);
+    int32_t (*raycast)(void *ctx, const ZengyPhysicsRaycastDesc *desc, ZengyPhysicsRaycastHit *out);
     int32_t (*raycast_all)(
         void *ctx,
         const ZengyPhysicsRaycastDesc *desc,
@@ -32,7 +32,7 @@ typedef struct ZengyPhysicsApi {
         size_t *out_count,
         bool *out_truncated
     );
-    bool (*shape_cast)(void *ctx, const ZengyPhysicsShapeCastDesc *desc, ZengyPhysicsShapeCastHit *out);
+    int32_t (*shape_cast)(void *ctx, const ZengyPhysicsShapeCastDesc *desc, ZengyPhysicsShapeCastHit *out);
     int32_t (*overlap_sphere)(
         void *ctx,
         const float center[3],

@@ -885,7 +885,7 @@ test "JoltBackend CharacterVirtual extension service lifecycle, ground detection
     defer svc.deinit();
     try jolt.attachTo(&svc);
 
-    const ext = svc.getExtension(physics_jolt.CharacterExtension, physics_jolt.CHARACTER_EXTENSION_NAME).?;
+    const ext = svc.getExtension(physics_jolt.CharacterExtension, physics_jolt.CHARACTER_EXTENSION_NAME, physics_jolt.CHARACTER_EXTENSION_VERSION).?;
     try std.testing.expectEqual(physics_jolt.CHARACTER_EXTENSION_VERSION, ext.version);
 
     // Floor + 0.25m step
@@ -914,17 +914,389 @@ test "JoltBackend CharacterVirtual extension service lifecycle, ground detection
     // Fall onto floor and walk forward up the 0.25m step
     for (0..60) |_| {
         ch.setLinearVelocity(.{ 0, -2.0, -3.0 });
-        ch.update(1.0 / 60.0, .{ 0, -9.81, 0 }, .{});
+        try ch.update(1.0 / 60.0, .{ 0, -9.81, 0 }, .{});
     }
     try std.testing.expect(ch.isSupported());
     try std.testing.expect(ch.getPosition()[1] > 0.2);
     try std.testing.expect(ch.getContactCount() >= 1);
 
     // Crouch (resize capsule smaller)
-    try std.testing.expect(ch.setShape(.{ .capsule = .{ .radius = 0.35, .half_height = 0.25 } }, 0.05));
+    try std.testing.expect(try ch.setShape(.{ .capsule = .{ .radius = 0.35, .half_height = 0.25 } }, 0.05));
 
     // Unregister backend cleans up extension automatically
     try svc.unregisterBackend(physics_jolt.MODULE_OWNER_ID);
-    try std.testing.expect(svc.getExtension(physics_jolt.CharacterExtension, physics_jolt.CHARACTER_EXTENSION_NAME) == null);
+    try std.testing.expect(svc.getExtension(physics_jolt.CharacterExtension, physics_jolt.CHARACTER_EXTENSION_NAME, physics_jolt.CHARACTER_EXTENSION_VERSION) == null);
+}
+
+test "P0-01: C-ABI plugin vtable attaches to engine.physics.backend/5 with contact_hooks and set_hooks" {
+    var jolt = try physics_jolt.JoltBackend.init();
+    defer jolt.deinit();
+
+    var svc = physics.PhysicsService.init(std.testing.allocator);
+    defer svc.deinit();
+
+    const vt = physics.cabi.vtableFor(physics_jolt.JoltBackend);
+    try std.testing.expect(vt.set_hooks != null);
+    try std.testing.expect(jolt.capabilities().contact_hooks);
+
+    try physics.cabi.attachPlugin(&svc.slot, physics_jolt.MODULE_OWNER_ID, vt, &jolt);
+    try std.testing.expect(svc.hasBackend());
+    try std.testing.expect(physics.cabi.detachPlugin(&svc.slot, physics_jolt.MODULE_OWNER_ID));
+}
+
+test "P0-02: JoltCharacterController safe deinit and update after JoltBackend.deinit" {
+    var jolt = try physics_jolt.JoltBackend.init();
+    var ch = try jolt.createCharacter(.{
+        .shape = .{ .capsule = .{ .radius = 0.35, .half_height = 0.55 } },
+        .position = .{ 0, 1.0, 0 },
+        .entity = .{ .index = 801, .generation = 1 },
+    });
+
+    // Destroy backend before controller
+    jolt.deinit();
+
+    try std.testing.expectError(error.MissingPhysicsBackend, ch.update(1.0 / 60.0, .{ 0, -9.81, 0 }, .{}));
+    try std.testing.expectError(error.MissingPhysicsBackend, ch.setShape(.{ .sphere = .{ .radius = 0.4 } }, 0.05));
+    try std.testing.expect(!ch.isSupported());
+    try std.testing.expectEqual(@as(usize, 0), ch.getContactCount());
+    // Must be a safe no-op
+    ch.deinit();
+}
+
+test "P1-01: Compound body with 2 colliders on different collision layers (one collides, one passes through)" {
+    var jolt = try physics_jolt.JoltBackend.init();
+    defer jolt.deinit();
+
+    var svc = physics.PhysicsService.init(std.testing.allocator);
+    defer svc.deinit();
+    try jolt.attachTo(&svc);
+
+    // Static compound floor with 2 boxes on different layers:
+    // Left pad at x = -3 on layer 0b0010 (does NOT collide with 0b0001 balls)
+    // Right pad at x = +3 on layer 0b0001 (DOES collide with 0b0001 balls)
+    const floor_ent = engine.EntityHandle{ .index = 901, .generation = 1 };
+    const floor_body = try svc.createBody(.{
+        .entity = floor_ent,
+        .pose = .{ .pos = .{ 0, 0, 0 } },
+        .body = .{ .body_type = .static },
+    });
+    _ = try svc.createCollider(.{ .index = 902, .generation = 1 }, floor_body, .{
+        .entity = .{ .index = 902, .generation = 1 },
+        .shape = .{ .box = .{ .half_x = 1.5, .half_y = 0.5, .half_z = 1.5 } },
+        .local_translation = .{ -3.0, 0, 0 },
+        .layers = .{ .memberships = 0b0010, .filters = 0b0010 },
+    });
+    _ = try svc.createCollider(.{ .index = 903, .generation = 1 }, floor_body, .{
+        .entity = .{ .index = 903, .generation = 1 },
+        .shape = .{ .box = .{ .half_x = 1.5, .half_y = 0.5, .half_z = 1.5 } },
+        .local_translation = .{ 3.0, 0, 0 },
+        .layers = .{ .memberships = 0b0001, .filters = 0b0001 },
+    });
+
+    const ball_left = try svc.createBody(.{
+        .entity = .{ .index = 904, .generation = 1 },
+        .pose = .{ .pos = .{ -3.0, 2.0, 0 } },
+        .body = .{ .body_type = .dynamic },
+        .initial_collider = .{
+            .shape = .{ .sphere = .{ .radius = 0.5 } },
+            .layers = .{ .memberships = 0b0001, .filters = 0b0001 },
+        },
+    });
+    const ball_right = try svc.createBody(.{
+        .entity = .{ .index = 905, .generation = 1 },
+        .pose = .{ .pos = .{ 3.0, 2.0, 0 } },
+        .body = .{ .body_type = .dynamic },
+        .initial_collider = .{
+            .shape = .{ .sphere = .{ .radius = 0.5 } },
+            .layers = .{ .memberships = 0b0001, .filters = 0b0001 },
+        },
+    });
+
+    for (0..90) |_| try svc.step(1.0 / 60.0);
+
+    const pos_left = (try svc.getPoseHandle(ball_left)).?.pos;
+    const pos_right = (try svc.getPoseHandle(ball_right)).?.pos;
+    try std.testing.expect(pos_left[1] < -1.0);
+    try std.testing.expect(pos_right[1] > 0.7 and pos_right[1] < 1.3);
+}
+
+test "P1-02: setBodyEnabled(false) disables auxiliary sensors too" {
+    var jolt = try physics_jolt.JoltBackend.init();
+    defer jolt.deinit();
+
+    var svc = physics.PhysicsService.init(std.testing.allocator);
+    defer svc.deinit();
+    try jolt.attachTo(&svc);
+
+    const parent_ent = engine.EntityHandle{ .index = 910, .generation = 1 };
+    const sensor_ent = engine.EntityHandle{ .index = 911, .generation = 1 };
+    const body_h = try svc.createBody(.{
+        .entity = parent_ent,
+        .pose = .{ .pos = .{ 0, 0, 0 } },
+        .body = .{ .body_type = .kinematic },
+    });
+    _ = try svc.createCollider(sensor_ent, body_h, .{
+        .entity = sensor_ent,
+        .shape = .{ .box = .{ .half_x = 1.0, .half_y = 1.0, .half_z = 1.0 } },
+        .is_sensor = true,
+    });
+
+    // Initially sensor is hit by raycast with include_sensors = true
+    const hit_before = try svc.raycast(.{
+        .origin = .{ 0, 5, 0 },
+        .direction = .{ 0, -1, 0 },
+        .max_distance = 10.0,
+        .filter = .{ .include_sensors = true },
+    });
+    try std.testing.expect(hit_before != null);
+    try std.testing.expectEqual(sensor_ent, hit_before.?.collider_entity);
+
+    // Disable body -> auxiliary sensor is also removed from simulation
+    try svc.setBodyEnabledHandle(body_h, false);
+    const hit_disabled = try svc.raycast(.{
+        .origin = .{ 0, 5, 0 },
+        .direction = .{ 0, -1, 0 },
+        .max_distance = 10.0,
+        .filter = .{ .include_sensors = true },
+    });
+    try std.testing.expect(hit_disabled == null);
+
+    // Re-enable body -> auxiliary sensor is re-added
+    try svc.setBodyEnabledHandle(body_h, true);
+    const hit_reenabled = try svc.raycast(.{
+        .origin = .{ 0, 5, 0 },
+        .direction = .{ 0, -1, 0 },
+        .max_distance = 10.0,
+        .filter = .{ .include_sensors = true },
+    });
+    try std.testing.expect(hit_reenabled != null);
+    try std.testing.expectEqual(sensor_ent, hit_reenabled.?.collider_entity);
+}
+
+test "P1-03: Fast-moving dynamic body with auxiliary sensor detects sensor entry on the same step" {
+    var jolt = try physics_jolt.JoltBackend.init();
+    defer jolt.deinit();
+
+    var svc = physics.PhysicsService.init(std.testing.allocator);
+    defer svc.deinit();
+    try jolt.attachTo(&svc);
+
+    // Static target box at x = 1.0
+    const target_ent = engine.EntityHandle{ .index = 920, .generation = 1 };
+    _ = try svc.createBody(.{
+        .entity = target_ent,
+        .pose = .{ .pos = .{ 1.0, 0, 0 } },
+        .body = .{ .body_type = .static },
+        .initial_collider = .{ .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } } },
+    });
+
+    // Dynamic body at x = 0.0 with an auxiliary sensor collider, moving at vx = 60 m/s
+    // In 1 step of 1/60s it reaches x = 1.0 (overlapping the target).
+    const mover_ent = engine.EntityHandle{ .index = 921, .generation = 1 };
+    const sensor_col_ent = engine.EntityHandle{ .index = 922, .generation = 1 };
+    const mover_h = try svc.createBody(.{
+        .entity = mover_ent,
+        .pose = .{ .pos = .{ 0, 0, 0 } },
+        .body = .{ .body_type = .dynamic },
+        .gravity_scale = .{ .scale = 0.0 },
+        .initial_collider = .{
+            .shape = .{ .sphere = .{ .radius = 0.1 } },
+            .layers = .{ .memberships = 0b0010, .filters = 0b0010 },
+        },
+    });
+    _ = try svc.createCollider(sensor_col_ent, mover_h, .{
+        .entity = sensor_col_ent,
+        .shape = .{ .sphere = .{ .radius = 0.3 } },
+        .is_sensor = true,
+        .layers = .{ .memberships = 0b0001, .filters = 0b0001 },
+    });
+    try svc.setVelocityHandle(mover_h, .{ .linear = .{ 60.0, 0, 0 } });
+    _ = svc.clearEvents();
+
+    // Single step (dt = 1/30s -> 2 substeps) must detect sensor entry on the same step
+    try svc.step(1.0 / 30.0);
+
+    var events_buf: [32]physics.CollisionEvent = undefined;
+    const n = svc.drainEvents(&events_buf);
+    var saw_sensor_enter = false;
+    for (events_buf[0..n]) |ev| {
+        if (ev.kind == .contact and ev.phase == .started and ev.is_sensor) {
+            saw_sensor_enter = true;
+        }
+    }
+    try std.testing.expect(saw_sensor_enter);
+}
+
+test "P1-10: Compound body with 2 colliders having different PhysicsMaterial restitution" {
+    var jolt = try physics_jolt.JoltBackend.init();
+    defer jolt.deinit();
+
+    var svc = physics.PhysicsService.init(std.testing.allocator);
+    defer svc.deinit();
+    try jolt.attachTo(&svc);
+
+    const floor_ent = engine.EntityHandle{ .index = 930, .generation = 1 };
+    const floor_body = try svc.createBody(.{
+        .entity = floor_ent,
+        .pose = .{ .pos = .{ 0, 0, 0 } },
+        .body = .{ .body_type = .static },
+    });
+    // Left pad: zero restitution
+    _ = try svc.createCollider(.{ .index = 931, .generation = 1 }, floor_body, .{
+        .entity = .{ .index = 931, .generation = 1 },
+        .shape = .{ .box = .{ .half_x = 2.0, .half_y = 0.5, .half_z = 2.0 } },
+        .local_translation = .{ -4.0, 0, 0 },
+        .material = .{ .friction = 0.5, .restitution = 0.0 },
+    });
+    // Right pad: high restitution
+    _ = try svc.createCollider(.{ .index = 932, .generation = 1 }, floor_body, .{
+        .entity = .{ .index = 932, .generation = 1 },
+        .shape = .{ .box = .{ .half_x = 2.0, .half_y = 0.5, .half_z = 2.0 } },
+        .local_translation = .{ 4.0, 0, 0 },
+        .material = .{ .friction = 0.5, .restitution = 0.95 },
+    });
+
+    const ball_left = try svc.createBody(.{
+        .entity = .{ .index = 933, .generation = 1 },
+        .pose = .{ .pos = .{ -4.0, 4.0, 0 } },
+        .body = .{ .body_type = .dynamic },
+        .initial_collider = .{
+            .shape = .{ .sphere = .{ .radius = 0.5 } },
+            .material = .{ .friction = 0.5, .restitution = 0.0 },
+        },
+    });
+    const ball_right = try svc.createBody(.{
+        .entity = .{ .index = 934, .generation = 1 },
+        .pose = .{ .pos = .{ 4.0, 4.0, 0 } },
+        .body = .{ .body_type = .dynamic },
+        .initial_collider = .{
+            .shape = .{ .sphere = .{ .radius = 0.5 } },
+            .material = .{ .friction = 0.5, .restitution = 0.0 },
+        },
+    });
+
+    var max_y_after_bounce_left: f32 = 0.0;
+    var max_y_after_bounce_right: f32 = 0.0;
+    var left_hit_bottom = false;
+    var right_hit_bottom = false;
+    for (0..90) |_| {
+        try svc.step(1.0 / 60.0);
+        const yl = (try svc.getPoseHandle(ball_left)).?.pos[1];
+        const yr = (try svc.getPoseHandle(ball_right)).?.pos[1];
+        if (yl < 1.2) left_hit_bottom = true;
+        if (yr < 1.2) right_hit_bottom = true;
+        if (left_hit_bottom and yl > max_y_after_bounce_left) max_y_after_bounce_left = yl;
+        if (right_hit_bottom and yr > max_y_after_bounce_right) max_y_after_bounce_right = yr;
+    }
+
+    try std.testing.expect(left_hit_bottom and right_hit_bottom);
+    try std.testing.expect(max_y_after_bounce_right > max_y_after_bounce_left + 1.0);
+}
+
+test "P1-05, P1-07, P1-09: ShapeRefC retention, transactional updateCollider, and transactional updateJoint" {
+    var jolt = try physics_jolt.JoltBackend.init();
+    defer jolt.deinit();
+
+    var svc = physics.PhysicsService.init(std.testing.allocator);
+    defer svc.deinit();
+    try jolt.attachTo(&svc);
+
+    // P1-05: Destroy shape asset after creating collider, then add another collider (triggers compound rebuild)
+    const hull_pts = [_][3]f32{
+        .{ -0.5, -0.5, -0.5 }, .{ 0.5, -0.5, -0.5 }, .{ 0.5, 0.5, -0.5 }, .{ -0.5, 0.5, -0.5 },
+        .{ -0.5, -0.5, 0.5 },  .{ 0.5, -0.5, 0.5 },  .{ 0.5, 0.5, 0.5 },  .{ -0.5, 0.5, 0.5 },
+    };
+    const hull_h = try svc.createShape(.{ .convex_hull = .{ .points = &hull_pts } });
+
+    const body_ent = engine.EntityHandle{ .index = 940, .generation = 1 };
+    const body_h = try svc.createBody(.{
+        .entity = body_ent,
+        .pose = .{ .pos = .{ 0, 0, 0 } },
+        .body = .{ .body_type = .static },
+    });
+    const col1 = try svc.createCollider(.{ .index = 941, .generation = 1 }, body_h, .{
+        .entity = .{ .index = 941, .generation = 1 },
+        .shape = .{ .asset = hull_h },
+    });
+    // Destroy shape asset in Jolt directly; ColliderRecord retains ShapeRefC
+    jolt.destroyShape(hull_h.id);
+    // Adding second collider rebuilds compound shape and must still keep col1 intact
+    _ = try svc.createCollider(.{ .index = 942, .generation = 1 }, body_h, .{
+        .entity = .{ .index = 942, .generation = 1 },
+        .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } },
+        .local_translation = .{ 3.0, 0, 0 },
+    });
+    try std.testing.expect((try svc.raycast(.{ .origin = .{ 0, 5, 0 }, .direction = .{ 0, -1, 0 }, .max_distance = 10 })) != null);
+
+    // P1-07: Transactional updateCollider failure leaves old collider intact
+    try std.testing.expectError(error.BackendFailed, jolt.updateCollider(col1.id, .{
+        .shape = .{ .asset = .{ .id = 999_999 } },
+    }));
+    try std.testing.expect((try svc.raycast(.{ .origin = .{ 0, 5, 0 }, .direction = .{ 0, -1, 0 }, .max_distance = 10 })) != null);
+
+    // P1-09: Transactional updateJoint preserves old constraint on failure
+    const e_anchor = engine.EntityHandle{ .index = 943, .generation = 1 };
+    _ = try svc.createBody(.{
+        .entity = e_anchor,
+        .pose = .{ .pos = .{ 10, 10, 0 } },
+        .body = .{ .body_type = .static },
+        .initial_collider = .{ .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } } },
+    });
+    const e_bob = engine.EntityHandle{ .index = 944, .generation = 1 };
+    const bob_h = try svc.createBody(.{
+        .entity = e_bob,
+        .pose = .{ .pos = .{ 10, 8, 0 } },
+        .body = .{ .body_type = .dynamic },
+        .initial_collider = .{ .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } } },
+    });
+    const jh = try svc.createJoint(.{ .index = 945, .generation = 1 }, .{
+        .body_a = e_anchor,
+        .body_b = e_bob,
+        .kind = .{ .distance = .{ .min_distance = 2.0, .max_distance = 2.0 } },
+    });
+
+    const CJointDesc = extern struct {
+        kind: u8 = 99, // invalid kind -> build_constraint returns nullptr
+        collide_connected: bool = false,
+        has_break_force: bool = false,
+        break_force: f32 = 0,
+        has_break_torque: bool = false,
+        break_torque: f32 = 0,
+        anchor_a: [3]f32 = .{ 0, 0, 0 },
+        anchor_b: [3]f32 = .{ 0, 0, 0 },
+        rot_a: [4]f32 = .{ 0, 0, 0, 1 },
+        rot_b: [4]f32 = .{ 0, 0, 0, 1 },
+        axis_a: [3]f32 = .{ 0, 1, 0 },
+        axis_b: [3]f32 = .{ 0, 1, 0 },
+        has_limits: bool = false,
+        limit_min: f32 = 0,
+        limit_max: f32 = 0,
+        limit_stiffness: f32 = 0,
+        limit_damping: f32 = 0,
+        has_motor: bool = false,
+        motor_enabled: bool = false,
+        motor_target_velocity: f32 = 0,
+        motor_target_position: f32 = 0,
+        motor_max_force: f32 = 0,
+        motor_stiffness: f32 = 0,
+        motor_damping: f32 = 0,
+        has_cone_limit: bool = false,
+        cone_limit_angle: f32 = 0,
+        min_distance: f32 = 0,
+        max_distance: f32 = 0,
+        distance_stiffness: f32 = 0,
+        distance_damping: f32 = 0,
+    };
+    const c_update_joint = struct {
+        extern "c" fn jolt_world_update_joint(world: *anyopaque, joint_id: u64, desc: *const CJointDesc) bool;
+    }.jolt_world_update_joint;
+
+    const bad_desc = CJointDesc{};
+    try std.testing.expect(!c_update_joint(jolt.world, jh.id, &bad_desc));
+
+    // Old constraint must still be active and hold bob near y = 8.0 under gravity
+    for (0..30) |_| try svc.step(1.0 / 60.0);
+    const bob_pos = (try svc.getPoseHandle(bob_h)).?.pos;
+    try std.testing.expect(bob_pos[1] > 7.5);
 }
 

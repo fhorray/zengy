@@ -96,6 +96,8 @@ pub const PhysicsError = error{
     InvalidColliderHandle,
     /// The supplied shape asset handle is zero, invalid, or belongs to a previous backend epoch.
     InvalidShapeHandle,
+    /// Attempted to destroy a shape asset that is still referenced by one or more live colliders or bodies.
+    ShapeInUse,
     /// The supplied joint handle is zero, invalid, or belongs to a previous backend epoch.
     InvalidJointHandle,
     /// An exclusive backend is already registered; unregister or explicitly replace it first.

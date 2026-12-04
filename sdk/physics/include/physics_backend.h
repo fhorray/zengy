@@ -28,7 +28,7 @@ typedef struct ZengyPhysicsBackend {
     void (*update_body)(void *ctx, uint64_t body_id, const ZengyPhysicsBodyUpdate *update);
     int32_t (*create_collider)(void *ctx, uint64_t body_id, const ZengyPhysicsColliderDesc *desc, uint64_t *out_id);
     void (*destroy_collider)(void *ctx, uint64_t collider_id);
-    void (*update_collider)(void *ctx, uint64_t collider_id, const ZengyPhysicsColliderUpdate *update);
+    int32_t (*update_collider)(void *ctx, uint64_t collider_id, const ZengyPhysicsColliderUpdate *update);
     int32_t (*create_shape)(void *ctx, const ZengyPhysicsShapeAssetDesc *desc, uint64_t *out_id);
     void (*destroy_shape)(void *ctx, uint64_t shape_id);
     void (*set_pose)(void *ctx, uint64_t body_id, const ZengyPhysicsTransform *xf);
@@ -135,6 +135,7 @@ typedef struct ZengyPhysicsBackend {
     size_t (*drain_events)(void *ctx, ZengyPhysicsCollisionEvent *out_events, size_t out_cap);
     size_t (*clear_events)(void *ctx);
     size_t (*debug_draw)(void *ctx, ZengyPhysicsDebugLine *out_lines, size_t out_cap);
+    void (*set_hooks)(void *ctx, const ZengyPhysicsHooks *hooks);
 } ZengyPhysicsBackend;
 
 /**

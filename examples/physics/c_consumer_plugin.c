@@ -99,7 +99,7 @@ static AEStatus plugin_start(void *raw_state) {
     };
     ZengyPhysicsRaycastHit hit;
     memset(&hit, 0, sizeof(hit));
-    if (phys->raycast(phys->context, &ray, &hit)) {
+    if (phys->raycast(phys->context, &ray, &hit) == ZENGY_PHYSICS_OK) {
         state->last_hit_entity = hit.entity;
         ZengyPhysicsTransform xf;
         memset(&xf, 0, sizeof(xf));

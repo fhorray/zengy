@@ -210,6 +210,7 @@ struct ColliderRecord {
     uint64_t body_handle = 0;
     uint64_t collider_entity = 0;
     JoltShapeDesc shape_desc{};
+    ShapeRefC shape_ref;
     float local_pos[3]{0, 0, 0};
     float local_rot[4]{0, 0, 0, 1};
     float friction = 0.5f;
@@ -392,7 +393,7 @@ void rebuild_body_solid_shape_locked(JoltWorld *world, BodyRecord &rec) {
         auto cit = world->colliders.find(cid);
         if (cit != world->colliders.end()) {
             const ColliderRecord &crec = cit->second;
-            ShapeRefC s = build_jolt_shape(world, crec.shape_desc);
+            ShapeRefC s = crec.shape_ref ? crec.shape_ref : build_jolt_shape(world, crec.shape_desc);
             if (s) {
                 s = wrap_local_transform(s, crec.local_pos, crec.local_rot);
                 bi.SetShape(rec.body_id, s, false, rec.body_type == 1 ? EActivation::DontActivate : EActivation::Activate);
@@ -418,7 +419,7 @@ void rebuild_body_solid_shape_locked(JoltWorld *world, BodyRecord &rec) {
         auto cit = world->colliders.find(cid);
         if (cit == world->colliders.end()) continue;
         const ColliderRecord &crec = cit->second;
-        ShapeRefC s = build_jolt_shape(world, crec.shape_desc);
+        ShapeRefC s = crec.shape_ref ? crec.shape_ref : build_jolt_shape(world, crec.shape_desc);
         if (!s) continue;
         if (first) {
             first_friction = crec.friction;
@@ -452,10 +453,50 @@ void sync_aux_sensor_pose_locked(JoltWorld *world, const BodyRecord &rec, RVec3A
         auto cit = world->colliders.find(cid);
         if (cit == world->colliders.end()) continue;
         const ColliderRecord &crec = cit->second;
-        if (crec.aux_sensor_body_id.IsInvalid()) continue;
+        if (crec.aux_sensor_body_id.IsInvalid() || !bi.IsAdded(crec.aux_sensor_body_id)) continue;
         RVec3 world_pos = parent_pos + RVec3(parent_rot * to_vec3(crec.local_pos));
         Quat world_rot = parent_rot * normalize_quat(crec.local_rot);
-        bi.SetPositionAndRotation(crec.aux_sensor_body_id, world_pos, world_rot, EActivation::Activate);
+        bi.SetPositionAndRotation(
+            crec.aux_sensor_body_id,
+            world_pos,
+            world_rot,
+            rec.body_type == 1 ? EActivation::DontActivate : EActivation::Activate
+        );
+        if (rec.body_type != 1) {
+            bi.SetLinearAndAngularVelocity(crec.aux_sensor_body_id, Vec3::sZero(), Vec3::sZero());
+        }
+    }
+}
+
+void sync_aux_sensors_pre_step_locked(JoltWorld *world, float dt) {
+    if (dt <= 0.0f) return;
+    BodyInterface &bi = world->physics_system.GetBodyInterface();
+    for (const auto &kv : world->bodies) {
+        const BodyRecord &rec = kv.second;
+        if (!rec.enabled || rec.body_type == 1 || rec.sensor_colliders.empty()) continue;
+        if (!bi.IsAdded(rec.body_id)) continue;
+
+        RVec3 p;
+        Quat q;
+        bi.GetPositionAndRotation(rec.body_id, p, q);
+        Vec3 v = bi.GetLinearVelocity(rec.body_id);
+        Vec3 w = bi.GetAngularVelocity(rec.body_id);
+        RVec3 p_next = p + RVec3(v * dt);
+        Quat q_next = q;
+        float wlen = w.Length();
+        if (wlen > 1e-6f) {
+            q_next = (Quat::sRotation(w / wlen, wlen * dt) * q).Normalized();
+        }
+
+        for (uint64_t cid : rec.sensor_colliders) {
+            auto cit = world->colliders.find(cid);
+            if (cit == world->colliders.end()) continue;
+            const ColliderRecord &crec = cit->second;
+            if (crec.aux_sensor_body_id.IsInvalid() || !bi.IsAdded(crec.aux_sensor_body_id)) continue;
+            RVec3 world_pos = p_next + RVec3(q_next * to_vec3(crec.local_pos));
+            Quat world_rot = q_next * normalize_quat(crec.local_rot);
+            bi.MoveKinematic(crec.aux_sensor_body_id, world_pos, world_rot, dt);
+        }
     }
 }
 
@@ -463,7 +504,7 @@ void sync_all_aux_sensors_locked(JoltWorld *world) {
     BodyInterface &bi = world->physics_system.GetBodyInterface();
     for (const auto &kv : world->bodies) {
         const BodyRecord &rec = kv.second;
-        if (rec.sensor_colliders.empty()) continue;
+        if (!rec.enabled || rec.sensor_colliders.empty()) continue;
         if (!bi.IsAdded(rec.body_id)) continue;
         RVec3 p;
         Quat q;
@@ -479,6 +520,10 @@ struct ResolvedParticipant {
     uint32_t filters = 0xFFFFFFFFu;
     bool is_sensor = false;
     uint8_t body_type = 0;
+    float friction = 0.5f;
+    float restitution = 0.0f;
+    bool has_material = false;
+    bool is_compound = false;
 };
 
 ResolvedParticipant resolve_body_subshape_locked(JoltWorld *world, const Body &body, const SubShapeID &sub_id) {
@@ -486,6 +531,8 @@ ResolvedParticipant resolve_body_subshape_locked(JoltWorld *world, const Body &b
     out.body_entity = body.GetUserData();
     out.collider_entity = out.body_entity;
     out.is_sensor = body.IsSensor();
+    out.friction = body.GetFriction();
+    out.restitution = body.GetRestitution();
     switch (body.GetMotionType()) {
     case EMotionType::Dynamic: out.body_type = 0; break;
     case EMotionType::Static: out.body_type = 1; break;
@@ -506,6 +553,9 @@ ResolvedParticipant resolve_body_subshape_locked(JoltWorld *world, const Body &b
             out.memberships = cit->second.layers.memberships;
             out.filters = cit->second.layers.filters;
             out.is_sensor = cit->second.is_sensor;
+            out.friction = cit->second.friction;
+            out.restitution = cit->second.restitution;
+            out.has_material = true;
             return out;
         }
     }
@@ -518,6 +568,8 @@ ResolvedParticipant resolve_body_subshape_locked(JoltWorld *world, const Body &b
             out.memberships = rec.default_layers.memberships;
             out.filters = rec.default_layers.filters;
             const Shape *shape = body.GetShape();
+            out.is_compound = (rec.solid_colliders.size() > 1) ||
+                              (shape && shape->GetSubType() == EShapeSubType::MutableCompound);
             if (shape && shape->GetSubType() == EShapeSubType::MutableCompound) {
                 const CompoundShape *cs = static_cast<const CompoundShape *>(shape);
                 SubShapeID rem;
@@ -530,6 +582,9 @@ ResolvedParticipant resolve_body_subshape_locked(JoltWorld *world, const Body &b
                         out.memberships = cit->second.layers.memberships;
                         out.filters = cit->second.layers.filters;
                         out.is_sensor = cit->second.is_sensor;
+                        out.friction = cit->second.friction;
+                        out.restitution = cit->second.restitution;
+                        out.has_material = true;
                     }
                 }
             } else if (rec.solid_colliders.size() == 1) {
@@ -539,6 +594,9 @@ ResolvedParticipant resolve_body_subshape_locked(JoltWorld *world, const Body &b
                     out.memberships = cit->second.layers.memberships;
                     out.filters = cit->second.layers.filters;
                     out.is_sensor = cit->second.is_sensor;
+                    out.friction = cit->second.friction;
+                    out.restitution = cit->second.restitution;
+                    out.has_material = true;
                 }
             }
         }
@@ -571,8 +629,9 @@ public:
             p2 = resolve_body_subshape_locked(world, inBody2, inCollisionResult.mSubShapeID2);
         }
 
+        const bool is_compound = p1.is_compound || p2.is_compound;
         if ((p1.memberships & p2.filters) == 0 || (p2.memberships & p1.filters) == 0) {
-            return ValidateResult::RejectAllContactsForThisBodyPair;
+            return is_compound ? ValidateResult::RejectContact : ValidateResult::RejectAllContactsForThisBodyPair;
         }
 
         JoltPhysicsHooks h;
@@ -582,10 +641,10 @@ public:
         }
         if (h.filter_contact) {
             if (!h.filter_contact(h.context, p1.body_entity, p2.body_entity)) {
-                return ValidateResult::RejectAllContactsForThisBodyPair;
+                return is_compound ? ValidateResult::RejectContact : ValidateResult::RejectAllContactsForThisBodyPair;
             }
         }
-        return ValidateResult::AcceptAllContactsForThisBodyPair;
+        return is_compound ? ValidateResult::AcceptContact : ValidateResult::AcceptAllContactsForThisBodyPair;
     }
 
     void apply_contact_hooks(
@@ -677,6 +736,13 @@ public:
             p2 = resolve_body_subshape_locked(world, inBody2, inManifold.mSubShapeID2);
         }
 
+        if (p1.has_material || p2.has_material) {
+            float f1 = std::max(0.0f, p1.friction);
+            float f2 = std::max(0.0f, p2.friction);
+            ioSettings.mCombinedFriction = std::sqrt(f1 * f2);
+            ioSettings.mCombinedRestitution = std::max(p1.restitution, p2.restitution);
+        }
+
         float normal[3];
         apply_contact_hooks(inBody1, inBody2, inManifold, ioSettings, p1, p2, normal);
 
@@ -742,6 +808,13 @@ public:
             p1 = resolve_body_subshape_locked(world, inBody1, inManifold.mSubShapeID1);
             p2 = resolve_body_subshape_locked(world, inBody2, inManifold.mSubShapeID2);
         }
+        if (p1.has_material || p2.has_material) {
+            float f1 = std::max(0.0f, p1.friction);
+            float f2 = std::max(0.0f, p2.friction);
+            ioSettings.mCombinedFriction = std::sqrt(f1 * f2);
+            ioSettings.mCombinedRestitution = std::max(p1.restitution, p2.restitution);
+        }
+
         float normal[3];
         apply_contact_hooks(inBody1, inBody2, inManifold, ioSettings, p1, p2, normal);
     }
@@ -1419,10 +1492,11 @@ uint64_t jolt_world_create_body(
     std::lock_guard<std::mutex> lock(world->state_mutex);
 
     ShapeRefC shape;
+    ShapeRefC base_shape;
     if (has_initial_collider && initial_shape) {
-        shape = build_jolt_shape(world, *initial_shape);
-        if (!shape) return 0;
-        shape = wrap_local_transform(shape, local_pos, local_rot);
+        base_shape = build_jolt_shape(world, *initial_shape);
+        if (!base_shape) return 0;
+        shape = wrap_local_transform(base_shape, local_pos, local_rot);
     } else {
         shape = new EmptyShape(Vec3::sZero());
     }
@@ -1499,6 +1573,7 @@ uint64_t jolt_world_create_body(
         crec.body_handle = handle;
         crec.collider_entity = entity_u64;
         crec.shape_desc = *initial_shape;
+        crec.shape_ref = base_shape;
         if (local_pos) std::memcpy(crec.local_pos, local_pos, 12);
         if (local_rot) std::memcpy(crec.local_rot, local_rot, 16);
         crec.friction = friction;
@@ -1606,6 +1681,16 @@ void jolt_world_update_body(
             apply_mass_properties_to_body(body, rec);
         }
     }
+
+    for (uint64_t cid : rec.sensor_colliders) {
+        auto cit = world->colliders.find(cid);
+        if (cit == world->colliders.end() || cit->second.aux_sensor_body_id.IsInvalid()) continue;
+        BodyID aux = cit->second.aux_sensor_body_id;
+        EMotionType aux_motion = (body_type == 1) ? EMotionType::Static : EMotionType::Kinematic;
+        EActivation aux_act = (body_type == 1) ? EActivation::DontActivate : EActivation::Activate;
+        bi.SetMotionType(aux, aux_motion, aux_act);
+        bi.SetObjectLayer(aux, layer);
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -1640,6 +1725,7 @@ uint64_t jolt_world_create_collider(
     crec.body_handle = body_handle;
     crec.collider_entity = (collider_entity_u64 != 0) ? collider_entity_u64 : rec.entity_u64;
     crec.shape_desc = *shape_desc;
+    crec.shape_ref = s;
     if (local_pos) std::memcpy(crec.local_pos, local_pos, 12);
     if (local_rot) std::memcpy(crec.local_rot, local_rot, 16);
     crec.friction = friction;
@@ -1666,8 +1752,12 @@ uint64_t jolt_world_create_collider(
         );
         aux_settings.mUserData = rec.entity_u64;
         aux_settings.mIsSensor = true;
+        aux_settings.mCollideKinematicVsNonDynamic = true;
+        aux_settings.mMotionQuality = EMotionQuality::LinearCast;
         aux_settings.mAllowSleeping = false;
-        BodyID aux_id = bi.CreateAndAddBody(aux_settings, rec.body_type == 1 ? EActivation::DontActivate : EActivation::Activate);
+        BodyID aux_id = rec.enabled
+            ? bi.CreateAndAddBody(aux_settings, rec.body_type == 1 ? EActivation::DontActivate : EActivation::Activate)
+            : bi.CreateBody(aux_settings)->GetID();
         if (aux_id.IsInvalid()) return 0;
 
         crec.aux_sensor_body_id = aux_id;
@@ -1718,7 +1808,7 @@ void jolt_world_destroy_collider(JoltWorld *world, uint64_t collider_id) {
     }
 }
 
-void jolt_world_update_collider(
+bool jolt_world_update_collider(
     JoltWorld *world,
     uint64_t collider_id,
     bool has_shape,
@@ -1731,19 +1821,80 @@ void jolt_world_update_collider(
     uint32_t layer_memberships,
     uint32_t layer_filters
 ) {
-    if (!world || collider_id == 0) return;
+    if (!world || collider_id == 0) return false;
     std::lock_guard<std::mutex> lock(world->state_mutex);
     auto cit = world->colliders.find(collider_id);
-    if (cit == world->colliders.end()) return;
+    if (cit == world->colliders.end()) return false;
     ColliderRecord &crec = cit->second;
     auto bit = world->bodies.find(crec.body_handle);
-    if (bit == world->bodies.end()) return;
+    if (bit == world->bodies.end()) return false;
     BodyRecord &rec = bit->second;
 
-    bool was_sensor = crec.is_sensor && !crec.aux_sensor_body_id.IsInvalid();
+    // Build/validate the new shape before mutating any state.
+    ShapeRefC target_shape = crec.shape_ref;
+    if (has_shape && shape_desc) {
+        target_shape = build_jolt_shape(world, *shape_desc);
+        if (!target_shape) return false;
+    } else if (!target_shape) {
+        target_shape = build_jolt_shape(world, crec.shape_desc);
+        if (!target_shape) return false;
+    }
+
+    float new_pos[3]{crec.local_pos[0], crec.local_pos[1], crec.local_pos[2]};
+    float new_rot[4]{crec.local_rot[0], crec.local_rot[1], crec.local_rot[2], crec.local_rot[3]};
+    if (local_pos) std::memcpy(new_pos, local_pos, 12);
+    if (local_rot) std::memcpy(new_rot, local_rot, 16);
+
+    const bool was_sensor = crec.is_sensor && !crec.aux_sensor_body_id.IsInvalid();
+
+    if (!was_sensor && is_sensor && !crec.is_primary_inline) {
+        // Prepare auxiliary sensor body before removing the old solid subshape.
+        BodyInterface &bi = world->physics_system.GetBodyInterface();
+        RVec3 p(0, 0, 0);
+        Quat q = Quat::sIdentity();
+        if (bi.IsAdded(rec.body_id)) bi.GetPositionAndRotation(rec.body_id, p, q);
+        RVec3 world_pos = p + RVec3(q * to_vec3(new_pos));
+        Quat world_rot = q * normalize_quat(new_rot);
+        BodyCreationSettings aux_settings(
+            target_shape, world_pos, world_rot,
+            rec.body_type == 1 ? EMotionType::Static : EMotionType::Kinematic,
+            rec.body_type == 1 ? Layers::NON_MOVING : Layers::MOVING
+        );
+        aux_settings.mUserData = rec.entity_u64;
+        aux_settings.mIsSensor = true;
+        aux_settings.mCollideKinematicVsNonDynamic = true;
+        aux_settings.mMotionQuality = EMotionQuality::LinearCast;
+        aux_settings.mAllowSleeping = false;
+        BodyID aux_id = rec.enabled
+            ? bi.CreateAndAddBody(aux_settings, rec.body_type == 1 ? EActivation::DontActivate : EActivation::Activate)
+            : bi.CreateBody(aux_settings)->GetID();
+        if (aux_id.IsInvalid()) return false;
+
+        if (has_shape && shape_desc) crec.shape_desc = *shape_desc;
+        crec.shape_ref = target_shape;
+        std::memcpy(crec.local_pos, new_pos, 12);
+        std::memcpy(crec.local_rot, new_rot, 16);
+        crec.friction = friction;
+        crec.restitution = restitution;
+        crec.is_sensor = is_sensor;
+        crec.layers = LayerPair{layer_memberships, layer_filters};
+        crec.aux_sensor_body_id = aux_id;
+        {
+            std::lock_guard<std::mutex> aux_lock(world->aux_mutex);
+            world->aux_body_to_collider[aux_id.GetIndexAndSequenceNumber()] = collider_id;
+        }
+        auto &svec = rec.solid_colliders;
+        svec.erase(std::remove(svec.begin(), svec.end(), collider_id), svec.end());
+        rec.sensor_colliders.push_back(collider_id);
+        rebuild_body_solid_shape_locked(world, rec);
+        world->broadphase_dirty = true;
+        return true;
+    }
+
     if (has_shape && shape_desc) crec.shape_desc = *shape_desc;
-    if (local_pos) std::memcpy(crec.local_pos, local_pos, 12);
-    if (local_rot) std::memcpy(crec.local_rot, local_rot, 16);
+    crec.shape_ref = target_shape;
+    std::memcpy(crec.local_pos, new_pos, 12);
+    std::memcpy(crec.local_rot, new_rot, 16);
     crec.friction = friction;
     crec.restitution = restitution;
     crec.is_sensor = is_sensor;
@@ -1762,52 +1913,18 @@ void jolt_world_update_collider(
         svec.erase(std::remove(svec.begin(), svec.end(), collider_id), svec.end());
         rec.solid_colliders.push_back(collider_id);
         rebuild_body_solid_shape_locked(world, rec);
-    } else if (!was_sensor && is_sensor && !crec.is_primary_inline) {
-        auto &svec = rec.solid_colliders;
-        svec.erase(std::remove(svec.begin(), svec.end(), collider_id), svec.end());
-        rebuild_body_solid_shape_locked(world, rec);
-
-        ShapeRefC s = build_jolt_shape(world, crec.shape_desc);
-        if (s) {
-            BodyInterface &bi = world->physics_system.GetBodyInterface();
-            RVec3 p(0, 0, 0);
-            Quat q = Quat::sIdentity();
-            if (bi.IsAdded(rec.body_id)) bi.GetPositionAndRotation(rec.body_id, p, q);
-            RVec3 world_pos = p + RVec3(q * to_vec3(crec.local_pos));
-            Quat world_rot = q * normalize_quat(crec.local_rot);
-            BodyCreationSettings aux_settings(
-                s, world_pos, world_rot,
-                rec.body_type == 1 ? EMotionType::Static : EMotionType::Kinematic,
-                rec.body_type == 1 ? Layers::NON_MOVING : Layers::MOVING
-            );
-            aux_settings.mUserData = rec.entity_u64;
-            aux_settings.mIsSensor = true;
-            aux_settings.mAllowSleeping = false;
-            BodyID aux_id = bi.CreateAndAddBody(aux_settings, rec.body_type == 1 ? EActivation::DontActivate : EActivation::Activate);
-            if (!aux_id.IsInvalid()) {
-                crec.aux_sensor_body_id = aux_id;
-                {
-                    std::lock_guard<std::mutex> aux_lock(world->aux_mutex);
-                    world->aux_body_to_collider[aux_id.GetIndexAndSequenceNumber()] = collider_id;
-                }
-                rec.sensor_colliders.push_back(collider_id);
-                world->broadphase_dirty = true;
-            }
-        }
     } else if (was_sensor && is_sensor) {
-        ShapeRefC s = build_jolt_shape(world, crec.shape_desc);
-        if (s) {
-            BodyInterface &bi = world->physics_system.GetBodyInterface();
-            bi.SetShape(crec.aux_sensor_body_id, s, false, EActivation::DontActivate);
-            RVec3 p(0, 0, 0);
-            Quat q = Quat::sIdentity();
-            if (bi.IsAdded(rec.body_id)) bi.GetPositionAndRotation(rec.body_id, p, q);
-            sync_aux_sensor_pose_locked(world, rec, p, q);
-            world->broadphase_dirty = true;
-        }
+        BodyInterface &bi = world->physics_system.GetBodyInterface();
+        bi.SetShape(crec.aux_sensor_body_id, target_shape, false, EActivation::DontActivate);
+        RVec3 p(0, 0, 0);
+        Quat q = Quat::sIdentity();
+        if (bi.IsAdded(rec.body_id)) bi.GetPositionAndRotation(rec.body_id, p, q);
+        sync_aux_sensor_pose_locked(world, rec, p, q);
+        world->broadphase_dirty = true;
     } else {
         rebuild_body_solid_shape_locked(world, rec);
     }
+    return true;
 }
 
 // -----------------------------------------------------------------------------
@@ -1845,7 +1962,19 @@ void jolt_world_move_kinematic(JoltWorld *world, uint64_t body_handle, const flo
     std::lock_guard<std::mutex> lock(world->state_mutex);
     auto bit = world->bodies.find(body_handle);
     if (bit != world->bodies.end()) {
-        sync_aux_sensor_pose_locked(world, bit->second, rp, rq);
+        if (dt > 0.0f) {
+            for (uint64_t cid : bit->second.sensor_colliders) {
+                auto cit = world->colliders.find(cid);
+                if (cit == world->colliders.end()) continue;
+                const ColliderRecord &crec = cit->second;
+                if (crec.aux_sensor_body_id.IsInvalid() || !bi.IsAdded(crec.aux_sensor_body_id)) continue;
+                RVec3 world_pos = rp + RVec3(rq * to_vec3(crec.local_pos));
+                Quat world_rot = rq * normalize_quat(crec.local_rot);
+                bi.MoveKinematic(crec.aux_sensor_body_id, world_pos, world_rot, dt);
+            }
+        } else {
+            sync_aux_sensor_pose_locked(world, bit->second, rp, rq);
+        }
     }
 }
 
@@ -2034,9 +2163,30 @@ void jolt_world_set_body_enabled(JoltWorld *world, uint64_t body_handle, bool en
             bi.AddBody(rec.body_id, rec.body_type == 1 ? EActivation::DontActivate : EActivation::Activate);
             world->broadphase_dirty = true;
         }
+        RVec3 p(0, 0, 0);
+        Quat q = Quat::sIdentity();
+        bi.GetPositionAndRotation(rec.body_id, p, q);
+        for (uint64_t cid : rec.sensor_colliders) {
+            auto cit = world->colliders.find(cid);
+            if (cit == world->colliders.end() || cit->second.aux_sensor_body_id.IsInvalid()) continue;
+            BodyID aux = cit->second.aux_sensor_body_id;
+            if (!bi.IsAdded(aux)) {
+                bi.AddBody(aux, rec.body_type == 1 ? EActivation::DontActivate : EActivation::Activate);
+                world->broadphase_dirty = true;
+            }
+        }
+        sync_aux_sensor_pose_locked(world, rec, p, q);
     } else {
         if (bi.IsAdded(rec.body_id)) {
             bi.RemoveBody(rec.body_id);
+        }
+        for (uint64_t cid : rec.sensor_colliders) {
+            auto cit = world->colliders.find(cid);
+            if (cit == world->colliders.end() || cit->second.aux_sensor_body_id.IsInvalid()) continue;
+            BodyID aux = cit->second.aux_sensor_body_id;
+            if (bi.IsAdded(aux)) {
+                bi.RemoveBody(aux);
+            }
         }
     }
 }
@@ -2081,6 +2231,10 @@ bool jolt_world_step(JoltWorld *world, float dt, const float gravity[3]) {
     if (world->broadphase_dirty) {
         world->physics_system.OptimizeBroadPhase();
         world->broadphase_dirty = false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(world->state_mutex);
+        sync_aux_sensors_pre_step_locked(world, dt);
     }
     world->physics_system.SetGravity(Vec3(gravity[0], gravity[1], gravity[2]));
     int collision_steps = (dt > (1.0f / 55.0f)) ? std::min(4, std::max(1, static_cast<int>(std::ceil(dt / (1.0f / 60.0f))))) : 1;
@@ -2674,16 +2828,26 @@ void jolt_world_destroy_joint(JoltWorld *world, uint64_t joint_id) {
     world->joints.erase(jit);
 }
 
-void jolt_world_update_joint(JoltWorld *world, uint64_t joint_id, const JoltJointDesc *desc) {
-    if (!world || joint_id == 0 || !desc) return;
+bool jolt_world_update_joint(JoltWorld *world, uint64_t joint_id, const JoltJointDesc *desc) {
+    if (!world || joint_id == 0 || !desc) return false;
     std::lock_guard<std::mutex> lock(world->state_mutex);
     auto jit = world->joints.find(joint_id);
-    if (jit == world->joints.end()) return;
+    if (jit == world->joints.end()) return false;
     JointRecord &jr = jit->second;
+
+    Ref<TwoBodyConstraint> new_constraint;
+    {
+        BodyID ids[2] = { jr.body_a_id, jr.body_b_id };
+        BodyLockMultiWrite multi_lock(world->physics_system.GetBodyLockInterface(), ids, 2);
+        const Body *ba = multi_lock.GetBody(0);
+        const Body *bb = multi_lock.GetBody(1);
+        if (!ba || !bb) return false;
+        new_constraint = build_constraint(*ba, *bb, desc);
+    }
+    if (!new_constraint) return false;
 
     if (jr.constraint) {
         world->physics_system.RemoveConstraint(jr.constraint);
-        jr.constraint = nullptr;
     }
     if (!jr.collide_connected && !jr.broken) {
         uint64_t pk = make_body_pair_key(
@@ -2697,18 +2861,7 @@ void jolt_world_update_joint(JoltWorld *world, uint64_t joint_id, const JoltJoin
         }
     }
 
-    Ref<TwoBodyConstraint> constraint;
-    {
-        BodyID ids[2] = { jr.body_a_id, jr.body_b_id };
-        BodyLockMultiWrite multi_lock(world->physics_system.GetBodyLockInterface(), ids, 2);
-        const Body *ba = multi_lock.GetBody(0);
-        const Body *bb = multi_lock.GetBody(1);
-        if (!ba || !bb) return;
-        constraint = build_constraint(*ba, *bb, desc);
-    }
-    if (!constraint) return;
-
-    world->physics_system.AddConstraint(constraint);
+    world->physics_system.AddConstraint(new_constraint);
     jr.kind = desc->kind;
     jr.collide_connected = desc->collide_connected;
     jr.has_break_force = desc->has_break_force;
@@ -2716,7 +2869,7 @@ void jolt_world_update_joint(JoltWorld *world, uint64_t joint_id, const JoltJoin
     jr.has_break_torque = desc->has_break_torque;
     jr.break_torque = desc->break_torque;
     jr.broken = false;
-    jr.constraint = constraint;
+    jr.constraint = new_constraint;
 
     if (!jr.collide_connected) {
         uint64_t pk = make_body_pair_key(
@@ -2725,6 +2878,7 @@ void jolt_world_update_joint(JoltWorld *world, uint64_t joint_id, const JoltJoin
         );
         world->disabled_pair_counts[pk] += 1;
     }
+    return true;
 }
 
 bool jolt_world_is_joint_broken(JoltWorld *world, uint64_t joint_id, bool *out_broken) {

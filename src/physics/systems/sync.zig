@@ -577,9 +577,15 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
 
             if (svc.jointIdFor(je)) |jid| {
                 if (joint_dirty.contains(je)) {
-                    svc.updateJointInternal(jid, joint.*) catch {
+                    if (svc.updateJointInternal(jid, joint.*)) {
+                        if (svc.jointHandleFor(je)) |new_jh| {
+                            if (new_jh.id != jid) {
+                                try ctx.commands.set(je, components.PhysicsJointHandle, new_jh);
+                            }
+                        }
+                    } else |_| {
                         ctx.diagnostics.log(.warn, "physics", "updateJoint failed") catch {};
-                    };
+                    }
                 }
                 continue;
             }

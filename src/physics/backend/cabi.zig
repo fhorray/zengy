@@ -46,6 +46,9 @@ pub const ALREADY_ATTACHED: i32 = @intFromEnum(Status.already_attached);
 pub const INVALID_OWNER: i32 = @intFromEnum(Status.invalid_owner);
 pub const INCOMPLETE_VTABLE: i32 = @intFromEnum(Status.incomplete_vtable);
 
+/// Return code for `ZengyPhysicsApi.raycast` / `shape_cast` when no hit occurred (`0` = hit, `1` = miss, `< 0` = error).
+pub const QUERY_MISS: i32 = 1;
+
 pub const Config = extern struct {
     gravity: [3]f32 = .{ 0.0, -9.81, 0.0 },
     max_bodies: u32 = 16_384,
@@ -385,6 +388,41 @@ pub const CollisionEvent = extern struct {
     impulse: f32,
 };
 
+/// Mutable solver contact settings exposed to `modify_contact_settings` hooks across the C ABI.
+pub const ContactSettings = extern struct {
+    friction: f32 = 0.5,
+    restitution: f32 = 0.0,
+    surface_velocity: [3]f32 = .{ 0, 0, 0 },
+    mass_scale_a: f32 = 1.0,
+    mass_scale_b: f32 = 1.0,
+    is_sensor: u8 = 0,
+    enabled: u8 = 1,
+    reserved: [2]u8 = .{ 0, 0 },
+};
+
+/// Read-only contact metadata passed to `modify_contact_settings` hooks across the C ABI.
+pub const ContactModInfo = extern struct {
+    entity_a: u64,
+    entity_b: u64,
+    collider_entity_a: u64 = 0,
+    collider_entity_b: u64 = 0,
+    point: [3]f32 = .{ 0, 0, 0 },
+    normal: [3]f32 = .{ 0, 0, 0 },
+    penetration_depth: f32 = 0.0,
+    is_sensor: u8 = 0,
+    reserved: [3]u8 = .{ 0, 0, 0 },
+};
+
+/// C-ABI solver hooks for contact filtering/modification and body lifecycle observation.
+pub const Hooks = extern struct {
+    filter_contact: ?*const fn (ctx: ?*anyopaque, entity_a: u64, entity_b: u64) callconv(.c) bool = null,
+    modify_contact: ?*const fn (ctx: ?*anyopaque, entity_a: u64, entity_b: u64, normal: *[3]f32) callconv(.c) void = null,
+    modify_contact_settings: ?*const fn (ctx: ?*anyopaque, info: *const ContactModInfo, settings: *ContactSettings) callconv(.c) void = null,
+    on_body_created: ?*const fn (ctx: ?*anyopaque, entity: u64, body_id: u64) callconv(.c) void = null,
+    on_body_destroyed: ?*const fn (ctx: ?*anyopaque, entity: u64, body_id: u64) callconv(.c) void = null,
+    context: ?*anyopaque = null,
+};
+
 /// Backend vtable implemented by a dynamic plugin.
 /// `create_body`, `destroy_body`, `set_pose`, `get_pose`, and `step` are mandatory.
 pub const Backend = extern struct {
@@ -396,7 +434,7 @@ pub const Backend = extern struct {
     update_body: ?*const fn (ctx: *anyopaque, body_id: u64, update: *const BodyUpdate) callconv(.c) void = null,
     create_collider: ?*const fn (ctx: *anyopaque, body_id: u64, desc: *const ColliderDesc, out_id: *u64) callconv(.c) i32 = null,
     destroy_collider: ?*const fn (ctx: *anyopaque, collider_id: u64) callconv(.c) void = null,
-    update_collider: ?*const fn (ctx: *anyopaque, collider_id: u64, update: *const ColliderUpdate) callconv(.c) void = null,
+    update_collider: ?*const fn (ctx: *anyopaque, collider_id: u64, update: *const ColliderUpdate) callconv(.c) i32 = null,
     create_shape: ?*const fn (ctx: *anyopaque, desc: *const ShapeAssetDesc, out_id: *u64) callconv(.c) i32 = null,
     destroy_shape: ?*const fn (ctx: *anyopaque, shape_id: u64) callconv(.c) void = null,
     set_pose: ?*const fn (ctx: *anyopaque, body_id: u64, xf: *const Transform) callconv(.c) void = null,
@@ -497,6 +535,7 @@ pub const Backend = extern struct {
     drain_events: ?*const fn (ctx: *anyopaque, out_events: [*]CollisionEvent, out_cap: usize) callconv(.c) usize = null,
     clear_events: ?*const fn (ctx: *anyopaque) callconv(.c) usize = null,
     debug_draw: ?*const fn (ctx: *anyopaque, out_lines: [*]DebugLine, out_cap: usize) callconv(.c) usize = null,
+    set_hooks: ?*const fn (ctx: *anyopaque, hooks: *const Hooks) callconv(.c) void = null,
 };
 
 /// C-ABI consumer API exposed as `engine.physics.c_api/1` for C/C++/Rust gameplay plugins.
@@ -504,7 +543,8 @@ pub const ZengyPhysicsApi = extern struct {
     abi_version: u32 = C_API_ABI_VERSION,
     struct_size: u32 = @sizeOf(ZengyPhysicsApi),
     context: ?*anyopaque = null,
-    raycast: ?*const fn (ctx: ?*anyopaque, desc: *const RaycastDesc, out: *RaycastHit) callconv(.c) bool = null,
+    /// Returns `0` on hit, `1` (`QUERY_MISS`) on miss, or `< 0` on error/unsupported.
+    raycast: ?*const fn (ctx: ?*anyopaque, desc: *const RaycastDesc, out: *RaycastHit) callconv(.c) i32 = null,
     raycast_all: ?*const fn (
         ctx: ?*anyopaque,
         desc: *const RaycastDesc,
@@ -513,7 +553,8 @@ pub const ZengyPhysicsApi = extern struct {
         out_count: *usize,
         out_truncated: *bool,
     ) callconv(.c) i32 = null,
-    shape_cast: ?*const fn (ctx: ?*anyopaque, desc: *const ShapeCastDesc, out: *ShapeCastHit) callconv(.c) bool = null,
+    /// Returns `0` on hit, `1` (`QUERY_MISS`) on miss, or `< 0` on error/unsupported.
+    shape_cast: ?*const fn (ctx: ?*anyopaque, desc: *const ShapeCastDesc, out: *ShapeCastHit) callconv(.c) i32 = null,
     overlap_sphere: ?*const fn (
         ctx: ?*anyopaque,
         center: *const [3]f32,
@@ -556,7 +597,7 @@ pub fn isCompatible(vt: *const Backend) bool {
 }
 
 /// True when `vt` implements every mandatory rigid-body lifecycle, pose, and step callback,
-/// and all advertised capabilities have matching non-null callbacks (no contact_hooks in C ABI yet).
+/// and all advertised capabilities have matching non-null callbacks.
 pub fn hasRequiredOps(vt: *const Backend, ctx: ?*anyopaque) bool {
     const core_ok = vt.create_body != null and
         vt.destroy_body != null and
@@ -584,11 +625,15 @@ pub fn hasRequiredOps(vt: *const Backend, ctx: ?*anyopaque) bool {
             if (caps.closest_point and vt.closest_point == null) return false;
             if (caps.intersects and vt.intersects == null) return false;
             if (caps.shape_assets and (vt.create_shape == null or vt.destroy_shape == null)) return false;
-            if (caps.joints and (vt.create_joint == null or vt.destroy_joint == null)) return false;
+            if (caps.joints and (vt.create_joint == null or vt.destroy_joint == null or vt.update_joint == null)) return false;
+            if (caps.point_forces and (vt.apply_force_at_point == null or
+                vt.apply_impulse_at_point == null or
+                vt.apply_torque == null or
+                vt.get_point_velocity == null)) return false;
             if (caps.body_bounds and vt.get_body_bounds == null) return false;
             if ((caps.collision_events or caps.sensors or caps.sensor_events) and vt.drain_events == null) return false;
-            // C ABI v5 does not marshal contact_hooks across shared-library boundaries yet.
-            if (caps.contact_hooks) return false;
+            if ((caps.contact_hooks or caps.contact_modification) and vt.set_hooks == null) return false;
+            if (caps.debug_draw and vt.debug_draw == null) return false;
         }
     }
     return true;
@@ -1141,8 +1186,12 @@ pub fn vtableFor(comptime B: type) *const Backend {
             self(ctx).destroyCollider(collider_id);
         }
 
-        fn updateCollider(ctx: *anyopaque, collider_id: u64, update: *const ColliderUpdate) callconv(.c) void {
-            self(ctx).updateCollider(collider_id, colliderUpdateFromC(update.*));
+        fn updateCollider(ctx: *anyopaque, collider_id: u64, update: *const ColliderUpdate) callconv(.c) i32 {
+            const res = self(ctx).updateCollider(collider_id, colliderUpdateFromC(update.*));
+            if (@typeInfo(@TypeOf(res)) == .error_union) {
+                res catch return FAILED;
+            }
+            return OK;
         }
 
         fn createShape(ctx: *anyopaque, desc: *const ShapeAssetDesc, out_id: *u64) callconv(.c) i32 {
@@ -1637,6 +1686,107 @@ pub fn vtableFor(comptime B: type) *const Backend {
             }
             return n;
         }
+
+        const HookSlot = struct {
+            ctx_ptr: usize = 0,
+            c_hooks: Hooks = .{},
+        };
+        var hook_slots_lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+        var hook_slots: [32]HookSlot = @splat(.{});
+
+        fn trampolineFilterContact(raw_ctx: *anyopaque, a: engine.EntityHandle, b: engine.EntityHandle) bool {
+            const slot_hooks: *const Hooks = @ptrCast(@alignCast(raw_ctx));
+            const f = slot_hooks.filter_contact orelse return true;
+            return f(slot_hooks.context, @bitCast(a), @bitCast(b));
+        }
+
+        fn trampolineModifyContact(raw_ctx: *anyopaque, a: engine.EntityHandle, b: engine.EntityHandle, normal: *[3]f32) void {
+            const slot_hooks: *const Hooks = @ptrCast(@alignCast(raw_ctx));
+            const f = slot_hooks.modify_contact orelse return;
+            f(slot_hooks.context, @bitCast(a), @bitCast(b), normal);
+        }
+
+        fn trampolineModifyContactSettings(raw_ctx: *anyopaque, info: *const events.ContactModInfo, settings: *events.ContactSettings) void {
+            const slot_hooks: *const Hooks = @ptrCast(@alignCast(raw_ctx));
+            const f = slot_hooks.modify_contact_settings orelse return;
+            const c_info: ContactModInfo = .{
+                .entity_a = @bitCast(info.entity_a),
+                .entity_b = @bitCast(info.entity_b),
+                .collider_entity_a = @bitCast(info.collider_entity_a),
+                .collider_entity_b = @bitCast(info.collider_entity_b),
+                .point = info.point,
+                .normal = info.normal,
+                .penetration_depth = info.penetration_depth,
+                .is_sensor = @intFromBool(info.is_sensor),
+            };
+            var c_settings: ContactSettings = .{
+                .friction = settings.friction,
+                .restitution = settings.restitution,
+                .surface_velocity = settings.surface_velocity,
+                .mass_scale_a = settings.mass_scale_a,
+                .mass_scale_b = settings.mass_scale_b,
+                .is_sensor = @intFromBool(settings.is_sensor),
+                .enabled = @intFromBool(settings.enabled),
+            };
+            f(slot_hooks.context, &c_info, &c_settings);
+            settings.* = .{
+                .friction = c_settings.friction,
+                .restitution = c_settings.restitution,
+                .surface_velocity = c_settings.surface_velocity,
+                .mass_scale_a = c_settings.mass_scale_a,
+                .mass_scale_b = c_settings.mass_scale_b,
+                .is_sensor = c_settings.is_sensor != 0,
+                .enabled = c_settings.enabled != 0,
+            };
+        }
+
+        fn trampolineOnBodyCreated(raw_ctx: *anyopaque, entity: engine.EntityHandle, body_id: u64) void {
+            const slot_hooks: *const Hooks = @ptrCast(@alignCast(raw_ctx));
+            const f = slot_hooks.on_body_created orelse return;
+            f(slot_hooks.context, @bitCast(entity), body_id);
+        }
+
+        fn trampolineOnBodyDestroyed(raw_ctx: *anyopaque, entity: engine.EntityHandle, body_id: u64) void {
+            const slot_hooks: *const Hooks = @ptrCast(@alignCast(raw_ctx));
+            const f = slot_hooks.on_body_destroyed orelse return;
+            f(slot_hooks.context, @bitCast(entity), body_id);
+        }
+
+        fn setHooks(ctx: *anyopaque, c_hooks: *const Hooks) callconv(.c) void {
+            const key = @intFromPtr(ctx);
+            while (hook_slots_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+                std.atomic.spinLoopHint();
+            }
+            var target: ?*HookSlot = null;
+            for (&hook_slots) |*entry| {
+                if (entry.ctx_ptr == key) {
+                    target = entry;
+                    break;
+                }
+            }
+            if (target == null) {
+                for (&hook_slots) |*entry| {
+                    if (entry.ctx_ptr == 0) {
+                        entry.ctx_ptr = key;
+                        target = entry;
+                        break;
+                    }
+                }
+            }
+            if (target == null) target = &hook_slots[0];
+            target.?.c_hooks = c_hooks.*;
+            const hooks_ptr: *anyopaque = @ptrCast(&target.?.c_hooks);
+            hook_slots_lock.store(false, .release);
+
+            self(ctx).setHooks(.{
+                .filter_contact = if (c_hooks.filter_contact != null) trampolineFilterContact else null,
+                .modify_contact = if (c_hooks.modify_contact != null) trampolineModifyContact else null,
+                .modify_contact_settings = if (c_hooks.modify_contact_settings != null) trampolineModifyContactSettings else null,
+                .on_body_created = if (c_hooks.on_body_created != null) trampolineOnBodyCreated else null,
+                .on_body_destroyed = if (c_hooks.on_body_destroyed != null) trampolineOnBodyDestroyed else null,
+                .context = hooks_ptr,
+            });
+        }
     };
 
     return &.{
@@ -1687,6 +1837,7 @@ pub fn vtableFor(comptime B: type) *const Backend {
         .drain_events = if (@hasDecl(B, "drainEvents")) Impl.drainEvents else null,
         .clear_events = if (@hasDecl(B, "clearEvents")) Impl.clearEvents else null,
         .debug_draw = if (@hasDecl(B, "debugDraw")) Impl.debugDraw else null,
+        .set_hooks = if (@hasDecl(B, "setHooks")) Impl.setHooks else null,
     };
 }
 
@@ -1746,7 +1897,7 @@ pub fn hostUpdateCollider(slot: *const Slot, collider_id: u64, update: interface
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.update_collider orelse return error.UnsupportedPhysicsCapability;
     const c_up = colliderUpdateToC(update);
-    f(s.ctx, collider_id, &c_up);
+    if (f(s.ctx, collider_id, &c_up) != OK) return error.BackendFailed;
 }
 
 pub fn hostCreateShape(slot: *const Slot, desc: interface.ShapeAssetDesc) capabilities.PhysicsError!u64 {
@@ -2330,4 +2481,12 @@ pub fn hostDebugDraw(slot: *const Slot, out_lines: []interface.DebugLine) capabi
         };
     }
     return n;
+}
+
+/// Forwards solver hooks to a C-ABI plugin backend when `set_hooks` is provided.
+pub fn hostSetHooks(slot: *const Slot, hooks: Hooks) void {
+    const s = checkedSlot(slot) orelse return;
+    if (s.vt.set_hooks) |f| {
+        f(s.ctx, &hooks);
+    }
 }

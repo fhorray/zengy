@@ -302,7 +302,7 @@ uint64_t jolt_world_create_collider(
     uint32_t layer_filters
 );
 void jolt_world_destroy_collider(JoltWorld *world, uint64_t collider_id);
-void jolt_world_update_collider(
+bool jolt_world_update_collider(
     JoltWorld *world,
     uint64_t collider_id,
     bool has_shape,
@@ -452,7 +452,7 @@ void jolt_world_set_hooks(JoltWorld *world, const JoltPhysicsHooks *hooks);
 // Joints
 uint64_t jolt_world_create_joint(JoltWorld *world, uint64_t body_a_handle, uint64_t body_b_handle, const JoltJointDesc *desc);
 void jolt_world_destroy_joint(JoltWorld *world, uint64_t joint_id);
-void jolt_world_update_joint(JoltWorld *world, uint64_t joint_id, const JoltJointDesc *desc);
+bool jolt_world_update_joint(JoltWorld *world, uint64_t joint_id, const JoltJointDesc *desc);
 bool jolt_world_is_joint_broken(JoltWorld *world, uint64_t joint_id, bool *out_broken);
 
 // Debug draw

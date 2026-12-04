@@ -85,6 +85,7 @@ fn buildModule(raw_app: *anyopaque) !void {
     errdefer _ = app.resources.remove(physics_world.PhysicsService);
     const svc = app.resources.get(physics_world.PhysicsService).?;
     svc.bindSlot();
+    svc.bindWorld(&app.world);
 
     try app.services.register(.{
         .capability = "engine.physics",
@@ -205,6 +206,7 @@ fn buildModule(raw_app: *anyopaque) !void {
 
 fn stopModule(raw_app: *anyopaque) void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
+    if (app.resources.get(physics_world.PhysicsService)) |svc| svc.world = null;
     _ = app.services.unregisterByOwner(MODULE_OWNER_ID);
     _ = app.resources.remove(physics_world.PhysicsService);
 }

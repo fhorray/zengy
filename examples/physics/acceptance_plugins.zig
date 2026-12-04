@@ -879,6 +879,22 @@ const AcceptanceBackend = struct {
         return written;
     }
 
+    fn cbApplyTorque(ctx: *anyopaque, body_id: u64, torque: [3]f32) void {
+        const self: *AcceptanceBackend = @ptrCast(@alignCast(ctx));
+        if (self.bodies.getPtr(body_id)) |b| {
+            b.velocity.angular[0] += torque[0] * 0.01;
+            b.velocity.angular[1] += torque[1] * 0.01;
+            b.velocity.angular[2] += torque[2] * 0.01;
+        }
+    }
+
+    fn cbUpdateJoint(ctx: *anyopaque, joint_id: u64, joint: physics.Joint) void {
+        const self: *AcceptanceBackend = @ptrCast(@alignCast(ctx));
+        if (self.joints.getPtr(joint_id)) |j| {
+            j.joint = joint;
+        }
+    }
+
     const vtable_impl = physics.PhysicsBackendVTable{
         .capabilities = cbCapabilities,
         .create_body = cbCreateBody,
@@ -893,6 +909,7 @@ const AcceptanceBackend = struct {
         .apply_impulse = cbApplyImpulse,
         .apply_force_at_point = cbApplyForceAtPoint,
         .apply_impulse_at_point = cbApplyImpulseAtPoint,
+        .apply_torque = cbApplyTorque,
         .get_point_velocity = cbGetPointVelocity,
         .sleep = cbSleep,
         .wake_up = cbWakeUp,
@@ -910,6 +927,7 @@ const AcceptanceBackend = struct {
         .intersects = cbIntersects,
         .create_joint = cbCreateJoint,
         .destroy_joint = cbDestroyJoint,
+        .update_joint = cbUpdateJoint,
         .is_joint_broken = cbIsJointBroken,
         .drain_events = cbDrainEvents,
         .clear_events = cbClearEvents,
@@ -1249,15 +1267,15 @@ test "acceptance: Native Extension Plugin (registerExtension + getExtension + sa
         wind_x: f32 = 15.0,
     };
     var ext = WindTunnelExt{};
-    try physics_sdk.registerExtension(svc, 106, "example.wind_tunnel/1", &ext, @sizeOf(WindTunnelExt));
+    try physics_sdk.registerExtension(svc, 106, "example.wind_tunnel/1", 1, &ext, @sizeOf(WindTunnelExt), null);
 
-    const resolved = physics_sdk.getExtension(svc, WindTunnelExt, "example.wind_tunnel/1") orelse return error.TestUnexpectedResult;
+    const resolved = physics_sdk.getExtension(svc, WindTunnelExt, "example.wind_tunnel/1", 1) orelse return error.TestUnexpectedResult;
     try testing.expectApproxEqAbs(@as(f32, 15.0), resolved.wind_x, 1e-4);
 
     // Owner-scoped cleanup removes only matching owner's extensions.
     try testing.expectEqual(@as(usize, 0), svc.unregisterExtensionsByOwner(999));
     try testing.expectEqual(@as(usize, 1), svc.unregisterExtensionsByOwner(106));
-    try testing.expect(physics_sdk.getExtension(svc, WindTunnelExt, "example.wind_tunnel/1") == null);
+    try testing.expect(physics_sdk.getExtension(svc, WindTunnelExt, "example.wind_tunnel/1", 1) == null);
 }
 
 test "acceptance: Dynamic Consumer Plugin (c_consumer_plugin.c via PluginHost + ZengyPhysicsApi)" {

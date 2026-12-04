@@ -164,7 +164,7 @@ pub const PhysicsBackendVTable = struct {
     /// Optional separate collider lifecycle.
     create_collider: ?*const fn (ctx: *anyopaque, body_id: u64, desc: ColliderDesc) anyerror!u64 = null,
     destroy_collider: ?*const fn (ctx: *anyopaque, collider_id: u64) void = null,
-    update_collider: ?*const fn (ctx: *anyopaque, collider_id: u64, update: ColliderUpdate) void = null,
+    update_collider: ?*const fn (ctx: *anyopaque, collider_id: u64, update: ColliderUpdate) anyerror!void = null,
 
     /// Optional reusable shape asset lifecycle.
     create_shape: ?*const fn (ctx: *anyopaque, desc: ShapeAssetDesc) anyerror!u64 = null,

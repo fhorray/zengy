@@ -121,15 +121,17 @@ pub fn registerExtension(
     svc: *PhysicsService,
     owner_id: u64,
     name: []const u8,
+    version: u32,
     ptr: *anyopaque,
     size: usize,
+    deinit_fn: ?*const fn (*anyopaque) void,
 ) PhysicsError!void {
-    try svc.registerExtension(name, owner_id, ptr, size);
+    try svc.registerExtension(owner_id, name, version, ptr, size, deinit_fn);
 }
 
 /// Helper to query a typed backend extension service from `PhysicsService`.
-pub fn getExtension(svc: *const PhysicsService, comptime T: type, name: []const u8) ?*T {
-    return svc.getExtension(T, name);
+pub fn getExtension(svc: *const PhysicsService, comptime T: type, name: []const u8, version: u32) ?*T {
+    return svc.getExtension(T, name, version);
 }
 
 comptime {

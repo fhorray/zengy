@@ -458,6 +458,45 @@ typedef struct ZengyPhysicsCollisionEvent {
     float impulse;
 } ZengyPhysicsCollisionEvent;
 
+/** Mutable solver contact settings exposed to `modify_contact_settings` hooks. */
+typedef struct ZengyPhysicsContactSettings {
+    float friction;
+    float restitution;
+    float surface_velocity[3];
+    float mass_scale_a;
+    float mass_scale_b;
+    uint8_t is_sensor;
+    uint8_t enabled;
+    uint8_t reserved[2];
+} ZengyPhysicsContactSettings;
+
+/** Read-only contact metadata passed to `modify_contact_settings` hooks. */
+typedef struct ZengyPhysicsContactModInfo {
+    uint64_t entity_a;
+    uint64_t entity_b;
+    uint64_t collider_entity_a;
+    uint64_t collider_entity_b;
+    float point[3];
+    float normal[3];
+    float penetration_depth;
+    uint8_t is_sensor;
+    uint8_t reserved[3];
+} ZengyPhysicsContactModInfo;
+
+/** C-ABI solver hooks for contact filtering/modification and body lifecycle observation. */
+typedef struct ZengyPhysicsHooks {
+    bool (*filter_contact)(void *ctx, uint64_t entity_a, uint64_t entity_b);
+    void (*modify_contact)(void *ctx, uint64_t entity_a, uint64_t entity_b, float normal[3]);
+    void (*modify_contact_settings)(
+        void *ctx,
+        const ZengyPhysicsContactModInfo *info,
+        ZengyPhysicsContactSettings *settings
+    );
+    void (*on_body_created)(void *ctx, uint64_t entity, uint64_t body_id);
+    void (*on_body_destroyed)(void *ctx, uint64_t entity, uint64_t body_id);
+    void *context;
+} ZengyPhysicsHooks;
+
 #ifdef __cplusplus
 }
 #endif
