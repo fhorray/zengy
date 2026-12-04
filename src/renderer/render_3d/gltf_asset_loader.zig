@@ -490,6 +490,7 @@ pub const GltfRuntimeBridge = struct {
     asset_by_texture: std.AutoHashMapUnmanaged(u64, assets.AssetHandle) = .empty,
     gpu_texture_handles: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     asset_versions: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    texture_versions: std.AutoHashMapUnmanaged(TextureCacheKey, u32) = .empty,
     scene_by_asset: std.AutoHashMapUnmanaged(u64, assets.AssetHandle) = .empty,
     uploaded_scenes: std.AutoHashMapUnmanaged(u64, void) = .empty,
     next_mesh_id: u64 = 1,
@@ -534,6 +535,7 @@ pub const GltfRuntimeBridge = struct {
         self.asset_by_texture.deinit(self.allocator);
         self.gpu_texture_handles.deinit(self.allocator);
         self.asset_versions.deinit(self.allocator);
+        self.texture_versions.deinit(self.allocator);
         self.scene_by_asset.deinit(self.allocator);
         self.uploaded_scenes.deinit(self.allocator);
     }
@@ -624,12 +626,11 @@ pub const GltfRuntimeBridge = struct {
         image_opt: ?*const gltf.GltfImage,
         color_space: ColorSpace,
     ) !u64 {
-        const key: u64 = @bitCast(tex_asset_handle);
         const cache_key: TextureCacheKey = .{ .asset = tex_asset_handle, .color_space = color_space };
         const cur_ver = asset_svc.getVersion(tex_asset_handle) orelse 0;
         if (self.texture_by_asset.get(cache_key)) |existing| {
             if (self.gpu_hooks) |hooks| {
-                const prev_ver = self.asset_versions.get(key);
+                const prev_ver = self.texture_versions.get(cache_key);
                 const needs_reupload = !self.gpu_texture_handles.contains(existing) or
                     (prev_ver != null and prev_ver.? != cur_ver);
                 if (needs_reupload) {
@@ -638,14 +639,14 @@ pub const GltfRuntimeBridge = struct {
                     if (old_gpu_h == null) {
                         try self.gpu_texture_handles.ensureUnusedCapacity(self.allocator, 1);
                     }
-                    try self.asset_versions.ensureUnusedCapacity(self.allocator, 1);
+                    try self.texture_versions.ensureUnusedCapacity(self.allocator, 1);
                     const gpu_h = try hooks.upload_texture(hooks.context, gtex, image_opt, color_space);
                     self.gpu_texture_handles.putAssumeCapacity(existing, gpu_h);
-                    self.asset_versions.putAssumeCapacity(key, cur_ver);
+                    self.texture_versions.putAssumeCapacity(cache_key, cur_ver);
                     if (old_gpu_h) |old_h| hooks.destroy_texture(hooks.context, old_h);
                 }
             } else {
-                try self.asset_versions.put(self.allocator, key, cur_ver);
+                try self.texture_versions.put(self.allocator, cache_key, cur_ver);
             }
             return existing;
         }
@@ -659,7 +660,7 @@ pub const GltfRuntimeBridge = struct {
         try self.texture_by_asset.ensureUnusedCapacity(self.allocator, 1);
         try self.texture_color_spaces.ensureUnusedCapacity(self.allocator, 1);
         try self.asset_by_texture.ensureUnusedCapacity(self.allocator, 1);
-        try self.asset_versions.ensureUnusedCapacity(self.allocator, 1);
+        try self.texture_versions.ensureUnusedCapacity(self.allocator, 1);
 
         if (self.gpu_hooks) |hooks| {
             const gpu_h = try hooks.upload_texture(hooks.context, gtex, image_opt, color_space);
@@ -670,7 +671,7 @@ pub const GltfRuntimeBridge = struct {
         self.texture_by_asset.putAssumeCapacity(cache_key, tex_id);
         self.texture_color_spaces.putAssumeCapacity(tex_id, color_space);
         self.asset_by_texture.putAssumeCapacity(tex_id, tex_asset_handle);
-        self.asset_versions.putAssumeCapacity(key, cur_ver);
+        self.texture_versions.putAssumeCapacity(cache_key, cur_ver);
         return tex_id;
     }
 
@@ -818,7 +819,7 @@ pub const GltfRuntimeBridge = struct {
         const was_uploaded = self.uploaded_scenes.contains(scene_key);
         try self.uploaded_scenes.put(self.allocator, scene_key, {});
 
-        var uploaded_textures: std.ArrayList(assets.AssetHandle) = .empty;
+        var uploaded_textures: std.ArrayList(TextureCacheKey) = .empty;
         defer uploaded_textures.deinit(self.allocator);
         var uploaded_materials: std.ArrayList(assets.AssetHandle) = .empty;
         defer uploaded_materials.deinit(self.allocator);
@@ -853,20 +854,22 @@ pub const GltfRuntimeBridge = struct {
                 }
                 _ = asset_svc.setGpuState(sub_h, .cpu_only);
             }
-            for (uploaded_textures.items) |sub_h| {
+            for (uploaded_textures.items) |cache_key| {
+                const sub_h = cache_key.asset;
                 const sub_key: u64 = @bitCast(sub_h);
-                _ = self.scene_by_asset.remove(sub_key);
-                _ = self.asset_versions.remove(sub_key);
-                inline for ([_]ColorSpace{ .srgb, .linear }) |cs| {
-                    if (self.texture_by_asset.fetchRemove(.{ .asset = sub_h, .color_space = cs })) |kv| {
-                        _ = self.asset_by_texture.remove(kv.value);
-                        _ = self.texture_color_spaces.remove(kv.value);
-                        if (self.gpu_texture_handles.fetchRemove(kv.value)) |gpu_kv| {
-                            if (self.gpu_hooks) |hooks| hooks.destroy_texture(hooks.context, gpu_kv.value);
-                        }
+                _ = self.texture_versions.remove(cache_key);
+                if (self.texture_by_asset.fetchRemove(cache_key)) |kv| {
+                    _ = self.asset_by_texture.remove(kv.value);
+                    _ = self.texture_color_spaces.remove(kv.value);
+                    if (self.gpu_texture_handles.fetchRemove(kv.value)) |gpu_kv| {
+                        if (self.gpu_hooks) |hooks| hooks.destroy_texture(hooks.context, gpu_kv.value);
                     }
                 }
-                _ = asset_svc.setGpuState(sub_h, .cpu_only);
+                const other_cs: ColorSpace = if (cache_key.color_space == .srgb) .linear else .srgb;
+                if (!self.texture_by_asset.contains(.{ .asset = sub_h, .color_space = other_cs })) {
+                    _ = self.scene_by_asset.remove(sub_key);
+                    _ = asset_svc.setGpuState(sub_h, .cpu_only);
+                }
             }
             if (!was_uploaded) {
                 _ = self.uploaded_scenes.remove(scene_key);
@@ -883,7 +886,8 @@ pub const GltfRuntimeBridge = struct {
             if (asset_svc.getSubAsset(scene_handle, label)) |tex_sub| {
                 const tex_key: u64 = @bitCast(tex_sub);
                 const tex_cs = inferTextureColorSpace(gscene, ti);
-                const already_tracked = self.texture_by_asset.contains(.{ .asset = tex_sub, .color_space = tex_cs });
+                const tex_cache_key: TextureCacheKey = .{ .asset = tex_sub, .color_space = tex_cs };
+                const already_tracked = self.texture_by_asset.contains(tex_cache_key);
                 const image_opt: ?*const gltf.GltfImage = if (gtex.source) |src_i|
                     if (src_i < gscene.images.len) &gscene.images[src_i] else null
                 else
@@ -893,7 +897,7 @@ pub const GltfRuntimeBridge = struct {
                 try self.scene_by_asset.ensureUnusedCapacity(self.allocator, 1);
                 try ready_assets.ensureUnusedCapacity(self.allocator, 1);
                 _ = try self.registerTextureWithImage(asset_svc, tex_sub, image_opt, tex_cs);
-                if (!already_tracked) uploaded_textures.appendAssumeCapacity(tex_sub);
+                if (!already_tracked) uploaded_textures.appendAssumeCapacity(tex_cache_key);
                 self.scene_by_asset.putAssumeCapacity(tex_key, scene_handle);
                 ready_assets.appendAssumeCapacity(tex_sub);
                 failed_sub = null;
@@ -978,7 +982,9 @@ pub const GltfRuntimeBridge = struct {
             }
         }
         inline for ([_]ColorSpace{ .srgb, .linear }) |cs| {
-            if (self.texture_by_asset.fetchRemove(.{ .asset = sub_h, .color_space = cs })) |kv| {
+            const cache_key: TextureCacheKey = .{ .asset = sub_h, .color_space = cs };
+            _ = self.texture_versions.remove(cache_key);
+            if (self.texture_by_asset.fetchRemove(cache_key)) |kv| {
                 _ = self.asset_by_texture.remove(kv.value);
                 _ = self.texture_color_spaces.remove(kv.value);
                 if (self.gpu_texture_handles.fetchRemove(kv.value)) |gpu_kv| {
@@ -1173,7 +1179,6 @@ pub const GltfRuntimeBridge = struct {
                     {
                         if (self.gpu_hooks) |hooks| {
                             const cur_ver = asset_svc.getVersion(ev.handle) orelse 0;
-                            const prev_ver = self.asset_versions.get(key);
                             if (asset_svc.getTyped(gltf.GltfTexture, ev.handle)) |gtex| {
                                 const img_opt = if (self.scene_by_asset.get(key)) |sc_h|
                                     resolveSceneImageForTexture(asset_svc, sc_h, gtex)
@@ -1182,7 +1187,9 @@ pub const GltfRuntimeBridge = struct {
                                 var any_uploaded = false;
                                 var any_failed = false;
                                 inline for ([_]ColorSpace{ .srgb, .linear }) |cs| {
-                                    if (self.texture_by_asset.get(.{ .asset = ev.handle, .color_space = cs })) |logical_tex_id| {
+                                    const cache_key: TextureCacheKey = .{ .asset = ev.handle, .color_space = cs };
+                                    if (self.texture_by_asset.get(cache_key)) |logical_tex_id| {
+                                        const prev_ver = self.texture_versions.get(cache_key);
                                         if (!self.gpu_texture_handles.contains(logical_tex_id) or (prev_ver != null and prev_ver.? != cur_ver)) {
                                             const upload_cs = self.texture_color_spaces.get(logical_tex_id) orelse cs;
                                             const old_gpu_h = self.gpu_texture_handles.get(logical_tex_id);
@@ -1193,7 +1200,7 @@ pub const GltfRuntimeBridge = struct {
                                                 };
                                             }
                                             if (reserved) {
-                                                self.asset_versions.ensureUnusedCapacity(self.allocator, 1) catch {
+                                                self.texture_versions.ensureUnusedCapacity(self.allocator, 1) catch {
                                                     reserved = false;
                                                 };
                                             }
@@ -1201,6 +1208,7 @@ pub const GltfRuntimeBridge = struct {
                                                 any_failed = true;
                                             } else if (hooks.upload_texture(hooks.context, gtex, img_opt, upload_cs)) |new_gpu_h| {
                                                 self.gpu_texture_handles.putAssumeCapacity(logical_tex_id, new_gpu_h);
+                                                self.texture_versions.putAssumeCapacity(cache_key, cur_ver);
                                                 any_uploaded = true;
                                                 if (old_gpu_h) |old_h| hooks.destroy_texture(hooks.context, old_h);
                                             } else |_| {
@@ -1213,7 +1221,6 @@ pub const GltfRuntimeBridge = struct {
                                 if (any_failed) {
                                     _ = asset_svc.setGpuState(ev.handle, .gpu_failed);
                                 } else if (any_uploaded) {
-                                    self.asset_versions.putAssumeCapacity(key, cur_ver);
                                     _ = asset_svc.setGpuState(ev.handle, .gpu_ready);
                                 }
                             } else {
@@ -1222,7 +1229,12 @@ pub const GltfRuntimeBridge = struct {
                         } else {
                             _ = asset_svc.setGpuState(ev.handle, .cpu_only);
                             if (asset_svc.getVersion(ev.handle)) |ver| {
-                                self.asset_versions.put(self.allocator, key, ver) catch {};
+                                inline for ([_]ColorSpace{ .srgb, .linear }) |cs| {
+                                    const cache_key: TextureCacheKey = .{ .asset = ev.handle, .color_space = cs };
+                                    if (self.texture_by_asset.contains(cache_key)) {
+                                        self.texture_versions.put(self.allocator, cache_key, ver) catch {};
+                                    }
+                                }
                             }
                         }
                         self.reloaded_count += 1;
@@ -1249,7 +1261,9 @@ pub const GltfRuntimeBridge = struct {
                         self.texture_by_asset.contains(.{ .asset = ev.handle, .color_space = .linear }))
                     {
                         inline for ([_]ColorSpace{ .srgb, .linear }) |cs| {
-                            if (self.texture_by_asset.fetchRemove(.{ .asset = ev.handle, .color_space = cs })) |kv| {
+                            const cache_key: TextureCacheKey = .{ .asset = ev.handle, .color_space = cs };
+                            _ = self.texture_versions.remove(cache_key);
+                            if (self.texture_by_asset.fetchRemove(cache_key)) |kv| {
                                 _ = self.asset_by_texture.remove(kv.value);
                                 _ = self.texture_color_spaces.remove(kv.value);
                                 if (self.gpu_texture_handles.fetchRemove(kv.value)) |gpu_kv| {
