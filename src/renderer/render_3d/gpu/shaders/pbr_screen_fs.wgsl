@@ -668,9 +668,9 @@ fn sampleCascadePCF(c_idx: i32, N_6: vec3<f32>, L_2: vec3<f32>, rot: f32, view_d
     radius_texels = ((2.2f - (f32(_e266) * 0.2f)) * _e271);
     let _e274 = c_idx_1;
     if (_e274 < 2i) {
-        local_2 = 12i;
+        local_2 = 16i;
     } else {
-        local_2 = 8i;
+        local_2 = 12i;
     }
     let _e280 = local_2;
     taps = _e280;
@@ -834,8 +834,14 @@ fn sampleShadowCSM(N_8: vec3<f32>, L_4: vec3<f32>, view_depth_2: f32) -> f32 {
             i_3 = (_e153 + 1i);
         }
     }
-    let _e171 = gl_FragCoord_1;
-    let _e173 = ign(_e171.xy);
+    let selected_light_clip = v_light_pos_4[idx_2];
+    let selected_light_ndc = selected_light_clip.xyz / max(selected_light_clip.w, 0.0001f);
+    let selected_local_uv = vec2<f32>(selected_light_ndc.x * 0.5f + 0.5f, 0.5f - selected_light_ndc.y * 0.5f);
+    let cascade_origin = vec2<f32>(f32(idx_2 & 1i) * 0.5f, f32(idx_2 >> 1u) * 0.5f);
+    let selected_atlas_uv = cascade_origin + selected_local_uv * 0.5f;
+    let _e171 = textureDimensions(zengy_u_shadow_tex_image, 0i);
+    let shadow_texel = floor(selected_atlas_uv * vec2<f32>(_e171));
+    let _e173 = ign(shadow_texel);
     rot_2 = (_e173 * 6.2831855f);
     let _e177 = idx_2;
     let _e178 = N_9;
