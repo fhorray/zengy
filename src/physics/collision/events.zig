@@ -1,4 +1,4 @@
-//! Physics collision, sensor, and sleep lifecycle event types.
+//! Physics collision, sensor, sleep, and joint lifecycle event types.
 
 const engine = @import("engine");
 
@@ -8,13 +8,53 @@ pub const CollisionPhase = enum(u8) {
     ended = 1,
 };
 
+/// Discriminator for backend-drained physics events.
+pub const CollisionEventKind = enum(u8) {
+    contact = 0,
+    sleep = 1,
+    wake = 2,
+    joint_broken = 3,
+};
+
+/// Detailed geometric and impulse snapshot for a contact point.
+pub const ContactData = struct {
+    point: [3]f32 = .{ 0, 0, 0 },
+    normal: [3]f32 = .{ 0, 0, 0 },
+    penetration_depth: f32 = 0.0,
+    impulse: f32 = 0.0,
+    relative_velocity: [3]f32 = .{ 0, 0, 0 },
+};
+
+/// Mutable solver contact settings exposed to `modify_contact_settings` hooks.
+pub const ContactSettings = struct {
+    friction: f32 = 0.5,
+    restitution: f32 = 0.0,
+    surface_velocity: [3]f32 = .{ 0, 0, 0 },
+    mass_scale_a: f32 = 1.0,
+    mass_scale_b: f32 = 1.0,
+    is_sensor: bool = false,
+    enabled: bool = true,
+};
+
+/// Read-only contact metadata passed to `modify_contact_settings` hooks.
+pub const ContactModInfo = struct {
+    entity_a: engine.EntityHandle,
+    entity_b: engine.EntityHandle,
+    collider_entity_a: engine.EntityHandle = engine.EntityHandle.invalid,
+    collider_entity_b: engine.EntityHandle = engine.EntityHandle.invalid,
+    point: [3]f32 = .{ 0, 0, 0 },
+    normal: [3]f32 = .{ 0, 0, 0 },
+    penetration_depth: f32 = 0.0,
+    is_sensor: bool = false,
+};
+
 /// Identifies both the owning body entity and the specific collider entity involved in a contact.
 pub const ContactParticipant = struct {
     body_entity: engine.EntityHandle,
     collider_entity: engine.EntityHandle,
 };
 
-/// Generic contact event between two physics entities (including child collider identity).
+/// Generic physics event drained from a backend (contact, sensor, sleep/wake, or joint break).
 pub const CollisionEvent = struct {
     entity_a: engine.EntityHandle,
     entity_b: engine.EntityHandle,
@@ -22,8 +62,13 @@ pub const CollisionEvent = struct {
     collider_entity_b: engine.EntityHandle = engine.EntityHandle.invalid,
     phase: CollisionPhase,
     normal: [3]f32 = .{ 0, 0, 0 },
+    point: [3]f32 = .{ 0, 0, 0 },
+    penetration_depth: f32 = 0,
+    relative_velocity: [3]f32 = .{ 0, 0, 0 },
     impulse: f32 = 0,
+    has_impulse: bool = false,
     is_sensor: bool = false,
+    kind: CollisionEventKind = .contact,
 
     pub fn participantA(self: CollisionEvent) ContactParticipant {
         return .{
@@ -90,4 +135,11 @@ pub const BodySleeping = struct {
 /// Emitted when a sleeping body wakes up.
 pub const BodyWokeUp = struct {
     entity: engine.EntityHandle,
+};
+
+/// Emitted when a breakable joint exceeds its `break_force` or `break_torque`.
+pub const JointBroken = struct {
+    entity: engine.EntityHandle,
+    body_a: engine.EntityHandle = engine.EntityHandle.invalid,
+    body_b: engine.EntityHandle = engine.EntityHandle.invalid,
 };

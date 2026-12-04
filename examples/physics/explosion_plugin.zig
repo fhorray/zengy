@@ -26,9 +26,10 @@ pub fn run(allocator: std.mem.Allocator) !void {
             if (!exp.pending) return;
             exp.pending = false;
 
-            var hit_entities: [16]engine.EntityHandle = undefined;
+            var hit_entities: [16]physics.OverlapHit = undefined;
             const res = try svc.overlapSphere(exp.center, exp.radius, .{}, &hit_entities);
-            for (hit_entities[0..res.count]) |target| {
+            for (hit_entities[0..res.count]) |hit| {
+                const target = hit.entity;
                 const xf = ctx.getConst(target, LocalTransform3D) orelse continue;
                 const dx = xf.translation[0] - exp.center[0];
                 const dy = xf.translation[1] - exp.center[1];

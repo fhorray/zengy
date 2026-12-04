@@ -4,32 +4,83 @@
 pub const BackendCapabilities = packed struct(u64) {
     /// Rigid body creation, simulation stepping, and pose synchronization.
     rigid_bodies: bool = false,
+    /// Separate collider attachment (`create_collider` / `destroy_collider` / `update_collider`).
+    multiple_colliders: bool = false,
     /// Trigger / sensor colliders that report overlap events without physical impulse response.
     sensors: bool = false,
-    /// Automatic body sleep / wake state tracking.
+    /// Automatic and manual body sleep / wake state tracking.
     sleeping: bool = false,
     /// Continuous collision detection (swept motion).
     ccd: bool = false,
-    /// Single-hit and multi-hit world-space raycasts.
+    /// Single-hit world-space raycasts (`raycast`).
     raycast: bool = false,
-    /// Swept primitive casts (`shapeCast` / `shapeCastAll`).
-    shapecast: bool = false,
-    /// Volumetric overlap queries (`overlapSphere` / `overlapBox`).
+    /// Multi-hit world-space raycasts (`raycast_all`).
+    raycast_all: bool = false,
+    /// Closest-hit swept primitive casts (`shape_cast`).
+    shape_cast: bool = false,
+    /// Multi-hit swept primitive casts (`shape_cast_all`).
+    shape_cast_all: bool = false,
+    /// Volumetric overlap queries (`overlap_sphere`, `overlap_box`, `overlap_capsule`, `overlap_shape`).
     overlap: bool = false,
-    /// Buffered contact started/ended and sensor entered/exited events.
+    /// Closest-point-on-collider spatial queries (`closest_point`).
+    closest_point: bool = false,
+    /// Boolean intersection test (`intersects`).
+    intersects: bool = false,
+    /// Buffered contact started/ended events.
     collision_events: bool = false,
-    /// Solver-level contact filtering and modification hooks.
+    /// Buffered sensor entered/exited events.
+    sensor_events: bool = false,
+    /// Contact impulse / force threshold events (`ContactForceEvent`).
+    contact_force_events: bool = false,
+    /// Solver-level contact filtering and normal modification hooks.
     contact_hooks: bool = false,
+    /// Solver-level contact settings modification (`modify_contact_settings`).
+    contact_modification: bool = false,
+    /// Contact modification supports overriding friction.
+    contact_mod_friction: bool = false,
+    /// Contact modification supports overriding restitution.
+    contact_mod_restitution: bool = false,
+    /// Contact modification supports overriding surface velocity.
+    contact_mod_surface_velocity: bool = false,
+    /// Contact modification supports overriding mass scale.
+    contact_mod_mass_scale: bool = false,
+    /// Contact modification supports overriding sensor flag.
+    contact_mod_sensor_override: bool = false,
     /// Mechanical joints / constraints between bodies.
     joints: bool = false,
+    /// Reusable baked or custom shape assets (`create_shape` / `destroy_shape`).
+    shape_assets: bool = false,
+    /// World-space point force, impulse, and point velocity queries.
+    point_forces: bool = false,
+    /// World-space body AABB bounds queries (`get_body_bounds`).
+    body_bounds: bool = false,
     /// Kinematic or virtual character controller support.
     character_controller: bool = false,
     /// Wheeled vehicle simulation support.
     vehicles: bool = false,
     /// Deformable / soft-body simulation support.
     soft_bodies: bool = false,
+    /// Backend operates in 2D mode rather than 3D.
+    is_2d: bool = false,
+    /// Backend emits debug wireframe lines (`debug_draw`).
+    debug_draw: bool = false,
     /// Reserved bits for future non-breaking capability additions.
-    reserved: u51 = 0,
+    reserved: u33 = 0,
+};
+
+/// Declarative capability requirements used by games or plugins to validate an active backend.
+pub const PhysicsCapabilityRequirements = struct {
+    required: BackendCapabilities = .{},
+    optional: BackendCapabilities = .{},
+
+    /// Returns `error.UnsupportedPhysicsCapability` if any bit in `required` is missing from `available`.
+    pub fn validate(self: PhysicsCapabilityRequirements, available: BackendCapabilities) PhysicsError!void {
+        const req_bits: u64 = @bitCast(self.required);
+        const avail_bits: u64 = @bitCast(available);
+        if ((req_bits & avail_bits) != req_bits) {
+            return error.UnsupportedPhysicsCapability;
+        }
+    }
 };
 
 /// Explicit errors returned by `PhysicsService` and backend operations.
@@ -43,6 +94,10 @@ pub const PhysicsError = error{
     InvalidBodyHandle,
     /// The supplied collider handle is zero, invalid, or belongs to a previous backend epoch.
     InvalidColliderHandle,
+    /// The supplied shape asset handle is zero, invalid, or belongs to a previous backend epoch.
+    InvalidShapeHandle,
+    /// The supplied joint handle is zero, invalid, or belongs to a previous backend epoch.
+    InvalidJointHandle,
     /// An exclusive backend is already registered; unregister or explicitly replace it first.
     BackendAlreadyRegistered,
     /// Attempted to unregister or replace a backend using a mismatched `owner_id`.
@@ -53,6 +108,12 @@ pub const PhysicsError = error{
     BodyAlreadyExists,
     /// Attempted to create a duplicate primary collider on an entity that already owns one.
     ColliderAlreadyExists,
+    /// Attempted to create a duplicate joint on an entity that already owns one.
+    JointAlreadyExists,
+    /// Attempted to register a backend extension with a name that is already registered.
+    ExtensionAlreadyRegistered,
+    /// Requested backend extension name was not found.
+    ExtensionNotFound,
     /// Descriptor values failed sanity validation (NaN, Inf, negative radius/mass, zero direction, etc.).
     InvalidDescriptor,
     /// Supplied contact hook handle was not found.

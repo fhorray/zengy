@@ -17,6 +17,58 @@ pub const BodyPose = struct {
     rot: [4]f32 = .{ 0, 0, 0, 1 },
 };
 
+/// Child shape entry inside a `ShapeAssetDesc.compound` descriptor.
+pub const CompoundChildDesc = struct {
+    shape: components.ColliderShape,
+    local_translation: [3]f32 = .{ 0, 0, 0 },
+    local_rotation: [4]f32 = .{ 0, 0, 0, 1 },
+};
+
+/// Descriptor for creating reusable baked or complex shape assets via `create_shape`.
+pub const ShapeAssetDesc = union(enum) {
+    convex_hull: struct {
+        points: []const [3]f32,
+    },
+    triangle_mesh: struct {
+        vertices: []const [3]f32,
+        indices: []const u32,
+    },
+    heightfield: struct {
+        rows: u32,
+        cols: u32,
+        heights: []const f32,
+        scale: [3]f32 = .{ 1, 1, 1 },
+    },
+    compound: struct {
+        children: []const CompoundChildDesc,
+    },
+    custom: struct {
+        type_tag: u32 = 0,
+        data: []const u8,
+    },
+};
+
+/// World-space axis-aligned bounding box.
+pub const Aabb = struct {
+    min: [3]f32 = .{ 0, 0, 0 },
+    max: [3]f32 = .{ 0, 0, 0 },
+};
+
+/// Snapshot of a rigid body's pose, velocity, sleep, and enabled state.
+pub const BodyState = struct {
+    pose: BodyPose = .{},
+    velocity: components.Velocity = .{},
+    is_sleeping: bool = false,
+    is_enabled: bool = true,
+};
+
+/// Debug wireframe line segment emitted by `debug_draw`.
+pub const DebugLine = struct {
+    start: [3]f32,
+    end: [3]f32,
+    color: [4]f32 = .{ 1, 1, 1, 1 },
+};
+
 /// Descriptor passed to `create_collider` or optionally embedded in `BodyDesc`
 /// for legacy single-shape backends.
 pub const ColliderDesc = struct {
@@ -68,6 +120,7 @@ pub const BodyUpdate = struct {
 pub const PhysicsHooks = struct {
     filter_contact: ?*const fn (ctx: *anyopaque, entity_a: engine.EntityHandle, entity_b: engine.EntityHandle) bool = null,
     modify_contact: ?*const fn (ctx: *anyopaque, entity_a: engine.EntityHandle, entity_b: engine.EntityHandle, normal: *[3]f32) void = null,
+    modify_contact_settings: ?*const fn (ctx: *anyopaque, info: *const events.ContactModInfo, settings: *events.ContactSettings) void = null,
     on_body_created: ?*const fn (ctx: *anyopaque, entity: engine.EntityHandle, body_id: u64) void = null,
     on_body_destroyed: ?*const fn (ctx: *anyopaque, entity: engine.EntityHandle, body_id: u64) void = null,
     context: ?*anyopaque = null,
@@ -77,6 +130,7 @@ pub const PhysicsHooks = struct {
 pub const ContactHook = struct {
     filter_contact: ?*const fn (ctx: *anyopaque, entity_a: engine.EntityHandle, entity_b: engine.EntityHandle) bool = null,
     modify_contact: ?*const fn (ctx: *anyopaque, entity_a: engine.EntityHandle, entity_b: engine.EntityHandle, normal: *[3]f32) void = null,
+    modify_contact_settings: ?*const fn (ctx: *anyopaque, info: *const events.ContactModInfo, settings: *events.ContactSettings) void = null,
     context: ?*anyopaque = null,
 };
 
@@ -89,7 +143,7 @@ pub const ContactHookHandle = struct {
 /// Pluggable backend vtable for physics solvers (e.g., Jolt, Rapier, Box2D, or custom Zig solvers).
 ///
 /// Core lifecycle, pose, and step functions are required. Optional capabilities (queries,
-/// separate colliders, events, forces, velocities) must match `capabilities(ctx)`.
+/// separate colliders, events, forces, velocities, joints, shape assets) must match `capabilities(ctx)`.
 pub const PhysicsBackendVTable = struct {
     /// Returns the bitset of features supported by this backend instance.
     capabilities: *const fn (ctx: *anyopaque) capabilities.BackendCapabilities,
@@ -112,22 +166,79 @@ pub const PhysicsBackendVTable = struct {
     destroy_collider: ?*const fn (ctx: *anyopaque, collider_id: u64) void = null,
     update_collider: ?*const fn (ctx: *anyopaque, collider_id: u64, update: ColliderUpdate) void = null,
 
-    /// Optional dynamics & velocities.
+    /// Optional reusable shape asset lifecycle.
+    create_shape: ?*const fn (ctx: *anyopaque, desc: ShapeAssetDesc) anyerror!u64 = null,
+    destroy_shape: ?*const fn (ctx: *anyopaque, shape_id: u64) void = null,
+
+    /// Optional dynamics, velocities, forces, and sleep control.
     set_velocity: ?*const fn (ctx: *anyopaque, body_id: u64, vel: components.Velocity) void = null,
     get_velocity: ?*const fn (ctx: *anyopaque, body_id: u64) ?components.Velocity = null,
     apply_force: ?*const fn (ctx: *anyopaque, body_id: u64, force: [3]f32, torque: [3]f32) void = null,
     apply_impulse: ?*const fn (ctx: *anyopaque, body_id: u64, impulse: [3]f32, angular_impulse: [3]f32) void = null,
+    apply_force_at_point: ?*const fn (ctx: *anyopaque, body_id: u64, force: [3]f32, point: [3]f32) void = null,
+    apply_impulse_at_point: ?*const fn (ctx: *anyopaque, body_id: u64, impulse: [3]f32, point: [3]f32) void = null,
+    apply_torque: ?*const fn (ctx: *anyopaque, body_id: u64, torque: [3]f32) void = null,
+    get_point_velocity: ?*const fn (ctx: *anyopaque, body_id: u64, point: [3]f32) ?[3]f32 = null,
+    set_mass_properties: ?*const fn (ctx: *anyopaque, body_id: u64, mass_props: components.MassProperties) void = null,
+    sleep: ?*const fn (ctx: *anyopaque, body_id: u64) void = null,
+    wake_up: ?*const fn (ctx: *anyopaque, body_id: u64) void = null,
+    is_sleeping: ?*const fn (ctx: *anyopaque, body_id: u64) ?bool = null,
+    get_body_bounds: ?*const fn (ctx: *anyopaque, body_id: u64) ?Aabb = null,
+    set_body_enabled: ?*const fn (ctx: *anyopaque, body_id: u64, enabled: bool) void = null,
+    get_body_state: ?*const fn (ctx: *anyopaque, body_id: u64) ?BodyState = null,
 
     /// Optional spatial queries.
     raycast: ?*const fn (ctx: *anyopaque, desc: queries.RaycastDesc) ?queries.RaycastHit = null,
     raycast_all: ?*const fn (ctx: *anyopaque, desc: queries.RaycastDesc, out_hits: []queries.RaycastHit) queries.RaycastAllResult = null,
+    shape_cast: ?*const fn (ctx: *anyopaque, desc: queries.ShapeCastDesc) ?queries.ShapeCastHit = null,
+    shape_cast_all: ?*const fn (ctx: *anyopaque, desc: queries.ShapeCastDesc, out_hits: []queries.ShapeCastHit) queries.ShapeCastAllResult = null,
     overlap_sphere: ?*const fn (
         ctx: *anyopaque,
         center: [3]f32,
         radius: f32,
         filter: queries.QueryFilter,
-        out_entities: []engine.EntityHandle,
+        out_hits: []queries.OverlapHit,
     ) queries.OverlapResult = null,
+    overlap_box: ?*const fn (
+        ctx: *anyopaque,
+        center: [3]f32,
+        half_extents: [3]f32,
+        rotation: [4]f32,
+        filter: queries.QueryFilter,
+        out_hits: []queries.OverlapHit,
+    ) queries.OverlapResult = null,
+    overlap_capsule: ?*const fn (
+        ctx: *anyopaque,
+        center: [3]f32,
+        radius: f32,
+        half_height: f32,
+        rotation: [4]f32,
+        filter: queries.QueryFilter,
+        out_hits: []queries.OverlapHit,
+    ) queries.OverlapResult = null,
+    overlap_shape: ?*const fn (
+        ctx: *anyopaque,
+        desc: queries.OverlapShapeDesc,
+        out_hits: []queries.OverlapHit,
+    ) queries.OverlapResult = null,
+    closest_point: ?*const fn (
+        ctx: *anyopaque,
+        point: [3]f32,
+        max_distance: f32,
+        filter: queries.QueryFilter,
+    ) ?queries.ClosestPointResult = null,
+    intersects: ?*const fn (
+        ctx: *anyopaque,
+        shape: components.ColliderShape,
+        transform: queries.ShapeTransform,
+        filter: queries.QueryFilter,
+    ) bool = null,
+
+    /// Optional joints / constraints lifecycle.
+    create_joint: ?*const fn (ctx: *anyopaque, body_a_id: u64, body_b_id: u64, joint: components.Joint) anyerror!u64 = null,
+    destroy_joint: ?*const fn (ctx: *anyopaque, joint_id: u64) void = null,
+    update_joint: ?*const fn (ctx: *anyopaque, joint_id: u64, joint: components.Joint) void = null,
+    is_joint_broken: ?*const fn (ctx: *anyopaque, joint_id: u64) ?bool = null,
 
     /// Optional event draining into caller-supplied buffer.
     drain_events: ?*const fn (ctx: *anyopaque, out_events: []events.CollisionEvent) usize = null,
@@ -136,6 +247,9 @@ pub const PhysicsBackendVTable = struct {
 
     /// Optional solver hooks registration.
     set_hooks: ?*const fn (ctx: *anyopaque, hooks: PhysicsHooks) void = null,
+
+    /// Optional debug wireframe line extraction.
+    debug_draw: ?*const fn (ctx: *anyopaque, out_lines: []DebugLine) usize = null,
 };
 
 /// Paired vtable, opaque context, and exclusive owner ID.

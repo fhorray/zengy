@@ -6,6 +6,7 @@ const Modules = @import("modules.zig").Modules;
 /// Build pieces other build files depend on.
 pub const Result = struct {
     install_c_plugin: *std.Build.Step.InstallArtifact,
+    install_c_physics_plugins: *std.Build.Step,
     capture_check_step: *std.Build.Step,
     plugin_example_test_steps: [3]*std.Build.Step,
 };
@@ -238,6 +239,46 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .root_module = c_plugin_mod,
     });
     const install_c_plugin = b.addInstallArtifact(c_plugin, .{});
+
+    // C11 physics consumer plugin (`engine.physics.c_api/1`)
+    const c_physics_consumer_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    c_physics_consumer_mod.addIncludePath(b.path("include"));
+    c_physics_consumer_mod.addCSourceFile(.{
+        .file = b.path("examples/physics/c_consumer_plugin.c"),
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
+    });
+    const c_physics_consumer = b.addLibrary(.{
+        .name = "c_physics_consumer",
+        .linkage = .dynamic,
+        .root_module = c_physics_consumer_mod,
+    });
+    const install_c_physics_consumer = b.addInstallArtifact(c_physics_consumer, .{});
+
+    // C11 dynamic physics backend template (`engine.physics.backend/5`)
+    const c_physics_backend_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    c_physics_backend_mod.addIncludePath(b.path("include"));
+    c_physics_backend_mod.addCSourceFile(.{
+        .file = b.path("sdk/physics/templates/dynamic-backend/dynamic_backend.c"),
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
+    });
+    const c_physics_backend = b.addLibrary(.{
+        .name = "c_physics_backend_template",
+        .linkage = .dynamic,
+        .root_module = c_physics_backend_mod,
+    });
+    const install_c_physics_backend = b.addInstallArtifact(c_physics_backend, .{});
+
+    const install_c_physics_plugins = b.step("install-c-physics-plugins", "Build and install C11 physics example/template plugins");
+    install_c_physics_plugins.dependOn(&install_c_physics_consumer.step);
+    install_c_physics_plugins.dependOn(&install_c_physics_backend.step);
 
     // Integrated Playground example (`examples/playground`)
     const playground_mod = b.createModule(.{
@@ -992,6 +1033,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
 
     return .{
         .install_c_plugin = install_c_plugin,
+        .install_c_physics_plugins = install_c_physics_plugins,
         .capture_check_step = capture_check_step,
         .plugin_example_test_steps = .{ advanced_navigation_tests, occlusion_fade_tests, procedural_world_tests },
     };

@@ -54,7 +54,7 @@ test "PhysicsService works in headless no-op mode and returns MissingPhysicsBack
         }),
     );
 
-    var overlap_buf: [8]engine.EntityHandle = undefined;
+    var overlap_buf: [8]physics.OverlapHit = undefined;
     try std.testing.expectError(
         error.MissingPhysicsBackend,
         svc.overlapSphere(.{ 0, 0, 0 }, 5.0, .{}, &overlap_buf),
@@ -618,7 +618,7 @@ test "C ABI capability consistency, >256 query hits, and contact hook plugin cle
         });
     }
 
-    var hits_buf: [270]engine.EntityHandle = undefined;
+    var hits_buf: [270]physics.OverlapHit = undefined;
     const ores = try svc.overlapSphere(.{ 0, 0, 0 }, 5.0, .{}, &hits_buf);
     try std.testing.expectEqual(@as(usize, 270), ores.count);
     try std.testing.expect(!ores.truncated);
@@ -1094,3 +1094,254 @@ test "Fifth audit regressions: PhysicsInterpolation removal in update, Presentat
     try std.testing.expectEqual(foreign_owner, foreign_pt.owner_id);
     try std.testing.expectEqual(@as(f32, 42), foreign_pt.m[0]);
 }
+
+test "Phase 1-3: Capability requirements, shape assets, cylinder validation, and backend extensions" {
+    var mock = MockBackend.init(std.testing.allocator);
+    defer mock.deinit();
+    mock.caps.shape_assets = true;
+    mock.caps.joints = true;
+    mock.caps.sleeping = true;
+    mock.caps.body_bounds = true;
+    mock.caps.debug_draw = true;
+
+    var svc = physics.PhysicsService.init(std.testing.allocator);
+    defer svc.deinit();
+    svc.bindSlot();
+
+    try std.testing.expectError(error.MissingPhysicsBackend, svc.requireCapabilities(.{
+        .required = .{ .rigid_bodies = true },
+    }));
+
+    try svc.registerBackend(700, MockBackend.vtable(), &mock);
+
+    // Capability requirements pass when satisfied and fail when missing.
+    try svc.requireCapabilities(.{
+        .required = .{ .rigid_bodies = true, .shape_assets = true, .joints = true },
+        .optional = .{ .soft_bodies = true },
+    });
+    try std.testing.expectError(error.UnsupportedPhysicsCapability, svc.requireCapabilities(.{
+        .required = .{ .soft_bodies = true },
+    }));
+
+    // Shape asset creation, validation, and destruction.
+    const hull_pts = [_][3]f32{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } };
+    const sh = try svc.createShape(.{ .convex_hull = .{ .points = &hull_pts } });
+    try std.testing.expect(sh.id != 0);
+
+    const e = engine.EntityHandle{ .index = 10, .generation = 1 };
+    const bh = try svc.createBody(.{ .entity = e });
+    const ch = try svc.createCollider(e, bh, .{ .shape = .{ .asset = sh } });
+    try std.testing.expect(ch.id != 0);
+
+    // Cylinder shape validation.
+    try std.testing.expectError(error.InvalidDescriptor, physics.validation.validateShape(.{
+        .cylinder = .{ .radius = -1.0, .half_height = 1.0 },
+    }));
+    try physics.validation.validateShape(.{ .cylinder = .{ .radius = 0.5, .half_height = 1.0 } });
+
+    // Destroy shape bumps generation and invalidates old handle.
+    try svc.destroyShape(sh);
+    try std.testing.expectError(error.InvalidShapeHandle, svc.validateShapeHandle(sh));
+
+    // Backend Extension Services + automatic cleanup on unregisterBackend.
+    const DummyExt = struct { value: u32 = 123 };
+    var ext = DummyExt{};
+    try svc.registerExtension("mock.custom", 700, &ext, @sizeOf(DummyExt));
+    try std.testing.expectError(error.ExtensionAlreadyRegistered, svc.registerExtension("mock.custom", 700, &ext, @sizeOf(DummyExt)));
+    const got = svc.getExtension(DummyExt, "mock.custom").?;
+    try std.testing.expectEqual(@as(u32, 123), got.value);
+
+    try svc.unregisterBackend(700);
+    try std.testing.expect(svc.getExtension(DummyExt, "mock.custom") == null);
+}
+
+test "Phase 1-3: Joint sync, Sleeping/BodyEnabled sync, debug lines, and EventBus events" {
+    var mock = MockBackend.init(std.testing.allocator);
+    defer mock.deinit();
+    mock.caps.sleeping = true;
+    mock.caps.joints = true;
+    mock.caps.body_bounds = true;
+    mock.caps.debug_draw = true;
+    mock.caps.contact_force_events = true;
+
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+    try app.registerModule(physics.module());
+    try app.initialize();
+
+    const svc = app.resources.get(physics.PhysicsService).?;
+    try svc.registerBackend(701, MockBackend.vtable(), &mock);
+    defer svc.unregisterBackend(701) catch {};
+
+    const a = try app.world.spawn();
+    try app.world.set(a, LocalTransform3D, .{ .translation = .{ 0, 2, 0 } });
+    try app.world.set(a, physics.RigidBody, .{ .body_type = .dynamic, .start_asleep = true });
+    try app.world.set(a, physics.Collider, .{ .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } } });
+    try app.world.set(a, physics.Sleeping, .{ .sleeping = false });
+    try app.world.set(a, physics.BodyEnabled, .{ .enabled = true });
+
+    const b = try app.world.spawn();
+    try app.world.set(b, LocalTransform3D, .{ .translation = .{ 2, 2, 0 } });
+    try app.world.set(b, physics.RigidBody, .{ .body_type = .dynamic });
+    try app.world.set(b, physics.Collider, .{ .shape = .{ .cylinder = .{ .radius = 0.5, .half_height = 0.5 } } });
+
+    const j_ent = try app.world.spawn();
+    try app.world.set(j_ent, physics.Joint, .{
+        .body_a = a,
+        .body_b = b,
+        .kind = .{ .hinge = .{ .axis_a = .{ 0, 1, 0 }, .axis_b = .{ 0, 1, 0 } } },
+    });
+
+    try app.tickFixed();
+
+    // start_asleep -> backend body is sleeping and Sleeping component synced out.
+    try std.testing.expectEqual(true, (try svc.isEntitySleeping(a)).?);
+    try std.testing.expect(app.world.getConst(a, physics.Sleeping).?.sleeping);
+
+    // Joint created and handle stored on j_ent.
+    try std.testing.expect(svc.jointHandleFor(j_ent) != null);
+    try std.testing.expect(app.world.has(j_ent, physics.PhysicsJointHandle));
+
+    // BodyEnabled toggle + getBodyState + getBodyBounds + collectDebugLines.
+    try app.world.set(a, physics.BodyEnabled, .{ .enabled = false });
+    try app.tickFixed();
+    const st = (try svc.getBodyState(a)).?;
+    try std.testing.expect(!st.is_enabled);
+    const bounds = (try svc.getBodyBounds(b)).?;
+    try std.testing.expect(bounds.max[1] > bounds.min[1]);
+
+    var lines: [8]physics.DebugLine = undefined;
+    const line_count = try svc.collectDebugLines(&lines);
+    try std.testing.expectEqual(@as(usize, 2), line_count);
+
+    // Destroying body `b` reaps the joint.
+    try std.testing.expect(try app.world.despawn(b));
+    try app.tickFixed();
+    try std.testing.expect(svc.jointHandleFor(j_ent) == null);
+
+    // EventBus emission for sleep, wake, contact_force, and joint_broken.
+    const Counts = struct {
+        sleep: usize = 0,
+        wake: usize = 0,
+        force: usize = 0,
+        joint: usize = 0,
+        fn onSleep(ctx: ?*anyopaque, _: engine.events.EventEnvelope) void {
+            const c: *@This() = @ptrCast(@alignCast(ctx.?));
+            c.sleep += 1;
+        }
+        fn onWake(ctx: ?*anyopaque, _: engine.events.EventEnvelope) void {
+            const c: *@This() = @ptrCast(@alignCast(ctx.?));
+            c.wake += 1;
+        }
+        fn onForce(ctx: ?*anyopaque, _: engine.events.EventEnvelope) void {
+            const c: *@This() = @ptrCast(@alignCast(ctx.?));
+            c.force += 1;
+        }
+        fn onJoint(ctx: ?*anyopaque, _: engine.events.EventEnvelope) void {
+            const c: *@This() = @ptrCast(@alignCast(ctx.?));
+            c.joint += 1;
+        }
+    };
+    var counts = Counts{};
+    _ = try app.events.subscribe(701, "physics.body_sleeping", Counts.onSleep, &counts);
+    _ = try app.events.subscribe(701, "physics.body_woke_up", Counts.onWake, &counts);
+    _ = try app.events.subscribe(701, "physics.contact_force", Counts.onForce, &counts);
+    _ = try app.events.subscribe(701, "physics.joint_broken", Counts.onJoint, &counts);
+
+    try mock.pending_events.append(mock.allocator, .{
+        .entity_a = a,
+        .entity_b = engine.EntityHandle.invalid,
+        .phase = .started,
+        .kind = .sleep,
+    });
+    try mock.pending_events.append(mock.allocator, .{
+        .entity_a = a,
+        .entity_b = engine.EntityHandle.invalid,
+        .phase = .started,
+        .kind = .wake,
+    });
+    try mock.pending_events.append(mock.allocator, .{
+        .entity_a = a,
+        .entity_b = b,
+        .phase = .started,
+        .impulse = 42.0,
+        .has_impulse = true,
+        .kind = .contact,
+    });
+    try mock.pending_events.append(mock.allocator, .{
+        .entity_a = j_ent,
+        .entity_b = engine.EntityHandle.invalid,
+        .collider_entity_a = a,
+        .collider_entity_b = b,
+        .phase = .started,
+        .kind = .joint_broken,
+    });
+
+    try app.tickFixed();
+    try std.testing.expectEqual(@as(usize, 1), counts.sleep);
+    try std.testing.expectEqual(@as(usize, 1), counts.wake);
+    try std.testing.expectEqual(@as(usize, 1), counts.force);
+    try std.testing.expectEqual(@as(usize, 1), counts.joint);
+}
+
+test "Phase 1-3: ZengyPhysicsApi C consumer API (engine.physics.c_api/1)" {
+    var mock = MockBackend.init(std.testing.allocator);
+    defer mock.deinit();
+    mock.caps.sleeping = true;
+
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+    try app.registerModule(physics.module());
+    try app.initialize();
+
+    const svc = app.resources.get(physics.PhysicsService).?;
+    try svc.registerBackend(702, MockBackend.vtable(), &mock);
+    defer svc.unregisterBackend(702) catch {};
+
+    const c_api = try app.services.getTyped(physics.cabi.ZengyPhysicsApi, physics.cabi.C_API_CAPABILITY, 1);
+    try std.testing.expectEqual(@as(u32, physics.cabi.C_API_ABI_VERSION), c_api.abi_version);
+    try std.testing.expectEqual(@as(u32, @sizeOf(physics.cabi.ZengyPhysicsApi)), c_api.struct_size);
+
+    const e = try app.world.spawn();
+    try app.world.set(e, LocalTransform3D, .{ .translation = .{ 0, 5, 0 } });
+    try app.world.set(e, physics.RigidBody, .{ .body_type = .dynamic });
+    try app.world.set(e, physics.Collider, .{ .shape = .{ .sphere = .{ .radius = 0.5 } } });
+    try app.tickFixed();
+
+    const ent_bits: u64 = @bitCast(e);
+    var xf: physics.cabi.Transform = undefined;
+    try std.testing.expect(c_api.get_pose.?(c_api.context, ent_bits, &xf));
+
+    const imp = [3]f32{ 3.0, 0.0, 0.0 };
+    const ang_imp = [3]f32{ 0.0, 0.0, 0.0 };
+    try std.testing.expectEqual(physics.cabi.OK, c_api.apply_impulse.?(c_api.context, ent_bits, &imp, &ang_imp));
+
+    var vel: physics.cabi.Velocity = undefined;
+    try std.testing.expect(c_api.get_velocity.?(c_api.context, ent_bits, &vel));
+    try std.testing.expectApproxEqAbs(@as(f32, 3.0), vel.linear[0], 0.001);
+
+    try std.testing.expectEqual(physics.cabi.OK, c_api.sleep.?(c_api.context, ent_bits));
+    var is_slp = false;
+    try std.testing.expectEqual(physics.cabi.OK, c_api.is_sleeping.?(c_api.context, ent_bits, &is_slp));
+    try std.testing.expect(is_slp);
+    try std.testing.expectEqual(physics.cabi.OK, c_api.wake_up.?(c_api.context, ent_bits));
+    try std.testing.expectEqual(physics.cabi.OK, c_api.is_sleeping.?(c_api.context, ent_bits, &is_slp));
+    try std.testing.expect(!is_slp);
+
+    var overlap_hits: [8]physics.cabi.OverlapHit = undefined;
+    var count: usize = 0;
+    var truncated = false;
+    const filter = physics.cabi.OverlapFilter{
+        .exclude_entity = 0,
+        .has_exclude = 0,
+        .include_sensors = 0,
+        .layers = 0xFFFF_FFFF,
+    };
+    try std.testing.expectEqual(
+        physics.cabi.OK,
+        c_api.overlap_sphere.?(c_api.context, &xf.pos, 2.0, &filter, &overlap_hits, overlap_hits.len, &count, &truncated),
+    );
+    try std.testing.expectEqual(@as(usize, 1), count);
+    try std.testing.expectEqual(ent_bits, overlap_hits[0].entity);
+}
+

@@ -19,6 +19,8 @@ const BodyState = struct {
     locked_axes: physics.LockedAxes,
     velocity: physics.Velocity = .{},
     accumulated_force: [3]f32 = .{ 0, 0, 0 },
+    is_sleeping: bool = false,
+    is_enabled: bool = true,
 };
 
 const ColliderState = struct {
@@ -46,6 +48,8 @@ pub const MockBackend = struct {
     allocator: std.mem.Allocator,
     next_body_id: u64 = 1,
     next_collider_id: u64 = 1,
+    next_shape_id: u64 = 1,
+    next_joint_id: u64 = 1,
     fail_create: bool = false,
     create_body_calls: u32 = 0,
     destroy_body_calls: u32 = 0,
@@ -66,6 +70,8 @@ pub const MockBackend = struct {
     },
     bodies: std.AutoHashMapUnmanaged(u64, BodyState) = .empty,
     colliders: std.AutoHashMapUnmanaged(u64, ColliderState) = .empty,
+    shapes: std.AutoHashMapUnmanaged(u64, physics.ShapeAssetDesc) = .empty,
+    joints: std.AutoHashMapUnmanaged(u64, struct { body_a: u64, body_b: u64, joint: physics.Joint, broken: bool = false }) = .empty,
     active_pairs: std.AutoHashMapUnmanaged(PairKey, ActivePairInfo) = .empty,
     pending_events: std.ArrayList(physics.CollisionEvent) = .empty,
     hooks: physics.PhysicsHooks = .{},
@@ -77,6 +83,8 @@ pub const MockBackend = struct {
     pub fn deinit(self: *MockBackend) void {
         self.bodies.deinit(self.allocator);
         self.colliders.deinit(self.allocator);
+        self.shapes.deinit(self.allocator);
+        self.joints.deinit(self.allocator);
         self.active_pairs.deinit(self.allocator);
         self.pending_events.deinit(self.allocator);
     }
@@ -122,9 +130,61 @@ pub const MockBackend = struct {
         center: [3]f32,
         radius: f32,
         filter: physics.QueryFilter,
-        out_entities: []engine.EntityHandle,
+        out_hits: []physics.OverlapHit,
     ) physics.OverlapResult {
-        return cbOverlapSphere(self, center, radius, filter, out_entities);
+        return cbOverlapSphere(self, center, radius, filter, out_hits);
+    }
+
+    pub fn createShape(self: *MockBackend, desc: physics.ShapeAssetDesc) anyerror!u64 {
+        return cbCreateShape(self, desc);
+    }
+
+    pub fn destroyShape(self: *MockBackend, shape_id: u64) void {
+        cbDestroyShape(self, shape_id);
+    }
+
+    pub fn sleep(self: *MockBackend, body_id: u64) void {
+        cbSleep(self, body_id);
+    }
+
+    pub fn wakeUp(self: *MockBackend, body_id: u64) void {
+        cbWakeUp(self, body_id);
+    }
+
+    pub fn isSleeping(self: *MockBackend, body_id: u64) ?bool {
+        return cbIsSleeping(self, body_id);
+    }
+
+    pub fn getBodyBounds(self: *MockBackend, body_id: u64) ?physics.Aabb {
+        return cbGetBodyBounds(self, body_id);
+    }
+
+    pub fn setBodyEnabled(self: *MockBackend, body_id: u64, enabled: bool) void {
+        cbSetBodyEnabled(self, body_id, enabled);
+    }
+
+    pub fn getBodyState(self: *MockBackend, body_id: u64) ?physics.BodyState {
+        return cbGetBodyState(self, body_id);
+    }
+
+    pub fn createJoint(self: *MockBackend, body_a_id: u64, body_b_id: u64, joint: physics.Joint) anyerror!u64 {
+        return cbCreateJoint(self, body_a_id, body_b_id, joint);
+    }
+
+    pub fn destroyJoint(self: *MockBackend, joint_id: u64) void {
+        cbDestroyJoint(self, joint_id);
+    }
+
+    pub fn updateJoint(self: *MockBackend, joint_id: u64, joint: physics.Joint) void {
+        cbUpdateJoint(self, joint_id, joint);
+    }
+
+    pub fn isJointBroken(self: *MockBackend, joint_id: u64) ?bool {
+        return cbIsJointBroken(self, joint_id);
+    }
+
+    pub fn debugDraw(self: *MockBackend, out_lines: []physics.DebugLine) usize {
+        return cbDebugDraw(self, out_lines);
     }
 
     pub fn drainEvents(self: *MockBackend, out_events: []physics.CollisionEvent) usize {
@@ -150,6 +210,8 @@ pub const MockBackend = struct {
             .box => |b| .{ b.half_x, b.half_y, b.half_z },
             .sphere => |s| .{ s.radius, s.radius, s.radius },
             .capsule => |c| .{ c.radius, c.half_height + c.radius, c.radius },
+            .cylinder => |c| .{ c.radius, c.half_height, c.radius },
+            .asset => .{ 0.5, 0.5, 0.5 },
         };
     }
 
@@ -609,7 +671,7 @@ pub const MockBackend = struct {
         center: [3]f32,
         radius: f32,
         filter: physics.QueryFilter,
-        out_entities: []engine.EntityHandle,
+        out_hits: []physics.OverlapHit,
     ) physics.OverlapResult {
         const self: *const MockBackend = @ptrCast(@alignCast(ctx));
         const r2 = radius * radius;
@@ -640,8 +702,9 @@ pub const MockBackend = struct {
                     }
                 }
                 if (dist2 <= r2) {
-                    if (written < out_entities.len) {
-                        out_entities[written] = b.entity;
+                    const col_ent = if (col.desc.entity.isValid()) col.desc.entity else b.entity;
+                    if (written < out_hits.len) {
+                        out_hits[written] = .{ .entity = b.entity, .collider_entity = col_ent };
                         written += 1;
                     }
                     total += 1;
@@ -651,7 +714,7 @@ pub const MockBackend = struct {
         }
         return .{
             .count = written,
-            .truncated = total > out_entities.len,
+            .truncated = total > out_hits.len,
         };
     }
 
@@ -672,6 +735,110 @@ pub const MockBackend = struct {
         self.hooks = hooks;
     }
 
+    fn cbCreateShape(ctx: *anyopaque, desc: physics.ShapeAssetDesc) anyerror!u64 {
+        const self: *MockBackend = @ptrCast(@alignCast(ctx));
+        const id = self.next_shape_id;
+        self.next_shape_id += 1;
+        try self.shapes.put(self.allocator, id, desc);
+        return id;
+    }
+
+    fn cbDestroyShape(ctx: *anyopaque, shape_id: u64) void {
+        const self: *MockBackend = @ptrCast(@alignCast(ctx));
+        _ = self.shapes.remove(shape_id);
+    }
+
+    fn cbSleep(ctx: *anyopaque, body_id: u64) void {
+        const self: *MockBackend = @ptrCast(@alignCast(ctx));
+        if (self.bodies.getPtr(body_id)) |b| b.is_sleeping = true;
+    }
+
+    fn cbWakeUp(ctx: *anyopaque, body_id: u64) void {
+        const self: *MockBackend = @ptrCast(@alignCast(ctx));
+        if (self.bodies.getPtr(body_id)) |b| b.is_sleeping = false;
+    }
+
+    fn cbIsSleeping(ctx: *anyopaque, body_id: u64) ?bool {
+        const self: *const MockBackend = @ptrCast(@alignCast(ctx));
+        return if (self.bodies.get(body_id)) |b| b.is_sleeping else null;
+    }
+
+    fn cbGetBodyBounds(ctx: *anyopaque, body_id: u64) ?physics.Aabb {
+        const self: *const MockBackend = @ptrCast(@alignCast(ctx));
+        const b = self.bodies.get(body_id) orelse return null;
+        var has_col = false;
+        var out: physics.Aabb = .{};
+        var cit = self.colliders.valueIterator();
+        while (cit.next()) |col| {
+            if (col.body_id != body_id) continue;
+            const bounds = colliderBounds(b, col.*);
+            if (!has_col) {
+                out = .{ .min = bounds.min, .max = bounds.max };
+                has_col = true;
+            } else {
+                inline for (0..3) |axis| {
+                    out.min[axis] = @min(out.min[axis], bounds.min[axis]);
+                    out.max[axis] = @max(out.max[axis], bounds.max[axis]);
+                }
+            }
+        }
+        return if (has_col) out else .{ .min = b.pose.pos, .max = b.pose.pos };
+    }
+
+    fn cbSetBodyEnabled(ctx: *anyopaque, body_id: u64, enabled: bool) void {
+        const self: *MockBackend = @ptrCast(@alignCast(ctx));
+        if (self.bodies.getPtr(body_id)) |b| b.is_enabled = enabled;
+    }
+
+    fn cbGetBodyState(ctx: *anyopaque, body_id: u64) ?physics.BodyState {
+        const self: *const MockBackend = @ptrCast(@alignCast(ctx));
+        const b = self.bodies.get(body_id) orelse return null;
+        return .{
+            .pose = b.pose,
+            .velocity = b.velocity,
+            .is_sleeping = b.is_sleeping,
+            .is_enabled = b.is_enabled,
+        };
+    }
+
+    fn cbCreateJoint(ctx: *anyopaque, body_a_id: u64, body_b_id: u64, joint: physics.Joint) anyerror!u64 {
+        const self: *MockBackend = @ptrCast(@alignCast(ctx));
+        const jid = self.next_joint_id;
+        self.next_joint_id += 1;
+        try self.joints.put(self.allocator, jid, .{ .body_a = body_a_id, .body_b = body_b_id, .joint = joint });
+        return jid;
+    }
+
+    fn cbDestroyJoint(ctx: *anyopaque, joint_id: u64) void {
+        const self: *MockBackend = @ptrCast(@alignCast(ctx));
+        _ = self.joints.remove(joint_id);
+    }
+
+    fn cbUpdateJoint(ctx: *anyopaque, joint_id: u64, joint: physics.Joint) void {
+        const self: *MockBackend = @ptrCast(@alignCast(ctx));
+        if (self.joints.getPtr(joint_id)) |j| j.joint = joint;
+    }
+
+    fn cbIsJointBroken(ctx: *anyopaque, joint_id: u64) ?bool {
+        const self: *const MockBackend = @ptrCast(@alignCast(ctx));
+        return if (self.joints.get(joint_id)) |j| j.broken else null;
+    }
+
+    fn cbDebugDraw(ctx: *anyopaque, out_lines: []physics.DebugLine) usize {
+        const self: *const MockBackend = @ptrCast(@alignCast(ctx));
+        var n: usize = 0;
+        var it = self.bodies.valueIterator();
+        while (it.next()) |b| {
+            if (n >= out_lines.len) break;
+            out_lines[n] = .{
+                .start = b.pose.pos,
+                .end = .{ b.pose.pos[0], b.pose.pos[1] + 1.0, b.pose.pos[2] },
+            };
+            n += 1;
+        }
+        return n;
+    }
+
     const vtable_impl = physics.PhysicsBackendVTable{
         .capabilities = cbCapabilities,
         .create_body = cbCreateBody,
@@ -680,17 +847,30 @@ pub const MockBackend = struct {
         .create_collider = cbCreateCollider,
         .destroy_collider = cbDestroyCollider,
         .update_collider = cbUpdateCollider,
+        .create_shape = cbCreateShape,
+        .destroy_shape = cbDestroyShape,
         .set_pose = cbSetPose,
         .get_pose = cbGetPose,
         .set_velocity = cbSetVelocity,
         .get_velocity = cbGetVelocity,
         .apply_force = cbApplyForce,
         .apply_impulse = cbApplyImpulse,
+        .sleep = cbSleep,
+        .wake_up = cbWakeUp,
+        .is_sleeping = cbIsSleeping,
+        .get_body_bounds = cbGetBodyBounds,
+        .set_body_enabled = cbSetBodyEnabled,
+        .get_body_state = cbGetBodyState,
         .step = cbStep,
         .raycast = cbRaycast,
         .raycast_all = cbRaycastAll,
         .overlap_sphere = cbOverlapSphere,
+        .create_joint = cbCreateJoint,
+        .destroy_joint = cbDestroyJoint,
+        .update_joint = cbUpdateJoint,
+        .is_joint_broken = cbIsJointBroken,
         .drain_events = cbDrainEvents,
         .set_hooks = cbSetHooks,
+        .debug_draw = cbDebugDraw,
     };
 };

@@ -376,6 +376,53 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "physics", .mod = physics_mod },
     }, null);
 
+    const physics_sdk_mod = b.createModule(.{
+        .root_source_file = b.path("sdk/physics/zig/physics_sdk.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    physics_sdk_mod.addImport("engine", engine_mod);
+    physics_sdk_mod.addImport("physics", physics_mod);
+
+    const physics_conformance_mod = b.createModule(.{
+        .root_source_file = b.path("sdk/physics/conformance/conformance.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    physics_conformance_mod.addImport("engine", engine_mod);
+    physics_conformance_mod.addImport("physics", physics_mod);
+
+    const physics_native_template_mod = b.createModule(.{
+        .root_source_file = b.path("sdk/physics/templates/native-backend/native_backend.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    physics_native_template_mod.addImport("engine", engine_mod);
+    physics_native_template_mod.addImport("physics", physics_mod);
+
+    const translate_physics_c = b.addTranslateC(.{
+        .root_source_file = b.path("include/zengy_physics.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const c_physics_abi_mod = translate_physics_c.createModule();
+
+    addModuleTest(b, test_step, "examples/physics/acceptance_plugins.zig", target, optimize, true, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "scene", .mod = scene_mod },
+        .{ .name = "physics", .mod = physics_mod },
+        .{ .name = "physics_sdk", .mod = physics_sdk_mod },
+        .{ .name = "physics_conformance", .mod = physics_conformance_mod },
+        .{ .name = "physics_native_template", .mod = physics_native_template_mod },
+        .{ .name = "c_physics_abi", .mod = c_physics_abi_mod },
+    }, examples.install_c_physics_plugins);
+
+    addModuleTest(b, test_step, "examples/physics/benchmarks.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "scene", .mod = scene_mod },
+        .{ .name = "physics", .mod = physics_mod },
+    }, null);
+
     addModuleTest(b, test_step, "src/renderer/camera/tests/camera_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "graphics", .mod = graphics_mod },

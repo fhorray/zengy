@@ -94,6 +94,11 @@ pub fn physicsPrepareSystem(ctx: *engine.SystemContext) !void {
         _ = svc.failed_entities.remove(e);
     }
 
+    var failed_joint_removed = ctx.removedSince(components.PhysicsJointHandle);
+    while (failed_joint_removed.next()) |e| {
+        _ = svc.failed_joints.remove(e);
+    }
+
     var interp_removed = ctx.removedSince(components.PhysicsInterpolation);
     while (interp_removed.next()) |e| {
         if (ctx.world.get(e, scene.incremental.PresentationTransform3D)) |pt| {
@@ -149,6 +154,25 @@ pub fn physicsPrepareSystem(ctx: *engine.SystemContext) !void {
         }
         for (doomed_colliders.items) |e| svc.destroyColliderForEntity(e);
     }
+
+    // Reap joints whose entity died, lost `Joint`, or whose connected bodies vanished.
+    if (svc.getCapabilities().joints) {
+        var doomed_joints: std.ArrayList(engine.EntityHandle) = .empty;
+        defer doomed_joints.deinit(svc.allocator);
+        var jit = svc.entity_to_joint.keyIterator();
+        while (jit.next()) |ent_ptr| {
+            const e = ent_ptr.*;
+            var valid = ctx.world.isAlive(e) and ctx.world.has(e, components.Joint);
+            if (valid) {
+                const j = ctx.world.getConst(e, components.Joint).?;
+                valid = svc.entity_to_body.contains(j.body_a) and svc.entity_to_body.contains(j.body_b);
+            }
+            if (!valid) {
+                try doomed_joints.append(svc.allocator, e);
+            }
+        }
+        for (doomed_joints.items) |e| svc.destroyJointForEntity(e);
+    }
 }
 
 /// Creates missing backend bodies/colliders and incrementally pushes changed properties,
@@ -163,9 +187,15 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
     svc.dirty_bodies.clearRetainingCapacity();
     svc.dirty_poses.clearRetainingCapacity();
     svc.dirty_colliders.clearRetainingCapacity();
+    svc.dirty_sleeping.clearRetainingCapacity();
+    svc.dirty_enabled.clearRetainingCapacity();
+    svc.dirty_joints.clearRetainingCapacity();
     const body_dirty = &svc.dirty_bodies;
     const pose_dirty = &svc.dirty_poses;
     const collider_dirty = &svc.dirty_colliders;
+    const sleeping_dirty = &svc.dirty_sleeping;
+    const enabled_dirty = &svc.dirty_enabled;
+    const joint_dirty = &svc.dirty_joints;
 
     try collectDirtyEntities(ctx, components.RigidBody, body_dirty, svc.allocator);
     try collectDirtyEntities(ctx, components.MassProperties, body_dirty, svc.allocator);
@@ -177,6 +207,9 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
     try collectDirtyEntities(ctx, components.PhysicsMaterial, collider_dirty, svc.allocator);
     try collectDirtyEntities(ctx, components.CollisionLayers, collider_dirty, svc.allocator);
     try collectDirtyEntities(ctx, components.Sensor, collider_dirty, svc.allocator);
+    try collectDirtyEntities(ctx, components.Sleeping, sleeping_dirty, svc.allocator);
+    try collectDirtyEntities(ctx, components.BodyEnabled, enabled_dirty, svc.allocator);
+    try collectDirtyEntities(ctx, components.Joint, joint_dirty, svc.allocator);
     var parent_removed = ctx.removedSince(scene.Parent);
     while (parent_removed.next()) |e| {
         try body_dirty.put(svc.allocator, e, {});
@@ -283,6 +316,18 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                 interp.interpolated_rot = xf.rotation;
                 interp.initialized = true;
             }
+            if (svc.getCapabilities().sleeping) {
+                const start_asleep = rb.start_asleep or
+                    (if (ctx.world.getConst(e, components.Sleeping)) |slp| slp.sleeping else false);
+                if (start_asleep) {
+                    svc.sleepInternal(body_id) catch {};
+                }
+            }
+            if (ctx.world.getConst(e, components.BodyEnabled)) |be| {
+                if (!be.enabled) {
+                    svc.setBodyEnabledInternal(body_id, false) catch {};
+                }
+            }
         } else {
             // Runtime check: if Parent or non-unit scale was added after creation, destroy body and mark failed.
             if (ctx.world.has(e, scene.Parent) or !isUnitScale(xf.scale)) {
@@ -362,6 +407,21 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                         }
                     }
                 }
+            }
+
+            if (sleeping_dirty.contains(e) and svc.getCapabilities().sleeping) {
+                if (ctx.world.getConst(e, components.Sleeping)) |slp| {
+                    if (slp.sleeping) {
+                        svc.sleepInternal(body_id) catch {};
+                    } else {
+                        svc.wakeUpInternal(body_id) catch {};
+                    }
+                }
+            }
+
+            if (enabled_dirty.contains(e)) {
+                const enabled = if (ctx.world.getConst(e, components.BodyEnabled)) |be| be.enabled else true;
+                svc.setBodyEnabledInternal(body_id, enabled) catch {};
             }
 
             const has_body_edit = body_dirty.contains(e);
@@ -497,6 +557,50 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
             try ctx.commands.set(ce, components.PhysicsColliderHandle, col_handle);
         }
     }
+
+    // Mechanical joints connecting rigid bodies.
+    if (svc.getCapabilities().joints) {
+        var jq = try ctx.query(.{ .read = .{components.Joint} });
+        defer jq.deinit();
+        while (jq.next()) |row| {
+            const je = row.entity;
+            const joint = row.read(components.Joint);
+
+            if (svc.failed_joints.get(je)) |rec| {
+                if (!joint_dirty.contains(je) and rec.epoch == svc.backend_epoch and ctx.world.has(je, components.PhysicsJointHandle)) {
+                    continue;
+                }
+                _ = svc.failed_joints.remove(je);
+            } else if (ctx.world.getConst(je, components.PhysicsJointHandle)) |jh| {
+                if (jh.epoch == svc.backend_epoch and jh.id == components.PhysicsJointHandle.failed_id) continue;
+            }
+
+            if (svc.jointIdFor(je)) |jid| {
+                if (joint_dirty.contains(je)) {
+                    svc.updateJointInternal(jid, joint.*) catch {
+                        ctx.diagnostics.log(.warn, "physics", "updateJoint failed") catch {};
+                    };
+                }
+                continue;
+            }
+
+            if (!svc.entity_to_body.contains(joint.body_a) or !svc.entity_to_body.contains(joint.body_b)) {
+                continue;
+            }
+
+            const jh = svc.createJoint(je, joint.*) catch |err| {
+                ctx.diagnostics.log(.warn, "physics", "createJoint failed; entity skipped until recovered or PhysicsJointHandle is removed") catch {};
+                const reason: physics_world.FailureReason = if (err == error.InvalidDescriptor) .invalid_descriptor else .backend_failure;
+                try svc.failed_joints.put(svc.allocator, je, .{ .epoch = svc.backend_epoch, .reason = reason });
+                try ctx.commands.set(je, components.PhysicsJointHandle, .{
+                    .id = components.PhysicsJointHandle.failed_id,
+                    .epoch = svc.backend_epoch,
+                });
+                continue;
+            };
+            try ctx.commands.set(je, components.PhysicsJointHandle, jh);
+        }
+    }
 }
 
 /// Executes the active physics backend step during `.fixed_update`.
@@ -559,6 +663,13 @@ pub fn physicsSyncOutSystem(ctx: *engine.SystemContext) !void {
                     }
                 }
             }
+            if (svc.getCapabilities().sleeping) {
+                if (ctx.world.get(e, components.Sleeping)) |slp| {
+                    if (svc.isSleepingInternal(body_id) catch null) |is_slp| {
+                        slp.sleeping = is_slp;
+                    }
+                }
+            }
         }
     }
 }
@@ -597,61 +708,106 @@ pub fn physicsEventsSystem(ctx: *engine.SystemContext) !void {
             }
             try svc.tick_events.append(svc.allocator, ev);
 
-            try ctx.events.post(.{
-                .name = "physics.collision",
-                .payload = std.mem.asBytes(&ev),
-                .entity_handle = @bitCast(ev.entity_a),
-            });
-            switch (ev.phase) {
-                .started => if (ev.is_sensor) {
-                    const se: events.SensorEntered = .{
-                        .sensor = ev.entity_a,
-                        .other = ev.entity_b,
-                        .sensor_collider = ev.collider_entity_a,
-                        .other_collider = ev.collider_entity_b,
-                    };
+            switch (ev.kind) {
+                .contact => {
                     try ctx.events.post(.{
-                        .name = "physics.sensor_entered",
-                        .payload = std.mem.asBytes(&se),
+                        .name = "physics.collision",
+                        .payload = std.mem.asBytes(&ev),
                         .entity_handle = @bitCast(ev.entity_a),
                     });
-                } else {
-                    const cs: events.CollisionStarted = .{
-                        .entity_a = ev.entity_a,
-                        .entity_b = ev.entity_b,
-                        .collider_entity_a = ev.collider_entity_a,
-                        .collider_entity_b = ev.collider_entity_b,
-                        .normal = ev.normal,
-                        .impulse = ev.impulse,
-                    };
+                    switch (ev.phase) {
+                        .started => if (ev.is_sensor) {
+                            const se: events.SensorEntered = .{
+                                .sensor = ev.entity_a,
+                                .other = ev.entity_b,
+                                .sensor_collider = ev.collider_entity_a,
+                                .other_collider = ev.collider_entity_b,
+                            };
+                            try ctx.events.post(.{
+                                .name = "physics.sensor_entered",
+                                .payload = std.mem.asBytes(&se),
+                                .entity_handle = @bitCast(ev.entity_a),
+                            });
+                        } else {
+                            const cs: events.CollisionStarted = .{
+                                .entity_a = ev.entity_a,
+                                .entity_b = ev.entity_b,
+                                .collider_entity_a = ev.collider_entity_a,
+                                .collider_entity_b = ev.collider_entity_b,
+                                .normal = ev.normal,
+                                .impulse = ev.impulse,
+                            };
+                            try ctx.events.post(.{
+                                .name = "physics.collision_started",
+                                .payload = std.mem.asBytes(&cs),
+                                .entity_handle = @bitCast(ev.entity_a),
+                            });
+                        },
+                        .ended => if (ev.is_sensor) {
+                            const se: events.SensorExited = .{
+                                .sensor = ev.entity_a,
+                                .other = ev.entity_b,
+                                .sensor_collider = ev.collider_entity_a,
+                                .other_collider = ev.collider_entity_b,
+                            };
+                            try ctx.events.post(.{
+                                .name = "physics.sensor_exited",
+                                .payload = std.mem.asBytes(&se),
+                                .entity_handle = @bitCast(ev.entity_a),
+                            });
+                        } else {
+                            const ce: events.CollisionEnded = .{
+                                .entity_a = ev.entity_a,
+                                .entity_b = ev.entity_b,
+                                .collider_entity_a = ev.collider_entity_a,
+                                .collider_entity_b = ev.collider_entity_b,
+                            };
+                            try ctx.events.post(.{
+                                .name = "physics.collision_ended",
+                                .payload = std.mem.asBytes(&ce),
+                                .entity_handle = @bitCast(ev.entity_a),
+                            });
+                        },
+                    }
+                    if (ev.has_impulse and !ev.is_sensor) {
+                        const cf: events.ContactForceEvent = .{
+                            .entity_a = ev.entity_a,
+                            .entity_b = ev.entity_b,
+                            .total_impulse = ev.impulse,
+                            .normal = ev.normal,
+                        };
+                        try ctx.events.post(.{
+                            .name = "physics.contact_force",
+                            .payload = std.mem.asBytes(&cf),
+                            .entity_handle = @bitCast(ev.entity_a),
+                        });
+                    }
+                },
+                .sleep => {
+                    const bs: events.BodySleeping = .{ .entity = ev.entity_a };
                     try ctx.events.post(.{
-                        .name = "physics.collision_started",
-                        .payload = std.mem.asBytes(&cs),
+                        .name = "physics.body_sleeping",
+                        .payload = std.mem.asBytes(&bs),
                         .entity_handle = @bitCast(ev.entity_a),
                     });
                 },
-                .ended => if (ev.is_sensor) {
-                    const se: events.SensorExited = .{
-                        .sensor = ev.entity_a,
-                        .other = ev.entity_b,
-                        .sensor_collider = ev.collider_entity_a,
-                        .other_collider = ev.collider_entity_b,
-                    };
+                .wake => {
+                    const bw: events.BodyWokeUp = .{ .entity = ev.entity_a };
                     try ctx.events.post(.{
-                        .name = "physics.sensor_exited",
-                        .payload = std.mem.asBytes(&se),
+                        .name = "physics.body_woke_up",
+                        .payload = std.mem.asBytes(&bw),
                         .entity_handle = @bitCast(ev.entity_a),
                     });
-                } else {
-                    const ce: events.CollisionEnded = .{
-                        .entity_a = ev.entity_a,
-                        .entity_b = ev.entity_b,
-                        .collider_entity_a = ev.collider_entity_a,
-                        .collider_entity_b = ev.collider_entity_b,
+                },
+                .joint_broken => {
+                    const jb: events.JointBroken = .{
+                        .entity = ev.entity_a,
+                        .body_a = ev.collider_entity_a,
+                        .body_b = ev.collider_entity_b,
                     };
                     try ctx.events.post(.{
-                        .name = "physics.collision_ended",
-                        .payload = std.mem.asBytes(&ce),
+                        .name = "physics.joint_broken",
+                        .payload = std.mem.asBytes(&jb),
                         .entity_handle = @bitCast(ev.entity_a),
                     });
                 },

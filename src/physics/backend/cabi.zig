@@ -1,7 +1,8 @@
-//! Stable C ABI (v3) between the engine and dynamically loaded physics backend plugins.
+//! Stable C ABI (v5) between the engine and dynamically loaded physics backend plugins,
+//! plus the `ZengyPhysicsApi` C consumer struct (`engine.physics.c_api/1`).
 //!
 //! Everything crossing a shared-library boundary uses `extern` types and explicit status codes.
-//! Handshake: the host registers `engine.physics.backend` v3 whose API is a `Slot` carrying the
+//! Handshake: the host registers `engine.physics.backend` v5 whose API is a `Slot` carrying the
 //! host's `Config` and host-controlled attach/detach callbacks.
 
 const std = @import("std");
@@ -14,10 +15,16 @@ const queries = @import("../queries/queries.zig");
 const interface = @import("interface.zig");
 
 /// Bump when any extern type below changes layout or semantics.
-pub const ABI_VERSION: u32 = 4;
+pub const ABI_VERSION: u32 = 5;
 
-/// Capability the host registers (major version 4) and plugins request.
+/// ABI version for the `ZengyPhysicsApi` C consumer struct (`engine.physics.c_api/1`).
+pub const C_API_ABI_VERSION: u32 = 1;
+
+/// Capability the host registers (major version 5) and backend plugins request.
 pub const CAPABILITY = "engine.physics.backend";
+
+/// Capability the host registers (major version 1) for C-ABI gameplay consumers.
+pub const C_API_CAPABILITY = "engine.physics.c_api";
 
 /// Explicit status codes returned by C-ABI backend callbacks and attachment helpers.
 pub const Status = enum(i32) {
@@ -86,14 +93,73 @@ pub const Transform = extern struct {
     rot: [4]f32,
 };
 
+pub const Aabb = extern struct {
+    min: [3]f32,
+    max: [3]f32,
+};
+
+pub const Velocity = extern struct {
+    linear: [3]f32,
+    angular: [3]f32,
+};
+
+pub const BodyState = extern struct {
+    pose: Transform,
+    velocity: Velocity,
+    is_sleeping: u8,
+    is_enabled: u8,
+    reserved: [6]u8 = .{ 0, 0, 0, 0, 0, 0 },
+};
+
+pub const DebugLine = extern struct {
+    start: [3]f32,
+    end: [3]f32,
+    color: [4]f32,
+};
+
+pub const ShapeDesc = extern struct {
+    /// 0 = box, 1 = sphere, 2 = capsule, 3 = cylinder, 4 = asset.
+    shape_kind: u8,
+    reserved: [7]u8 = .{ 0, 0, 0, 0, 0, 0, 0 },
+    /// box: half extents; sphere: [radius]; capsule/cylinder: [radius, half_height].
+    dims: [3]f32 = .{ 0, 0, 0 },
+    shape_asset_id: u64 = 0,
+};
+
+pub const CompoundChildDesc = extern struct {
+    shape: ShapeDesc,
+    local_translation: [3]f32,
+    local_rotation: [4]f32,
+};
+
+pub const ShapeAssetDesc = extern struct {
+    /// 0 = convex_hull, 1 = triangle_mesh, 2 = heightfield, 3 = compound, 4 = custom.
+    kind: u8,
+    reserved: [3]u8 = .{ 0, 0, 0 },
+    type_tag: u32 = 0,
+    points_or_vertices: ?[*]const [3]f32 = null,
+    point_or_vertex_count: usize = 0,
+    indices: ?[*]const u32 = null,
+    index_count: usize = 0,
+    rows: u32 = 0,
+    cols: u32 = 0,
+    heights: ?[*]const f32 = null,
+    scale: [3]f32 = .{ 1, 1, 1 },
+    children: ?[*]const CompoundChildDesc = null,
+    child_count: usize = 0,
+    custom_data: ?[*]const u8 = null,
+    custom_data_len: usize = 0,
+};
+
 pub const ColliderDesc = extern struct {
     entity: u64 = @bitCast(engine.EntityHandle.invalid),
-    /// 0 = box, 1 = sphere, 2 = capsule.
+    /// 0 = box, 1 = sphere, 2 = capsule, 3 = cylinder, 4 = asset.
     shape_kind: u8,
     is_sensor: u8,
     reserved: [2]u8 = .{ 0, 0 },
-    /// box: half extents; sphere: [radius]; capsule: [radius, half_height].
+    /// box: half extents; sphere: [radius]; capsule/cylinder: [radius, half_height].
     dims: [3]f32,
+    shape_asset_id: u64 = 0,
     local_translation: [3]f32,
     local_rotation: [4]f32,
     friction: f32,
@@ -104,17 +170,26 @@ pub const ColliderDesc = extern struct {
 
 pub const ColliderUpdate = extern struct {
     has_shape: u8,
-    /// 0 = box, 1 = sphere, 2 = capsule.
+    /// 0 = box, 1 = sphere, 2 = capsule, 3 = cylinder, 4 = asset.
     shape_kind: u8,
     is_sensor: u8,
     reserved: u8 = 0,
     dims: [3]f32,
+    shape_asset_id: u64 = 0,
     local_translation: [3]f32,
     local_rotation: [4]f32,
     friction: f32,
     restitution: f32,
     layer_memberships: u32,
     layer_filters: u32,
+};
+
+pub const MassProperties = extern struct {
+    mass: f32,
+    has_inertia_diagonal: u8 = 0,
+    reserved: [3]u8 = .{ 0, 0, 0 },
+    center_of_mass: [3]f32,
+    inertia_diagonal: [3]f32 = .{ 0, 0, 0 },
 };
 
 pub const BodyDesc = extern struct {
@@ -128,9 +203,10 @@ pub const BodyDesc = extern struct {
     ccd: u8,
     has_initial_collider: u8,
     lock_axes_mask: u8,
-    reserved: u8 = 0,
+    has_inertia_diagonal: u8 = 0,
     mass: f32,
     center_of_mass: [3]f32,
+    inertia_diagonal: [3]f32 = .{ 0, 0, 0 },
     linear_damping: f32,
     angular_damping: f32,
     gravity_scale: f32,
@@ -143,16 +219,29 @@ pub const BodyUpdate = extern struct {
     can_sleep: u8,
     ccd: u8,
     lock_axes_mask: u8,
+    has_inertia_diagonal: u8 = 0,
+    reserved: [3]u8 = .{ 0, 0, 0 },
     mass: f32,
     center_of_mass: [3]f32,
+    inertia_diagonal: [3]f32 = .{ 0, 0, 0 },
     linear_damping: f32,
     angular_damping: f32,
     gravity_scale: f32,
 };
 
-pub const Velocity = extern struct {
-    linear: [3]f32,
-    angular: [3]f32,
+pub const QueryFilter = extern struct {
+    exclude_entity: u64 = 0,
+    exclude_collider: u64 = 0,
+    has_exclude: u8 = 0,
+    has_exclude_collider: u8 = 0,
+    include_sensors: u8 = 0,
+    include_dynamic: u8 = 1,
+    include_static: u8 = 1,
+    include_kinematic: u8 = 1,
+    reserved: [2]u8 = .{ 0, 0 },
+    layers: u32 = 0xFFFF_FFFF,
+    predicate: ?*const fn (?*anyopaque, engine.EntityHandle, engine.EntityHandle) callconv(.c) bool = null,
+    predicate_ctx: ?*anyopaque = null,
 };
 
 pub const RaycastDesc = extern struct {
@@ -160,8 +249,13 @@ pub const RaycastDesc = extern struct {
     direction: [3]f32,
     max_distance: f32,
     exclude_entity: u64,
+    exclude_collider: u64 = 0,
     has_exclude: u8,
+    has_exclude_collider: u8 = 0,
     include_sensors: u8,
+    include_dynamic: u8 = 1,
+    include_static: u8 = 1,
+    include_kinematic: u8 = 1,
     reserved: [2]u8 = .{ 0, 0 },
     layers: u32,
 };
@@ -174,12 +268,103 @@ pub const RaycastHit = extern struct {
     normal: [3]f32,
 };
 
+pub const ShapeCastDesc = extern struct {
+    shape: ShapeDesc,
+    origin: [3]f32,
+    rotation: [4]f32,
+    direction: [3]f32,
+    max_distance: f32,
+    filter: QueryFilter,
+};
+
+pub const ShapeCastHit = extern struct {
+    entity: u64,
+    collider_entity: u64 = 0,
+    distance: f32,
+    point: [3]f32,
+    normal: [3]f32,
+};
+
 pub const OverlapFilter = extern struct {
     exclude_entity: u64,
+    exclude_collider: u64 = 0,
     has_exclude: u8,
+    has_exclude_collider: u8 = 0,
     include_sensors: u8,
+    include_dynamic: u8 = 1,
+    include_static: u8 = 1,
+    include_kinematic: u8 = 1,
     reserved: [2]u8 = .{ 0, 0 },
     layers: u32,
+};
+
+pub const OverlapHit = extern struct {
+    entity: u64,
+    collider_entity: u64 = 0,
+};
+
+pub const OverlapShapeDesc = extern struct {
+    shape: ShapeDesc,
+    position: [3]f32,
+    rotation: [4]f32,
+    filter: QueryFilter,
+};
+
+pub const ClosestPointResult = extern struct {
+    entity: u64,
+    collider_entity: u64 = 0,
+    point: [3]f32,
+    normal: [3]f32,
+    distance: f32,
+    is_inside: u8 = 0,
+    reserved: [3]u8 = .{ 0, 0, 0 },
+};
+
+pub const JointLimit = extern struct {
+    has_limit: u8 = 0,
+    reserved: [3]u8 = .{ 0, 0, 0 },
+    min: f32 = 0,
+    max: f32 = 0,
+    stiffness: f32 = 0,
+    damping: f32 = 0,
+};
+
+pub const JointMotor = extern struct {
+    has_motor: u8 = 0,
+    enabled: u8 = 0,
+    reserved: [2]u8 = .{ 0, 0 },
+    target_velocity: f32 = 0,
+    target_position: f32 = 0,
+    max_force: f32 = 0,
+    stiffness: f32 = 0,
+    damping: f32 = 0,
+};
+
+pub const JointDesc = extern struct {
+    body_a: u64,
+    body_b: u64,
+    /// 0 = fixed, 1 = hinge, 2 = slider, 3 = ball, 4 = distance.
+    kind: u8,
+    collide_connected: u8 = 0,
+    has_break_force: u8 = 0,
+    has_break_torque: u8 = 0,
+    has_cone_limit: u8 = 0,
+    reserved: [3]u8 = .{ 0, 0, 0 },
+    break_force: f32 = 0,
+    break_torque: f32 = 0,
+    anchor_a: [3]f32 = .{ 0, 0, 0 },
+    anchor_b: [3]f32 = .{ 0, 0, 0 },
+    rot_a: [4]f32 = .{ 0, 0, 0, 1 },
+    rot_b: [4]f32 = .{ 0, 0, 0, 1 },
+    axis_a: [3]f32 = .{ 0, 1, 0 },
+    axis_b: [3]f32 = .{ 0, 1, 0 },
+    limit: JointLimit = .{},
+    motor: JointMotor = .{},
+    cone_limit_angle: f32 = 0,
+    min_distance: f32 = 0,
+    max_distance: f32 = 0,
+    stiffness: f32 = 0,
+    damping: f32 = 0,
 };
 
 pub const CollisionEvent = extern struct {
@@ -190,8 +375,13 @@ pub const CollisionEvent = extern struct {
     /// 0 = started, 1 = ended.
     phase: u8,
     is_sensor: u8,
-    reserved: [2]u8 = .{ 0, 0 },
+    has_impulse: u8 = 0,
+    /// 0 = contact, 1 = sleep, 2 = wake, 3 = joint_broken.
+    kind: u8 = 0,
     normal: [3]f32,
+    point: [3]f32 = .{ 0, 0, 0 },
+    penetration_depth: f32 = 0,
+    relative_velocity: [3]f32 = .{ 0, 0, 0 },
     impulse: f32,
 };
 
@@ -207,6 +397,8 @@ pub const Backend = extern struct {
     create_collider: ?*const fn (ctx: *anyopaque, body_id: u64, desc: *const ColliderDesc, out_id: *u64) callconv(.c) i32 = null,
     destroy_collider: ?*const fn (ctx: *anyopaque, collider_id: u64) callconv(.c) void = null,
     update_collider: ?*const fn (ctx: *anyopaque, collider_id: u64, update: *const ColliderUpdate) callconv(.c) void = null,
+    create_shape: ?*const fn (ctx: *anyopaque, desc: *const ShapeAssetDesc, out_id: *u64) callconv(.c) i32 = null,
+    destroy_shape: ?*const fn (ctx: *anyopaque, shape_id: u64) callconv(.c) void = null,
     set_pose: ?*const fn (ctx: *anyopaque, body_id: u64, xf: *const Transform) callconv(.c) void = null,
     set_kinematic_target: ?*const fn (ctx: *anyopaque, body_id: u64, xf: *const Transform, dt: f32) callconv(.c) void = null,
     get_pose: ?*const fn (ctx: *anyopaque, body_id: u64, out: *Transform) callconv(.c) bool = null,
@@ -214,6 +406,17 @@ pub const Backend = extern struct {
     get_velocity: ?*const fn (ctx: *anyopaque, body_id: u64, out: *Velocity) callconv(.c) bool = null,
     apply_force: ?*const fn (ctx: *anyopaque, body_id: u64, force: *const [3]f32, torque: *const [3]f32) callconv(.c) void = null,
     apply_impulse: ?*const fn (ctx: *anyopaque, body_id: u64, impulse: *const [3]f32, angular_impulse: *const [3]f32) callconv(.c) void = null,
+    apply_force_at_point: ?*const fn (ctx: *anyopaque, body_id: u64, force: *const [3]f32, point: *const [3]f32) callconv(.c) void = null,
+    apply_impulse_at_point: ?*const fn (ctx: *anyopaque, body_id: u64, impulse: *const [3]f32, point: *const [3]f32) callconv(.c) void = null,
+    apply_torque: ?*const fn (ctx: *anyopaque, body_id: u64, torque: *const [3]f32) callconv(.c) void = null,
+    get_point_velocity: ?*const fn (ctx: *anyopaque, body_id: u64, point: *const [3]f32, out_vel: *[3]f32) callconv(.c) bool = null,
+    set_mass_properties: ?*const fn (ctx: *anyopaque, body_id: u64, mass_props: *const MassProperties) callconv(.c) void = null,
+    sleep: ?*const fn (ctx: *anyopaque, body_id: u64) callconv(.c) void = null,
+    wake_up: ?*const fn (ctx: *anyopaque, body_id: u64) callconv(.c) void = null,
+    is_sleeping: ?*const fn (ctx: *anyopaque, body_id: u64, out_sleeping: *bool) callconv(.c) bool = null,
+    get_body_bounds: ?*const fn (ctx: *anyopaque, body_id: u64, out_aabb: *Aabb) callconv(.c) bool = null,
+    set_body_enabled: ?*const fn (ctx: *anyopaque, body_id: u64, enabled: bool) callconv(.c) void = null,
+    get_body_state: ?*const fn (ctx: *anyopaque, body_id: u64, out_state: *BodyState) callconv(.c) bool = null,
     step: ?*const fn (ctx: *anyopaque, dt: f32, gravity: *const [3]f32) callconv(.c) i32 = null,
     raycast: ?*const fn (ctx: *anyopaque, desc: *const RaycastDesc, out: *RaycastHit) callconv(.c) bool = null,
     raycast_all: ?*const fn (
@@ -224,18 +427,114 @@ pub const Backend = extern struct {
         out_count: *usize,
         out_truncated: *bool,
     ) callconv(.c) i32 = null,
+    shape_cast: ?*const fn (ctx: *anyopaque, desc: *const ShapeCastDesc, out: *ShapeCastHit) callconv(.c) bool = null,
+    shape_cast_all: ?*const fn (
+        ctx: *anyopaque,
+        desc: *const ShapeCastDesc,
+        out_hits: [*]ShapeCastHit,
+        out_cap: usize,
+        out_count: *usize,
+        out_truncated: *bool,
+    ) callconv(.c) i32 = null,
     overlap_sphere: ?*const fn (
         ctx: *anyopaque,
         center: *const [3]f32,
         radius: f32,
         filter: *const OverlapFilter,
-        out_entities: [*]u64,
+        out_hits: [*]OverlapHit,
         out_cap: usize,
         out_count: *usize,
         out_truncated: *bool,
     ) callconv(.c) i32 = null,
+    overlap_box: ?*const fn (
+        ctx: *anyopaque,
+        center: *const [3]f32,
+        half_extents: *const [3]f32,
+        rotation: *const [4]f32,
+        filter: *const OverlapFilter,
+        out_hits: [*]OverlapHit,
+        out_cap: usize,
+        out_count: *usize,
+        out_truncated: *bool,
+    ) callconv(.c) i32 = null,
+    overlap_capsule: ?*const fn (
+        ctx: *anyopaque,
+        center: *const [3]f32,
+        radius: f32,
+        half_height: f32,
+        rotation: *const [4]f32,
+        filter: *const OverlapFilter,
+        out_hits: [*]OverlapHit,
+        out_cap: usize,
+        out_count: *usize,
+        out_truncated: *bool,
+    ) callconv(.c) i32 = null,
+    overlap_shape: ?*const fn (
+        ctx: *anyopaque,
+        desc: *const OverlapShapeDesc,
+        out_hits: [*]OverlapHit,
+        out_cap: usize,
+        out_count: *usize,
+        out_truncated: *bool,
+    ) callconv(.c) i32 = null,
+    closest_point: ?*const fn (
+        ctx: *anyopaque,
+        point: *const [3]f32,
+        max_distance: f32,
+        filter: *const OverlapFilter,
+        out: *ClosestPointResult,
+    ) callconv(.c) bool = null,
+    intersects: ?*const fn (
+        ctx: *anyopaque,
+        shape: *const ShapeDesc,
+        transform: *const Transform,
+        filter: *const OverlapFilter,
+    ) callconv(.c) bool = null,
+    create_joint: ?*const fn (ctx: *anyopaque, body_a_id: u64, body_b_id: u64, desc: *const JointDesc, out_id: *u64) callconv(.c) i32 = null,
+    destroy_joint: ?*const fn (ctx: *anyopaque, joint_id: u64) callconv(.c) void = null,
+    update_joint: ?*const fn (ctx: *anyopaque, joint_id: u64, desc: *const JointDesc) callconv(.c) void = null,
+    is_joint_broken: ?*const fn (ctx: *anyopaque, joint_id: u64, out_broken: *bool) callconv(.c) bool = null,
     drain_events: ?*const fn (ctx: *anyopaque, out_events: [*]CollisionEvent, out_cap: usize) callconv(.c) usize = null,
     clear_events: ?*const fn (ctx: *anyopaque) callconv(.c) usize = null,
+    debug_draw: ?*const fn (ctx: *anyopaque, out_lines: [*]DebugLine, out_cap: usize) callconv(.c) usize = null,
+};
+
+/// C-ABI consumer API exposed as `engine.physics.c_api/1` for C/C++/Rust gameplay plugins.
+pub const ZengyPhysicsApi = extern struct {
+    abi_version: u32 = C_API_ABI_VERSION,
+    struct_size: u32 = @sizeOf(ZengyPhysicsApi),
+    context: ?*anyopaque = null,
+    raycast: ?*const fn (ctx: ?*anyopaque, desc: *const RaycastDesc, out: *RaycastHit) callconv(.c) bool = null,
+    raycast_all: ?*const fn (
+        ctx: ?*anyopaque,
+        desc: *const RaycastDesc,
+        out_hits: [*]RaycastHit,
+        out_cap: usize,
+        out_count: *usize,
+        out_truncated: *bool,
+    ) callconv(.c) i32 = null,
+    shape_cast: ?*const fn (ctx: ?*anyopaque, desc: *const ShapeCastDesc, out: *ShapeCastHit) callconv(.c) bool = null,
+    overlap_sphere: ?*const fn (
+        ctx: ?*anyopaque,
+        center: *const [3]f32,
+        radius: f32,
+        filter: *const OverlapFilter,
+        out_hits: [*]OverlapHit,
+        out_cap: usize,
+        out_count: *usize,
+        out_truncated: *bool,
+    ) callconv(.c) i32 = null,
+    apply_impulse: ?*const fn (ctx: ?*anyopaque, entity: u64, impulse: *const [3]f32, angular_impulse: *const [3]f32) callconv(.c) i32 = null,
+    apply_impulse_at_point: ?*const fn (ctx: ?*anyopaque, entity: u64, impulse: *const [3]f32, point: *const [3]f32) callconv(.c) i32 = null,
+    apply_force: ?*const fn (ctx: ?*anyopaque, entity: u64, force: *const [3]f32, torque: *const [3]f32) callconv(.c) i32 = null,
+    apply_force_at_point: ?*const fn (ctx: ?*anyopaque, entity: u64, force: *const [3]f32, point: *const [3]f32) callconv(.c) i32 = null,
+    get_pose: ?*const fn (ctx: ?*anyopaque, entity: u64, out: *Transform) callconv(.c) bool = null,
+    set_pose: ?*const fn (ctx: ?*anyopaque, entity: u64, xf: *const Transform) callconv(.c) i32 = null,
+    set_velocity: ?*const fn (ctx: ?*anyopaque, entity: u64, vel: *const Velocity) callconv(.c) i32 = null,
+    get_velocity: ?*const fn (ctx: ?*anyopaque, entity: u64, out: *Velocity) callconv(.c) bool = null,
+    is_sleeping: ?*const fn (ctx: ?*anyopaque, entity: u64, out_sleeping: *bool) callconv(.c) i32 = null,
+    wake_up: ?*const fn (ctx: ?*anyopaque, entity: u64) callconv(.c) i32 = null,
+    sleep: ?*const fn (ctx: ?*anyopaque, entity: u64) callconv(.c) i32 = null,
 };
 
 /// Host-controlled attachment point with exclusive ownership, config, and lifecycle callbacks.
@@ -269,15 +568,26 @@ pub fn hasRequiredOps(vt: *const Backend, ctx: ?*anyopaque) bool {
     // Inseparable lifecycle and velocity groups.
     if ((vt.create_collider != null) != (vt.destroy_collider != null)) return false;
     if (vt.update_collider != null and vt.create_collider == null) return false;
+    if ((vt.create_shape != null) != (vt.destroy_shape != null)) return false;
+    if ((vt.create_joint != null) != (vt.destroy_joint != null)) return false;
+    if (vt.update_joint != null and vt.create_joint == null) return false;
     if ((vt.set_velocity != null) != (vt.get_velocity != null)) return false;
 
     if (vt.get_capabilities) |cap_fn| {
         if (ctx) |c| {
             const caps: capabilities.BackendCapabilities = @bitCast(cap_fn(c));
             if (caps.raycast and vt.raycast == null) return false;
+            if (caps.raycast_all and vt.raycast_all == null) return false;
+            if (caps.shape_cast and vt.shape_cast == null) return false;
+            if (caps.shape_cast_all and vt.shape_cast_all == null) return false;
             if (caps.overlap and vt.overlap_sphere == null) return false;
-            if ((caps.collision_events or caps.sensors) and vt.drain_events == null) return false;
-            // C ABI v3 does not marshal contact_hooks across shared-library boundaries yet.
+            if (caps.closest_point and vt.closest_point == null) return false;
+            if (caps.intersects and vt.intersects == null) return false;
+            if (caps.shape_assets and (vt.create_shape == null or vt.destroy_shape == null)) return false;
+            if (caps.joints and (vt.create_joint == null or vt.destroy_joint == null)) return false;
+            if (caps.body_bounds and vt.get_body_bounds == null) return false;
+            if ((caps.collision_events or caps.sensors or caps.sensor_events) and vt.drain_events == null) return false;
+            // C ABI v5 does not marshal contact_hooks across shared-library boundaries yet.
             if (caps.contact_hooks) return false;
         }
     }
@@ -336,12 +646,34 @@ pub fn detachPlugin(slot: *Slot, owner_id: u64) bool {
 // Conversions between Zig contract types and C-ABI extern types.
 // ---------------------------------------------------------------------------------------------
 
+pub fn shapeToC(s: components.ColliderShape) ShapeDesc {
+    return switch (s) {
+        .box => |b| .{ .shape_kind = 0, .dims = .{ b.half_x, b.half_y, b.half_z } },
+        .sphere => |sp| .{ .shape_kind = 1, .dims = .{ sp.radius, 0, 0 } },
+        .capsule => |cap| .{ .shape_kind = 2, .dims = .{ cap.radius, cap.half_height, 0 } },
+        .cylinder => |cyl| .{ .shape_kind = 3, .dims = .{ cyl.radius, cyl.half_height, 0 } },
+        .asset => |h| .{ .shape_kind = 4, .shape_asset_id = h.id },
+    };
+}
+
+pub fn shapeFromC(d: ShapeDesc) components.ColliderShape {
+    return switch (d.shape_kind) {
+        0 => .{ .box = .{ .half_x = d.dims[0], .half_y = d.dims[1], .half_z = d.dims[2] } },
+        1 => .{ .sphere = .{ .radius = d.dims[0] } },
+        2 => .{ .capsule = .{ .radius = d.dims[0], .half_height = d.dims[1] } },
+        3 => .{ .cylinder = .{ .radius = d.dims[0], .half_height = d.dims[1] } },
+        else => .{ .asset = .{ .id = d.shape_asset_id } },
+    };
+}
+
 pub fn colliderDescToC(c: interface.ColliderDesc) ColliderDesc {
-    var d: ColliderDesc = .{
+    const cs = shapeToC(c.shape);
+    return .{
         .entity = @bitCast(c.entity),
-        .shape_kind = 0,
+        .shape_kind = cs.shape_kind,
         .is_sensor = @intFromBool(c.is_sensor),
-        .dims = .{ 0.5, 0.5, 0.5 },
+        .dims = cs.dims,
+        .shape_asset_id = cs.shape_asset_id,
         .local_translation = c.local_translation,
         .local_rotation = c.local_rotation,
         .friction = c.material.friction,
@@ -349,31 +681,16 @@ pub fn colliderDescToC(c: interface.ColliderDesc) ColliderDesc {
         .layer_memberships = c.layers.memberships,
         .layer_filters = c.layers.filters,
     };
-    switch (c.shape) {
-        .box => |b| {
-            d.shape_kind = 0;
-            d.dims = .{ b.half_x, b.half_y, b.half_z };
-        },
-        .sphere => |s| {
-            d.shape_kind = 1;
-            d.dims = .{ s.radius, 0, 0 };
-        },
-        .capsule => |cap| {
-            d.shape_kind = 2;
-            d.dims = .{ cap.radius, cap.half_height, 0 };
-        },
-    }
-    return d;
 }
 
 pub fn colliderDescFromC(d: ColliderDesc) interface.ColliderDesc {
     return .{
         .entity = @bitCast(d.entity),
-        .shape = switch (d.shape_kind) {
-            0 => .{ .box = .{ .half_x = d.dims[0], .half_y = d.dims[1], .half_z = d.dims[2] } },
-            1 => .{ .sphere = .{ .radius = d.dims[0] } },
-            else => .{ .capsule = .{ .radius = d.dims[0], .half_height = d.dims[1] } },
-        },
+        .shape = shapeFromC(.{
+            .shape_kind = d.shape_kind,
+            .dims = d.dims,
+            .shape_asset_id = d.shape_asset_id,
+        }),
         .local_translation = d.local_translation,
         .local_rotation = d.local_rotation,
         .material = .{ .friction = d.friction, .restitution = d.restitution },
@@ -395,30 +712,22 @@ pub fn colliderUpdateToC(u: interface.ColliderUpdate) ColliderUpdate {
         .layer_memberships = u.layers.memberships,
         .layer_filters = u.layers.filters,
     };
-    if (u.shape) |s| switch (s) {
-        .box => |b| {
-            out.shape_kind = 0;
-            out.dims = .{ b.half_x, b.half_y, b.half_z };
-        },
-        .sphere => |sp| {
-            out.shape_kind = 1;
-            out.dims = .{ sp.radius, 0, 0 };
-        },
-        .capsule => |cap| {
-            out.shape_kind = 2;
-            out.dims = .{ cap.radius, cap.half_height, 0 };
-        },
-    };
+    if (u.shape) |s| {
+        const cs = shapeToC(s);
+        out.shape_kind = cs.shape_kind;
+        out.dims = cs.dims;
+        out.shape_asset_id = cs.shape_asset_id;
+    }
     return out;
 }
 
 pub fn colliderUpdateFromC(u: ColliderUpdate) interface.ColliderUpdate {
     return .{
-        .shape = if (u.has_shape != 0) switch (u.shape_kind) {
-            0 => .{ .box = .{ .half_x = u.dims[0], .half_y = u.dims[1], .half_z = u.dims[2] } },
-            1 => .{ .sphere = .{ .radius = u.dims[0] } },
-            else => .{ .capsule = .{ .radius = u.dims[0], .half_height = u.dims[1] } },
-        } else null,
+        .shape = if (u.has_shape != 0) shapeFromC(.{
+            .shape_kind = u.shape_kind,
+            .dims = u.dims,
+            .shape_asset_id = u.shape_asset_id,
+        }) else null,
         .local_translation = u.local_translation,
         .local_rotation = u.local_rotation,
         .material = .{ .friction = u.friction, .restitution = u.restitution },
@@ -475,8 +784,10 @@ pub fn bodyDescToC(desc: interface.BodyDesc) BodyDesc {
         .ccd = @intFromBool(desc.ccd),
         .has_initial_collider = @intFromBool(desc.initial_collider != null),
         .lock_axes_mask = lockAxesMask(desc.locked_axes),
+        .has_inertia_diagonal = @intFromBool(desc.mass_properties.inertia_diagonal != null),
         .mass = desc.mass_properties.mass,
         .center_of_mass = desc.mass_properties.center_of_mass,
+        .inertia_diagonal = desc.mass_properties.inertia_diagonal orelse .{ 0, 0, 0 },
         .linear_damping = desc.body.linear_damping,
         .angular_damping = desc.body.angular_damping,
         .gravity_scale = desc.gravity_scale.scale,
@@ -503,6 +814,7 @@ pub fn bodyDescFromC(d: BodyDesc) interface.BodyDesc {
         .mass_properties = .{
             .mass = d.mass,
             .center_of_mass = d.center_of_mass,
+            .inertia_diagonal = if (d.has_inertia_diagonal != 0) d.inertia_diagonal else null,
         },
         .gravity_scale = .{ .scale = d.gravity_scale },
         .locked_axes = lockAxesFromMask(d.lock_axes_mask),
@@ -521,8 +833,10 @@ pub fn bodyUpdateToC(u: interface.BodyUpdate) BodyUpdate {
         .can_sleep = @intFromBool(u.can_sleep),
         .ccd = @intFromBool(u.ccd),
         .lock_axes_mask = lockAxesMask(u.locked_axes),
+        .has_inertia_diagonal = @intFromBool(u.mass_properties.inertia_diagonal != null),
         .mass = u.mass_properties.mass,
         .center_of_mass = u.mass_properties.center_of_mass,
+        .inertia_diagonal = u.mass_properties.inertia_diagonal orelse .{ 0, 0, 0 },
         .linear_damping = u.linear_damping,
         .angular_damping = u.angular_damping,
         .gravity_scale = u.gravity_scale,
@@ -541,6 +855,7 @@ pub fn bodyUpdateFromC(u: BodyUpdate) interface.BodyUpdate {
         .mass_properties = .{
             .mass = u.mass,
             .center_of_mass = u.center_of_mass,
+            .inertia_diagonal = if (u.has_inertia_diagonal != 0) u.inertia_diagonal else null,
         },
         .gravity_scale = u.gravity_scale,
         .locked_axes = lockAxesFromMask(u.lock_axes_mask),
@@ -555,6 +870,239 @@ fn velocityToC(v: components.Velocity) Velocity {
 
 fn velocityFromC(v: Velocity) components.Velocity {
     return .{ .linear = v.linear, .angular = v.angular };
+}
+
+pub fn queryFilterToC(f: queries.QueryFilter) QueryFilter {
+    return .{
+        .exclude_entity = if (f.exclude_entity) |e| @bitCast(e) else 0,
+        .exclude_collider = if (f.exclude_collider) |e| @bitCast(e) else 0,
+        .has_exclude = @intFromBool(f.exclude_entity != null),
+        .has_exclude_collider = @intFromBool(f.exclude_collider != null),
+        .include_sensors = @intFromBool(f.include_sensors),
+        .include_dynamic = @intFromBool(f.include_dynamic),
+        .include_static = @intFromBool(f.include_static),
+        .include_kinematic = @intFromBool(f.include_kinematic),
+        .layers = f.layers,
+        .predicate = null,
+        .predicate_ctx = f.predicate_ctx,
+    };
+}
+
+pub fn queryFilterFromC(f: QueryFilter) queries.QueryFilter {
+    return .{
+        .exclude_entity = if (f.has_exclude != 0) @bitCast(f.exclude_entity) else null,
+        .exclude_collider = if (f.has_exclude_collider != 0) @bitCast(f.exclude_collider) else null,
+        .layers = f.layers,
+        .include_sensors = f.include_sensors != 0,
+        .include_dynamic = f.include_dynamic != 0,
+        .include_static = f.include_static != 0,
+        .include_kinematic = f.include_kinematic != 0,
+        .predicate = null,
+        .predicate_ctx = f.predicate_ctx,
+    };
+}
+
+pub fn overlapFilterToC(f: queries.QueryFilter) OverlapFilter {
+    return .{
+        .exclude_entity = if (f.exclude_entity) |e| @bitCast(e) else 0,
+        .exclude_collider = if (f.exclude_collider) |e| @bitCast(e) else 0,
+        .has_exclude = @intFromBool(f.exclude_entity != null),
+        .has_exclude_collider = @intFromBool(f.exclude_collider != null),
+        .include_sensors = @intFromBool(f.include_sensors),
+        .include_dynamic = @intFromBool(f.include_dynamic),
+        .include_static = @intFromBool(f.include_static),
+        .include_kinematic = @intFromBool(f.include_kinematic),
+        .layers = f.layers,
+    };
+}
+
+pub fn overlapFilterFromC(f: OverlapFilter) queries.QueryFilter {
+    return .{
+        .exclude_entity = if (f.has_exclude != 0) @bitCast(f.exclude_entity) else null,
+        .exclude_collider = if (f.has_exclude_collider != 0) @bitCast(f.exclude_collider) else null,
+        .layers = f.layers,
+        .include_sensors = f.include_sensors != 0,
+        .include_dynamic = f.include_dynamic != 0,
+        .include_static = f.include_static != 0,
+        .include_kinematic = f.include_kinematic != 0,
+    };
+}
+
+pub fn raycastDescToC(desc: queries.RaycastDesc) RaycastDesc {
+    return .{
+        .origin = desc.origin,
+        .direction = desc.direction,
+        .max_distance = desc.max_distance,
+        .exclude_entity = if (desc.filter.exclude_entity) |e| @bitCast(e) else 0,
+        .exclude_collider = if (desc.filter.exclude_collider) |e| @bitCast(e) else 0,
+        .has_exclude = @intFromBool(desc.filter.exclude_entity != null),
+        .has_exclude_collider = @intFromBool(desc.filter.exclude_collider != null),
+        .include_sensors = @intFromBool(desc.filter.include_sensors),
+        .include_dynamic = @intFromBool(desc.filter.include_dynamic),
+        .include_static = @intFromBool(desc.filter.include_static),
+        .include_kinematic = @intFromBool(desc.filter.include_kinematic),
+        .layers = desc.filter.layers,
+    };
+}
+
+pub fn raycastDescFromC(desc: RaycastDesc) queries.RaycastDesc {
+    return .{
+        .origin = desc.origin,
+        .direction = desc.direction,
+        .max_distance = desc.max_distance,
+        .filter = .{
+            .exclude_entity = if (desc.has_exclude != 0) @bitCast(desc.exclude_entity) else null,
+            .exclude_collider = if (desc.has_exclude_collider != 0) @bitCast(desc.exclude_collider) else null,
+            .layers = desc.layers,
+            .include_sensors = desc.include_sensors != 0,
+            .include_dynamic = desc.include_dynamic != 0,
+            .include_static = desc.include_static != 0,
+            .include_kinematic = desc.include_kinematic != 0,
+        },
+    };
+}
+
+pub fn jointToC(body_a_id: u64, body_b_id: u64, j: components.Joint) JointDesc {
+    var out: JointDesc = .{
+        .body_a = body_a_id,
+        .body_b = body_b_id,
+        .kind = 0,
+        .collide_connected = @intFromBool(j.collide_connected),
+        .has_break_force = @intFromBool(j.break_force != null),
+        .has_break_torque = @intFromBool(j.break_torque != null),
+        .break_force = j.break_force orelse 0,
+        .break_torque = j.break_torque orelse 0,
+    };
+    switch (j.kind) {
+        .fixed => |f| {
+            out.kind = 0;
+            out.anchor_a = f.anchor_a;
+            out.anchor_b = f.anchor_b;
+            out.rot_a = f.rot_a;
+            out.rot_b = f.rot_b;
+        },
+        .hinge => |h| {
+            out.kind = 1;
+            out.anchor_a = h.anchor_a;
+            out.anchor_b = h.anchor_b;
+            out.axis_a = h.axis_a;
+            out.axis_b = h.axis_b;
+            if (h.limits) |l| {
+                out.limit = .{ .has_limit = 1, .min = l.min, .max = l.max, .stiffness = l.stiffness, .damping = l.damping };
+            }
+            if (h.motor) |m| {
+                out.motor = .{
+                    .has_motor = 1,
+                    .enabled = @intFromBool(m.enabled),
+                    .target_velocity = m.target_velocity,
+                    .target_position = m.target_position,
+                    .max_force = m.max_force,
+                    .stiffness = m.stiffness,
+                    .damping = m.damping,
+                };
+            }
+        },
+        .slider => |s| {
+            out.kind = 2;
+            out.anchor_a = s.anchor_a;
+            out.anchor_b = s.anchor_b;
+            out.axis_a = s.axis_a;
+            out.axis_b = s.axis_b;
+            if (s.limits) |l| {
+                out.limit = .{ .has_limit = 1, .min = l.min, .max = l.max, .stiffness = l.stiffness, .damping = l.damping };
+            }
+            if (s.motor) |m| {
+                out.motor = .{
+                    .has_motor = 1,
+                    .enabled = @intFromBool(m.enabled),
+                    .target_velocity = m.target_velocity,
+                    .target_position = m.target_position,
+                    .max_force = m.max_force,
+                    .stiffness = m.stiffness,
+                    .damping = m.damping,
+                };
+            }
+        },
+        .ball => |b| {
+            out.kind = 3;
+            out.anchor_a = b.anchor_a;
+            out.anchor_b = b.anchor_b;
+            out.has_cone_limit = @intFromBool(b.cone_limit_angle != null);
+            out.cone_limit_angle = b.cone_limit_angle orelse 0;
+        },
+        .distance => |d| {
+            out.kind = 4;
+            out.anchor_a = d.anchor_a;
+            out.anchor_b = d.anchor_b;
+            out.min_distance = d.min_distance;
+            out.max_distance = d.max_distance;
+            out.stiffness = d.stiffness;
+            out.damping = d.damping;
+        },
+    }
+    return out;
+}
+
+pub fn jointFromC(d: JointDesc) components.Joint {
+    const lim: ?components.JointLimit = if (d.limit.has_limit != 0) .{
+        .min = d.limit.min,
+        .max = d.limit.max,
+        .stiffness = d.limit.stiffness,
+        .damping = d.limit.damping,
+    } else null;
+    const mot: ?components.JointMotor = if (d.motor.has_motor != 0) .{
+        .target_velocity = d.motor.target_velocity,
+        .target_position = d.motor.target_position,
+        .max_force = d.motor.max_force,
+        .stiffness = d.motor.stiffness,
+        .damping = d.motor.damping,
+        .enabled = d.motor.enabled != 0,
+    } else null;
+    const kind: components.JointKind = switch (d.kind) {
+        0 => .{ .fixed = .{
+            .anchor_a = d.anchor_a,
+            .anchor_b = d.anchor_b,
+            .rot_a = d.rot_a,
+            .rot_b = d.rot_b,
+        } },
+        1 => .{ .hinge = .{
+            .anchor_a = d.anchor_a,
+            .anchor_b = d.anchor_b,
+            .axis_a = d.axis_a,
+            .axis_b = d.axis_b,
+            .limits = lim,
+            .motor = mot,
+        } },
+        2 => .{ .slider = .{
+            .anchor_a = d.anchor_a,
+            .anchor_b = d.anchor_b,
+            .axis_a = d.axis_a,
+            .axis_b = d.axis_b,
+            .limits = lim,
+            .motor = mot,
+        } },
+        3 => .{ .ball = .{
+            .anchor_a = d.anchor_a,
+            .anchor_b = d.anchor_b,
+            .cone_limit_angle = if (d.has_cone_limit != 0) d.cone_limit_angle else null,
+        } },
+        else => .{ .distance = .{
+            .anchor_a = d.anchor_a,
+            .anchor_b = d.anchor_b,
+            .min_distance = d.min_distance,
+            .max_distance = d.max_distance,
+            .stiffness = d.stiffness,
+            .damping = d.damping,
+        } },
+    };
+    return .{
+        .body_a = engine.EntityHandle.invalid,
+        .body_b = engine.EntityHandle.invalid,
+        .collide_connected = d.collide_connected != 0,
+        .break_force = if (d.has_break_force != 0) d.break_force else null,
+        .break_torque = if (d.has_break_torque != 0) d.break_torque else null,
+        .kind = kind,
+    };
 }
 
 /// Builds a static C vtable from a Zig backend type `B` (plugin side).
@@ -597,6 +1145,57 @@ pub fn vtableFor(comptime B: type) *const Backend {
             self(ctx).updateCollider(collider_id, colliderUpdateFromC(update.*));
         }
 
+        fn createShape(ctx: *anyopaque, desc: *const ShapeAssetDesc, out_id: *u64) callconv(.c) i32 {
+            var stack_children: [64]interface.CompoundChildDesc = undefined;
+            var heap_children: ?[]interface.CompoundChildDesc = null;
+            defer if (heap_children) |hc| std.heap.page_allocator.free(hc);
+
+            const zig_desc: interface.ShapeAssetDesc = switch (desc.kind) {
+                0 => .{ .convex_hull = .{
+                    .points = if (desc.points_or_vertices) |p| p[0..desc.point_or_vertex_count] else &.{},
+                } },
+                1 => .{ .triangle_mesh = .{
+                    .vertices = if (desc.points_or_vertices) |v| v[0..desc.point_or_vertex_count] else &.{},
+                    .indices = if (desc.indices) |idx| idx[0..desc.index_count] else &.{},
+                } },
+                2 => .{ .heightfield = .{
+                    .rows = desc.rows,
+                    .cols = desc.cols,
+                    .heights = if (desc.heights) |h| h[0 .. @as(usize, desc.rows) * @as(usize, desc.cols)] else &.{},
+                    .scale = desc.scale,
+                } },
+                3 => blk: {
+                    const count = desc.child_count;
+                    const slice: []interface.CompoundChildDesc = if (count <= stack_children.len)
+                        stack_children[0..count]
+                    else sblk: {
+                        heap_children = std.heap.page_allocator.alloc(interface.CompoundChildDesc, count) catch return FAILED;
+                        break :sblk heap_children.?;
+                    };
+                    if (desc.children) |ch| {
+                        for (0..count) |i| {
+                            slice[i] = .{
+                                .shape = shapeFromC(ch[i].shape),
+                                .local_translation = ch[i].local_translation,
+                                .local_rotation = ch[i].local_rotation,
+                            };
+                        }
+                    }
+                    break :blk .{ .compound = .{ .children = slice } };
+                },
+                else => .{ .custom = .{
+                    .type_tag = desc.type_tag,
+                    .data = if (desc.custom_data) |d| d[0..desc.custom_data_len] else &.{},
+                } },
+            };
+            out_id.* = self(ctx).createShape(zig_desc) catch return FAILED;
+            return OK;
+        }
+
+        fn destroyShape(ctx: *anyopaque, shape_id: u64) callconv(.c) void {
+            self(ctx).destroyShape(shape_id);
+        }
+
         fn setPose(ctx: *anyopaque, body_id: u64, xf: *const Transform) callconv(.c) void {
             self(ctx).setPose(body_id, .{ .pos = xf.pos, .rot = xf.rot });
         }
@@ -629,6 +1228,67 @@ pub fn vtableFor(comptime B: type) *const Backend {
             self(ctx).applyImpulse(body_id, impulse.*, angular_impulse.*);
         }
 
+        fn applyForceAtPoint(ctx: *anyopaque, body_id: u64, force: *const [3]f32, point: *const [3]f32) callconv(.c) void {
+            self(ctx).applyForceAtPoint(body_id, force.*, point.*);
+        }
+
+        fn applyImpulseAtPoint(ctx: *anyopaque, body_id: u64, impulse: *const [3]f32, point: *const [3]f32) callconv(.c) void {
+            self(ctx).applyImpulseAtPoint(body_id, impulse.*, point.*);
+        }
+
+        fn applyTorque(ctx: *anyopaque, body_id: u64, torque: *const [3]f32) callconv(.c) void {
+            self(ctx).applyTorque(body_id, torque.*);
+        }
+
+        fn getPointVelocity(ctx: *anyopaque, body_id: u64, point: *const [3]f32, out_vel: *[3]f32) callconv(.c) bool {
+            const v = self(ctx).getPointVelocity(body_id, point.*) orelse return false;
+            out_vel.* = v;
+            return true;
+        }
+
+        fn setMassProperties(ctx: *anyopaque, body_id: u64, mp: *const MassProperties) callconv(.c) void {
+            self(ctx).setMassProperties(body_id, .{
+                .mass = mp.mass,
+                .center_of_mass = mp.center_of_mass,
+                .inertia_diagonal = if (mp.has_inertia_diagonal != 0) mp.inertia_diagonal else null,
+            });
+        }
+
+        fn sleep(ctx: *anyopaque, body_id: u64) callconv(.c) void {
+            self(ctx).sleep(body_id);
+        }
+
+        fn wakeUp(ctx: *anyopaque, body_id: u64) callconv(.c) void {
+            self(ctx).wakeUp(body_id);
+        }
+
+        fn isSleeping(ctx: *anyopaque, body_id: u64, out_sleeping: *bool) callconv(.c) bool {
+            const s = self(ctx).isSleeping(body_id) orelse return false;
+            out_sleeping.* = s;
+            return true;
+        }
+
+        fn getBodyBounds(ctx: *anyopaque, body_id: u64, out_aabb: *Aabb) callconv(.c) bool {
+            const b = self(ctx).getBodyBounds(body_id) orelse return false;
+            out_aabb.* = .{ .min = b.min, .max = b.max };
+            return true;
+        }
+
+        fn setBodyEnabled(ctx: *anyopaque, body_id: u64, enabled: bool) callconv(.c) void {
+            self(ctx).setBodyEnabled(body_id, enabled);
+        }
+
+        fn getBodyState(ctx: *anyopaque, body_id: u64, out_state: *BodyState) callconv(.c) bool {
+            const st = self(ctx).getBodyState(body_id) orelse return false;
+            out_state.* = .{
+                .pose = .{ .pos = st.pose.pos, .rot = st.pose.rot },
+                .velocity = velocityToC(st.velocity),
+                .is_sleeping = @intFromBool(st.is_sleeping),
+                .is_enabled = @intFromBool(st.is_enabled),
+            };
+            return true;
+        }
+
         fn step(ctx: *anyopaque, dt: f32, gravity: *const [3]f32) callconv(.c) i32 {
             const res = self(ctx).step(dt, gravity.*);
             if (@typeInfo(@TypeOf(res)) == .error_union) {
@@ -638,16 +1298,7 @@ pub fn vtableFor(comptime B: type) *const Backend {
         }
 
         fn raycast(ctx: *anyopaque, desc: *const RaycastDesc, out: *RaycastHit) callconv(.c) bool {
-            const h = self(ctx).raycast(.{
-                .origin = desc.origin,
-                .direction = desc.direction,
-                .max_distance = desc.max_distance,
-                .filter = .{
-                    .exclude_entity = if (desc.has_exclude != 0) @bitCast(desc.exclude_entity) else null,
-                    .layers = desc.layers,
-                    .include_sensors = desc.include_sensors != 0,
-                },
-            }) orelse return false;
+            const h = self(ctx).raycast(raycastDescFromC(desc.*)) orelse return false;
             out.* = .{
                 .entity = @bitCast(h.entity),
                 .collider_entity = @bitCast(h.collider_entity),
@@ -677,15 +1328,67 @@ pub fn vtableFor(comptime B: type) *const Backend {
                 break :blk heap_buf.?;
             };
 
-            const res = self(ctx).raycastAll(.{
+            const res = self(ctx).raycastAll(raycastDescFromC(desc.*), target_slice);
+            const written = @min(res.count, out_cap);
+            for (0..written) |i| {
+                out_hits[i] = .{
+                    .entity = @bitCast(target_slice[i].entity),
+                    .collider_entity = @bitCast(target_slice[i].collider_entity),
+                    .distance = target_slice[i].distance,
+                    .point = target_slice[i].point,
+                    .normal = target_slice[i].normal,
+                };
+            }
+            out_count.* = written;
+            out_truncated.* = res.truncated;
+            return OK;
+        }
+
+        fn shapeCast(ctx: *anyopaque, desc: *const ShapeCastDesc, out: *ShapeCastHit) callconv(.c) bool {
+            const h = self(ctx).shapeCast(.{
+                .shape = shapeFromC(desc.shape),
                 .origin = desc.origin,
+                .rotation = desc.rotation,
                 .direction = desc.direction,
                 .max_distance = desc.max_distance,
-                .filter = .{
-                    .exclude_entity = if (desc.has_exclude != 0) @bitCast(desc.exclude_entity) else null,
-                    .layers = desc.layers,
-                    .include_sensors = desc.include_sensors != 0,
-                },
+                .filter = queryFilterFromC(desc.filter),
+            }) orelse return false;
+            out.* = .{
+                .entity = @bitCast(h.entity),
+                .collider_entity = @bitCast(h.collider_entity),
+                .distance = h.distance,
+                .point = h.point,
+                .normal = h.normal,
+            };
+            return true;
+        }
+
+        fn shapeCastAll(
+            ctx: *anyopaque,
+            desc: *const ShapeCastDesc,
+            out_hits: [*]ShapeCastHit,
+            out_cap: usize,
+            out_count: *usize,
+            out_truncated: *bool,
+        ) callconv(.c) i32 {
+            var stack_buf: [256]queries.ShapeCastHit = undefined;
+            var heap_buf: ?[]queries.ShapeCastHit = null;
+            defer if (heap_buf) |hb| std.heap.page_allocator.free(hb);
+
+            const target_slice: []queries.ShapeCastHit = if (out_cap <= stack_buf.len)
+                stack_buf[0..out_cap]
+            else blk: {
+                heap_buf = std.heap.page_allocator.alloc(queries.ShapeCastHit, out_cap) catch return FAILED;
+                break :blk heap_buf.?;
+            };
+
+            const res = self(ctx).shapeCastAll(.{
+                .shape = shapeFromC(desc.shape),
+                .origin = desc.origin,
+                .rotation = desc.rotation,
+                .direction = desc.direction,
+                .max_distance = desc.max_distance,
+                .filter = queryFilterFromC(desc.filter),
             }, target_slice);
             const written = @min(res.count, out_cap);
             for (0..written) |i| {
@@ -702,37 +1405,177 @@ pub fn vtableFor(comptime B: type) *const Backend {
             return OK;
         }
 
+        fn writeOverlapHits(res: queries.OverlapResult, target_slice: []const queries.OverlapHit, out_hits: [*]OverlapHit, out_cap: usize, out_count: *usize, out_truncated: *bool) void {
+            const written = @min(res.count, out_cap);
+            for (0..written) |i| {
+                out_hits[i] = .{
+                    .entity = @bitCast(target_slice[i].entity),
+                    .collider_entity = @bitCast(target_slice[i].collider_entity),
+                };
+            }
+            out_count.* = written;
+            out_truncated.* = res.truncated;
+        }
+
         fn overlapSphere(
             ctx: *anyopaque,
             center: *const [3]f32,
             radius: f32,
             filter: *const OverlapFilter,
-            out_entities: [*]u64,
+            out_hits: [*]OverlapHit,
             out_cap: usize,
             out_count: *usize,
             out_truncated: *bool,
         ) callconv(.c) i32 {
-            var stack_buf: [256]engine.EntityHandle = undefined;
-            var heap_buf: ?[]engine.EntityHandle = null;
+            var stack_buf: [256]queries.OverlapHit = undefined;
+            var heap_buf: ?[]queries.OverlapHit = null;
             defer if (heap_buf) |hb| std.heap.page_allocator.free(hb);
 
-            const target_slice: []engine.EntityHandle = if (out_cap <= stack_buf.len)
+            const target_slice: []queries.OverlapHit = if (out_cap <= stack_buf.len)
                 stack_buf[0..out_cap]
             else blk: {
-                heap_buf = std.heap.page_allocator.alloc(engine.EntityHandle, out_cap) catch return FAILED;
+                heap_buf = std.heap.page_allocator.alloc(queries.OverlapHit, out_cap) catch return FAILED;
                 break :blk heap_buf.?;
             };
 
-            const res = self(ctx).overlapSphere(center.*, radius, .{
-                .exclude_entity = if (filter.has_exclude != 0) @bitCast(filter.exclude_entity) else null,
-                .layers = filter.layers,
-                .include_sensors = filter.include_sensors != 0,
-            }, target_slice);
-            const written = @min(res.count, out_cap);
-            for (0..written) |i| out_entities[i] = @bitCast(target_slice[i]);
-            out_count.* = written;
-            out_truncated.* = res.truncated;
+            const res = self(ctx).overlapSphere(center.*, radius, overlapFilterFromC(filter.*), target_slice);
+            writeOverlapHits(res, target_slice, out_hits, out_cap, out_count, out_truncated);
             return OK;
+        }
+
+        fn overlapBox(
+            ctx: *anyopaque,
+            center: *const [3]f32,
+            half_extents: *const [3]f32,
+            rotation: *const [4]f32,
+            filter: *const OverlapFilter,
+            out_hits: [*]OverlapHit,
+            out_cap: usize,
+            out_count: *usize,
+            out_truncated: *bool,
+        ) callconv(.c) i32 {
+            var stack_buf: [256]queries.OverlapHit = undefined;
+            var heap_buf: ?[]queries.OverlapHit = null;
+            defer if (heap_buf) |hb| std.heap.page_allocator.free(hb);
+
+            const target_slice: []queries.OverlapHit = if (out_cap <= stack_buf.len)
+                stack_buf[0..out_cap]
+            else blk: {
+                heap_buf = std.heap.page_allocator.alloc(queries.OverlapHit, out_cap) catch return FAILED;
+                break :blk heap_buf.?;
+            };
+
+            const res = self(ctx).overlapBox(center.*, half_extents.*, rotation.*, overlapFilterFromC(filter.*), target_slice);
+            writeOverlapHits(res, target_slice, out_hits, out_cap, out_count, out_truncated);
+            return OK;
+        }
+
+        fn overlapCapsule(
+            ctx: *anyopaque,
+            center: *const [3]f32,
+            radius: f32,
+            half_height: f32,
+            rotation: *const [4]f32,
+            filter: *const OverlapFilter,
+            out_hits: [*]OverlapHit,
+            out_cap: usize,
+            out_count: *usize,
+            out_truncated: *bool,
+        ) callconv(.c) i32 {
+            var stack_buf: [256]queries.OverlapHit = undefined;
+            var heap_buf: ?[]queries.OverlapHit = null;
+            defer if (heap_buf) |hb| std.heap.page_allocator.free(hb);
+
+            const target_slice: []queries.OverlapHit = if (out_cap <= stack_buf.len)
+                stack_buf[0..out_cap]
+            else blk: {
+                heap_buf = std.heap.page_allocator.alloc(queries.OverlapHit, out_cap) catch return FAILED;
+                break :blk heap_buf.?;
+            };
+
+            const res = self(ctx).overlapCapsule(center.*, radius, half_height, rotation.*, overlapFilterFromC(filter.*), target_slice);
+            writeOverlapHits(res, target_slice, out_hits, out_cap, out_count, out_truncated);
+            return OK;
+        }
+
+        fn overlapShape(
+            ctx: *anyopaque,
+            desc: *const OverlapShapeDesc,
+            out_hits: [*]OverlapHit,
+            out_cap: usize,
+            out_count: *usize,
+            out_truncated: *bool,
+        ) callconv(.c) i32 {
+            var stack_buf: [256]queries.OverlapHit = undefined;
+            var heap_buf: ?[]queries.OverlapHit = null;
+            defer if (heap_buf) |hb| std.heap.page_allocator.free(hb);
+
+            const target_slice: []queries.OverlapHit = if (out_cap <= stack_buf.len)
+                stack_buf[0..out_cap]
+            else blk: {
+                heap_buf = std.heap.page_allocator.alloc(queries.OverlapHit, out_cap) catch return FAILED;
+                break :blk heap_buf.?;
+            };
+
+            const res = self(ctx).overlapShape(.{
+                .shape = shapeFromC(desc.shape),
+                .position = desc.position,
+                .rotation = desc.rotation,
+                .filter = queryFilterFromC(desc.filter),
+            }, target_slice);
+            writeOverlapHits(res, target_slice, out_hits, out_cap, out_count, out_truncated);
+            return OK;
+        }
+
+        fn closestPoint(
+            ctx: *anyopaque,
+            point: *const [3]f32,
+            max_distance: f32,
+            filter: *const OverlapFilter,
+            out: *ClosestPointResult,
+        ) callconv(.c) bool {
+            const res = self(ctx).closestPoint(point.*, max_distance, overlapFilterFromC(filter.*)) orelse return false;
+            out.* = .{
+                .entity = @bitCast(res.entity),
+                .collider_entity = @bitCast(res.collider_entity),
+                .point = res.point,
+                .normal = res.normal,
+                .distance = res.distance,
+                .is_inside = @intFromBool(res.is_inside),
+            };
+            return true;
+        }
+
+        fn intersects(
+            ctx: *anyopaque,
+            shape: *const ShapeDesc,
+            transform: *const Transform,
+            filter: *const OverlapFilter,
+        ) callconv(.c) bool {
+            return self(ctx).intersects(
+                shapeFromC(shape.*),
+                .{ .position = transform.pos, .rotation = transform.rot },
+                overlapFilterFromC(filter.*),
+            );
+        }
+
+        fn createJoint(ctx: *anyopaque, body_a_id: u64, body_b_id: u64, desc: *const JointDesc, out_id: *u64) callconv(.c) i32 {
+            out_id.* = self(ctx).createJoint(body_a_id, body_b_id, jointFromC(desc.*)) catch return FAILED;
+            return OK;
+        }
+
+        fn destroyJoint(ctx: *anyopaque, joint_id: u64) callconv(.c) void {
+            self(ctx).destroyJoint(joint_id);
+        }
+
+        fn updateJoint(ctx: *anyopaque, joint_id: u64, desc: *const JointDesc) callconv(.c) void {
+            self(ctx).updateJoint(joint_id, jointFromC(desc.*));
+        }
+
+        fn isJointBroken(ctx: *anyopaque, joint_id: u64, out_broken: *bool) callconv(.c) bool {
+            const b = self(ctx).isJointBroken(joint_id) orelse return false;
+            out_broken.* = b;
+            return true;
         }
 
         fn drainEvents(ctx: *anyopaque, out_events: [*]CollisionEvent, out_cap: usize) callconv(.c) usize {
@@ -756,7 +1599,12 @@ pub fn vtableFor(comptime B: type) *const Backend {
                     .collider_entity_b = @bitCast(target_slice[i].collider_entity_b),
                     .phase = @intFromEnum(target_slice[i].phase),
                     .is_sensor = @intFromBool(target_slice[i].is_sensor),
+                    .has_impulse = @intFromBool(target_slice[i].has_impulse),
+                    .kind = @intFromEnum(target_slice[i].kind),
                     .normal = target_slice[i].normal,
+                    .point = target_slice[i].point,
+                    .penetration_depth = target_slice[i].penetration_depth,
+                    .relative_velocity = target_slice[i].relative_velocity,
                     .impulse = target_slice[i].impulse,
                 };
             }
@@ -765,6 +1613,29 @@ pub fn vtableFor(comptime B: type) *const Backend {
 
         fn clearEvents(ctx: *anyopaque) callconv(.c) usize {
             return self(ctx).clearEvents();
+        }
+
+        fn debugDraw(ctx: *anyopaque, out_lines: [*]DebugLine, out_cap: usize) callconv(.c) usize {
+            var stack_buf: [256]interface.DebugLine = undefined;
+            var heap_buf: ?[]interface.DebugLine = null;
+            defer if (heap_buf) |hb| std.heap.page_allocator.free(hb);
+
+            const target_slice: []interface.DebugLine = if (out_cap <= stack_buf.len)
+                stack_buf[0..out_cap]
+            else blk: {
+                heap_buf = std.heap.page_allocator.alloc(interface.DebugLine, out_cap) catch return 0;
+                break :blk heap_buf.?;
+            };
+
+            const n = @min(self(ctx).debugDraw(target_slice), out_cap);
+            for (0..n) |i| {
+                out_lines[i] = .{
+                    .start = target_slice[i].start,
+                    .end = target_slice[i].end,
+                    .color = target_slice[i].color,
+                };
+            }
+            return n;
         }
     };
 
@@ -778,6 +1649,8 @@ pub fn vtableFor(comptime B: type) *const Backend {
         .create_collider = if (@hasDecl(B, "createCollider")) Impl.createCollider else null,
         .destroy_collider = if (@hasDecl(B, "destroyCollider")) Impl.destroyCollider else null,
         .update_collider = if (@hasDecl(B, "updateCollider")) Impl.updateCollider else null,
+        .create_shape = if (@hasDecl(B, "createShape")) Impl.createShape else null,
+        .destroy_shape = if (@hasDecl(B, "destroyShape")) Impl.destroyShape else null,
         .set_pose = if (@hasDecl(B, "setPose")) Impl.setPose else null,
         .set_kinematic_target = if (@hasDecl(B, "setKinematicTarget")) Impl.setKinematicTarget else null,
         .get_pose = if (@hasDecl(B, "getPose")) Impl.getPose else null,
@@ -785,12 +1658,35 @@ pub fn vtableFor(comptime B: type) *const Backend {
         .get_velocity = if (@hasDecl(B, "getVelocity")) Impl.getVelocity else null,
         .apply_force = if (@hasDecl(B, "applyForce")) Impl.applyForce else null,
         .apply_impulse = if (@hasDecl(B, "applyImpulse")) Impl.applyImpulse else null,
+        .apply_force_at_point = if (@hasDecl(B, "applyForceAtPoint")) Impl.applyForceAtPoint else null,
+        .apply_impulse_at_point = if (@hasDecl(B, "applyImpulseAtPoint")) Impl.applyImpulseAtPoint else null,
+        .apply_torque = if (@hasDecl(B, "applyTorque")) Impl.applyTorque else null,
+        .get_point_velocity = if (@hasDecl(B, "getPointVelocity")) Impl.getPointVelocity else null,
+        .set_mass_properties = if (@hasDecl(B, "setMassProperties")) Impl.setMassProperties else null,
+        .sleep = if (@hasDecl(B, "sleep")) Impl.sleep else null,
+        .wake_up = if (@hasDecl(B, "wakeUp")) Impl.wakeUp else null,
+        .is_sleeping = if (@hasDecl(B, "isSleeping")) Impl.isSleeping else null,
+        .get_body_bounds = if (@hasDecl(B, "getBodyBounds")) Impl.getBodyBounds else null,
+        .set_body_enabled = if (@hasDecl(B, "setBodyEnabled")) Impl.setBodyEnabled else null,
+        .get_body_state = if (@hasDecl(B, "getBodyState")) Impl.getBodyState else null,
         .step = if (@hasDecl(B, "step")) Impl.step else null,
         .raycast = if (@hasDecl(B, "raycast")) Impl.raycast else null,
         .raycast_all = if (@hasDecl(B, "raycastAll")) Impl.raycastAll else null,
+        .shape_cast = if (@hasDecl(B, "shapeCast")) Impl.shapeCast else null,
+        .shape_cast_all = if (@hasDecl(B, "shapeCastAll")) Impl.shapeCastAll else null,
         .overlap_sphere = if (@hasDecl(B, "overlapSphere")) Impl.overlapSphere else null,
+        .overlap_box = if (@hasDecl(B, "overlapBox")) Impl.overlapBox else null,
+        .overlap_capsule = if (@hasDecl(B, "overlapCapsule")) Impl.overlapCapsule else null,
+        .overlap_shape = if (@hasDecl(B, "overlapShape")) Impl.overlapShape else null,
+        .closest_point = if (@hasDecl(B, "closestPoint")) Impl.closestPoint else null,
+        .intersects = if (@hasDecl(B, "intersects")) Impl.intersects else null,
+        .create_joint = if (@hasDecl(B, "createJoint")) Impl.createJoint else null,
+        .destroy_joint = if (@hasDecl(B, "destroyJoint")) Impl.destroyJoint else null,
+        .update_joint = if (@hasDecl(B, "updateJoint")) Impl.updateJoint else null,
+        .is_joint_broken = if (@hasDecl(B, "isJointBroken")) Impl.isJointBroken else null,
         .drain_events = if (@hasDecl(B, "drainEvents")) Impl.drainEvents else null,
         .clear_events = if (@hasDecl(B, "clearEvents")) Impl.clearEvents else null,
+        .debug_draw = if (@hasDecl(B, "debugDraw")) Impl.debugDraw else null,
     };
 }
 
@@ -853,6 +1749,70 @@ pub fn hostUpdateCollider(slot: *const Slot, collider_id: u64, update: interface
     f(s.ctx, collider_id, &c_up);
 }
 
+pub fn hostCreateShape(slot: *const Slot, desc: interface.ShapeAssetDesc) capabilities.PhysicsError!u64 {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.create_shape orelse return error.UnsupportedPhysicsCapability;
+    var stack_children: [64]CompoundChildDesc = undefined;
+    var heap_children: ?[]CompoundChildDesc = null;
+    defer if (heap_children) |hc| std.heap.page_allocator.free(hc);
+
+    const c_desc: ShapeAssetDesc = switch (desc) {
+        .convex_hull => |ch| .{
+            .kind = 0,
+            .points_or_vertices = ch.points.ptr,
+            .point_or_vertex_count = ch.points.len,
+        },
+        .triangle_mesh => |tm| .{
+            .kind = 1,
+            .points_or_vertices = tm.vertices.ptr,
+            .point_or_vertex_count = tm.vertices.len,
+            .indices = tm.indices.ptr,
+            .index_count = tm.indices.len,
+        },
+        .heightfield => |hf| .{
+            .kind = 2,
+            .rows = hf.rows,
+            .cols = hf.cols,
+            .heights = hf.heights.ptr,
+            .scale = hf.scale,
+        },
+        .compound => |comp| blk: {
+            const slice: []CompoundChildDesc = if (comp.children.len <= stack_children.len)
+                stack_children[0..comp.children.len]
+            else sblk: {
+                heap_children = std.heap.page_allocator.alloc(CompoundChildDesc, comp.children.len) catch return error.BackendFailed;
+                break :sblk heap_children.?;
+            };
+            for (comp.children, 0..) |c, i| {
+                slice[i] = .{
+                    .shape = shapeToC(c.shape),
+                    .local_translation = c.local_translation,
+                    .local_rotation = c.local_rotation,
+                };
+            }
+            break :blk .{
+                .kind = 3,
+                .children = slice.ptr,
+                .child_count = slice.len,
+            };
+        },
+        .custom => |c| .{
+            .kind = 4,
+            .type_tag = c.type_tag,
+            .custom_data = c.data.ptr,
+            .custom_data_len = c.data.len,
+        },
+    };
+    var id: u64 = 0;
+    if (f(s.ctx, &c_desc, &id) != OK) return error.BackendFailed;
+    return id;
+}
+
+pub fn hostDestroyShape(slot: *const Slot, shape_id: u64) void {
+    const s = checkedSlot(slot) orelse return;
+    if (s.vt.destroy_shape) |f| f(s.ctx, shape_id);
+}
+
 pub fn hostSetPose(slot: *const Slot, body_id: u64, pose: interface.BodyPose) void {
     const s = checkedSlot(slot) orelse return;
     if (s.vt.set_pose) |f| {
@@ -906,6 +1866,91 @@ pub fn hostApplyImpulse(slot: *const Slot, body_id: u64, impulse: [3]f32, angula
     f(s.ctx, body_id, &impulse, &angular_impulse);
 }
 
+pub fn hostApplyForceAtPoint(slot: *const Slot, body_id: u64, force: [3]f32, point: [3]f32) capabilities.PhysicsError!void {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.apply_force_at_point orelse return error.UnsupportedPhysicsCapability;
+    f(s.ctx, body_id, &force, &point);
+}
+
+pub fn hostApplyImpulseAtPoint(slot: *const Slot, body_id: u64, impulse: [3]f32, point: [3]f32) capabilities.PhysicsError!void {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.apply_impulse_at_point orelse return error.UnsupportedPhysicsCapability;
+    f(s.ctx, body_id, &impulse, &point);
+}
+
+pub fn hostApplyTorque(slot: *const Slot, body_id: u64, torque: [3]f32) capabilities.PhysicsError!void {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.apply_torque orelse return error.UnsupportedPhysicsCapability;
+    f(s.ctx, body_id, &torque);
+}
+
+pub fn hostGetPointVelocity(slot: *const Slot, body_id: u64, point: [3]f32) capabilities.PhysicsError!?[3]f32 {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.get_point_velocity orelse return error.UnsupportedPhysicsCapability;
+    var out: [3]f32 = undefined;
+    if (!f(s.ctx, body_id, &point, &out)) return null;
+    return out;
+}
+
+pub fn hostSetMassProperties(slot: *const Slot, body_id: u64, mp: components.MassProperties) capabilities.PhysicsError!void {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.set_mass_properties orelse return error.UnsupportedPhysicsCapability;
+    const c_mp: MassProperties = .{
+        .mass = mp.mass,
+        .has_inertia_diagonal = @intFromBool(mp.inertia_diagonal != null),
+        .center_of_mass = mp.center_of_mass,
+        .inertia_diagonal = mp.inertia_diagonal orelse .{ 0, 0, 0 },
+    };
+    f(s.ctx, body_id, &c_mp);
+}
+
+pub fn hostSleep(slot: *const Slot, body_id: u64) capabilities.PhysicsError!void {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.sleep orelse return error.UnsupportedPhysicsCapability;
+    f(s.ctx, body_id);
+}
+
+pub fn hostWakeUp(slot: *const Slot, body_id: u64) capabilities.PhysicsError!void {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.wake_up orelse return error.UnsupportedPhysicsCapability;
+    f(s.ctx, body_id);
+}
+
+pub fn hostIsSleeping(slot: *const Slot, body_id: u64) capabilities.PhysicsError!?bool {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.is_sleeping orelse return error.UnsupportedPhysicsCapability;
+    var out: bool = false;
+    if (!f(s.ctx, body_id, &out)) return null;
+    return out;
+}
+
+pub fn hostGetBodyBounds(slot: *const Slot, body_id: u64) capabilities.PhysicsError!?interface.Aabb {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.get_body_bounds orelse return error.UnsupportedPhysicsCapability;
+    var out: Aabb = undefined;
+    if (!f(s.ctx, body_id, &out)) return null;
+    return .{ .min = out.min, .max = out.max };
+}
+
+pub fn hostSetBodyEnabled(slot: *const Slot, body_id: u64, enabled: bool) capabilities.PhysicsError!void {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.set_body_enabled orelse return error.UnsupportedPhysicsCapability;
+    f(s.ctx, body_id, enabled);
+}
+
+pub fn hostGetBodyState(slot: *const Slot, body_id: u64) capabilities.PhysicsError!?interface.BodyState {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.get_body_state orelse return error.UnsupportedPhysicsCapability;
+    var out: BodyState = undefined;
+    if (!f(s.ctx, body_id, &out)) return null;
+    return .{
+        .pose = .{ .pos = out.pose.pos, .rot = out.pose.rot },
+        .velocity = velocityFromC(out.velocity),
+        .is_sleeping = out.is_sleeping != 0,
+        .is_enabled = out.is_enabled != 0,
+    };
+}
+
 pub fn hostStep(slot: *const Slot, dt: f32, gravity: [3]f32) !void {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.step orelse return error.IncompleteBackendVTable;
@@ -915,15 +1960,7 @@ pub fn hostStep(slot: *const Slot, dt: f32, gravity: [3]f32) !void {
 pub fn hostRaycast(slot: *const Slot, desc: queries.RaycastDesc) capabilities.PhysicsError!?queries.RaycastHit {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.raycast orelse return error.UnsupportedPhysicsCapability;
-    const c_desc: RaycastDesc = .{
-        .origin = desc.origin,
-        .direction = desc.direction,
-        .max_distance = desc.max_distance,
-        .exclude_entity = if (desc.filter.exclude_entity) |e| @bitCast(e) else 0,
-        .has_exclude = @intFromBool(desc.filter.exclude_entity != null),
-        .include_sensors = @intFromBool(desc.filter.include_sensors),
-        .layers = desc.filter.layers,
-    };
+    const c_desc = raycastDescToC(desc);
     var out: RaycastHit = undefined;
     if (!f(s.ctx, &c_desc, &out)) return null;
     return .{
@@ -942,15 +1979,7 @@ pub fn hostRaycastAll(
 ) capabilities.PhysicsError!queries.RaycastAllResult {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.raycast_all orelse return error.UnsupportedPhysicsCapability;
-    const c_desc: RaycastDesc = .{
-        .origin = desc.origin,
-        .direction = desc.direction,
-        .max_distance = desc.max_distance,
-        .exclude_entity = if (desc.filter.exclude_entity) |e| @bitCast(e) else 0,
-        .has_exclude = @intFromBool(desc.filter.exclude_entity != null),
-        .include_sensors = @intFromBool(desc.filter.include_sensors),
-        .layers = desc.filter.layers,
-    };
+    const c_desc = raycastDescToC(desc);
     var stack_buf: [256]RaycastHit = undefined;
     var heap_buf: ?[]RaycastHit = null;
     defer if (heap_buf) |hb| std.heap.page_allocator.free(hb);
@@ -978,38 +2007,257 @@ pub fn hostRaycastAll(
     return .{ .count = safe_count, .truncated = truncated };
 }
 
+pub fn hostShapeCast(slot: *const Slot, desc: queries.ShapeCastDesc) capabilities.PhysicsError!?queries.ShapeCastHit {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.shape_cast orelse return error.UnsupportedPhysicsCapability;
+    const c_desc: ShapeCastDesc = .{
+        .shape = shapeToC(desc.shape),
+        .origin = desc.origin,
+        .rotation = desc.rotation,
+        .direction = desc.direction,
+        .max_distance = desc.max_distance,
+        .filter = queryFilterToC(desc.filter),
+    };
+    var out: ShapeCastHit = undefined;
+    if (!f(s.ctx, &c_desc, &out)) return null;
+    return .{
+        .entity = @bitCast(out.entity),
+        .collider_entity = @bitCast(out.collider_entity),
+        .distance = out.distance,
+        .point = out.point,
+        .normal = out.normal,
+    };
+}
+
+pub fn hostShapeCastAll(
+    slot: *const Slot,
+    desc: queries.ShapeCastDesc,
+    out_hits: []queries.ShapeCastHit,
+) capabilities.PhysicsError!queries.ShapeCastAllResult {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.shape_cast_all orelse return error.UnsupportedPhysicsCapability;
+    const c_desc: ShapeCastDesc = .{
+        .shape = shapeToC(desc.shape),
+        .origin = desc.origin,
+        .rotation = desc.rotation,
+        .direction = desc.direction,
+        .max_distance = desc.max_distance,
+        .filter = queryFilterToC(desc.filter),
+    };
+    var stack_buf: [256]ShapeCastHit = undefined;
+    var heap_buf: ?[]ShapeCastHit = null;
+    defer if (heap_buf) |hb| std.heap.page_allocator.free(hb);
+
+    const c_slice: []ShapeCastHit = if (out_hits.len <= stack_buf.len)
+        stack_buf[0..out_hits.len]
+    else blk: {
+        heap_buf = std.heap.page_allocator.alloc(ShapeCastHit, out_hits.len) catch return error.BackendFailed;
+        break :blk heap_buf.?;
+    };
+
+    var count: usize = 0;
+    var truncated: bool = false;
+    if (f(s.ctx, &c_desc, c_slice.ptr, c_slice.len, &count, &truncated) != OK) return error.BackendFailed;
+    const safe_count = @min(count, out_hits.len);
+    for (0..safe_count) |i| {
+        out_hits[i] = .{
+            .entity = @bitCast(c_slice[i].entity),
+            .collider_entity = @bitCast(c_slice[i].collider_entity),
+            .distance = c_slice[i].distance,
+            .point = c_slice[i].point,
+            .normal = c_slice[i].normal,
+        };
+    }
+    return .{ .count = safe_count, .truncated = truncated };
+}
+
+fn readOverlapHits(c_slice: []const OverlapHit, out_hits: []queries.OverlapHit, count: usize, truncated: bool) queries.OverlapResult {
+    const safe_count = @min(count, out_hits.len);
+    for (0..safe_count) |i| {
+        out_hits[i] = .{
+            .entity = @bitCast(c_slice[i].entity),
+            .collider_entity = @bitCast(c_slice[i].collider_entity),
+        };
+    }
+    return .{ .count = safe_count, .truncated = truncated };
+}
+
 pub fn hostOverlapSphere(
     slot: *const Slot,
     center: [3]f32,
     radius: f32,
     filter: queries.QueryFilter,
-    out_entities: []engine.EntityHandle,
+    out_hits: []queries.OverlapHit,
 ) capabilities.PhysicsError!queries.OverlapResult {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.overlap_sphere orelse return error.UnsupportedPhysicsCapability;
-    const c_filter: OverlapFilter = .{
-        .exclude_entity = if (filter.exclude_entity) |e| @bitCast(e) else 0,
-        .has_exclude = @intFromBool(filter.exclude_entity != null),
-        .include_sensors = @intFromBool(filter.include_sensors),
-        .layers = filter.layers,
-    };
-    var stack_buf: [256]u64 = undefined;
-    var heap_buf: ?[]u64 = null;
+    const c_filter = overlapFilterToC(filter);
+    var stack_buf: [256]OverlapHit = undefined;
+    var heap_buf: ?[]OverlapHit = null;
     defer if (heap_buf) |hb| std.heap.page_allocator.free(hb);
 
-    const c_slice: []u64 = if (out_entities.len <= stack_buf.len)
-        stack_buf[0..out_entities.len]
+    const c_slice: []OverlapHit = if (out_hits.len <= stack_buf.len)
+        stack_buf[0..out_hits.len]
     else blk: {
-        heap_buf = std.heap.page_allocator.alloc(u64, out_entities.len) catch return error.BackendFailed;
+        heap_buf = std.heap.page_allocator.alloc(OverlapHit, out_hits.len) catch return error.BackendFailed;
         break :blk heap_buf.?;
     };
 
     var count: usize = 0;
     var truncated: bool = false;
     if (f(s.ctx, &center, radius, &c_filter, c_slice.ptr, c_slice.len, &count, &truncated) != OK) return error.BackendFailed;
-    const safe_count = @min(count, out_entities.len);
-    for (0..safe_count) |i| out_entities[i] = @bitCast(c_slice[i]);
-    return .{ .count = safe_count, .truncated = truncated };
+    return readOverlapHits(c_slice, out_hits, count, truncated);
+}
+
+pub fn hostOverlapBox(
+    slot: *const Slot,
+    center: [3]f32,
+    half_extents: [3]f32,
+    rotation: [4]f32,
+    filter: queries.QueryFilter,
+    out_hits: []queries.OverlapHit,
+) capabilities.PhysicsError!queries.OverlapResult {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.overlap_box orelse return error.UnsupportedPhysicsCapability;
+    const c_filter = overlapFilterToC(filter);
+    var stack_buf: [256]OverlapHit = undefined;
+    var heap_buf: ?[]OverlapHit = null;
+    defer if (heap_buf) |hb| std.heap.page_allocator.free(hb);
+
+    const c_slice: []OverlapHit = if (out_hits.len <= stack_buf.len)
+        stack_buf[0..out_hits.len]
+    else blk: {
+        heap_buf = std.heap.page_allocator.alloc(OverlapHit, out_hits.len) catch return error.BackendFailed;
+        break :blk heap_buf.?;
+    };
+
+    var count: usize = 0;
+    var truncated: bool = false;
+    if (f(s.ctx, &center, &half_extents, &rotation, &c_filter, c_slice.ptr, c_slice.len, &count, &truncated) != OK) return error.BackendFailed;
+    return readOverlapHits(c_slice, out_hits, count, truncated);
+}
+
+pub fn hostOverlapCapsule(
+    slot: *const Slot,
+    center: [3]f32,
+    radius: f32,
+    half_height: f32,
+    rotation: [4]f32,
+    filter: queries.QueryFilter,
+    out_hits: []queries.OverlapHit,
+) capabilities.PhysicsError!queries.OverlapResult {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.overlap_capsule orelse return error.UnsupportedPhysicsCapability;
+    const c_filter = overlapFilterToC(filter);
+    var stack_buf: [256]OverlapHit = undefined;
+    var heap_buf: ?[]OverlapHit = null;
+    defer if (heap_buf) |hb| std.heap.page_allocator.free(hb);
+
+    const c_slice: []OverlapHit = if (out_hits.len <= stack_buf.len)
+        stack_buf[0..out_hits.len]
+    else blk: {
+        heap_buf = std.heap.page_allocator.alloc(OverlapHit, out_hits.len) catch return error.BackendFailed;
+        break :blk heap_buf.?;
+    };
+
+    var count: usize = 0;
+    var truncated: bool = false;
+    if (f(s.ctx, &center, radius, half_height, &rotation, &c_filter, c_slice.ptr, c_slice.len, &count, &truncated) != OK) return error.BackendFailed;
+    return readOverlapHits(c_slice, out_hits, count, truncated);
+}
+
+pub fn hostOverlapShape(
+    slot: *const Slot,
+    desc: queries.OverlapShapeDesc,
+    out_hits: []queries.OverlapHit,
+) capabilities.PhysicsError!queries.OverlapResult {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.overlap_shape orelse return error.UnsupportedPhysicsCapability;
+    const c_desc: OverlapShapeDesc = .{
+        .shape = shapeToC(desc.shape),
+        .position = desc.position,
+        .rotation = desc.rotation,
+        .filter = queryFilterToC(desc.filter),
+    };
+    var stack_buf: [256]OverlapHit = undefined;
+    var heap_buf: ?[]OverlapHit = null;
+    defer if (heap_buf) |hb| std.heap.page_allocator.free(hb);
+
+    const c_slice: []OverlapHit = if (out_hits.len <= stack_buf.len)
+        stack_buf[0..out_hits.len]
+    else blk: {
+        heap_buf = std.heap.page_allocator.alloc(OverlapHit, out_hits.len) catch return error.BackendFailed;
+        break :blk heap_buf.?;
+    };
+
+    var count: usize = 0;
+    var truncated: bool = false;
+    if (f(s.ctx, &c_desc, c_slice.ptr, c_slice.len, &count, &truncated) != OK) return error.BackendFailed;
+    return readOverlapHits(c_slice, out_hits, count, truncated);
+}
+
+pub fn hostClosestPoint(
+    slot: *const Slot,
+    point: [3]f32,
+    max_distance: f32,
+    filter: queries.QueryFilter,
+) capabilities.PhysicsError!?queries.ClosestPointResult {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.closest_point orelse return error.UnsupportedPhysicsCapability;
+    const c_filter = overlapFilterToC(filter);
+    var out: ClosestPointResult = undefined;
+    if (!f(s.ctx, &point, max_distance, &c_filter, &out)) return null;
+    return .{
+        .entity = @bitCast(out.entity),
+        .collider_entity = @bitCast(out.collider_entity),
+        .point = out.point,
+        .normal = out.normal,
+        .distance = out.distance,
+        .is_inside = out.is_inside != 0,
+    };
+}
+
+pub fn hostIntersects(
+    slot: *const Slot,
+    shape: components.ColliderShape,
+    transform: queries.ShapeTransform,
+    filter: queries.QueryFilter,
+) capabilities.PhysicsError!bool {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.intersects orelse return error.UnsupportedPhysicsCapability;
+    const c_shape = shapeToC(shape);
+    const c_xf: Transform = .{ .pos = transform.position, .rot = transform.rotation };
+    const c_filter = overlapFilterToC(filter);
+    return f(s.ctx, &c_shape, &c_xf, &c_filter);
+}
+
+pub fn hostCreateJoint(slot: *const Slot, body_a_id: u64, body_b_id: u64, joint: components.Joint) capabilities.PhysicsError!u64 {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.create_joint orelse return error.UnsupportedPhysicsCapability;
+    const c_desc = jointToC(body_a_id, body_b_id, joint);
+    var id: u64 = 0;
+    if (f(s.ctx, body_a_id, body_b_id, &c_desc, &id) != OK) return error.BackendFailed;
+    return id;
+}
+
+pub fn hostDestroyJoint(slot: *const Slot, joint_id: u64) void {
+    const s = checkedSlot(slot) orelse return;
+    if (s.vt.destroy_joint) |f| f(s.ctx, joint_id);
+}
+
+pub fn hostUpdateJoint(slot: *const Slot, joint_id: u64, body_a_id: u64, body_b_id: u64, joint: components.Joint) capabilities.PhysicsError!void {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.update_joint orelse return error.UnsupportedPhysicsCapability;
+    const c_desc = jointToC(body_a_id, body_b_id, joint);
+    f(s.ctx, joint_id, &c_desc);
+}
+
+pub fn hostIsJointBroken(slot: *const Slot, joint_id: u64) capabilities.PhysicsError!?bool {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.is_joint_broken orelse return error.UnsupportedPhysicsCapability;
+    var out: bool = false;
+    if (!f(s.ctx, joint_id, &out)) return null;
+    return out;
 }
 
 pub fn hostDrainEvents(slot: *const Slot, out_events: []events.CollisionEvent) usize {
@@ -1035,8 +2283,19 @@ pub fn hostDrainEvents(slot: *const Slot, out_events: []events.CollisionEvent) u
             .collider_entity_b = @bitCast(c_slice[i].collider_entity_b),
             .phase = if (c_slice[i].phase == 0) .started else .ended,
             .normal = c_slice[i].normal,
+            .point = c_slice[i].point,
+            .penetration_depth = c_slice[i].penetration_depth,
+            .relative_velocity = c_slice[i].relative_velocity,
             .impulse = c_slice[i].impulse,
+            .has_impulse = c_slice[i].has_impulse != 0,
             .is_sensor = c_slice[i].is_sensor != 0,
+            .kind = switch (c_slice[i].kind) {
+                0 => .contact,
+                1 => .sleep,
+                2 => .wake,
+                3 => .joint_broken,
+                else => .contact,
+            },
         };
     }
     return n;
@@ -1046,4 +2305,29 @@ pub fn hostClearEvents(slot: *const Slot) ?usize {
     const s = checkedSlot(slot) orelse return null;
     const f = s.vt.clear_events orelse return null;
     return f(s.ctx);
+}
+
+pub fn hostDebugDraw(slot: *const Slot, out_lines: []interface.DebugLine) capabilities.PhysicsError!usize {
+    const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
+    const f = s.vt.debug_draw orelse return error.UnsupportedPhysicsCapability;
+    var stack_buf: [256]DebugLine = undefined;
+    var heap_buf: ?[]DebugLine = null;
+    defer if (heap_buf) |hb| std.heap.page_allocator.free(hb);
+
+    const c_slice: []DebugLine = if (out_lines.len <= stack_buf.len)
+        stack_buf[0..out_lines.len]
+    else blk: {
+        heap_buf = std.heap.page_allocator.alloc(DebugLine, out_lines.len) catch return error.BackendFailed;
+        break :blk heap_buf.?;
+    };
+
+    const n = @min(f(s.ctx, c_slice.ptr, c_slice.len), out_lines.len);
+    for (0..n) |i| {
+        out_lines[i] = .{
+            .start = c_slice[i].start,
+            .end = c_slice[i].end,
+            .color = c_slice[i].color,
+        };
+    }
+    return n;
 }

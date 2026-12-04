@@ -2,8 +2,8 @@
 //!
 //! Provides declarative ECS physics components, descriptor validation, spatial queries,
 //! collision events, capability negotiation, and a pluggable `PhysicsBackendVTable`
-//! (`engine.physics/1`, `engine.physics.backend/4`). Runs in deterministic headless no-op
-//! mode when no backend is attached.
+//! (`engine.physics/1`, `engine.physics.backend/5`, `engine.physics.c_api/1`).
+//! Runs in deterministic headless no-op mode when no backend is attached.
 
 pub const config = @import("config.zig");
 pub const capabilities = @import("capabilities.zig");
@@ -22,12 +22,14 @@ pub const module = mod.module;
 
 pub const PhysicsConfig = config.PhysicsConfig;
 pub const BackendCapabilities = capabilities.BackendCapabilities;
+pub const PhysicsCapabilityRequirements = capabilities.PhysicsCapabilityRequirements;
 pub const PhysicsError = capabilities.PhysicsError;
 
 pub const RigidBodyType = components.RigidBodyType;
 pub const KinematicMode = components.KinematicMode;
 pub const LocalTransform3D = @import("scene").incremental.LocalTransform3D;
 pub const RigidBody = components.RigidBody;
+pub const PhysicsShapeHandle = components.PhysicsShapeHandle;
 pub const ColliderShape = components.ColliderShape;
 pub const Collider = components.Collider;
 pub const ColliderOf = components.ColliderOf;
@@ -41,13 +43,24 @@ pub const CollisionLayers = components.CollisionLayers;
 pub const Sensor = components.Sensor;
 pub const LockedAxes = components.LockedAxes;
 pub const Sleeping = components.Sleeping;
+pub const BodyEnabled = components.BodyEnabled;
 pub const Ccd = components.Ccd;
 pub const PhysicsInterpolation = components.PhysicsInterpolation;
 pub const CollisionEventsEnabled = components.CollisionEventsEnabled;
+pub const JointLimit = components.JointLimit;
+pub const JointMotor = components.JointMotor;
+pub const JointKind = components.JointKind;
+pub const Joint = components.Joint;
 pub const PhysicsBodyHandle = components.PhysicsBodyHandle;
 pub const PhysicsColliderHandle = components.PhysicsColliderHandle;
+pub const PhysicsJointHandle = components.PhysicsJointHandle;
 
 pub const CollisionPhase = events.CollisionPhase;
+pub const CollisionEventKind = events.CollisionEventKind;
+pub const ContactData = events.ContactData;
+pub const ContactSettings = events.ContactSettings;
+pub const ContactModInfo = events.ContactModInfo;
+pub const ContactParticipant = events.ContactParticipant;
 pub const CollisionEvent = events.CollisionEvent;
 pub const CollisionStarted = events.CollisionStarted;
 pub const CollisionEnded = events.CollisionEnded;
@@ -56,6 +69,7 @@ pub const SensorExited = events.SensorExited;
 pub const ContactForceEvent = events.ContactForceEvent;
 pub const BodySleeping = events.BodySleeping;
 pub const BodyWokeUp = events.BodyWokeUp;
+pub const JointBroken = events.JointBroken;
 
 pub const QueryFilter = queries.QueryFilter;
 pub const RaycastDesc = queries.RaycastDesc;
@@ -63,9 +77,19 @@ pub const RaycastHit = queries.RaycastHit;
 pub const RaycastAllResult = queries.RaycastAllResult;
 pub const ShapeCastDesc = queries.ShapeCastDesc;
 pub const ShapeCastHit = queries.ShapeCastHit;
+pub const ShapeCastAllResult = queries.ShapeCastAllResult;
+pub const OverlapHit = queries.OverlapHit;
+pub const OverlapShapeDesc = queries.OverlapShapeDesc;
+pub const ClosestPointResult = queries.ClosestPointResult;
+pub const ShapeTransform = queries.ShapeTransform;
 pub const OverlapResult = queries.OverlapResult;
 
 pub const BodyPose = interface.BodyPose;
+pub const CompoundChildDesc = interface.CompoundChildDesc;
+pub const ShapeAssetDesc = interface.ShapeAssetDesc;
+pub const Aabb = interface.Aabb;
+pub const BodyState = interface.BodyState;
+pub const DebugLine = interface.DebugLine;
 pub const ColliderDesc = interface.ColliderDesc;
 pub const ColliderUpdate = interface.ColliderUpdate;
 pub const BodyDesc = interface.BodyDesc;

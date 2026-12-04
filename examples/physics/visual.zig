@@ -166,9 +166,10 @@ fn triggerSceneAction(st: *VisualPhysicsState, world: *engine.World, svc: *physi
     switch (st.mode) {
         .explosion => {
             const exp_center = [3]f32{ 0.0, 0.5, 0.0 };
-            var hits: [16]engine.EntityHandle = undefined;
+            var hits: [16]physics.OverlapHit = undefined;
             if (svc.overlapSphere(exp_center, 7.0, .{}, &hits)) |res| {
-                for (hits[0..res.count]) |target| {
+                for (hits[0..res.count]) |hit| {
+                    const target = hit.entity;
                     const xf = world.getConst(target, LocalTransform3D) orelse continue;
                     const dx = xf.translation[0] - exp_center[0];
                     const dy = (xf.translation[1] - exp_center[1]) + 1.8;

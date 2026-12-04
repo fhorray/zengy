@@ -70,6 +70,8 @@ pub const ReferenceBackend = struct {
             .box => |b| .{ b.half_x, b.half_y, b.half_z },
             .sphere => |s| .{ s.radius, s.radius, s.radius },
             .capsule => |c| .{ c.radius, c.half_height + c.radius, c.radius },
+            .cylinder => |c| .{ c.radius, c.half_height, c.radius },
+            .asset => .{ 0.5, 0.5, 0.5 },
         };
     }
 
@@ -524,7 +526,7 @@ pub const ReferenceBackend = struct {
         center: [3]f32,
         radius: f32,
         filter: physics.QueryFilter,
-        out_entities: []engine.EntityHandle,
+        out_hits: []physics.OverlapHit,
     ) physics.OverlapResult {
         const self: *const ReferenceBackend = @ptrCast(@alignCast(ctx));
         const r2 = radius * radius;
@@ -555,8 +557,9 @@ pub const ReferenceBackend = struct {
                     }
                 }
                 if (dist2 <= r2) {
-                    if (written < out_entities.len) {
-                        out_entities[written] = b.entity;
+                    const col_ent = if (col.desc.entity.isValid()) col.desc.entity else b.entity;
+                    if (written < out_hits.len) {
+                        out_hits[written] = .{ .entity = b.entity, .collider_entity = col_ent };
                         written += 1;
                     }
                     total += 1;
@@ -566,7 +569,7 @@ pub const ReferenceBackend = struct {
         }
         return .{
             .count = written,
-            .truncated = total > out_entities.len,
+            .truncated = total > out_hits.len,
         };
     }
 
