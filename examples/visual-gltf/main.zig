@@ -1,7 +1,8 @@
 //! Visual glTF 2.0 / GLB Runtime Bridge Demo (`examples/visual-gltf/main.zig`).
 //!
-//! Loads a `.glb` from `--glb <path>` via `FilesystemAssetSource` or falls back to
-//! a built-in procedural GLB in `MemoryAssetSource` (`"memory://models/demo_character.glb"`),
+//! Loads a `.glb` from `--glb <path>` (or defaults to
+//! `examples/visual-gltf/assets/model.glb` when present) via `MemoryAssetSource`,
+//! or falls back to a built-in procedural GLB (`"memory://models/demo_character.glb"`),
 //! uploads meshes/materials through `GltfRuntimeBridge`, spawns the scene with
 //! `render_3d.spawnGltfScene`, and orbits `Camera3D` around the model.
 //!
@@ -18,6 +19,15 @@ const gpu_3d = @import("gpu_3d");
 const camera = @import("camera");
 const render_3d = @import("render_3d");
 
+fn trimCliValue(v: []const u8) []const u8 {
+    return std.mem.trim(u8, v, " \t\r\n\"");
+}
+
+fn endsWithIgnoreCase(haystack: []const u8, suffix: []const u8) bool {
+    if (haystack.len < suffix.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[haystack.len - suffix.len ..], suffix);
+}
+
 const DemoGltfState = struct {
     allocator: std.mem.Allocator,
     app: *engine.App,
@@ -29,41 +39,6 @@ const DemoGltfState = struct {
     elapsed: f32 = 0.0,
     orbit_radius: f32 = 4.0,
     hud_label: []const u8,
-};
-
-const GpuHookCtx = struct {
-    app: *engine.App,
-
-    fn uploadMesh(ctx_ptr: *anyopaque, mesh: *const render_3d.gltf.MeshData) anyerror!u64 {
-        const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
-        var verts = try self.app.allocator.alloc(gpu_3d.Vertex3D, mesh.vertices.len);
-        defer self.app.allocator.free(verts);
-        for (mesh.vertices, 0..) |v, i| {
-            verts[i] = .{
-                .position = v.position,
-                .normal = v.normal,
-                .uv = v.uv,
-            };
-        }
-        const h = try gpu_3d.uploadMesh(self.app, verts, mesh.indices);
-        return @bitCast(h);
-    }
-
-    fn destroyMesh(ctx_ptr: *anyopaque, gpu_h: u64) void {
-        const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
-        gpu_3d.destroyMesh(self.app, @bitCast(gpu_h));
-    }
-
-    fn uploadTexture(
-        _: *anyopaque,
-        _: *const render_3d.gltf.GltfTexture,
-        _: ?*const render_3d.gltf.GltfImage,
-        _: render_3d.ColorSpace,
-    ) anyerror!u64 {
-        return 0;
-    }
-
-    fn destroyTexture(_: *anyopaque, _: u64) void {}
 };
 
 fn buildProceduralGlb(allocator: std.mem.Allocator) ![]u8 {
@@ -143,13 +118,12 @@ fn updateGltfSystem(ctx: *engine.SystemContext) !void {
 
     if (ctx.world.get(st.cam_entity, camera.CameraPose)) |pose| {
         const angle = st.elapsed * 0.6;
-        pose.position = .{
+        const eye = [3]f32{
             @sin(angle) * st.orbit_radius,
             st.orbit_radius * 0.45,
             @cos(angle) * st.orbit_radius,
         };
-        pose.yaw = -angle;
-        pose.pitch = -0.35;
+        pose.* = camera.CameraPose.lookAt(eye, .{ 0.0, 0.6, 0.0 }, .{ 0.0, 1.0, 0.0 });
     }
 }
 
@@ -165,44 +139,80 @@ fn renderGltfSystem(ctx: *engine.SystemContext) !void {
     }
     r3d.setViewportSize(@floatFromInt(px_w), @floatFromInt(px_h));
 
+    var hud_buf: [256]u8 = undefined;
+    const hud_text = std.fmt.bufPrint(&hud_buf, "{s} | draws={d}", .{ st.hud_label, r3d.drawCount() }) catch st.hud_label;
+
     try st.gfx.beginFrame(st.rt);
     try st.gfx.submitDrawCommands(st.rt, &.{
         .{ .clear = .{ .r = 0.06, .g = 0.08, .b = 0.12, .a = 1.0 } },
         .{ .text = .{
             .x = 20.0,
             .y = 20.0,
-            .content = st.hud_label,
+            .content = hud_text,
             .color = .{ .r = 0.92, .g = 0.95, .b = 1.0, .a = 1.0 },
         } },
     });
 
-    for (r3d.extracted_draws.items) |draw| {
-        if (st.bridge.getGpuMeshByLogicalId(@bitCast(draw.mesh_asset))) |gpu_h| {
-            const mesh_handle: gpu_3d.MeshHandle = @bitCast(gpu_h);
-            try gpu_3d.queueMeshDraw(st.app, mesh_handle, draw.mvp_matrix.m, draw.color, null);
-        }
-    }
-
     _ = try st.gfx.present(st.rt);
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer {
         if (gpa.deinit() == .leak) std.debug.print("[visual-gltf] WARNING: memory leak detected\n", .{});
     }
     const allocator = gpa.allocator();
 
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
-
+    var glb_path_buf: ?[]u8 = null;
+    defer if (glb_path_buf) |buf| allocator.free(buf);
     var glb_path: ?[]const u8 = null;
-    var i: usize = 1;
-    while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--glb") and i + 1 < args.len) {
-            glb_path = args[i + 1];
-            i += 1;
+    {
+        var args_it = try init.minimal.args.iterateAllocator(allocator);
+        defer args_it.deinit();
+        _ = args_it.next();
+        while (args_it.next()) |arg| {
+            const arg_clean = trimCliValue(arg);
+            if (std.mem.eql(u8, arg, "--")) continue;
+            if (std.mem.eql(u8, arg_clean, "--glb")) {
+                if (args_it.next()) |val| {
+                    const clean = trimCliValue(val);
+                    if (glb_path_buf) |old| allocator.free(old);
+                    glb_path_buf = try allocator.dupe(u8, clean);
+                    glb_path = glb_path_buf.?;
+                }
+                continue;
+            }
+            if (std.mem.startsWith(u8, arg_clean, "--glb=")) {
+                const clean = trimCliValue(arg_clean[6..]);
+                if (glb_path_buf) |old| allocator.free(old);
+                glb_path_buf = try allocator.dupe(u8, clean);
+                glb_path = glb_path_buf.?;
+                continue;
+            }
+            if (glb_path == null and endsWithIgnoreCase(arg_clean, ".glb")) {
+                glb_path_buf = try allocator.dupe(u8, arg_clean);
+                glb_path = glb_path_buf.?;
+            }
         }
+    }
+
+    var glb_source: []const u8 = "procedural";
+    if (glb_path == null) {
+        const bundled_default = "examples/visual-gltf/assets/model.glb";
+        if (std.Io.Dir.cwd().openFile(init.io, bundled_default, .{})) |file| {
+            file.close(init.io);
+            glb_path_buf = try allocator.dupe(u8, bundled_default);
+            glb_path = glb_path_buf.?;
+            glb_source = "bundled-default";
+        } else |_| {}
+    } else {
+        glb_source = "cli";
+    }
+
+    if (glb_path) |p| {
+        std.debug.print("[visual-gltf] selected GLB path ({s}): {s}\n", .{ glb_source, p });
+    } else {
+        std.debug.print("[visual-gltf] selected GLB path: <procedural-fallback>\n", .{});
     }
 
     var app = engine.App.init(allocator, .{});
@@ -234,73 +244,80 @@ pub fn main() !void {
     const a_entry = try app.services.getService("engine.assets", 1);
     const asset_svc: *assets.AssetService = @ptrCast(@alignCast(@constCast(a_entry.api_ptr)));
 
-    try render_3d.registerGltfLoaders(asset_svc);
-
     var mat_reg = try render_3d.pbr.MaterialRegistry.init(allocator);
     defer mat_reg.deinit();
 
     var bridge = render_3d.GltfRuntimeBridge.init(allocator);
     defer bridge.deinit();
 
-    var hook_ctx: GpuHookCtx = .{ .app = &app };
-    try bridge.setGpuHooks(.{
-        .context = &hook_ctx,
-        .upload_mesh = GpuHookCtx.uploadMesh,
-        .destroy_mesh = GpuHookCtx.destroyMesh,
-        .upload_texture = GpuHookCtx.uploadTexture,
-        .destroy_texture = GpuHookCtx.destroyTexture,
-    });
+    if (app.resources.get(gpu_3d.GltfGpuAdapter)) |gpu_adapter| {
+        try bridge.setGpuHooks(gpu_adapter.hooks());
+    } else {
+        return error.MissingGltfGpuAdapter;
+    }
+
+    if (app.resources.get(render_3d.Render3DService)) |r3d_svc| {
+        r3d_svc.setGltfBridge(&bridge);
+    }
 
     var mem_src = assets.MemoryAssetSource.init(allocator);
     defer mem_src.deinit();
-    var fs_src = assets.FilesystemAssetSource.init(allocator, ".");
-    defer fs_src.deinit();
+    try asset_svc.registerSource(mem_src.descriptor("visual-gltf.memory", "memory", 1000, 0));
 
     var procedural_glb: ?[]u8 = null;
     defer if (procedural_glb) |buf| allocator.free(buf);
 
     const uri: []const u8 = if (glb_path) |p| blk: {
-        try asset_svc.mountSource(fs_src.source());
-        break :blk p;
+        std.debug.print("[visual-gltf] loading external GLB: {s}\n", .{p});
+        const glb_bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, p, allocator, .limited(64 * 1024 * 1024));
+        defer allocator.free(glb_bytes);
+        try mem_src.put("models/custom.glb", glb_bytes);
+        break :blk "memory://models/custom.glb";
     } else blk: {
+        std.debug.print("[visual-gltf] loading procedural fallback GLB\n", .{});
         procedural_glb = try buildProceduralGlb(allocator);
         try mem_src.put("models/demo_character.glb", procedural_glb.?);
-        try asset_svc.mountSource(mem_src.source());
         break :blk "memory://models/demo_character.glb";
     };
 
+    std.debug.print("[visual-gltf] scene uri: {s}\n", .{uri});
+
     const scene_handle = try asset_svc.load(render_3d.gltf.GltfScene, uri);
-    try bridge.uploadScene(asset_svc, &mat_reg, scene_handle);
-    _ = try render_3d.spawnGltfScene(&app.world, asset_svc, &bridge, scene_handle, .{});
+    try bridge.uploadScene(asset_svc, &mat_reg, scene_handle.raw);
+    _ = try render_3d.spawnGltfScene(allocator, &app.world, asset_svc, &bridge, scene_handle.raw, .{});
 
     const cam_entity = try app.world.spawn();
-    try app.world.insert(cam_entity, camera.Camera3D{
-        .fov_y_deg = 55.0,
-        .near_plane = 0.1,
-        .far_plane = 200.0,
-        .is_primary = true,
-    });
-    try app.world.insert(cam_entity, camera.CameraPose{
-        .position = .{ 0.0, 1.8, 4.0 },
-        .yaw = 0.0,
-        .pitch = -0.35,
-    });
+    try app.world.set(cam_entity, camera.Camera, .{ .order = 0 });
+    try app.world.set(cam_entity, camera.Projection, .{ .perspective = .{ .fov_rad = 55.0 * std.math.pi / 180.0, .far = 200.0 } });
+    try app.world.set(cam_entity, camera.CameraPose, camera.CameraPose.lookAt(.{ 0.0, 1.8, 4.0 }, .{ 0.0, 0.6, 0.0 }, .{ 0.0, 1.0, 0.0 }));
 
     const hud_label = if (glb_path != null)
         "Zengy Visual glTF: Custom GLB (W/S zoom)"
     else
-        "Zengy Visual glTF: Procedural GLB (W/S zoom, pass --glb <path>)";
+        "Zengy Visual glTF: Procedural GLB (W/S zoom, add assets/model.glb or pass --glb)";
+
+    const px = window_sdl3.pixelSize(&app);
+    const px_w: u32 = if (px) |p| p.width else 1280;
+    const px_h: u32 = if (px) |p| p.height else 720;
+    const rt = try gfx.createSurface(1, px_w, px_h);
 
     try app.resources.insert(DemoGltfState, .{
         .allocator = allocator,
         .app = &app,
         .gfx = gfx,
         .input = input,
-        .rt = graphics.RenderTargetHandle{ .id = 1, .generation = 0 },
+        .rt = rt,
         .bridge = &bridge,
         .cam_entity = cam_entity,
         .hud_label = hud_label,
     });
 
-    try app.run();
+    try window_sdl3.runVisualLoop(&app);
+
+    // `runVisualLoop` shuts the app down before returning, so renderer-owned GPU
+    // resources may already be gone here. Clear bridge GPU teardown hooks/state
+    // to avoid double-destroying stale mesh/texture handles during `bridge.deinit()`.
+    bridge.gpu_hooks = null;
+    bridge.gpu_mesh_handles.clearRetainingCapacity();
+    bridge.gpu_texture_handles.clearRetainingCapacity();
 }

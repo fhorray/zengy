@@ -718,6 +718,9 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
 
     const run_visual_gltf = b.addSystemCommand(&.{b.fmt("zig-out/bin/visual-gltf{s}", .{target.result.exeFileExt()})});
     run_visual_gltf.setCwd(b.path("."));
+    if (b.option([]const u8, "visual-gltf-path", "Optional GLB path for run-visual-gltf")) |glb_path| {
+        run_visual_gltf.addArgs(&.{ "--glb", glb_path });
+    }
     run_visual_gltf.step.dependOn(b.getInstallStep());
     if (wgpu_missing) |fail| run_visual_gltf.step.dependOn(&fail.step);
     const run_visual_gltf_step = b.step("run-visual-gltf", "Open the Visual glTF 2.0 / GLB Runtime Bridge demo");
