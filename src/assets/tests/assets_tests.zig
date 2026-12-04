@@ -1629,3 +1629,60 @@ test "Audit3 P1-06: unregisterLoadersByOwner invalidates load_state and cache lo
     try testing.expect(svc.isLoadedWithDependencies(th2.raw));
 }
 
+test "Audit4 P1-01: unloading invalidated asset does not evict newer valid asset at same URI" {
+    const TestAsset = struct {
+        value: u32,
+    };
+    const Loader1 = struct {
+        fn load(ctx: *assets.AssetLoadContext, _: []const u8) !void {
+            try ctx.setPrimaryTyped(TestAsset, "typed/p101", .{ .value = 111 });
+        }
+    };
+    const Loader2 = struct {
+        fn load(ctx: *assets.AssetLoadContext, _: []const u8) !void {
+            try ctx.setPrimaryTyped(TestAsset, "typed/p101", .{ .value = 222 });
+        }
+    };
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("shared/model.bin", "payload");
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+
+    const vt1 = assets.AssetLoaderVTable{ .load = Loader1.load };
+    try svc.registerLoader(.{ .id = "loader1", .extension = ".bin", .owner_id = 801, .vtable = &vt1 });
+
+    // Load Asset A at URI "memory://shared/model.bin" with Loader 1 (owner = 801)
+    const a = try svc.load(TestAsset, "memory://shared/model.bin");
+    try testing.expectEqual(@as(u32, 111), a.get(&svc).?.value);
+
+    // Unload Loader 1, invalidating A and removing the URI from uri_to_index
+    try testing.expectEqual(@as(usize, 1), svc.unregisterLoadersByOwner(801));
+    try testing.expectEqual(assets.AssetLoadState.failed, svc.getLoadState(a.raw).?);
+
+    // Register Loader 2 (owner = 802) and load Asset B at the same URI
+    const vt2 = assets.AssetLoaderVTable{ .load = Loader2.load };
+    try svc.registerLoader(.{ .id = "loader2", .extension = ".bin", .owner_id = 802, .vtable = &vt2 });
+
+    const b = try svc.load(TestAsset, "memory://shared/model.bin");
+    try testing.expectEqual(@as(u32, 222), b.get(&svc).?.value);
+    try testing.expect(a.raw.index != b.raw.index);
+
+    // Force-unload Asset A: must NOT evict Asset B from uri_to_index
+    try testing.expect(svc.forceUnload(a.raw));
+
+    // Verify Asset B is still alive, still mapped in uri_to_index, and load() returns Asset B
+    try testing.expectEqual(assets.AssetLoadState.ready, svc.getLoadState(b.raw).?);
+    try testing.expect(svc.isLoadedWithDependencies(b.raw));
+    try testing.expectEqual(@as(u32, 222), b.get(&svc).?.value);
+    try testing.expectEqual(@as(?u32, b.raw.index), svc.uri_to_index.get("memory://shared/model.bin"));
+
+    const b_again = try svc.load(TestAsset, "memory://shared/model.bin");
+    try testing.expectEqual(b.raw, b_again.raw);
+    try testing.expectEqual(@as(u32, 222), b_again.get(&svc).?.value);
+}
+
+

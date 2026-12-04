@@ -2056,4 +2056,285 @@ test "P1-05: SceneInstance.getNodeEntity returns exact EntityHandle for spawned 
     try testing.expect(inst.getNodeEntity(99) == null);
 }
 
+fn buildScaledTestGlb(allocator: std.mem.Allocator, scale: f32) ![]u8 {
+    var bin: std.ArrayList(u8) = .empty;
+    defer bin.deinit(allocator);
+    for ([_]f32{ 0, scale, 0, -scale, -scale, 0, scale, -scale, 0 }) |f| try appendF32(&bin, allocator, f);
+    try appendU16(&bin, allocator, 0);
+    try appendU16(&bin, allocator, 1);
+    try appendU16(&bin, allocator, 2);
+    try bin.appendSlice(allocator, &.{ 0, 0 });
+
+    const json = try std.fmt.allocPrint(allocator,
+        \\{{
+        \\  "asset": {{ "version": "2.0" }},
+        \\  "scene": 0,
+        \\  "scenes": [{{ "nodes": [0] }}],
+        \\  "nodes": [{{ "name": "MeshNode", "mesh": 0 }}],
+        \\  "buffers": [{{ "byteLength": {d} }}],
+        \\  "bufferViews": [
+        \\    {{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }},
+        \\    {{ "buffer": 0, "byteOffset": 36, "byteLength": 6 }}
+        \\  ],
+        \\  "accessors": [
+        \\    {{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" }},
+        \\    {{ "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" }}
+        \\  ],
+        \\  "meshes": [{{
+        \\    "name": "M0",
+        \\    "primitives": [{{ "attributes": {{ "POSITION": 0 }}, "indices": 1 }}]
+        \\  }}]
+        \\}}
+    , .{bin.items.len});
+    defer allocator.free(json);
+
+    const json_pad = (4 - (json.len % 4)) % 4;
+    const json_chunk_len: u32 = @intCast(json.len + json_pad);
+    const bin_chunk_len: u32 = @intCast(bin.items.len);
+    const total_len: u32 = 12 + 8 + json_chunk_len + 8 + bin_chunk_len;
+
+    var glb: std.ArrayList(u8) = .empty;
+    errdefer glb.deinit(allocator);
+    try appendU32(&glb, allocator, render_3d.gltf.GLB_MAGIC);
+    try appendU32(&glb, allocator, 2);
+    try appendU32(&glb, allocator, total_len);
+    try appendU32(&glb, allocator, json_chunk_len);
+    try appendU32(&glb, allocator, render_3d.gltf.GLB_CHUNK_JSON);
+    try glb.appendSlice(allocator, json);
+    for (0..json_pad) |_| try glb.append(allocator, ' ');
+    try appendU32(&glb, allocator, bin_chunk_len);
+    try appendU32(&glb, allocator, render_3d.gltf.GLB_CHUNK_BIN);
+    try glb.appendSlice(allocator, bin.items);
+    return try glb.toOwnedSlice(allocator);
+}
+
+test "P1-02 (audit 4): extract3DSystem resolves bridge logical IDs to GPU handles and tags logical IDs with namespace bit" {
+    const glb_bytes = try buildTestCharacterGlb(testing.allocator);
+    defer testing.allocator.free(glb_bytes);
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("models/char.glb", glb_bytes);
+
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+
+    try app.registerModule(window.module());
+    try app.registerModule(graphics.module());
+    try app.registerModule(camera.module());
+    try app.registerModule(scene.module());
+    try app.registerModule(assets.module());
+    try app.registerModule(render_3d.module());
+    try app.initialize();
+
+    const asset_svc = app.resources.get(assets.AssetService).?;
+    try asset_svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    const mat_reg = app.resources.get(pbr.MaterialRegistry).?;
+
+    const MockGpu = struct {
+        next_mesh: u64 = 700,
+        next_tex: u64 = 800,
+        fn uploadMesh(ctx: *anyopaque, _: *const render_3d.gltf.MeshData) anyerror!u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const h = self.next_mesh;
+            self.next_mesh += 1;
+            return h;
+        }
+        fn destroyMesh(_: *anyopaque, _: u64) void {}
+        fn uploadTex(ctx: *anyopaque, _: *const render_3d.gltf.GltfTexture, _: ?*const render_3d.gltf.GltfImage) anyerror!u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const h = self.next_tex;
+            self.next_tex += 1;
+            return h;
+        }
+        fn destroyTex(_: *anyopaque, _: u64) void {}
+        fn hooks(self: *@This()) render_3d.GpuResourceHooks {
+            return .{
+                .context = self,
+                .upload_mesh = uploadMesh,
+                .destroy_mesh = destroyMesh,
+                .upload_texture = uploadTex,
+                .destroy_texture = destroyTex,
+            };
+        }
+    };
+
+    var gpu = MockGpu{};
+    var bridge = render_3d.GltfRuntimeBridge.init(testing.allocator);
+    defer bridge.deinit();
+    try bridge.setGpuHooks(gpu.hooks());
+
+    const sc_h = try asset_svc.load(render_3d.gltf.GltfScene, "memory://models/char.glb");
+    try bridge.uploadScene(asset_svc, mat_reg, sc_h.raw);
+
+    const mesh0_sub = asset_svc.getSubAsset(sc_h.raw, "Mesh0/Primitive0").?;
+    const tex0_sub = asset_svc.getSubAsset(sc_h.raw, "Texture0").?;
+    const logical_mesh_id = bridge.getMeshId(mesh0_sub).?;
+    const logical_tex_id = bridge.getTextureId(tex0_sub).?;
+    try testing.expect((logical_mesh_id & render_3d.BRIDGE_ID_NAMESPACE_BIT) != 0);
+    try testing.expect((logical_tex_id & render_3d.BRIDGE_ID_NAMESPACE_BIT) != 0);
+    try testing.expect(logical_mesh_id != 1 and logical_mesh_id != 2);
+
+    const gpu_mesh_h = bridge.getGpuMeshHandle(logical_mesh_id).?;
+    try testing.expectEqual(@as(u64, 700), gpu_mesh_h);
+
+    const r3d = app.resources.get(render_3d.Render3DService).?;
+    r3d.setGltfBridge(&bridge);
+
+    const cam = try app.world.spawn();
+    try app.world.set(cam, camera.Camera, .{});
+    try app.world.set(cam, camera.Projection, .{ .perspective = .{} });
+    try app.world.set(cam, camera.CameraPose, camera.CameraPose.lookAt(.{ 0, 0, 6 }, .{ 0, 0, 0 }, .{ 0, 1, 0 }));
+
+    var inst = try render_3d.spawnGltfScene(testing.allocator, &app.world, asset_svc, &bridge, sc_h.raw, .{});
+    defer inst.deinit(&app.world, asset_svc);
+
+    // Move Weapon node behind the camera so it is culled into shadow_casters.
+    const weapon_ent = inst.findNode("Weapon").?;
+    try app.world.set(weapon_ent, scene.incremental.LocalTransform3D, .{ .translation = .{ 0, 0, 30 } });
+
+    try app.tick(1.0 / 60.0);
+
+    try testing.expectEqual(@as(usize, 1), r3d.extracted_draws.items.len);
+    try testing.expectEqual(gpu_mesh_h, r3d.extracted_draws.items[0].mesh_asset);
+    try testing.expectEqual(@as(usize, 1), r3d.shadow_casters.items.len);
+    const mesh1_sub = asset_svc.getSubAsset(sc_h.raw, "Mesh1/Primitive0").?;
+    const gpu_mesh1_h = bridge.getGpuMeshHandle(bridge.getMeshId(mesh1_sub).?).?;
+    try testing.expectEqual(gpu_mesh1_h, r3d.shadow_casters.items[0].mesh_asset);
+}
+
+test "P1-03 (audit 4): failed .modified hot reload keeps old GPU mesh handle intact and undestroyed" {
+    const glb_v1 = try buildScaledTestGlb(testing.allocator, 1.0);
+    defer testing.allocator.free(glb_v1);
+    const glb_v2 = try buildScaledTestGlb(testing.allocator, 2.0);
+    defer testing.allocator.free(glb_v2);
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("models/prop.glb", glb_v1);
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    try render_3d.registerGltfLoaders(&svc, render_3d.MODULE_OWNER_ID);
+
+    var mat_reg = try pbr.MaterialRegistry.init(testing.allocator);
+    defer mat_reg.deinit();
+
+    const MockGpu = struct {
+        next_mesh: u64 = 500,
+        destroyed_meshes: usize = 0,
+        fail_upload: bool = false,
+
+        fn uploadMesh(ctx: *anyopaque, _: *const render_3d.gltf.MeshData) anyerror!u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail_upload) return error.OutOfDeviceMemory;
+            const h = self.next_mesh;
+            self.next_mesh += 1;
+            return h;
+        }
+        fn destroyMesh(ctx: *anyopaque, _: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.destroyed_meshes += 1;
+        }
+        fn uploadTex(_: *anyopaque, _: *const render_3d.gltf.GltfTexture, _: ?*const render_3d.gltf.GltfImage) anyerror!u64 {
+            return 1;
+        }
+        fn destroyTex(_: *anyopaque, _: u64) void {}
+        fn hooks(self: *@This()) render_3d.GpuResourceHooks {
+            return .{
+                .context = self,
+                .upload_mesh = uploadMesh,
+                .destroy_mesh = destroyMesh,
+                .upload_texture = uploadTex,
+                .destroy_texture = destroyTex,
+            };
+        }
+    };
+
+    var gpu = MockGpu{};
+    var bridge = render_3d.GltfRuntimeBridge.init(testing.allocator);
+    defer bridge.deinit();
+    try bridge.setGpuHooks(gpu.hooks());
+
+    const sc_h = try svc.load(render_3d.gltf.GltfScene, "memory://models/prop.glb");
+    try bridge.uploadScene(&svc, &mat_reg, sc_h.raw);
+    _ = try bridge.pollEvents(&svc, &mat_reg);
+
+    const mesh0_sub = svc.getSubAsset(sc_h.raw, "Mesh0/Primitive0").?;
+    const logical_id = bridge.getMeshId(mesh0_sub).?;
+    const old_gpu_h = bridge.getGpuMeshHandle(logical_id).?;
+    try testing.expectEqual(@as(u64, 500), old_gpu_h);
+
+    // Fail the next upload during hot reload
+    gpu.fail_upload = true;
+    try mem_src.put("models/prop.glb", glb_v2);
+    try svc.reloadUri("memory://models/prop.glb");
+    _ = try bridge.pollEvents(&svc, &mat_reg);
+
+    try testing.expectEqual(@as(usize, 0), gpu.destroyed_meshes);
+    try testing.expectEqual(old_gpu_h, bridge.getGpuMeshHandle(logical_id).?);
+    try testing.expectEqual(assets.GpuResidencyState.gpu_failed, svc.getGpuState(mesh0_sub).?);
+}
+
+test "P1-04 (audit 4): hot reload updates live mesh_bounds reflected in Render3DService.extracted_draws" {
+    const glb_v1 = try buildScaledTestGlb(testing.allocator, 1.0);
+    defer testing.allocator.free(glb_v1);
+    const glb_v2 = try buildScaledTestGlb(testing.allocator, 5.0);
+    defer testing.allocator.free(glb_v2);
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("models/scalable.glb", glb_v1);
+
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+
+    try app.registerModule(window.module());
+    try app.registerModule(graphics.module());
+    try app.registerModule(camera.module());
+    try app.registerModule(scene.module());
+    try app.registerModule(assets.module());
+    try app.registerModule(render_3d.module());
+    try app.initialize();
+
+    const asset_svc = app.resources.get(assets.AssetService).?;
+    try asset_svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    const mat_reg = app.resources.get(pbr.MaterialRegistry).?;
+
+    var bridge = render_3d.GltfRuntimeBridge.init(testing.allocator);
+    defer bridge.deinit();
+
+    const sc_h = try asset_svc.load(render_3d.gltf.GltfScene, "memory://models/scalable.glb");
+    try bridge.uploadScene(asset_svc, mat_reg, sc_h.raw);
+    _ = try bridge.pollEvents(asset_svc, mat_reg);
+
+    const r3d = app.resources.get(render_3d.Render3DService).?;
+    r3d.setGltfBridge(&bridge);
+
+    const cam = try app.world.spawn();
+    try app.world.set(cam, camera.Camera, .{});
+    try app.world.set(cam, camera.Projection, .{ .perspective = .{} });
+    try app.world.set(cam, camera.CameraPose, camera.CameraPose.lookAt(.{ 0, 0, 20 }, .{ 0, 0, 0 }, .{ 0, 1, 0 }));
+
+    var inst = try render_3d.spawnGltfScene(testing.allocator, &app.world, asset_svc, &bridge, sc_h.raw, .{});
+    defer inst.deinit(&app.world, asset_svc);
+
+    try app.tick(1.0 / 60.0);
+    try testing.expectEqual(@as(usize, 1), r3d.extracted_draws.items.len);
+    const radius_before = r3d.extracted_draws.items[0].bounds_radius;
+    try testing.expect(radius_before > 1.0 and radius_before < 2.0);
+
+    // Hot-reload with 5x larger mesh
+    try mem_src.put("models/scalable.glb", glb_v2);
+    try asset_svc.reloadUri("memory://models/scalable.glb");
+    _ = try bridge.pollEvents(asset_svc, mat_reg);
+
+    try app.tick(1.0 / 60.0);
+    try testing.expectEqual(@as(usize, 1), r3d.extracted_draws.items.len);
+    const radius_after = r3d.extracted_draws.items[0].bounds_radius;
+    try testing.expectApproxEqRel(radius_before * 5.0, radius_after, 1e-4);
+}
+
+
 

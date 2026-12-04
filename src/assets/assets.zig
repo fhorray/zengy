@@ -935,7 +935,11 @@ pub const AssetService = struct {
                     if (slot.typed_destroy) |destroy_fn| destroy_fn(self.allocator, val);
                     slot.typed_value = null;
                     slot.load_state = .failed;
-                    _ = self.uri_to_index.remove(slot.uri);
+                    if (self.uri_to_index.get(slot.uri)) |mapped_index| {
+                        if (mapped_index == @as(u32, @intCast(idx))) {
+                            _ = self.uri_to_index.remove(slot.uri);
+                        }
+                    }
                 }
                 slot.typed_type_id = 0;
                 slot.typed_name = null;
@@ -2428,7 +2432,11 @@ pub const AssetService = struct {
                     old_sub.sub_assets.clearRetainingCapacity();
                     for (old_sub.diagnostics.items) |d| self.allocator.free(d.message);
                     old_sub.diagnostics.clearRetainingCapacity();
-                    _ = self.uri_to_index.remove(old_sub.uri);
+                    if (self.uri_to_index.get(old_sub.uri)) |mapped_index| {
+                        if (mapped_index == old_h.index) {
+                            _ = self.uri_to_index.remove(old_sub.uri);
+                        }
+                    }
                     self.allocator.free(old_sub.uri);
                     old_sub.uri = &.{};
                     self.retired_allocs.appendAssumeCapacity(@constCast(old_sub.kind));
@@ -2687,7 +2695,11 @@ pub const AssetService = struct {
         slot.settings_type_id = 0;
         slot.settings_type_name = null;
 
-        _ = self.uri_to_index.remove(slot.uri);
+        if (self.uri_to_index.get(slot.uri)) |mapped_index| {
+            if (mapped_index == handle.index) {
+                _ = self.uri_to_index.remove(slot.uri);
+            }
+        }
         self.allocator.free(slot.uri);
         slot.uri = &.{};
         self.retired_allocs.appendAssumeCapacity(@constCast(slot.kind));

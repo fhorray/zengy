@@ -18,6 +18,8 @@ pub const gltf = @import("gltf.zig");
 pub const gltf_asset_loader = @import("gltf_asset_loader.zig");
 pub const GltfMeshAsset = gltf_asset_loader.GltfMeshAsset;
 pub const GltfRuntimeBridge = gltf_asset_loader.GltfRuntimeBridge;
+pub const MeshBounds = gltf_asset_loader.MeshBounds;
+pub const BRIDGE_ID_NAMESPACE_BIT = gltf_asset_loader.BRIDGE_ID_NAMESPACE_BIT;
 pub const GpuResourceHooks = gltf_asset_loader.GpuResourceHooks;
 pub const RendererResourceBackend = gltf_asset_loader.RendererResourceBackend;
 pub const registerGltfLoaders = gltf_asset_loader.registerGltfLoaders;
@@ -58,6 +60,7 @@ pub const MeshRef = struct {
     material_handle: ?pbr.MaterialHandle = null,
     bounds_radius: f32 = 0.0,
     bounds_offset: [3]f32 = .{ 0.0, 0.0, 0.0 },
+    bounds_override: bool = false,
     color: [4]f32 = .{ 1.0, 1.0, 1.0, 1.0 },
 };
 
@@ -71,6 +74,7 @@ pub const ExtractedMeshDraw = struct {
     mesh_asset: u64,
     material_id: u32,
     material_handle: ?pbr.MaterialHandle,
+    bounds_radius: f32 = 0.0,
     layers: u32 = pbr.DEFAULT_LAYER,
 };
 
@@ -93,6 +97,7 @@ pub const Render3DService = struct {
     reflection_probes: std.ArrayList(pbr.ExtractedReflectionProbe) = .empty,
     pbr_frame: pbr.ExtractedPbrFrame = .{},
     pbr_backend: ?pbr.PbrBackendVTable = null,
+    gltf_bridge: ?*const GltfRuntimeBridge = null,
     active_cameras: usize,
     culled_count: usize,
     view_proj: math3d.Mat4,
@@ -122,6 +127,12 @@ pub const Render3DService = struct {
     /// Registers an optional PBR rendering backend (`PbrBackendVTable`).
     pub fn setPbrBackend(self: *Render3DService, backend: ?pbr.PbrBackendVTable) void {
         self.pbr_backend = backend;
+    }
+
+    /// Registers an optional `GltfRuntimeBridge` used by `extract3DSystem` to resolve
+    /// logical mesh IDs to GPU handles and read live bounding spheres.
+    pub fn setGltfBridge(self: *Render3DService, bridge: ?*const GltfRuntimeBridge) void {
+        self.gltf_bridge = bridge;
     }
 
     pub fn setViewportSize(self: *Render3DService, width: f32, height: f32) void {
@@ -162,6 +173,8 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
     const active = cam_svc.sortedActiveCameras();
     svc.active_cameras = active.len;
     if (active.len == 0) return;
+
+    const bridge: ?*const GltfRuntimeBridge = svc.gltf_bridge orelse ctx.resources.getConst(GltfRuntimeBridge);
 
     // Each primary-window camera gets an isolated PBR submission and later an isolated GPU history.
     for (active) |primary| {
@@ -227,11 +240,23 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 max_scale = @max(@abs(t.scale[0]), @max(@abs(t.scale[1]), @abs(t.scale[2])));
             } else continue;
 
-            if (m.bounds_radius > 0.0) {
-                const world_radius = m.bounds_radius * max_scale;
-                const ox = m.bounds_offset[0];
-                const oy = m.bounds_offset[1];
-                const oz = m.bounds_offset[2];
+            const resolved_mesh_asset = if (bridge) |b| (b.getGpuMeshHandle(m.mesh_asset) orelse m.mesh_asset) else m.mesh_asset;
+            var bounds_radius = m.bounds_radius;
+            var bounds_offset = m.bounds_offset;
+            if (!m.bounds_override) {
+                if (bridge) |b| {
+                    if (b.getMeshBounds(m.mesh_asset)) |live_bounds| {
+                        bounds_radius = live_bounds.radius;
+                        bounds_offset = live_bounds.center;
+                    }
+                }
+            }
+
+            if (bounds_radius > 0.0) {
+                const world_radius = bounds_radius * max_scale;
+                const ox = bounds_offset[0];
+                const oy = bounds_offset[1];
+                const oz = bounds_offset[2];
                 const center = [3]f32{
                     model.m[0] * ox + model.m[4] * oy + model.m[8] * oz + model.m[12],
                     model.m[1] * ox + model.m[5] * oy + model.m[9] * oz + model.m[13],
@@ -240,7 +265,7 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 if (!frustum.containsSphere(center, world_radius)) {
                     svc.culled_count += 1;
                     try svc.shadow_casters.append(svc.allocator, .{
-                        .mesh_asset = m.mesh_asset,
+                        .mesh_asset = resolved_mesh_asset,
                         .model_matrix = model,
                         .layers = layers,
                     });
@@ -254,9 +279,10 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 .model_matrix = model,
                 .mvp_matrix = mvp,
                 .color = m.color,
-                .mesh_asset = m.mesh_asset,
+                .mesh_asset = resolved_mesh_asset,
                 .material_id = m.material_id,
                 .material_handle = m.material_handle,
+                .bounds_radius = bounds_radius,
                 .layers = layers,
             });
         }
@@ -757,6 +783,7 @@ pub fn spawnGltfScene(
                         .material_handle = mat_h,
                         .bounds_radius = prim.mesh_data.bounds_radius,
                         .bounds_offset = prim.mesh_data.bounds_center,
+                        .bounds_override = false,
                     };
 
                     if (gmesh.primitives.len == 1) {
