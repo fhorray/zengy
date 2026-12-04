@@ -20,6 +20,7 @@ pub const GltfMeshAsset = gltf_asset_loader.GltfMeshAsset;
 pub const GltfRuntimeBridge = gltf_asset_loader.GltfRuntimeBridge;
 pub const MeshBounds = gltf_asset_loader.MeshBounds;
 pub const BRIDGE_ID_NAMESPACE_BIT = gltf_asset_loader.BRIDGE_ID_NAMESPACE_BIT;
+pub const ColorSpace = gltf_asset_loader.ColorSpace;
 pub const GpuResourceHooks = gltf_asset_loader.GpuResourceHooks;
 pub const RendererResourceBackend = gltf_asset_loader.RendererResourceBackend;
 pub const registerGltfLoaders = gltf_asset_loader.registerGltfLoaders;

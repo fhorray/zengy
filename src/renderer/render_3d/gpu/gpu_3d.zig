@@ -13,6 +13,7 @@ const dev_tools = @import("dev_tools");
 const prism = @import("prism");
 
 pub const renderer = @import("renderer.zig");
+pub const image_decode = @import("image_decode.zig");
 pub const pbr_gpu = @import("pbr/gpu.zig");
 pub const pbr_renderer = @import("pbr/renderer.zig");
 pub const PbrRenderer = pbr_renderer.PbrRenderer;
@@ -71,13 +72,33 @@ pub const GltfGpuAdapter = struct {
         ctx: *anyopaque,
         texture: *const render_3d.gltf.GltfTexture,
         image: ?*const render_3d.gltf.GltfImage,
+        color_space: render_3d.ColorSpace,
     ) anyerror!u64 {
         _ = texture;
-        _ = image;
         const self: *GltfGpuAdapter = @ptrCast(@alignCast(ctx));
         const device = self.graphics_svc.gpu_device orelse return error.MissingGraphicsDevice;
-        // GltfImage carries encoded byte payloads; upload a 1x1 white RGBA8 placeholder texture.
-        return try self.graphics_svc.textures.createRgba8(device, 1, 1, &[_]u8{ 255, 255, 255, 255 }, false);
+        const is_srgb = color_space == .srgb;
+
+        if (image) |img| {
+            if (img.data) |bytes| {
+                if (image_decode.decodePng(self.graphics_svc.textures.allocator, bytes)) |decoded| {
+                    defer decoded.deinit(self.graphics_svc.textures.allocator);
+                    return try self.graphics_svc.textures.createRgba8(
+                        device,
+                        decoded.width,
+                        decoded.height,
+                        decoded.pixels,
+                        is_srgb,
+                    );
+                } else |_| {}
+            }
+        }
+
+        const fallback = if (is_srgb)
+            &[_]u8{ 255, 255, 255, 255 }
+        else
+            &[_]u8{ 128, 128, 255, 255 };
+        return try self.graphics_svc.textures.createRgba8(device, 1, 1, fallback, is_srgb);
     }
 
     fn destroyTexture(ctx: *anyopaque, tex_id: u64) void {
@@ -105,10 +126,6 @@ fn buildModule(raw_app: *anyopaque) !void {
 
     try app.resources.insert(GltfGpuAdapter, .{ .r3d = r3d, .graphics_svc = service });
     errdefer _ = app.resources.remove(GltfGpuAdapter);
-    if (app.resources.get(render_3d.GltfRuntimeBridge)) |bridge| {
-        const adapter = app.resources.get(GltfGpuAdapter).?;
-        bridge.setGpuHooks(adapter.hooks()) catch {};
-    }
 }
 
 fn profilerBegin(ctx: *anyopaque) void {
@@ -179,6 +196,11 @@ fn startModule(raw_app: *anyopaque) !void {
             });
         }
     }
+    if (app.resources.get(render_3d.GltfRuntimeBridge)) |bridge| {
+        if (app.resources.get(GltfGpuAdapter)) |adapter| {
+            try bridge.setGpuHooks(adapter.hooks());
+        }
+    }
 }
 
 fn stopModule(raw_app: *anyopaque) void {
@@ -196,6 +218,7 @@ fn stopModule(raw_app: *anyopaque) void {
         _ = service.unregisterRenderer("official.render.3d.gpu.gizmos");
     } else |_| {}
     if (app.resources.get(render_3d.GltfRuntimeBridge)) |bridge| {
+        bridge.releaseAllGpuResources();
         bridge.setGpuHooks(null) catch {};
     }
     _ = app.resources.remove(GltfGpuAdapter);
@@ -240,6 +263,7 @@ pub fn queueMeshDraw(app: *engine.App, mesh: MeshHandle, mvp: [16]f32, color: [4
 
 test "public API compiles" {
     std.testing.refAllDecls(@This());
+    std.testing.refAllDecls(image_decode);
     std.testing.refAllDecls(renderer);
     // Force analysis of the PBR GPU graph so type errors surface even before the renderer uses it.
     std.testing.refAllDecls(pbr_gpu);
@@ -253,4 +277,43 @@ test "public API compiles" {
     _ = &PbrRenderer.deinit;
     std.testing.refAllDecls(@import("pbr/layout.zig"));
     std.testing.refAllDecls(@import("pbr/util.zig"));
+}
+
+test "gpu_3d registered before render_3d binds GltfGpuAdapter on start and shuts down cleanly" {
+    const MockGraphics = struct {
+        fn build(raw_app: *anyopaque) !void {
+            const app: *engine.App = @ptrCast(@alignCast(raw_app));
+            try app.resources.insert(
+                graphics.GraphicsDeviceService,
+                graphics.GraphicsDeviceService.init(app.allocator),
+            );
+        }
+        fn stop(raw_app: *anyopaque) void {
+            const app: *engine.App = @ptrCast(@alignCast(raw_app));
+            _ = app.resources.remove(graphics.GraphicsDeviceService);
+        }
+        fn mod() engine.Module {
+            return .{
+                .descriptor = .{
+                    .id = "test.graphics.mock",
+                    .version = "0.1.0",
+                    .provides_capabilities = &.{ "engine.graphics.device/1", "engine.camera/1" },
+                },
+                .build = build,
+                .stop = stop,
+            };
+        }
+    };
+
+    var app = engine.App.init(std.testing.allocator, .{ .max_frames = 1 });
+    defer app.deinit();
+
+    try app.registerModule(MockGraphics.mod());
+    // Register gpu_3d BEFORE render_3d: startModule must still bind GltfGpuAdapter.
+    try app.registerModule(module());
+    try app.registerModule(render_3d.module());
+
+    try app.run();
+
+    try std.testing.expect(app.resources.get(render_3d.GltfRuntimeBridge) == null);
 }

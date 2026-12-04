@@ -432,6 +432,12 @@ fn loadGltfAsset(ctx: *assets.AssetLoadContext, source: []const u8) anyerror!voi
     scene_owned_by_ctx = true;
 }
 
+/// Color space for GPU texture uploads.
+pub const ColorSpace = enum {
+    srgb,
+    linear,
+};
+
 /// Optional GPU resource upload/destruction callbacks for `GltfRuntimeBridge`.
 /// When unbound (`null`), `GltfRuntimeBridge` operates in headless bookkeeping mode
 /// with deterministic unique mesh and texture IDs.
@@ -439,7 +445,7 @@ pub const GpuResourceHooks = struct {
     context: *anyopaque,
     upload_mesh: *const fn (ctx: *anyopaque, mesh: *const gltf.MeshData) anyerror!u64,
     destroy_mesh: *const fn (ctx: *anyopaque, mesh_id: u64) void,
-    upload_texture: *const fn (ctx: *anyopaque, texture: *const gltf.GltfTexture, image: ?*const gltf.GltfImage) anyerror!u64,
+    upload_texture: *const fn (ctx: *anyopaque, texture: *const gltf.GltfTexture, image: ?*const gltf.GltfImage, color_space: ColorSpace) anyerror!u64,
     destroy_texture: *const fn (ctx: *anyopaque, tex_id: u64) void,
 };
 
@@ -495,13 +501,21 @@ pub const GltfRuntimeBridge = struct {
     /// registered `pbr.MaterialHandle`s from any external `MaterialRegistry`. Call
     /// `releaseScene()` (or process `.removed` events) before `deinit()` if material handles
     /// should also be removed from an external registry.
-    pub fn deinit(self: *GltfRuntimeBridge) void {
+    /// Destroys all tracked GPU meshes and textures via `gpu_hooks` (when bound)
+    /// and clears the GPU handle maps.
+    pub fn releaseAllGpuResources(self: *GltfRuntimeBridge) void {
         if (self.gpu_hooks) |hooks| {
             var mesh_it = self.gpu_mesh_handles.valueIterator();
             while (mesh_it.next()) |gpu_h| hooks.destroy_mesh(hooks.context, gpu_h.*);
             var tex_it = self.gpu_texture_handles.valueIterator();
             while (tex_it.next()) |gpu_h| hooks.destroy_texture(hooks.context, gpu_h.*);
         }
+        self.gpu_mesh_handles.clearRetainingCapacity();
+        self.gpu_texture_handles.clearRetainingCapacity();
+    }
+
+    pub fn deinit(self: *GltfRuntimeBridge) void {
+        self.releaseAllGpuResources();
         self.material_by_asset.deinit(self.allocator);
         self.asset_by_material.deinit(self.allocator);
         self.mesh_by_asset.deinit(self.allocator);
@@ -550,11 +564,21 @@ pub const GltfRuntimeBridge = struct {
         return &gscene.images[src_idx];
     }
 
+    fn inferTextureColorSpace(gscene: *const gltf.GltfScene, tex_index: usize) ColorSpace {
+        for (gscene.materials) |mat| {
+            if (mat.normal_tex == tex_index or mat.metallic_roughness_tex == tex_index or mat.occlusion_tex == tex_index) {
+                return .linear;
+            }
+        }
+        return .srgb;
+    }
+
     fn resolveSceneTextureId(
         self: *GltfRuntimeBridge,
         asset_svc: *const assets.AssetService,
         scene_handle: ?assets.AssetHandle,
         tex_index: ?usize,
+        color_space: ColorSpace,
     ) !u64 {
         const sc_h = scene_handle orelse return 0;
         const ti = tex_index orelse return 0;
@@ -563,7 +587,7 @@ pub const GltfRuntimeBridge = struct {
         const tex_sub = asset_svc.getSubAsset(sc_h, label) orelse return 0;
         const gtex = asset_svc.getTyped(gltf.GltfTexture, tex_sub) orelse return error.InvalidAssetHandle;
         const image_opt = resolveSceneImageForTexture(asset_svc, sc_h, gtex);
-        const tex_id = try self.registerTextureWithImage(asset_svc, tex_sub, image_opt);
+        const tex_id = try self.registerTextureWithImage(asset_svc, tex_sub, image_opt, color_space);
         try self.scene_by_asset.put(self.allocator, @bitCast(tex_sub), sc_h);
         return tex_id;
     }
@@ -577,11 +601,11 @@ pub const GltfRuntimeBridge = struct {
         gmat: *const gltf.GltfMaterial,
     ) !pbr.StandardMaterial {
         var std_mat = toStandardMaterial(gmat);
-        std_mat.base_color_tex = try self.resolveSceneTextureId(asset_svc, scene_handle, gmat.base_color_tex);
-        std_mat.metallic_roughness_tex = try self.resolveSceneTextureId(asset_svc, scene_handle, gmat.metallic_roughness_tex);
-        std_mat.normal_tex = try self.resolveSceneTextureId(asset_svc, scene_handle, gmat.normal_tex);
-        std_mat.ao_tex = try self.resolveSceneTextureId(asset_svc, scene_handle, gmat.occlusion_tex);
-        std_mat.emissive_tex = try self.resolveSceneTextureId(asset_svc, scene_handle, gmat.emissive_tex);
+        std_mat.base_color_tex = try self.resolveSceneTextureId(asset_svc, scene_handle, gmat.base_color_tex, .srgb);
+        std_mat.metallic_roughness_tex = try self.resolveSceneTextureId(asset_svc, scene_handle, gmat.metallic_roughness_tex, .linear);
+        std_mat.normal_tex = try self.resolveSceneTextureId(asset_svc, scene_handle, gmat.normal_tex, .linear);
+        std_mat.ao_tex = try self.resolveSceneTextureId(asset_svc, scene_handle, gmat.occlusion_tex, .linear);
+        std_mat.emissive_tex = try self.resolveSceneTextureId(asset_svc, scene_handle, gmat.emissive_tex, .srgb);
         return std_mat;
     }
 
@@ -590,6 +614,7 @@ pub const GltfRuntimeBridge = struct {
         asset_svc: *const assets.AssetService,
         tex_asset_handle: assets.AssetHandle,
         image_opt: ?*const gltf.GltfImage,
+        color_space: ColorSpace,
     ) !u64 {
         const key: u64 = @bitCast(tex_asset_handle);
         const cur_ver = asset_svc.getVersion(tex_asset_handle) orelse 0;
@@ -605,7 +630,7 @@ pub const GltfRuntimeBridge = struct {
                         try self.gpu_texture_handles.ensureUnusedCapacity(self.allocator, 1);
                     }
                     try self.asset_versions.ensureUnusedCapacity(self.allocator, 1);
-                    const gpu_h = try hooks.upload_texture(hooks.context, gtex, image_opt);
+                    const gpu_h = try hooks.upload_texture(hooks.context, gtex, image_opt, color_space);
                     self.gpu_texture_handles.putAssumeCapacity(existing, gpu_h);
                     self.asset_versions.putAssumeCapacity(key, cur_ver);
                     if (old_gpu_h) |old_h| hooks.destroy_texture(hooks.context, old_h);
@@ -627,7 +652,7 @@ pub const GltfRuntimeBridge = struct {
         try self.asset_versions.ensureUnusedCapacity(self.allocator, 1);
 
         if (self.gpu_hooks) |hooks| {
-            const gpu_h = try hooks.upload_texture(hooks.context, gtex, image_opt);
+            const gpu_h = try hooks.upload_texture(hooks.context, gtex, image_opt, color_space);
             self.gpu_texture_handles.putAssumeCapacity(tex_id, gpu_h);
         }
 
@@ -644,7 +669,7 @@ pub const GltfRuntimeBridge = struct {
         asset_svc: *const assets.AssetService,
         tex_asset_handle: assets.AssetHandle,
     ) !u64 {
-        return self.registerTextureWithImage(asset_svc, tex_asset_handle, null);
+        return self.registerTextureWithImage(asset_svc, tex_asset_handle, null, .srgb);
     }
 
     /// Registers a `gltf.GltfMaterial` sub-asset in `mat_reg` with texture bindings
@@ -852,7 +877,7 @@ pub const GltfRuntimeBridge = struct {
                 if (!already_tracked) try uploaded_textures.ensureUnusedCapacity(self.allocator, 1);
                 try self.scene_by_asset.ensureUnusedCapacity(self.allocator, 1);
                 try ready_assets.ensureUnusedCapacity(self.allocator, 1);
-                _ = try self.registerTextureWithImage(asset_svc, tex_sub, image_opt);
+                _ = try self.registerTextureWithImage(asset_svc, tex_sub, image_opt, inferTextureColorSpace(gscene, ti));
                 if (!already_tracked) uploaded_textures.appendAssumeCapacity(tex_sub);
                 self.scene_by_asset.putAssumeCapacity(tex_key, scene_handle);
                 ready_assets.appendAssumeCapacity(tex_sub);
@@ -1148,7 +1173,7 @@ pub const GltfRuntimeBridge = struct {
                                     }
                                     if (!reserved) {
                                         _ = asset_svc.setGpuState(ev.handle, .gpu_failed);
-                                    } else if (hooks.upload_texture(hooks.context, gtex, img_opt)) |new_gpu_h| {
+                                    } else if (hooks.upload_texture(hooks.context, gtex, img_opt, .srgb)) |new_gpu_h| {
                                         self.gpu_texture_handles.putAssumeCapacity(logical_tex_id, new_gpu_h);
                                         self.asset_versions.putAssumeCapacity(key, cur_ver);
                                         _ = asset_svc.setGpuState(ev.handle, .gpu_ready);

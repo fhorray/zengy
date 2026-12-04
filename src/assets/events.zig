@@ -41,6 +41,7 @@ pub const EventQueue = struct {
 
     allocator: std.mem.Allocator,
     items: std.ArrayList(OwnedEvent) = .empty,
+    max_queued_events: usize = 4096,
     dropped_events: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator) EventQueue {
@@ -90,6 +91,17 @@ pub const EventQueue = struct {
         version: u32,
         error_name: ?[]const u8,
     ) !void {
+        if (self.max_queued_events == 0) {
+            self.dropped_events += 1;
+            return;
+        }
+        while (self.items.items.len >= self.max_queued_events) {
+            const oldest = self.items.orderedRemove(0);
+            self.allocator.free(oldest.uri);
+            if (oldest.error_name) |e| self.allocator.free(e);
+            self.dropped_events += 1;
+        }
+
         const uri_copy = try self.allocator.dupe(u8, uri);
         errdefer self.allocator.free(uri_copy);
 

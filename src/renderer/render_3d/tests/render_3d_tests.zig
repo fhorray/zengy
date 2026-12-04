@@ -1656,7 +1656,7 @@ test "P1-02: GltfRuntimeBridge invokes GpuResourceHooks, rolls back on upload fa
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.destroyed_meshes += 1;
         }
-        fn uploadTexture(ctx: *anyopaque, _: *const render_3d.gltf.GltfTexture, img: ?*const render_3d.gltf.GltfImage) anyerror!u64 {
+        fn uploadTexture(ctx: *anyopaque, _: *const render_3d.gltf.GltfTexture, img: ?*const render_3d.gltf.GltfImage, _: render_3d.ColorSpace) anyerror!u64 {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             try testing.expect(img != null);
             self.uploaded_textures += 1;
@@ -1879,7 +1879,7 @@ test "P1-01: hot reload with GpuResourceHooks preserves logical MeshRef IDs and 
             self.destroyed_meshes += 1;
             self.last_destroyed_mesh = h;
         }
-        fn uploadTex(ctx: *anyopaque, _: *const render_3d.gltf.GltfTexture, _: ?*const render_3d.gltf.GltfImage) anyerror!u64 {
+        fn uploadTex(ctx: *anyopaque, _: *const render_3d.gltf.GltfTexture, _: ?*const render_3d.gltf.GltfImage, _: render_3d.ColorSpace) anyerror!u64 {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             const h = self.next_tex;
             self.next_tex += 1;
@@ -1983,7 +1983,7 @@ test "P1-02: uploadScene keeps .cpu_only without gpu_hooks, sets .gpu_ready with
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.destroyed += 1;
         }
-        fn uploadTex(_: *anyopaque, _: *const render_3d.gltf.GltfTexture, _: ?*const render_3d.gltf.GltfImage) anyerror!u64 {
+        fn uploadTex(_: *anyopaque, _: *const render_3d.gltf.GltfTexture, _: ?*const render_3d.gltf.GltfImage, _: render_3d.ColorSpace) anyerror!u64 {
             return 99;
         }
         fn destroyTex(_: *anyopaque, _: u64) void {}
@@ -2141,7 +2141,7 @@ test "P1-02 (audit 4): extract3DSystem resolves bridge logical IDs to GPU handle
             return h;
         }
         fn destroyMesh(_: *anyopaque, _: u64) void {}
-        fn uploadTex(ctx: *anyopaque, _: *const render_3d.gltf.GltfTexture, _: ?*const render_3d.gltf.GltfImage) anyerror!u64 {
+        fn uploadTex(ctx: *anyopaque, _: *const render_3d.gltf.GltfTexture, _: ?*const render_3d.gltf.GltfImage, _: render_3d.ColorSpace) anyerror!u64 {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             const h = self.next_tex;
             self.next_tex += 1;
@@ -2237,7 +2237,7 @@ test "P1-03 (audit 4): failed .modified hot reload keeps old GPU mesh handle int
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.destroyed_meshes += 1;
         }
-        fn uploadTex(_: *anyopaque, _: *const render_3d.gltf.GltfTexture, _: ?*const render_3d.gltf.GltfImage) anyerror!u64 {
+        fn uploadTex(_: *anyopaque, _: *const render_3d.gltf.GltfTexture, _: ?*const render_3d.gltf.GltfImage, _: render_3d.ColorSpace) anyerror!u64 {
             return 1;
         }
         fn destroyTex(_: *anyopaque, _: u64) void {}
