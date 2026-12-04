@@ -659,10 +659,28 @@ pub const JoltCharacterController = struct {
 /// Stores a `ValidityToken` and `JoltWorld` pointer directly instead of a
 /// `*JoltBackend` pointer so callers can safely check backend liveness without
 /// risking a use-after-free if the backend has been destroyed.
+///
+/// Note: `validity_token` tracks the lifetime of the underlying `JoltWorld` /
+/// `JoltBackend` instance (invalidated on `JoltBackend.deinit()`), rather than
+/// registration state on `PhysicsService`.
 pub const CharacterExtension = struct {
     version: u32 = CHARACTER_EXTENSION_VERSION,
     validity_token: *physics.ValidityToken,
     world: *c.JoltWorld,
+
+    /// Acquires an owned copy of this extension handle, retaining its `ValidityToken`.
+    /// Call `release()` when the owned copy is no longer needed. Returns `null` if
+    /// the underlying backend has already been destroyed.
+    pub fn acquire(self: *const CharacterExtension) ?CharacterExtension {
+        if (!self.validity_token.isAlive()) return null;
+        self.validity_token.retain();
+        return self.*;
+    }
+
+    /// Releases an owned copy obtained from `acquire()`.
+    pub fn release(self: *CharacterExtension) void {
+        self.validity_token.release();
+    }
 
     /// Creates a `JoltCharacterController` on the associated Jolt world, or
     /// returns `error.MissingPhysicsBackend` if the backend has been destroyed.

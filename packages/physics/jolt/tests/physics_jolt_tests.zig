@@ -1474,10 +1474,9 @@ test "P1-01: CharacterExtension.createCharacter returns MissingPhysicsBackend af
         physics_jolt.CHARACTER_EXTENSION_VERSION,
     ).?;
 
-    // Borrow a value copy of CharacterExtension and retain its ValidityToken.
-    var ext_copy = ext_ptr.*;
-    ext_copy.validity_token.retain();
-    defer ext_copy.validity_token.release();
+    // Acquire an owned copy of CharacterExtension via acquire()/release().
+    var ext_copy = ext_ptr.acquire().?;
+    defer ext_copy.release();
 
     // Unregister from PhysicsService and remove/free JoltBackend from ResourceRegistry.
     try svc.unregisterBackend(physics_jolt.MODULE_OWNER_ID);
@@ -1489,6 +1488,63 @@ test "P1-01: CharacterExtension.createCharacter returns MissingPhysicsBackend af
         .position = .{ 0.0, 1.0, 0.0 },
     }));
 }
+
+test "P1-01/P0-04: Repeated dynamic zengy_physics_jolt load/unload cycles with active contact hooks" {
+    const HookCounter = struct {
+        calls: usize = 0,
+        fn filter(raw_ctx: *anyopaque, _: engine.EntityHandle, _: engine.EntityHandle) bool {
+            const self_ptr: *@This() = @ptrCast(@alignCast(raw_ctx));
+            self_ptr.calls += 1;
+            return true;
+        }
+    };
+
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+
+    try app.registerModule(physics.module());
+    try app.initialize();
+
+    const svc = app.resources.get(physics.PhysicsService).?;
+    const host = try app.ensurePluginHost();
+
+    for (0..8) |cycle| {
+        var counter = HookCounter{};
+        const handle = try host.loadSharedLibrary(build_options.jolt_plugin_path);
+        try std.testing.expectEqual(engine.abi.AEStatus.ok, host.startPlugin(handle));
+        try std.testing.expect(svc.hasBackend());
+
+        const hook_h = try svc.registerContactHook(9000 + cycle, .{
+            .filter_contact = HookCounter.filter,
+            .context = &counter,
+        });
+
+        const e_floor = engine.EntityHandle{ .index = @intCast(2000 + cycle * 2), .generation = 1 };
+        const e_ball = engine.EntityHandle{ .index = @intCast(2001 + cycle * 2), .generation = 1 };
+        _ = try svc.createBody(.{
+            .entity = e_floor,
+            .pose = .{ .pos = .{ 0, 0, 0 } },
+            .body = .{ .body_type = .static },
+            .initial_collider = .{ .shape = .{ .box = .{ .half_x = 5, .half_y = 0.5, .half_z = 5 } } },
+        });
+        _ = try svc.createBody(.{
+            .entity = e_ball,
+            .pose = .{ .pos = .{ 0, 0.9, 0 } },
+            .body = .{ .body_type = .dynamic },
+            .mass_properties = .{ .mass = 1.0 },
+            .initial_collider = .{ .shape = .{ .sphere = .{ .radius = 0.5 } } },
+        });
+
+        try svc.step(1.0 / 60.0);
+        try std.testing.expect(counter.calls > 0);
+        try svc.unregisterContactHook(hook_h);
+
+        // Unload triggers cleanupActiveBackend -> empty set_hooks -> plugin frees its HookSlot.
+        try std.testing.expectEqual(engine.abi.AEStatus.ok, host.unloadPlugin(handle));
+        try std.testing.expect(!svc.hasBackend());
+    }
+}
+
 
 
 

@@ -1820,6 +1820,17 @@ pub fn vtableFor(comptime B: type) *const Backend {
         }
 
         fn setHooks(ctx: *anyopaque, c_hooks: *const Hooks) callconv(.c) void {
+            const is_empty = c_hooks.filter_contact == null and
+                c_hooks.modify_contact == null and
+                c_hooks.modify_contact_settings == null and
+                c_hooks.on_body_created == null and
+                c_hooks.on_body_destroyed == null;
+            if (is_empty) {
+                self(ctx).setHooks(.{});
+                clearHooksForContext(ctx);
+                return;
+            }
+
             const hooks_ptr = storeHooksForContext(ctx, c_hooks) orelse return;
 
             self(ctx).setHooks(.{

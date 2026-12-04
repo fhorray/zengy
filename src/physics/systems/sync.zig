@@ -73,7 +73,9 @@ fn normalizeLockedAxes(rb: components.RigidBody, axes: components.LockedAxes) co
 }
 
 fn isTransientRetryError(err: anyerror) bool {
-    return err != error.InvalidDescriptor and err != error.InvalidBodyHandle;
+    return err == error.BackendFailed or
+        err == error.MissingPhysicsBackend or
+        err == error.BufferTooSmall;
 }
 
 fn collectDirtyEntities(ctx: *engine.SystemContext, comptime T: type, set: *std.AutoHashMapUnmanaged(engine.EntityHandle, void), allocator: std.mem.Allocator) !void {
