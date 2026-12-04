@@ -1418,7 +1418,7 @@ test "AssetService.cookAsset + loadCookedBytes round-trips typed gltf.MeshData a
     try testing.expectApproxEqAbs(@as(f32, 1.0), decoded_mesh.vertices[0].y, 1e-6);
 }
 
-test "spawnGltfScene creates ECS hierarchy with LocalTransform3D, Parent, and MeshRef" {
+test "spawnGltfScene creates ECS hierarchy with SceneInstance, LocalTransform3D, Parent, and MeshRef" {
     const glb_bytes = try buildTestCharacterGlb(testing.allocator);
     defer testing.allocator.free(glb_bytes);
 
@@ -1442,35 +1442,347 @@ test "spawnGltfScene creates ECS hierarchy with LocalTransform3D, Parent, and Me
     var world = engine.World.init(testing.allocator, @bitCast(@as(u64, 1)));
     defer world.deinit();
 
-    try render_3d.spawnGltfScene(&world, &svc, &bridge, char_h.raw);
+    try testing.expectEqual(@as(u32, 0), svc.refCount(char_h.raw));
+    var instance = try render_3d.spawnGltfScene(testing.allocator, &world, &svc, &bridge, char_h.raw, .{});
+    try testing.expectEqual(@as(u32, 1), svc.refCount(char_h.raw));
 
-    var lxf_q = try world.query(.{ .read = .{scene.incremental.LocalTransform3D} });
-    defer lxf_q.deinit();
-    var node_count: usize = 0;
-    var found_weapon_translation = false;
-    while (lxf_q.next()) |row| {
-        node_count += 1;
-        if (@abs(row.read(scene.incremental.LocalTransform3D).translation[0] - 2.0) < 1e-5) {
-            found_weapon_translation = true;
+    const root_ent = instance.root().?;
+    try testing.expectEqual(root_ent, instance.findNode("Root").?);
+    try testing.expect(instance.findNode("Weapon") != null);
+    try testing.expect(instance.findNode("Bone0") != null);
+    try testing.expect(instance.findNode("Bone1") != null);
+    try testing.expect(instance.findNode("NonExistent") == null);
+
+    {
+        var lxf_q = try world.query(.{ .read = .{scene.incremental.LocalTransform3D} });
+        defer lxf_q.deinit();
+        var node_count: usize = 0;
+        var found_weapon_translation = false;
+        while (lxf_q.next()) |row| {
+            node_count += 1;
+            if (@abs(row.read(scene.incremental.LocalTransform3D).translation[0] - 2.0) < 1e-5) {
+                found_weapon_translation = true;
+            }
+        }
+        try testing.expectEqual(@as(usize, 4), node_count);
+        try testing.expect(found_weapon_translation);
+    }
+
+    {
+        var parent_q = try world.query(.{ .read = .{scene.Parent} });
+        defer parent_q.deinit();
+        var parent_count: usize = 0;
+        while (parent_q.next()) |_| parent_count += 1;
+        try testing.expectEqual(@as(usize, 2), parent_count);
+    }
+
+    {
+        var mesh_q = try world.query(.{ .read = .{render_3d.MeshRef} });
+        defer mesh_q.deinit();
+        var mesh_count: usize = 0;
+        while (mesh_q.next()) |row| {
+            mesh_count += 1;
+            try testing.expect(row.read(render_3d.MeshRef).mesh_asset != 0);
+            try testing.expect(row.read(render_3d.MeshRef).material_handle != null);
+        }
+        try testing.expectEqual(@as(usize, 2), mesh_count);
+    }
+
+    instance.deinit(&world, &svc);
+    try testing.expectEqual(@as(u32, 0), svc.refCount(char_h.raw));
+
+    {
+        var after_q = try world.query(.{ .read = .{scene.incremental.LocalTransform3D} });
+        defer after_q.deinit();
+        var remaining: usize = 0;
+        while (after_q.next()) |_| remaining += 1;
+        try testing.expectEqual(@as(usize, 0), remaining);
+    }
+}
+
+test "glTF semantic validation rejects OOB children, node cycles, invalid skins, and invalid animations" {
+    // 1. OOB node.children index
+    const oob_child =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "nodes": [{ "children": [5] }]
+        \\}
+    ;
+    try testing.expectError(error.InvalidGltf, render_3d.gltf.loadGltfSceneFromMemory(testing.allocator, oob_child, null));
+
+    // 2. Cycle in node.children (0 -> 1 -> 0)
+    const cycle_nodes =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "nodes": [
+        \\    { "children": [1] },
+        \\    { "children": [0] }
+        \\  ]
+        \\}
+    ;
+    try testing.expectError(error.InvalidGltf, render_3d.gltf.loadGltfSceneFromMemory(testing.allocator, cycle_nodes, null));
+
+    // 3. OOB skin.joints index
+    const oob_joint =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "nodes": [{ "name": "OnlyNode" }],
+        \\  "skins": [{ "joints": [0, 3] }]
+        \\}
+    ;
+    try testing.expectError(error.InvalidGltf, render_3d.gltf.loadGltfSceneFromMemory(testing.allocator, oob_joint, null));
+
+    // 4. OOB skin.skeleton index
+    const oob_skeleton =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "nodes": [{ "name": "OnlyNode" }],
+        \\  "skins": [{ "skeleton": 2, "joints": [0] }]
+        \\}
+    ;
+    try testing.expectError(error.InvalidGltf, render_3d.gltf.loadGltfSceneFromMemory(testing.allocator, oob_skeleton, null));
+
+    // 5. Mismatched inverseBindMatrices count (2 matrices for 1 joint)
+    var ibm_bin: [128]u8 = @splat(0);
+    var ibm_b64_buf: [256]u8 = undefined;
+    const ibm_b64 = std.base64.standard.Encoder.encode(&ibm_b64_buf, &ibm_bin);
+    const mismatched_ibm = try std.fmt.allocPrint(testing.allocator,
+        \\{{
+        \\  "asset": {{ "version": "2.0" }},
+        \\  "nodes": [{{ "name": "Joint0" }}],
+        \\  "buffers": [{{ "uri": "data:application/octet-stream;base64,{s}", "byteLength": 128 }}],
+        \\  "bufferViews": [{{ "buffer": 0, "byteOffset": 0, "byteLength": 128 }}],
+        \\  "accessors": [{{ "bufferView": 0, "componentType": 5126, "count": 2, "type": "MAT4" }}],
+        \\  "skins": [{{ "joints": [0], "inverseBindMatrices": 0 }}]
+        \\}}
+    , .{ibm_b64});
+    defer testing.allocator.free(mismatched_ibm);
+    try testing.expectError(error.InvalidGltf, render_3d.gltf.loadGltfSceneFromMemory(testing.allocator, mismatched_ibm, null));
+
+    // 6. OOB animation channel sampler & non-monotonic animation timestamps
+    var anim_bin: [32]u8 = @splat(0);
+    // times: [1.0, 0.5] (non-monotonic!)
+    std.mem.writeInt(u32, anim_bin[0..4], @bitCast(@as(f32, 1.0)), .little);
+    std.mem.writeInt(u32, anim_bin[4..8], @bitCast(@as(f32, 0.5)), .little);
+    var anim_b64_buf: [64]u8 = undefined;
+    const anim_b64 = std.base64.standard.Encoder.encode(&anim_b64_buf, &anim_bin);
+
+    const non_monotonic_anim = try std.fmt.allocPrint(testing.allocator,
+        \\{{
+        \\  "asset": {{ "version": "2.0" }},
+        \\  "nodes": [{{ "name": "N0" }}],
+        \\  "buffers": [{{ "uri": "data:application/octet-stream;base64,{s}", "byteLength": 32 }}],
+        \\  "bufferViews": [
+        \\    {{ "buffer": 0, "byteOffset": 0, "byteLength": 8 }},
+        \\    {{ "buffer": 0, "byteOffset": 8, "byteLength": 24 }}
+        \\  ],
+        \\  "accessors": [
+        \\    {{ "bufferView": 0, "componentType": 5126, "count": 2, "type": "SCALAR" }},
+        \\    {{ "bufferView": 1, "componentType": 5126, "count": 2, "type": "VEC3" }}
+        \\  ],
+        \\  "animations": [{{
+        \\    "samplers": [{{ "input": 0, "output": 1 }}],
+        \\    "channels": [{{ "sampler": 0, "target": {{ "node": 0, "path": "translation" }} }}]
+        \\  }}]
+        \\}}
+    , .{anim_b64});
+    defer testing.allocator.free(non_monotonic_anim);
+    try testing.expectError(error.InvalidGltf, render_3d.gltf.loadGltfSceneFromMemory(testing.allocator, non_monotonic_anim, null));
+
+    // Monotonic times [0.0, 1.0], but OOB channel sampler index 4
+    std.mem.writeInt(u32, anim_bin[0..4], @bitCast(@as(f32, 0.0)), .little);
+    std.mem.writeInt(u32, anim_bin[4..8], @bitCast(@as(f32, 1.0)), .little);
+    const anim_b64_ok = std.base64.standard.Encoder.encode(&anim_b64_buf, &anim_bin);
+
+    const oob_sampler_anim = try std.fmt.allocPrint(testing.allocator,
+        \\{{
+        \\  "asset": {{ "version": "2.0" }},
+        \\  "nodes": [{{ "name": "N0" }}],
+        \\  "buffers": [{{ "uri": "data:application/octet-stream;base64,{s}", "byteLength": 32 }}],
+        \\  "bufferViews": [
+        \\    {{ "buffer": 0, "byteOffset": 0, "byteLength": 8 }},
+        \\    {{ "buffer": 0, "byteOffset": 8, "byteLength": 24 }}
+        \\  ],
+        \\  "accessors": [
+        \\    {{ "bufferView": 0, "componentType": 5126, "count": 2, "type": "SCALAR" }},
+        \\    {{ "bufferView": 1, "componentType": 5126, "count": 2, "type": "VEC3" }}
+        \\  ],
+        \\  "animations": [{{
+        \\    "samplers": [{{ "input": 0, "output": 1 }}],
+        \\    "channels": [{{ "sampler": 4, "target": {{ "node": 0, "path": "translation" }} }}]
+        \\  }}]
+        \\}}
+    , .{anim_b64_ok});
+    defer testing.allocator.free(oob_sampler_anim);
+    try testing.expectError(error.InvalidGltf, render_3d.gltf.loadGltfSceneFromMemory(testing.allocator, oob_sampler_anim, null));
+}
+
+test "P1-02: GltfRuntimeBridge invokes GpuResourceHooks, rolls back on upload failure with .gpu_failed, and destroys on release/unload" {
+    const glb_bytes = try buildTestCharacterGlb(testing.allocator);
+    defer testing.allocator.free(glb_bytes);
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("models/character.glb", glb_bytes);
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    try render_3d.registerGltfLoaders(&svc, render_3d.MODULE_OWNER_ID);
+
+    var mat_reg = try pbr.MaterialRegistry.init(testing.allocator);
+    defer mat_reg.deinit();
+
+    const MockGpuBackend = struct {
+        next_mesh: u64 = 100,
+        next_tex: u64 = 200,
+        uploaded_meshes: usize = 0,
+        destroyed_meshes: usize = 0,
+        uploaded_textures: usize = 0,
+        destroyed_textures: usize = 0,
+        fail_on_mesh_call: ?usize = null,
+
+        fn uploadMesh(ctx: *anyopaque, _: *const render_3d.gltf.MeshData) anyerror!u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail_on_mesh_call) |fail_idx| {
+                if (self.uploaded_meshes == fail_idx) return error.OutOfDeviceMemory;
+            }
+            self.uploaded_meshes += 1;
+            const id = self.next_mesh;
+            self.next_mesh += 1;
+            return id;
+        }
+        fn destroyMesh(ctx: *anyopaque, _: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.destroyed_meshes += 1;
+        }
+        fn uploadTexture(ctx: *anyopaque, _: *const render_3d.gltf.GltfTexture, img: ?*const render_3d.gltf.GltfImage) anyerror!u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try testing.expect(img != null);
+            self.uploaded_textures += 1;
+            const id = self.next_tex;
+            self.next_tex += 1;
+            return id;
+        }
+        fn destroyTexture(ctx: *anyopaque, _: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.destroyed_textures += 1;
+        }
+        fn hooks(self: *@This()) render_3d.GpuResourceHooks {
+            return .{
+                .context = self,
+                .upload_mesh = uploadMesh,
+                .destroy_mesh = destroyMesh,
+                .upload_texture = uploadTexture,
+                .destroy_texture = destroyTexture,
+            };
+        }
+    };
+
+    var gpu_be = MockGpuBackend{ .fail_on_mesh_call = 1 };
+    var bridge = render_3d.GltfRuntimeBridge.init(testing.allocator);
+    defer bridge.deinit();
+    bridge.setGpuHooks(gpu_be.hooks());
+
+    const char_h = try svc.load(render_3d.gltf.GltfScene, "memory://models/character.glb");
+    const tex0_sub = svc.getSubAsset(char_h.raw, "Texture0").?;
+    const mat0_sub = svc.getSubAsset(char_h.raw, "Material0").?;
+    const mesh0_sub = svc.getSubAsset(char_h.raw, "Mesh0/Primitive0").?;
+    const mesh1_sub = svc.getSubAsset(char_h.raw, "Mesh1/Primitive0").?;
+
+    // Fail on second mesh upload -> partial uploads (1 texture, 1 material, 1 mesh) must be rolled back!
+    try testing.expectError(error.OutOfDeviceMemory, bridge.uploadScene(&svc, &mat_reg, char_h.raw));
+    try testing.expectEqual(assets.GpuResidencyState.gpu_failed, svc.getGpuState(char_h.raw).?);
+    try testing.expectEqual(assets.GpuResidencyState.gpu_failed, svc.getGpuState(mesh1_sub).?);
+    try testing.expectEqual(@as(usize, 1), gpu_be.uploaded_textures);
+    try testing.expectEqual(@as(usize, 1), gpu_be.destroyed_textures);
+    try testing.expectEqual(@as(usize, 1), gpu_be.uploaded_meshes);
+    try testing.expectEqual(@as(usize, 1), gpu_be.destroyed_meshes);
+    try testing.expect(bridge.getTextureId(tex0_sub) == null);
+    try testing.expect(bridge.getMaterialHandle(mat0_sub) == null);
+    try testing.expect(bridge.getMeshId(mesh0_sub) == null);
+
+    // Now succeed on full upload
+    gpu_be.fail_on_mesh_call = null;
+    try bridge.uploadScene(&svc, &mat_reg, char_h.raw);
+    try testing.expectEqual(assets.GpuResidencyState.gpu_ready, svc.getGpuState(char_h.raw).?);
+    try testing.expectEqual(assets.GpuResidencyState.gpu_ready, svc.getGpuState(mesh0_sub).?);
+    try testing.expectEqual(assets.GpuResidencyState.gpu_ready, svc.getGpuState(mesh1_sub).?);
+    try testing.expectEqual(@as(usize, 2), gpu_be.uploaded_textures);
+    try testing.expectEqual(@as(usize, 3), gpu_be.uploaded_meshes);
+
+    // releaseScene destroys all 2 meshes and 1 texture
+    bridge.releaseScene(&svc, &mat_reg, char_h.raw);
+    try testing.expectEqual(@as(usize, 2), gpu_be.destroyed_textures);
+    try testing.expectEqual(@as(usize, 3), gpu_be.destroyed_meshes);
+    try testing.expectEqual(assets.GpuResidencyState.cpu_only, svc.getGpuState(char_h.raw).?);
+
+    // Re-upload and verify unload (.removed event) triggers destroy_mesh / destroy_texture
+    try bridge.uploadScene(&svc, &mat_reg, char_h.raw);
+    try testing.expect(try svc.unload(mesh0_sub));
+    _ = try bridge.pollEvents(&svc, &mat_reg);
+    try testing.expectEqual(@as(usize, 4), gpu_be.destroyed_meshes);
+}
+
+test "P1-03: spawnGltfScene filters by scene_index and rolls back transactionally on OOM" {
+    // Build a 2-scene glTF where scene 0 uses node 0 (child 1) and scene 1 uses unrelated node 2.
+    const multi_scene_gltf =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "scene": 0,
+        \\  "scenes": [
+        \\    { "name": "Main", "nodes": [0] },
+        \\    { "name": "Extra", "nodes": [2] }
+        \\  ],
+        \\  "nodes": [
+        \\    { "name": "MainRoot", "children": [1] },
+        \\    { "name": "MainChild" },
+        \\    { "name": "UnrelatedNode" }
+        \\  ]
+        \\}
+    ;
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("models/multi.gltf", multi_scene_gltf);
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    try render_3d.registerGltfLoaders(&svc, render_3d.MODULE_OWNER_ID);
+
+    var bridge = render_3d.GltfRuntimeBridge.init(testing.allocator);
+    defer bridge.deinit();
+
+    const sc_h = try svc.load(render_3d.gltf.GltfScene, "memory://models/multi.gltf");
+
+    var world = engine.World.init(testing.allocator, @bitCast(@as(u64, 1)));
+    defer world.deinit();
+
+    // Default scene (0) spawns only MainRoot + MainChild, NOT UnrelatedNode
+    var inst0 = try render_3d.spawnGltfScene(testing.allocator, &world, &svc, &bridge, sc_h.raw, .{});
+    try testing.expect(inst0.findNode("MainRoot") != null);
+    try testing.expect(inst0.findNode("MainChild") != null);
+    try testing.expect(inst0.findNode("UnrelatedNode") == null);
+    try testing.expectEqual(@as(u32, 1), svc.refCount(sc_h.raw));
+    inst0.deinit(&world, &svc);
+    try testing.expectEqual(@as(u32, 0), svc.refCount(sc_h.raw));
+
+    // FailingAllocator sweep: verify 0 leaked entities and refCount == 0 on every OOM point
+    var fail_idx: usize = 0;
+    while (fail_idx < 16) : (fail_idx += 1) {
+        var fa = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_idx });
+        if (render_3d.spawnGltfScene(fa.allocator(), &world, &svc, &bridge, sc_h.raw, .{})) |inst_val| {
+            var inst = inst_val;
+            inst.deinit(&world, &svc);
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expectEqual(@as(u32, 0), svc.refCount(sc_h.raw));
+            var leak_q = try world.query(.{ .read = .{scene.incremental.LocalTransform3D} });
+            defer leak_q.deinit();
+            try testing.expect(leak_q.next() == null);
         }
     }
-    try testing.expectEqual(@as(usize, 4), node_count);
-    try testing.expect(found_weapon_translation);
-
-    var parent_q = try world.query(.{ .read = .{scene.Parent} });
-    defer parent_q.deinit();
-    var parent_count: usize = 0;
-    while (parent_q.next()) |_| parent_count += 1;
-    try testing.expectEqual(@as(usize, 2), parent_count);
-
-    var mesh_q = try world.query(.{ .read = .{render_3d.MeshRef} });
-    defer mesh_q.deinit();
-    var mesh_count: usize = 0;
-    while (mesh_q.next()) |row| {
-        mesh_count += 1;
-        try testing.expect(row.read(render_3d.MeshRef).mesh_asset != 0);
-        try testing.expect(row.read(render_3d.MeshRef).material_handle != null);
-    }
-    try testing.expectEqual(@as(usize, 2), mesh_count);
 }
 

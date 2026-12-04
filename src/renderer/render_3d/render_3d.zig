@@ -18,6 +18,8 @@ pub const gltf = @import("gltf.zig");
 pub const gltf_asset_loader = @import("gltf_asset_loader.zig");
 pub const GltfMeshAsset = gltf_asset_loader.GltfMeshAsset;
 pub const GltfRuntimeBridge = gltf_asset_loader.GltfRuntimeBridge;
+pub const GpuResourceHooks = gltf_asset_loader.GpuResourceHooks;
+pub const RendererResourceBackend = gltf_asset_loader.RendererResourceBackend;
 pub const registerGltfLoaders = gltf_asset_loader.registerGltfLoaders;
 pub const pbr = @import("pbr.zig");
 pub const ibl = @import("ibl.zig");
@@ -577,37 +579,152 @@ fn decomposeMatrixToTrs(m: [16]f32) scene.incremental.LocalTransform3D {
     return .{ .translation = t, .rotation = q, .scale = .{ sx, sy, sz } };
 }
 
-/// Instantiates a loaded `gltf.GltfScene` into `world` by spawning an entity per node
-/// with `scene.incremental.LocalTransform3D`, `scene.Parent`, and `MeshRef` components.
+/// Options controlling which glTF scene root is instantiated by `spawnGltfScene`.
+pub const SpawnSceneOptions = struct {
+    scene_index: ?u32 = null,
+};
+
+/// Live ECS instance of a spawned glTF scene, retaining `scene_handle` and tracking
+/// all spawned entities and named nodes for lookup and deterministic cleanup.
+pub const SceneInstance = struct {
+    allocator: std.mem.Allocator,
+    scene_handle: assets.AssetHandle,
+    entities: []engine.EntityHandle = &.{},
+    root_entity: ?engine.EntityHandle = null,
+    named_nodes: std.StringHashMapUnmanaged(engine.EntityHandle) = .empty,
+
+    /// Returns the first root node entity of the spawned scene, if any.
+    pub fn root(self: *const SceneInstance) ?engine.EntityHandle {
+        return self.root_entity;
+    }
+
+    /// Looks up a spawned node entity by its glTF node name.
+    pub fn findNode(self: *const SceneInstance, name: []const u8) ?engine.EntityHandle {
+        return self.named_nodes.get(name);
+    }
+
+    /// Destroys all spawned entities in `world`, frees instance metadata, and releases `scene_handle`.
+    pub fn deinit(self: *SceneInstance, world: *engine.World, svc: *assets.AssetService) void {
+        for (self.entities) |ent| {
+            _ = world.despawn(ent) catch {};
+        }
+        if (self.entities.len > 0) self.allocator.free(self.entities);
+        var it = self.named_nodes.keyIterator();
+        while (it.next()) |k| self.allocator.free(k.*);
+        self.named_nodes.deinit(self.allocator);
+        svc.release(self.scene_handle);
+        self.* = undefined;
+    }
+};
+
+/// Transactionally instantiates the selected glTF scene (defaulting to `gltf_scene.default_scene`)
+/// into `world`, spawning only nodes reachable from that scene's roots and retaining `scene_handle`.
+/// Rolls back all spawned entities and releases `scene_handle` if any allocation or ECS step fails.
 pub fn spawnGltfScene(
+    allocator: std.mem.Allocator,
     world: *engine.World,
     svc: *assets.AssetService,
     bridge: *GltfRuntimeBridge,
     scene_handle: assets.AssetHandle,
-) !void {
+    opts: SpawnSceneOptions,
+) !SceneInstance {
     const gscene = svc.getTyped(gltf.GltfScene, scene_handle) orelse return error.InvalidAssetHandle;
-    if (gscene.nodes.len == 0) return;
+    const target_scene_idx: ?usize = if (opts.scene_index) |idx| idx else gscene.default_scene;
+    if (target_scene_idx) |si| {
+        if (si >= gscene.scenes.len) return error.InvalidSceneIndex;
+    }
 
-    const entities = try bridge.allocator.alloc(engine.EntityHandle, gscene.nodes.len);
-    defer bridge.allocator.free(entities);
+    try svc.retain(scene_handle);
+    errdefer svc.release(scene_handle);
+
+    if (target_scene_idx == null or gscene.nodes.len == 0) {
+        return .{
+            .allocator = allocator,
+            .scene_handle = scene_handle,
+        };
+    }
+
+    const scene_root = gscene.scenes[target_scene_idx.?];
+    if (scene_root.nodes.len == 0) {
+        return .{
+            .allocator = allocator,
+            .scene_handle = scene_handle,
+        };
+    }
+
+    const reachable = try allocator.alloc(bool, gscene.nodes.len);
+    defer allocator.free(reachable);
+    @memset(reachable, false);
+
+    var dfs_stack: std.ArrayList(usize) = .empty;
+    defer dfs_stack.deinit(allocator);
+
+    for (scene_root.nodes) |root_idx| {
+        if (root_idx < gscene.nodes.len and !reachable[root_idx]) {
+            reachable[root_idx] = true;
+            try dfs_stack.append(allocator, root_idx);
+        }
+    }
+    while (dfs_stack.pop()) |ni| {
+        for (gscene.nodes[ni].children) |child_idx| {
+            if (child_idx < gscene.nodes.len and !reachable[child_idx]) {
+                reachable[child_idx] = true;
+                try dfs_stack.append(allocator, child_idx);
+            }
+        }
+    }
+
+    const node_entities = try allocator.alloc(?engine.EntityHandle, gscene.nodes.len);
+    defer allocator.free(node_entities);
+    @memset(node_entities, null);
+
+    var spawned_entities: std.ArrayList(engine.EntityHandle) = .empty;
+    errdefer {
+        for (spawned_entities.items) |ent| {
+            _ = world.despawn(ent) catch {};
+        }
+        spawned_entities.deinit(allocator);
+    }
+
+    var named_nodes: std.StringHashMapUnmanaged(engine.EntityHandle) = .empty;
+    errdefer {
+        var it = named_nodes.keyIterator();
+        while (it.next()) |k| allocator.free(k.*);
+        named_nodes.deinit(allocator);
+    }
 
     for (gscene.nodes, 0..) |node, ni| {
+        if (!reachable[ni]) continue;
+
+        try spawned_entities.ensureUnusedCapacity(allocator, 1);
         const ent = try world.spawn();
-        entities[ni] = ent;
+        spawned_entities.appendAssumeCapacity(ent);
+        node_entities[ni] = ent;
+
         const lxf: scene.incremental.LocalTransform3D = if (node.matrix) |m|
             decomposeMatrixToTrs(m)
         else
             .{ .translation = node.translation, .rotation = node.rotation, .scale = node.scale };
         try world.set(ent, scene.incremental.LocalTransform3D, lxf);
         try world.set(ent, scene.incremental.GlobalTransform3D, .{});
+
+        if (node.name) |n| {
+            if (!named_nodes.contains(n)) {
+                const name_copy = try allocator.dupe(u8, n);
+                errdefer allocator.free(name_copy);
+                try named_nodes.put(allocator, name_copy, ent);
+            }
+        }
     }
 
     var label_buf: [64]u8 = undefined;
     for (gscene.nodes, 0..) |node, ni| {
-        const parent_ent = entities[ni];
+        const parent_ent = node_entities[ni] orelse continue;
         for (node.children) |child_idx| {
-            if (child_idx < entities.len) {
-                try world.set(entities[child_idx], scene.Parent, .{ .entity = parent_ent });
+            if (child_idx < node_entities.len) {
+                if (node_entities[child_idx]) |child_ent| {
+                    try world.set(child_ent, scene.Parent, .{ .entity = parent_ent });
+                }
             }
         }
 
@@ -637,7 +754,9 @@ pub fn spawnGltfScene(
                     if (gmesh.primitives.len == 1) {
                         try world.set(parent_ent, MeshRef, mesh_ref);
                     } else {
+                        try spawned_entities.ensureUnusedCapacity(allocator, 1);
                         const prim_ent = try world.spawn();
+                        spawned_entities.appendAssumeCapacity(prim_ent);
                         try world.set(prim_ent, scene.incremental.LocalTransform3D, .{});
                         try world.set(prim_ent, scene.incremental.GlobalTransform3D, .{});
                         try world.set(prim_ent, scene.Parent, .{ .entity = parent_ent });
@@ -647,6 +766,25 @@ pub fn spawnGltfScene(
             }
         }
     }
+
+    var root_entity: ?engine.EntityHandle = null;
+    for (scene_root.nodes) |r_idx| {
+        if (r_idx < node_entities.len) {
+            if (node_entities[r_idx]) |re| {
+                root_entity = re;
+                break;
+            }
+        }
+    }
+
+    const entities_slice = try spawned_entities.toOwnedSlice(allocator);
+    return .{
+        .allocator = allocator,
+        .scene_handle = scene_handle,
+        .entities = entities_slice,
+        .root_entity = root_entity,
+        .named_nodes = named_nodes,
+    };
 }
 
 fn stopModule(raw_app: *anyopaque) void {

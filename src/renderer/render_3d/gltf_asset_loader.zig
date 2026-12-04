@@ -432,11 +432,26 @@ fn loadGltfAsset(ctx: *assets.AssetLoadContext, source: []const u8) anyerror!voi
     scene_owned_by_ctx = true;
 }
 
+/// Optional GPU resource upload/destruction callbacks for `GltfRuntimeBridge`.
+/// When unbound (`null`), `GltfRuntimeBridge` operates in headless bookkeeping mode
+/// with deterministic unique mesh and texture IDs.
+pub const GpuResourceHooks = struct {
+    context: *anyopaque,
+    upload_mesh: *const fn (ctx: *anyopaque, mesh: *const gltf.MeshData) anyerror!u64,
+    destroy_mesh: *const fn (ctx: *anyopaque, mesh_id: u64) void,
+    upload_texture: *const fn (ctx: *anyopaque, texture: *const gltf.GltfTexture, image: ?*const gltf.GltfImage) anyerror!u64,
+    destroy_texture: *const fn (ctx: *anyopaque, tex_id: u64) void,
+};
+
+/// Alias for `GpuResourceHooks`.
+pub const RendererResourceBackend = GpuResourceHooks;
+
 /// Headless-safe runtime bridge mapping glTF `AssetHandle`s to `pbr.MaterialHandle`s,
 /// unique GPU texture IDs, runtime mesh IDs, and `AssetService` GPU residency states,
 /// while reacting to `AssetEvent` hot-reload and unload notifications.
 pub const GltfRuntimeBridge = struct {
     allocator: std.mem.Allocator,
+    gpu_hooks: ?GpuResourceHooks = null,
     material_by_asset: std.AutoHashMapUnmanaged(u64, pbr.MaterialHandle) = .empty,
     asset_by_material: std.AutoHashMapUnmanaged(u64, assets.AssetHandle) = .empty,
     mesh_by_asset: std.AutoHashMapUnmanaged(u64, u64) = .empty,
@@ -465,6 +480,11 @@ pub const GltfRuntimeBridge = struct {
         self.uploaded_scenes.deinit(self.allocator);
     }
 
+    /// Binds or clears optional GPU resource upload/destruction callbacks.
+    pub fn setGpuHooks(self: *GltfRuntimeBridge, hooks: ?GpuResourceHooks) void {
+        self.gpu_hooks = hooks;
+    }
+
     /// Converts a parsed `gltf.GltfMaterial` into a `pbr.StandardMaterial` without
     /// scene-scoped texture bindings (all texture slots remain `0`).
     pub fn toStandardMaterial(gmat: *const gltf.GltfMaterial) pbr.StandardMaterial {
@@ -479,6 +499,17 @@ pub const GltfRuntimeBridge = struct {
         };
     }
 
+    fn resolveSceneImageForTexture(
+        asset_svc: *const assets.AssetService,
+        scene_handle: assets.AssetHandle,
+        gtex: *const gltf.GltfTexture,
+    ) ?*const gltf.GltfImage {
+        const src_idx = gtex.source orelse return null;
+        const gscene = asset_svc.getTyped(gltf.GltfScene, scene_handle) orelse return null;
+        if (src_idx >= gscene.images.len) return null;
+        return &gscene.images[src_idx];
+    }
+
     fn resolveSceneTextureId(
         self: *GltfRuntimeBridge,
         asset_svc: *const assets.AssetService,
@@ -490,7 +521,9 @@ pub const GltfRuntimeBridge = struct {
         var buf: [64]u8 = undefined;
         const label = std.fmt.bufPrint(&buf, "Texture{d}", .{ti}) catch return 0;
         const tex_sub = asset_svc.getSubAsset(sc_h, label) orelse return 0;
-        const tex_id = try self.registerTexture(asset_svc, tex_sub);
+        const gtex = asset_svc.getTyped(gltf.GltfTexture, tex_sub) orelse return error.InvalidAssetHandle;
+        const image_opt = resolveSceneImageForTexture(asset_svc, sc_h, gtex);
+        const tex_id = try self.registerTextureWithImage(asset_svc, tex_sub, image_opt);
         try self.scene_by_asset.put(self.allocator, @bitCast(tex_sub), sc_h);
         return tex_id;
     }
@@ -512,23 +545,38 @@ pub const GltfRuntimeBridge = struct {
         return std_mat;
     }
 
+    fn registerTextureWithImage(
+        self: *GltfRuntimeBridge,
+        asset_svc: *const assets.AssetService,
+        tex_asset_handle: assets.AssetHandle,
+        image_opt: ?*const gltf.GltfImage,
+    ) !u64 {
+        const key: u64 = @bitCast(tex_asset_handle);
+        if (self.texture_by_asset.get(key)) |existing| return existing;
+
+        const gtex = asset_svc.getTyped(gltf.GltfTexture, tex_asset_handle) orelse return error.InvalidAssetHandle;
+        const tex_id: u64 = if (self.gpu_hooks) |hooks|
+            try hooks.upload_texture(hooks.context, gtex, image_opt)
+        else blk: {
+            const id = self.next_texture_id;
+            self.next_texture_id += 1;
+            break :blk id;
+        };
+        errdefer if (self.gpu_hooks) |hooks| hooks.destroy_texture(hooks.context, tex_id);
+
+        try self.texture_by_asset.put(self.allocator, key, tex_id);
+        errdefer _ = self.texture_by_asset.remove(key);
+        try self.asset_by_texture.put(self.allocator, tex_id, tex_asset_handle);
+        return tex_id;
+    }
+
     /// Registers a `gltf.GltfTexture` sub-asset and assigns a unique runtime GPU texture ID.
     pub fn registerTexture(
         self: *GltfRuntimeBridge,
         asset_svc: *const assets.AssetService,
         tex_asset_handle: assets.AssetHandle,
     ) !u64 {
-        const key: u64 = @bitCast(tex_asset_handle);
-        if (self.texture_by_asset.get(key)) |existing| return existing;
-
-        _ = asset_svc.getTyped(gltf.GltfTexture, tex_asset_handle) orelse return error.InvalidAssetHandle;
-        const tex_id = self.next_texture_id;
-        self.next_texture_id += 1;
-
-        try self.texture_by_asset.put(self.allocator, key, tex_id);
-        errdefer _ = self.texture_by_asset.remove(key);
-        try self.asset_by_texture.put(self.allocator, tex_id, tex_asset_handle);
-        return tex_id;
+        return self.registerTextureWithImage(asset_svc, tex_asset_handle, null);
     }
 
     /// Registers a `gltf.GltfMaterial` sub-asset in `mat_reg` with texture bindings
@@ -577,9 +625,15 @@ pub const GltfRuntimeBridge = struct {
         const key: u64 = @bitCast(mesh_asset_handle);
         if (self.mesh_by_asset.get(key)) |existing| return existing;
 
-        _ = asset_svc.getTyped(gltf.MeshData, mesh_asset_handle) orelse return error.InvalidAssetHandle;
-        const mesh_id = self.next_mesh_id;
-        self.next_mesh_id += 1;
+        const gmesh = asset_svc.getTyped(gltf.MeshData, mesh_asset_handle) orelse return error.InvalidAssetHandle;
+        const mesh_id: u64 = if (self.gpu_hooks) |hooks|
+            try hooks.upload_mesh(hooks.context, gmesh)
+        else blk: {
+            const id = self.next_mesh_id;
+            self.next_mesh_id += 1;
+            break :blk id;
+        };
+        errdefer if (self.gpu_hooks) |hooks| hooks.destroy_mesh(hooks.context, mesh_id);
 
         try self.mesh_by_asset.put(self.allocator, key, mesh_id);
         errdefer _ = self.mesh_by_asset.remove(key);
@@ -595,23 +649,87 @@ pub const GltfRuntimeBridge = struct {
         mark_gpu_ready: bool,
     ) !void {
         const gscene = asset_svc.getTyped(gltf.GltfScene, scene_handle) orelse return error.InvalidAssetHandle;
-        try self.uploaded_scenes.put(self.allocator, @bitCast(scene_handle), {});
+        const scene_key: u64 = @bitCast(scene_handle);
+        const was_uploaded = self.uploaded_scenes.contains(scene_key);
+        try self.uploaded_scenes.put(self.allocator, scene_key, {});
+
+        var uploaded_textures: std.ArrayList(assets.AssetHandle) = .empty;
+        defer uploaded_textures.deinit(self.allocator);
+        var uploaded_materials: std.ArrayList(assets.AssetHandle) = .empty;
+        defer uploaded_materials.deinit(self.allocator);
+        var uploaded_meshes: std.ArrayList(assets.AssetHandle) = .empty;
+        defer uploaded_meshes.deinit(self.allocator);
+        var ready_assets: std.ArrayList(assets.AssetHandle) = .empty;
+        defer ready_assets.deinit(self.allocator);
+
+        var failed_sub: ?assets.AssetHandle = null;
+        var succeeded = false;
+        errdefer if (!succeeded) {
+            for (uploaded_meshes.items) |sub_h| {
+                const sub_key: u64 = @bitCast(sub_h);
+                _ = self.scene_by_asset.remove(sub_key);
+                if (self.mesh_by_asset.fetchRemove(sub_key)) |kv| {
+                    _ = self.asset_by_mesh.remove(kv.value);
+                    if (self.gpu_hooks) |hooks| hooks.destroy_mesh(hooks.context, kv.value);
+                }
+                _ = asset_svc.setGpuState(sub_h, .cpu_only);
+            }
+            for (uploaded_materials.items) |sub_h| {
+                const sub_key: u64 = @bitCast(sub_h);
+                _ = self.scene_by_asset.remove(sub_key);
+                if (self.material_by_asset.fetchRemove(sub_key)) |kv| {
+                    _ = self.asset_by_material.remove(@bitCast(kv.value));
+                    _ = mat_reg.remove(kv.value);
+                }
+                _ = asset_svc.setGpuState(sub_h, .cpu_only);
+            }
+            for (uploaded_textures.items) |sub_h| {
+                const sub_key: u64 = @bitCast(sub_h);
+                _ = self.scene_by_asset.remove(sub_key);
+                if (self.texture_by_asset.fetchRemove(sub_key)) |kv| {
+                    _ = self.asset_by_texture.remove(kv.value);
+                    if (self.gpu_hooks) |hooks| hooks.destroy_texture(hooks.context, kv.value);
+                }
+                _ = asset_svc.setGpuState(sub_h, .cpu_only);
+            }
+            if (!was_uploaded) {
+                _ = self.uploaded_scenes.remove(scene_key);
+            }
+            if (mark_gpu_ready) {
+                if (failed_sub) |fs| _ = asset_svc.setGpuState(fs, .gpu_failed);
+                _ = asset_svc.setGpuState(scene_handle, .gpu_failed);
+            }
+        };
 
         var buf: [64]u8 = undefined;
-        for (0..gscene.textures.len) |ti| {
+        for (gscene.textures, 0..) |gtex, ti| {
             const label = std.fmt.bufPrint(&buf, "Texture{d}", .{ti}) catch continue;
             if (asset_svc.getSubAsset(scene_handle, label)) |tex_sub| {
-                _ = try self.registerTexture(asset_svc, tex_sub);
-                try self.scene_by_asset.put(self.allocator, @bitCast(tex_sub), scene_handle);
-                if (mark_gpu_ready) _ = asset_svc.setGpuState(tex_sub, .gpu_ready);
+                const tex_key: u64 = @bitCast(tex_sub);
+                const already_tracked = self.texture_by_asset.contains(tex_key);
+                const image_opt: ?*const gltf.GltfImage = if (gtex.source) |src_i|
+                    if (src_i < gscene.images.len) &gscene.images[src_i] else null
+                else
+                    null;
+                failed_sub = tex_sub;
+                _ = try self.registerTextureWithImage(asset_svc, tex_sub, image_opt);
+                if (!already_tracked) try uploaded_textures.append(self.allocator, tex_sub);
+                try self.scene_by_asset.put(self.allocator, tex_key, scene_handle);
+                try ready_assets.append(self.allocator, tex_sub);
+                failed_sub = null;
             }
         }
 
         for (0..gscene.materials.len) |mi| {
             const label = std.fmt.bufPrint(&buf, "Material{d}", .{mi}) catch continue;
             if (asset_svc.getSubAsset(scene_handle, label)) |mat_sub| {
+                const mat_key: u64 = @bitCast(mat_sub);
+                const already_tracked = self.material_by_asset.contains(mat_key);
+                failed_sub = mat_sub;
                 _ = try self.registerMaterialForScene(asset_svc, mat_reg, scene_handle, mat_sub);
-                if (mark_gpu_ready) _ = asset_svc.setGpuState(mat_sub, .gpu_ready);
+                if (!already_tracked) try uploaded_materials.append(self.allocator, mat_sub);
+                try ready_assets.append(self.allocator, mat_sub);
+                failed_sub = null;
             }
         }
 
@@ -619,20 +737,31 @@ pub const GltfRuntimeBridge = struct {
             for (0..mesh.primitives.len) |pi| {
                 const label = std.fmt.bufPrint(&buf, "Mesh{d}/Primitive{d}", .{ mi, pi }) catch continue;
                 if (asset_svc.getSubAsset(scene_handle, label)) |mesh_sub| {
+                    const mesh_key: u64 = @bitCast(mesh_sub);
+                    const already_tracked = self.mesh_by_asset.contains(mesh_key);
+                    failed_sub = mesh_sub;
                     _ = try self.registerMesh(asset_svc, mesh_sub);
-                    try self.scene_by_asset.put(self.allocator, @bitCast(mesh_sub), scene_handle);
-                    if (mark_gpu_ready) _ = asset_svc.setGpuState(mesh_sub, .gpu_ready);
+                    if (!already_tracked) try uploaded_meshes.append(self.allocator, mesh_sub);
+                    try self.scene_by_asset.put(self.allocator, mesh_key, scene_handle);
+                    try ready_assets.append(self.allocator, mesh_sub);
+                    failed_sub = null;
                 }
             }
         }
 
         if (mark_gpu_ready) {
+            for (ready_assets.items) |sub_h| {
+                _ = asset_svc.setGpuState(sub_h, .gpu_ready);
+            }
             _ = asset_svc.setGpuState(scene_handle, .gpu_ready);
         }
+        succeeded = true;
     }
 
     /// Registers all textures, materials, and mesh primitives of `scene_handle` with
-    /// unique GPU IDs, populates `mat_reg`, and marks the scene and its sub-assets `.gpu_ready`.
+    /// GPU resource handles (via `gpu_hooks` when bound, or deterministic IDs headlessly),
+    /// populates `mat_reg`, and marks the scene and its sub-assets `.gpu_ready` only after
+    /// all uploads succeed (rolling back and marking `.gpu_failed` on error).
     pub fn uploadScene(
         self: *GltfRuntimeBridge,
         asset_svc: *assets.AssetService,
@@ -642,8 +771,9 @@ pub const GltfRuntimeBridge = struct {
         try self.registerSceneResources(asset_svc, mat_reg, scene_handle, true);
     }
 
-    /// Releases all runtime materials, meshes, and textures associated with `scene_handle`
-    /// and resets live sub-assets back to `.cpu_only`.
+    /// Releases all runtime materials, meshes, and textures associated with `scene_handle`,
+    /// invoking `gpu_hooks` destruction callbacks when bound and resetting live sub-assets
+    /// back to `.cpu_only`.
     pub fn releaseScene(
         self: *GltfRuntimeBridge,
         asset_svc: *assets.AssetService,
@@ -675,9 +805,11 @@ pub const GltfRuntimeBridge = struct {
             }
             if (self.mesh_by_asset.fetchRemove(sub_key)) |kv| {
                 _ = self.asset_by_mesh.remove(kv.value);
+                if (self.gpu_hooks) |hooks| hooks.destroy_mesh(hooks.context, kv.value);
             }
             if (self.texture_by_asset.fetchRemove(sub_key)) |kv| {
                 _ = self.asset_by_texture.remove(kv.value);
+                if (self.gpu_hooks) |hooks| hooks.destroy_texture(hooks.context, kv.value);
             }
         }
     }
@@ -721,8 +853,9 @@ pub const GltfRuntimeBridge = struct {
         return asset_svc.getGpuState(handle) == .gpu_ready;
     }
 
-    /// Processes asset lifecycle events, updating or removing tracked materials/meshes/textures
-    /// and resetting GPU residency to `.cpu_only` when an asset is modified or invalidated.
+    /// Processes asset lifecycle events, updating or removing tracked materials/meshes/textures,
+    /// invoking `gpu_hooks` destruction callbacks when bound, and resetting GPU residency to `.cpu_only`
+    /// when an asset is modified or invalidated.
     pub fn processEvents(
         self: *GltfRuntimeBridge,
         asset_svc: *assets.AssetService,
@@ -742,12 +875,29 @@ pub const GltfRuntimeBridge = struct {
                             } else |_| {}
                         }
                         self.reloaded_count += 1;
-                    } else if (self.mesh_by_asset.contains(key) or self.texture_by_asset.contains(key)) {
+                    } else if (self.mesh_by_asset.get(key)) |mesh_id| {
+                        if (self.gpu_hooks) |hooks| {
+                            _ = self.mesh_by_asset.remove(key);
+                            _ = self.asset_by_mesh.remove(mesh_id);
+                            hooks.destroy_mesh(hooks.context, mesh_id);
+                        }
+                        _ = asset_svc.setGpuState(ev.handle, .cpu_only);
+                        self.reloaded_count += 1;
+                    } else if (self.texture_by_asset.get(key)) |tex_id| {
+                        if (self.gpu_hooks) |hooks| {
+                            _ = self.texture_by_asset.remove(key);
+                            _ = self.asset_by_texture.remove(tex_id);
+                            hooks.destroy_texture(hooks.context, tex_id);
+                        }
                         _ = asset_svc.setGpuState(ev.handle, .cpu_only);
                         self.reloaded_count += 1;
                     } else if (self.uploaded_scenes.contains(key)) {
-                        _ = asset_svc.setGpuState(ev.handle, .cpu_only);
-                        self.registerSceneResources(asset_svc, mat_reg, ev.handle, false) catch {};
+                        if (self.gpu_hooks != null) {
+                            self.releaseScene(asset_svc, mat_reg, ev.handle);
+                        } else {
+                            _ = asset_svc.setGpuState(ev.handle, .cpu_only);
+                            self.registerSceneResources(asset_svc, mat_reg, ev.handle, false) catch {};
+                        }
                         self.reloaded_count += 1;
                     }
                 },
@@ -759,11 +909,14 @@ pub const GltfRuntimeBridge = struct {
                         self.removed_count += 1;
                     } else if (self.mesh_by_asset.fetchRemove(key)) |kv| {
                         _ = self.asset_by_mesh.remove(kv.value);
+                        if (self.gpu_hooks) |hooks| hooks.destroy_mesh(hooks.context, kv.value);
                         self.removed_count += 1;
                     } else if (self.texture_by_asset.fetchRemove(key)) |kv| {
                         _ = self.asset_by_texture.remove(kv.value);
+                        if (self.gpu_hooks) |hooks| hooks.destroy_texture(hooks.context, kv.value);
                         self.removed_count += 1;
-                    } else if (self.uploaded_scenes.remove(key)) {
+                    } else if (self.uploaded_scenes.contains(key)) {
+                        self.releaseScene(asset_svc, mat_reg, ev.handle);
                         self.removed_count += 1;
                     }
                 },

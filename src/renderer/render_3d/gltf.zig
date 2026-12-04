@@ -999,6 +999,40 @@ fn loadGltfSceneInternal(
             }
             nodes[ni] = node;
         }
+        // Validate node.children indices and detect cycles using iterative 3-color DFS.
+        if (nodes.len > 0) {
+            const visit_state = try allocator.alloc(u8, nodes.len);
+            defer allocator.free(visit_state);
+            @memset(visit_state, 0);
+
+            const DfsFrame = struct { node: usize, child_pos: usize };
+            var stack: std.ArrayList(DfsFrame) = .empty;
+            defer stack.deinit(allocator);
+
+            for (0..nodes.len) |start| {
+                if (visit_state[start] != 0) continue;
+                visit_state[start] = 1;
+                try stack.append(allocator, .{ .node = start, .child_pos = 0 });
+
+                while (stack.items.len > 0) {
+                    const top = &stack.items[stack.items.len - 1];
+                    const children = nodes[top.node].children;
+                    if (top.child_pos < children.len) {
+                        const child_idx = children[top.child_pos];
+                        top.child_pos += 1;
+                        if (child_idx >= nodes.len) return error.InvalidGltf;
+                        if (visit_state[child_idx] == 1) return error.InvalidGltf;
+                        if (visit_state[child_idx] == 0) {
+                            visit_state[child_idx] = 1;
+                            try stack.append(allocator, .{ .node = child_idx, .child_pos = 0 });
+                        }
+                    } else {
+                        visit_state[top.node] = 2;
+                        _ = stack.pop();
+                    }
+                }
+            }
+        }
     }
 
     // 7. Scenes
@@ -1047,9 +1081,16 @@ fn loadGltfSceneInternal(
                 for (j_arr, 0..) |jv, ji| jts[ji] = try jsonUsize(jv);
                 skin.joints = jts;
             }
+            if (skin.skeleton_root) |sr| {
+                if (sr >= scene.nodes.len) return error.InvalidGltf;
+            }
+            for (skin.joints) |joint| {
+                if (joint >= scene.nodes.len) return error.InvalidGltf;
+            }
             if (sk_obj.get("inverseBindMatrices")) |ibm_val| {
                 const ibm_view = try resolveAccessorView(accessors, buffer_views, resolved_buffers.items, try jsonUsize(ibm_val));
                 if (!std.mem.eql(u8, ibm_view.type_str, "MAT4") or ibm_view.component_type != 5126) return error.InvalidGltf;
+                if (ibm_view.count != skin.joints.len) return error.InvalidGltf;
                 const mats = try allocator.alloc([16]f32, ibm_view.count);
                 errdefer allocator.free(mats);
                 for (0..ibm_view.count) |mi| {
@@ -1103,7 +1144,10 @@ fn loadGltfSceneInternal(
                     const times = try allocator.alloc(f32, in_view.count);
                     errdefer allocator.free(times);
                     for (0..in_view.count) |ti| {
-                        times[ti] = readF32(in_view.bytes, in_view.offset + ti * in_view.stride);
+                        const t = readF32(in_view.bytes, in_view.offset + ti * in_view.stride);
+                        if (!std.math.isFinite(t)) return error.InvalidGltf;
+                        if (ti > 0 and t < times[ti - 1]) return error.InvalidGltf;
+                        times[ti] = t;
                     }
 
                     const total_vals = std.math.mul(usize, out_view.count, out_comps) catch return error.InvalidGltf;
@@ -1144,8 +1188,13 @@ fn loadGltfSceneInternal(
                 for (c_items, 0..) |ch_val, ci| {
                     const ch_obj = try jsonObject(ch_val);
                     const sampler_idx = try jsonUsize(ch_obj.get("sampler") orelse return error.InvalidGltf);
+                    if (sampler_idx >= anim.samplers.len) return error.InvalidGltf;
                     const target_obj = try jsonObject(ch_obj.get("target") orelse return error.InvalidGltf);
-                    const target_node: ?usize = if (target_obj.get("node")) |nv| try jsonUsize(nv) else null;
+                    const target_node: ?usize = if (target_obj.get("node")) |nv| blk: {
+                        const tn = try jsonUsize(nv);
+                        if (tn >= scene.nodes.len) return error.InvalidGltf;
+                        break :blk tn;
+                    } else null;
                     const path_str = try jsonString(target_obj.get("path") orelse return error.InvalidGltf);
                     const path: GltfAnimationPath = if (std.mem.eql(u8, path_str, "translation"))
                         .translation

@@ -104,6 +104,33 @@ pub const LoaderRegistry = struct {
     }
 };
 
+/// Mapping from a temporary staged sub-asset handle to its committed `AssetHandle`.
+pub const HandleRemapEntry = struct {
+    staged: AssetHandle,
+    committed: AssetHandle,
+};
+
+/// Lookup table passed to `AssetLoadContext.on_commit_remap` during commit so loaders
+/// can patch temporary sub-asset handles stored inside typed payloads.
+pub const HandleRemapTable = struct {
+    entries: []const HandleRemapEntry,
+
+    /// Returns the committed `AssetHandle` for `staged_handle`, or `staged_handle` if not found.
+    pub fn remap(self: HandleRemapTable, staged_handle: AssetHandle) AssetHandle {
+        for (self.entries) |entry| {
+            if (std.meta.eql(entry.staged, staged_handle)) return entry.committed;
+        }
+        return staged_handle;
+    }
+};
+
+/// Callback invoked during commit after all staged sub-assets have been assigned final handles.
+pub const OnCommitRemapFn = *const fn (
+    user_data: ?*anyopaque,
+    primary_typed_value: ?*anyopaque,
+    remap_table: HandleRemapTable,
+) void;
+
 /// Context passed to `AssetLoaderVTable.load`, providing dependency loading, sub-asset
 /// staging, import settings lookup, diagnostics, and transactional rollback on failure.
 pub const AssetLoadContext = struct {
@@ -144,6 +171,8 @@ pub const AssetLoadContext = struct {
     primary_typed_name: ?[]const u8 = null,
     primary_typed_decode: ?*const fn (std.mem.Allocator, []const u8) anyerror!*anyopaque = null,
     primary_typed_destroy: ?*const fn (std.mem.Allocator, *anyopaque) void = null,
+    on_commit_remap: ?OnCommitRemapFn = null,
+    on_commit_user_data: ?*anyopaque = null,
 
     staged_dependencies: std.ArrayList(AssetHandle) = .empty,
     staged_sub_assets: std.ArrayList(AssetHandle) = .empty,
@@ -330,6 +359,13 @@ pub const AssetLoadContext = struct {
 
         self.primary_kind = kind_copy;
         self.primary_bytes = bytes_copy;
+    }
+
+    /// Registers a callback invoked during commit to remap temporary staged sub-asset handles
+    /// stored in the primary typed payload to their final committed `AssetHandle`s.
+    pub fn setOnCommitRemap(self: *AssetLoadContext, callback: OnCommitRemapFn, user_data: ?*anyopaque) void {
+        self.on_commit_remap = callback;
+        self.on_commit_user_data = user_data;
     }
 
     /// Returns the typed import settings passed to `loadWithSettings`, or `null` if absent/mismatched.

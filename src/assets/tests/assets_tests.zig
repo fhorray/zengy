@@ -1164,3 +1164,321 @@ test "P2: normalizeUri, budgeted hot reload, and droppedEvents counter" {
     try testing.expectEqual(@as(u64, 0), svc.droppedEvents());
 }
 
+test "Audit2 P0-01 & P1-01: swapReloadedLoaderContext survives assets reallocation and runs on_commit_remap" {
+    const Model = struct {
+        first_mesh: assets.AssetHandle,
+        last_mesh: assets.AssetHandle,
+    };
+    const RemapHelper = struct {
+        fn remap(_: ?*anyopaque, raw_primary: ?*anyopaque, table: assets.loader.HandleRemapTable) void {
+            const m: *Model = @ptrCast(@alignCast(raw_primary.?));
+            m.first_mesh = table.remap(m.first_mesh);
+            m.last_mesh = table.remap(m.last_mesh);
+        }
+    };
+    const BigSubLoader = struct {
+        fn load(ctx: *assets.AssetLoadContext, source: []const u8) !void {
+            const count = try std.fmt.parseInt(usize, source, 10);
+            var first: assets.AssetHandle = .{ .index = 0, .generation = 0 };
+            var last: assets.AssetHandle = .{ .index = 0, .generation = 0 };
+            var i: usize = 0;
+            while (i < count) : (i += 1) {
+                const label = try std.fmt.allocPrint(ctx.temp_allocator, "Mesh{d}", .{i});
+                const h = try ctx.addSubAsset(label, "mesh/raw", label);
+                if (i == 0) first = h;
+                last = h;
+            }
+            try ctx.setPrimaryTyped(Model, "scene/model", .{ .first_mesh = first, .last_mesh = last });
+            ctx.setOnCommitRemap(RemapHelper.remap, null);
+        }
+    };
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("big.scn", "2");
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    const vtable = assets.AssetLoaderVTable{ .load = BigSubLoader.load };
+    try svc.registerLoader(.{ .id = "scn", .extension = ".scn", .vtable = &vtable });
+
+    const h = try svc.loadUri("memory://big.scn");
+    const m1 = svc.getTyped(Model, h).?;
+    try testing.expectEqualStrings("Mesh0", svc.getBytes(m1.first_mesh).?);
+    try testing.expectEqualStrings("Mesh1", svc.getBytes(m1.last_mesh).?);
+
+    // Reload with 64 sub-assets so `self.assets.ensureUnusedCapacity` reallocates `assets.items`
+    try mem_src.put("big.scn", "64");
+    try svc.reloadUri("memory://big.scn");
+
+    const m2 = svc.getTyped(Model, h).?;
+    try testing.expectEqualStrings("Mesh0", svc.getBytes(m2.first_mesh).?);
+    try testing.expectEqualStrings("Mesh63", svc.getBytes(m2.last_mesh).?);
+    try testing.expectEqual(svc.getSubAsset(h, "Mesh63").?, m2.last_mesh);
+}
+
+test "Audit2 P0-02: OOM during commit with 120+ staged sub-assets has zero leaks and zero free_indices panic" {
+    const ManySubLoader = struct {
+        fn load(ctx: *assets.AssetLoadContext, _: []const u8) !void {
+            var i: usize = 0;
+            while (i < 128) : (i += 1) {
+                const label = try std.fmt.allocPrint(ctx.temp_allocator, "Sub{d}", .{i});
+                _ = try ctx.addSubAsset(label, "sub/raw", label);
+            }
+            try ctx.setPrimaryBytes("scene/many", "ok");
+        }
+    };
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("many.scn", "go");
+
+    // Measure total allocations in a clean run, then fail near the commit phase
+    var probe_svc = assets.AssetService.init(testing.allocator);
+    try probe_svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    const vtable = assets.AssetLoaderVTable{ .load = ManySubLoader.load };
+    try probe_svc.registerLoader(.{ .id = "scn", .extension = ".scn", .vtable = &vtable });
+    _ = try probe_svc.loadUri("memory://many.scn");
+    probe_svc.deinit();
+
+    // Test OOM at commit-phase allocation indices (every 5th index across the full range)
+    var fail_index: usize = 0;
+    while (fail_index < 600) : (fail_index += 5) {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        const alloc = failing.allocator();
+
+        var svc = assets.AssetService.init(alloc);
+        defer svc.deinit();
+        svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0)) catch continue;
+        svc.registerLoader(.{ .id = "scn", .extension = ".scn", .vtable = &vtable }) catch continue;
+
+        if (svc.loadUri("memory://many.scn")) |h| {
+            try testing.expectEqualStrings("ok", svc.getBytes(h).?);
+            _ = svc.forceUnload(h);
+            svc.collectGarbage();
+        } else |_| {
+            try testing.expect(!svc.uri_to_index.contains("memory://many.scn"));
+            try testing.expect(!svc.uri_to_index.contains("memory://many.scn#Sub0"));
+        }
+    }
+}
+
+test "Audit2 P0-03: FailingAllocator failing registerSourceTaskWaiter after submitOwned has zero double-free" {
+    const Loader = struct {
+        fn load(ctx: *assets.AssetLoadContext, source: []const u8) !void {
+            try ctx.setPrimaryBytes("async/p003", source);
+        }
+    };
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("p003.scn", "data");
+
+    const vtable = assets.AssetLoaderVTable{ .load = Loader.load };
+
+    var fail_index: usize = 0;
+    while (fail_index < 30) : (fail_index += 1) {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        const alloc = failing.allocator();
+
+        var svc = assets.AssetService.init(alloc);
+        defer svc.deinit();
+        // Separate owners for source (501) and loader (502) to exercise registerSourceTaskWaiter
+        svc.registerSource(mem_src.descriptor("mem", "memory", 100, 501)) catch continue;
+        svc.registerLoader(.{ .id = "scn", .extension = ".scn", .owner_id = 502, .vtable = &vtable }) catch continue;
+
+        var pool = engine.TaskPool.init(testing.allocator, testing.io, .{}) catch continue;
+        defer pool.deinit();
+
+        if (svc.requestLoad(&pool, "memory://p003.scn")) |req_val| {
+            var req = req_val;
+            _ = pool.runOne() catch {};
+            _ = req.complete() catch {};
+            req.deinit();
+        } else |_| {}
+    }
+}
+
+test "Audit2 P0-04: unregisterLoadersByOwner destroys unconsumed async PreparedLoad before unload" {
+    const State = struct {
+        var unloaded: bool = false;
+        var destroyed_count: usize = 0;
+    };
+    State.unloaded = false;
+    State.destroyed_count = 0;
+
+    const PluginPayload = struct {
+        buf: []u8,
+        pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
+            // Assert plugin is still loaded when destroy runs!
+            std.debug.assert(!State.unloaded);
+            State.destroyed_count += 1;
+            allocator.free(self.buf);
+        }
+    };
+    const PluginLoader = struct {
+        fn load(ctx: *assets.AssetLoadContext, source: []const u8) !void {
+            const copy = try ctx.allocator.dupe(u8, source);
+            errdefer ctx.allocator.free(copy);
+            try ctx.setPrimaryTyped(PluginPayload, "plugin/typed", .{ .buf = copy });
+        }
+    };
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("plugin.plug", "hello-plugin");
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    const vtable = assets.AssetLoaderVTable{ .load = PluginLoader.load };
+    try svc.registerLoader(.{ .id = "plug", .extension = ".plug", .owner_id = 777, .vtable = &vtable });
+
+    var pool = try engine.TaskPool.init(testing.allocator, testing.io, .{});
+    defer pool.deinit();
+
+    var req = try svc.requestLoad(&pool, "memory://plugin.plug");
+    defer req.deinit();
+
+    // Worker completes PreparedLoad BEFORE unregisterLoadersByOwner runs
+    try testing.expect(try pool.runOne());
+    try testing.expectEqual(assets.AssetRequestState.ready, req.state());
+
+    // Unload plugin BEFORE req.complete() / req.deinit()
+    try testing.expectEqual(@as(usize, 1), svc.unregisterLoadersByOwner(777));
+    State.unloaded = true;
+
+    // Payload must already have been destroyed while plugin was still loaded
+    try testing.expectEqual(@as(usize, 1), State.destroyed_count);
+    try testing.expectEqual(assets.AssetRequestState.cancelled, req.state());
+    try testing.expectError(error.Canceled, req.complete());
+}
+
+test "Audit2 P0-05 & P1-07: loadWithOwnedSettings cleans up owner-bound settings callbacks on unregisterLoadersByOwner" {
+    const State = struct {
+        var destroyed: bool = false;
+    };
+    State.destroyed = false;
+
+    const PtrSettings = struct {
+        label: []const u8,
+    };
+    const SettingsAdapter = struct {
+        fn clone(allocator: std.mem.Allocator, src: *const anyopaque) !*anyopaque {
+            const s: *const PtrSettings = @ptrCast(@alignCast(src));
+            const copy = try allocator.create(PtrSettings);
+            errdefer allocator.destroy(copy);
+            copy.* = .{ .label = try allocator.dupe(u8, s.label) };
+            return @ptrCast(copy);
+        }
+        fn destroy(allocator: std.mem.Allocator, ptr: *anyopaque) void {
+            State.destroyed = true;
+            const s: *PtrSettings = @ptrCast(@alignCast(ptr));
+            allocator.free(s.label);
+            allocator.destroy(s);
+        }
+    };
+    const OutData = struct { len: usize };
+    const Loader = struct {
+        fn load(ctx: *assets.AssetLoadContext, _: []const u8) !void {
+            const s = ctx.getImportSettings(PtrSettings).?;
+            try ctx.setPrimaryTyped(OutData, "owned/out", .{ .len = s.label.len });
+        }
+    };
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("cfg.set", "x");
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    const vtable = assets.AssetLoaderVTable{ .load = Loader.load };
+    try svc.registerLoader(.{ .id = "set", .extension = ".set", .owner_id = 888, .vtable = &vtable });
+
+    const h = try svc.loadWithOwnedSettings(
+        OutData,
+        "memory://cfg.set",
+        PtrSettings{ .label = "custom" },
+        12345,
+        888,
+        SettingsAdapter.clone,
+        SettingsAdapter.destroy,
+    );
+    try testing.expectEqual(@as(usize, 6), h.get(&svc).?.len);
+    try testing.expect(!State.destroyed);
+
+    _ = svc.unregisterLoadersByOwner(888);
+    try testing.expect(State.destroyed);
+}
+
+test "Audit2 P1-04 & P1-05: cookAsset rejects uncodec'd typed assets and invalid dependencies" {
+    const RawImp = struct {
+        fn importFn(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {
+            return .{ .kind = try allocator.dupe(u8, "raw"), .bytes = try allocator.dupe(u8, raw) };
+        }
+    };
+    const Uncodec = struct { val: u32 };
+    const UncodecLoader = struct {
+        fn load(ctx: *assets.AssetLoadContext, _: []const u8) !void {
+            try ctx.setPrimaryTyped(Uncodec, "typed/uncodec", .{ .val = 99 });
+        }
+    };
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("u.unc", "x");
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    try svc.registerImporter(.{ .id = "raw", .extension = ".raw", .import_fn = RawImp.importFn });
+    const vtable = assets.AssetLoaderVTable{ .load = UncodecLoader.load };
+    try svc.registerLoader(.{ .id = "unc", .extension = ".unc", .vtable = &vtable });
+
+    // P1-04: typed asset without registered AssetCodec must fail with AssetCodecNotFound
+    const typed_h = try svc.loadUri("memory://u.unc");
+    try testing.expectError(error.AssetCodecNotFound, svc.cookAsset(testing.allocator, typed_h));
+
+    // P1-05: asset with unloaded/dead dependency must fail with InvalidCookedDependency
+    const dep = try svc.loadFromBytes("memory://dep.raw", "d");
+    const main_h = try svc.loadFromBytes("memory://main.raw", "m");
+    try svc.addDependency(main_h, dep);
+    try testing.expect(try svc.unload(dep));
+    try testing.expectError(error.InvalidCookedDependency, svc.cookAsset(testing.allocator, main_h));
+}
+
+test "Audit2 P1-08: async requestLoad preserves source_last_modified for pollHotReload" {
+    const Loader = struct {
+        fn load(ctx: *assets.AssetLoadContext, source: []const u8) !void {
+            try ctx.setPrimaryBytes("async/hot", source);
+        }
+    };
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("hot.scn", "v1");
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    const vtable = assets.AssetLoaderVTable{ .load = Loader.load };
+    try svc.registerLoader(.{ .id = "scn", .extension = ".scn", .vtable = &vtable });
+
+    var pool = try engine.TaskPool.init(testing.allocator, testing.io, .{});
+    defer pool.deinit();
+
+    var req = try svc.requestLoad(&pool, "memory://hot.scn");
+    defer req.deinit();
+    try testing.expect(try pool.runOne());
+    const h = (try req.complete()).?;
+    try testing.expectEqualStrings("v1", svc.getBytes(h).?);
+
+    // Update source in MemoryAssetSource (bumps mtime) and verify pollHotReload detects it
+    try mem_src.put("hot.scn", "v2");
+    try testing.expectEqual(@as(usize, 1), try svc.pollHotReload());
+    try testing.expectEqualStrings("v2", svc.getBytes(h).?);
+}
+
+
