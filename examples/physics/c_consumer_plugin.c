@@ -1,6 +1,6 @@
 /**
  * @file c_consumer_plugin.c
- * @brief C11 dynamic gameplay plugin consuming physics via `engine.physics.c_api/1`.
+ * @brief C11 dynamic gameplay plugin consuming physics via `engine.physics.c_api/2`.
  *
  * Resolves `ZengyPhysicsApi` in `start()`, issues a downward raycast and a sphere
  * overlap query, applies an upward impulse to the raycast hit entity, and posts

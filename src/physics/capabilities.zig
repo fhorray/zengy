@@ -1,5 +1,8 @@
 //! Capability negotiation and explicit error taxonomy for physics backends.
 
+const std = @import("std");
+const builtin = @import("builtin");
+
 /// Bitset describing optional and core features supported by an active physics backend.
 pub const BackendCapabilities = packed struct(u64) {
     /// Rigid body creation, simulation stepping, and pose synchronization.
@@ -124,4 +127,56 @@ pub const PhysicsError = error{
     BufferTooSmall,
     /// The underlying backend returned an internal failure.
     BackendFailed,
+};
+
+/// Heap-allocated reference-counted liveness token shared between a physics backend
+/// and dependent extensions (e.g., character controllers) so extensions can safely check
+/// backend liveness even after the backend has been removed and freed.
+pub const ValidityToken = struct {
+    alive: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
+    ref_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(1),
+    allocator: std.mem.Allocator,
+
+    fn defaultAllocator() std.mem.Allocator {
+        return if (builtin.link_libc) std.heap.c_allocator else std.heap.page_allocator;
+    }
+
+    /// Allocates a new `ValidityToken` with `alive = true` and `ref_count = 1`.
+    pub fn create() std.mem.Allocator.Error!*ValidityToken {
+        return createWithAllocator(defaultAllocator());
+    }
+
+    /// Allocates a new `ValidityToken` using the provided `allocator`.
+    pub fn createWithAllocator(allocator: std.mem.Allocator) std.mem.Allocator.Error!*ValidityToken {
+        const tok = try allocator.create(ValidityToken);
+        tok.* = .{
+            .alive = std.atomic.Value(bool).init(true),
+            .ref_count = std.atomic.Value(u32).init(1),
+            .allocator = allocator,
+        };
+        return tok;
+    }
+
+    /// Increments the reference count.
+    pub fn retain(self: *ValidityToken) void {
+        _ = self.ref_count.fetchAdd(1, .monotonic);
+    }
+
+    /// Decrements the reference count and frees the token when it reaches zero.
+    pub fn release(self: *ValidityToken) void {
+        if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
+            const alloc = self.allocator;
+            alloc.destroy(self);
+        }
+    }
+
+    /// Marks the token as no longer alive.
+    pub fn invalidate(self: *ValidityToken) void {
+        self.alive.store(false, .release);
+    }
+
+    /// Returns `true` if the token has not been invalidated.
+    pub fn isAlive(self: *const ValidityToken) bool {
+        return self.alive.load(.acquire);
+    }
 };

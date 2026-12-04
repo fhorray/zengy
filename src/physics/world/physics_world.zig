@@ -71,7 +71,7 @@ pub const PhysicsService = struct {
     backend: ?interface.BackendInstance = null,
     /// C-ABI attachment point for dynamically loaded backend plugins. Bound to `self` via `bindSlot()`.
     slot: cabi.Slot = .{},
-    /// C-ABI consumer API exposed as `engine.physics.c_api/1`. Bound to `self` via `bindCApi()`.
+    /// C-ABI consumer API exposed as `engine.physics.c_api/2`. Bound to `self` via `bindCApi()`.
     c_api: cabi.ZengyPhysicsApi = .{},
     step_count: u64 = 0,
     active_step_count: u64 = 0,
@@ -114,8 +114,10 @@ pub const PhysicsService = struct {
     failed_entities: std.AutoHashMapUnmanaged(engine.EntityHandle, FailedEntityRecord) = .empty,
     /// Entities whose `createJoint` failed in the current epoch.
     failed_joints: std.AutoHashMapUnmanaged(engine.EntityHandle, FailedEntityRecord) = .empty,
-    /// Entities whose transactional collider rebuild failed and should be retried on subsequent ticks.
+    /// Entities whose transactional collider rebuild or update failed and should be retried on subsequent ticks.
     pending_collider_retries: std.AutoHashMapUnmanaged(engine.EntityHandle, void) = .empty,
+    /// Entities whose joint update failed and should be retried on subsequent ticks.
+    pending_joint_retries: std.AutoHashMapUnmanaged(engine.EntityHandle, void) = .empty,
     /// Last velocity pulled from the solver so gameplay `Velocity` edits can be detected.
     last_solver_velocity: std.AutoHashMapUnmanaged(engine.EntityHandle, components.Velocity) = .empty,
     /// Continuous per-tick forces applied across every substep in `step(dt)`.
@@ -247,6 +249,7 @@ pub const PhysicsService = struct {
         self.failed_entities.deinit(self.allocator);
         self.failed_joints.deinit(self.allocator);
         self.pending_collider_retries.deinit(self.allocator);
+        self.pending_joint_retries.deinit(self.allocator);
         self.last_solver_velocity.deinit(self.allocator);
         self.pending_forces.deinit(self.allocator);
         self.pending_torques.deinit(self.allocator);
@@ -298,6 +301,7 @@ pub const PhysicsService = struct {
         self.collider_generations.clearRetainingCapacity();
         self.failed_entities.clearRetainingCapacity();
         self.pending_collider_retries.clearRetainingCapacity();
+        self.pending_joint_retries.clearRetainingCapacity();
         self.last_solver_velocity.clearRetainingCapacity();
         self.pending_forces.clearRetainingCapacity();
         self.pending_torques.clearRetainingCapacity();
@@ -762,6 +766,19 @@ pub const PhysicsService = struct {
         if (desc.initial_collider) |ic| try self.validateShapeIfAsset(ic.shape);
         if (self.entity_to_body.contains(desc.entity)) return error.BodyAlreadyExists;
 
+        try self.live_bodies.ensureUnusedCapacity(self.allocator, 1);
+        try self.entity_to_body.ensureUnusedCapacity(self.allocator, 1);
+        try self.body_generations.ensureUnusedCapacity(self.allocator, 1);
+        if (desc.initial_collider) |ic| {
+            switch (ic.shape) {
+                .asset => {
+                    self.shape_ref_counts.ensureUnusedCapacity(self.allocator, 1) catch return error.BackendFailed;
+                    try self.body_shape_assets.ensureUnusedCapacity(self.allocator, 1);
+                },
+                else => {},
+            }
+        }
+
         const id = try self.createBackendBody(desc);
         if (id == 0 or id == components.PhysicsBodyHandle.failed_id or self.live_bodies.contains(id)) {
             if (id != 0 and id != components.PhysicsBodyHandle.failed_id and !self.live_bodies.contains(id)) {
@@ -771,21 +788,16 @@ pub const PhysicsService = struct {
         }
         errdefer self.destroyBackendBody(id);
 
-        try self.live_bodies.put(self.allocator, id, desc.entity);
-        errdefer _ = self.live_bodies.remove(id);
-
-        try self.entity_to_body.put(self.allocator, desc.entity, id);
-        errdefer _ = self.entity_to_body.remove(desc.entity);
-
+        self.live_bodies.putAssumeCapacity(id, desc.entity);
+        self.entity_to_body.putAssumeCapacity(desc.entity, id);
         const gen = self.body_generations.get(id) orelse 0;
-        try self.body_generations.put(self.allocator, id, gen);
+        self.body_generations.putAssumeCapacity(id, gen);
 
         if (desc.initial_collider) |ic| {
             switch (ic.shape) {
                 .asset => |h| {
                     try self.retainShapeAsset(h.id);
-                    errdefer self.releaseShapeAsset(h.id);
-                    try self.body_shape_assets.put(self.allocator, id, h.id);
+                    self.body_shape_assets.putAssumeCapacity(id, h.id);
                 },
                 else => {},
             }
@@ -806,6 +818,19 @@ pub const PhysicsService = struct {
         if (desc.initial_collider) |ic| try self.validateShapeIfAsset(ic.shape);
         if (!self.live_bodies.contains(old_body_id)) return error.InvalidBodyHandle;
 
+        try self.live_bodies.ensureUnusedCapacity(self.allocator, 1);
+        try self.body_generations.ensureUnusedCapacity(self.allocator, 1);
+        try self.entity_to_body.ensureUnusedCapacity(self.allocator, 1);
+        if (desc.initial_collider) |ic| {
+            switch (ic.shape) {
+                .asset => {
+                    self.shape_ref_counts.ensureUnusedCapacity(self.allocator, 1) catch return error.BackendFailed;
+                    try self.body_shape_assets.ensureUnusedCapacity(self.allocator, 1);
+                },
+                else => {},
+            }
+        }
+
         const new_id = try self.createBackendBody(desc);
         if (new_id == 0 or new_id == components.PhysicsBodyHandle.failed_id or self.live_bodies.contains(new_id)) {
             if (new_id != 0 and new_id != components.PhysicsBodyHandle.failed_id and !self.live_bodies.contains(new_id)) {
@@ -815,18 +840,15 @@ pub const PhysicsService = struct {
         }
         errdefer self.destroyBackendBody(new_id);
 
-        try self.live_bodies.put(self.allocator, new_id, desc.entity);
-        errdefer _ = self.live_bodies.remove(new_id);
-
+        self.live_bodies.putAssumeCapacity(new_id, desc.entity);
         const gen = self.body_generations.get(new_id) orelse 0;
-        try self.body_generations.put(self.allocator, new_id, gen);
+        self.body_generations.putAssumeCapacity(new_id, gen);
 
         if (desc.initial_collider) |ic| {
             switch (ic.shape) {
                 .asset => |h| {
                     try self.retainShapeAsset(h.id);
-                    errdefer self.releaseShapeAsset(h.id);
-                    try self.body_shape_assets.put(self.allocator, new_id, h.id);
+                    self.body_shape_assets.putAssumeCapacity(new_id, h.id);
                 },
                 else => {},
             }
@@ -834,7 +856,7 @@ pub const PhysicsService = struct {
 
         // New body is fully created and registered; now retire the old body safely.
         self.destroyBodyInternal(old_body_id);
-        try self.entity_to_body.put(self.allocator, desc.entity, new_id);
+        self.entity_to_body.putAssumeCapacity(desc.entity, new_id);
 
         return .{ .id = new_id, .generation = gen, .epoch = self.backend_epoch };
     }
@@ -918,6 +940,19 @@ pub const PhysicsService = struct {
         const body_id = try self.validateBodyHandle(body_handle);
         if (self.entity_to_collider.contains(entity)) return error.ColliderAlreadyExists;
 
+        try self.live_colliders.ensureUnusedCapacity(self.allocator, 1);
+        try self.entity_to_collider.ensureUnusedCapacity(self.allocator, 1);
+        try self.collider_to_body.ensureUnusedCapacity(self.allocator, 1);
+        try self.body_to_colliders.ensureUnusedCapacity(self.allocator, 1);
+        try self.collider_generations.ensureUnusedCapacity(self.allocator, 1);
+        switch (desc.shape) {
+            .asset => {
+                self.shape_ref_counts.ensureUnusedCapacity(self.allocator, 1) catch return error.BackendFailed;
+                try self.collider_shape_assets.ensureUnusedCapacity(self.allocator, 1);
+            },
+            else => {},
+        }
+
         var desc_with_entity = desc;
         if (!desc_with_entity.entity.isValid()) desc_with_entity.entity = entity;
 
@@ -934,40 +969,23 @@ pub const PhysicsService = struct {
         }
         errdefer self.destroyBackendCollider(cid);
 
-        try self.live_colliders.put(self.allocator, cid, entity);
-        errdefer _ = self.live_colliders.remove(cid);
-        try self.entity_to_collider.put(self.allocator, entity, cid);
-        errdefer _ = self.entity_to_collider.remove(entity);
-        try self.collider_to_body.put(self.allocator, entity, body_id);
-        errdefer _ = self.collider_to_body.remove(entity);
-
-        const b2c_entry = try self.body_to_colliders.getOrPut(self.allocator, body_id);
+        const b2c_entry = self.body_to_colliders.getOrPutAssumeCapacity(body_id);
         if (!b2c_entry.found_existing) {
             b2c_entry.value_ptr.* = .empty;
         }
         try b2c_entry.value_ptr.append(self.allocator, entity);
-        errdefer {
-            if (self.body_to_colliders.getPtr(body_id)) |list| {
-                if (list.items.len > 0 and std.meta.eql(list.items[list.items.len - 1], entity)) {
-                    _ = list.pop();
-                }
-                if (list.items.len == 0) {
-                    if (self.body_to_colliders.fetchRemove(body_id)) |removed| {
-                        var mut_list = removed.value;
-                        mut_list.deinit(self.allocator);
-                    }
-                }
-            }
-        }
+
+        self.live_colliders.putAssumeCapacity(cid, entity);
+        self.entity_to_collider.putAssumeCapacity(entity, cid);
+        self.collider_to_body.putAssumeCapacity(entity, body_id);
 
         const gen = self.collider_generations.get(cid) orelse 0;
-        try self.collider_generations.put(self.allocator, cid, gen);
+        self.collider_generations.putAssumeCapacity(cid, gen);
 
         switch (desc.shape) {
             .asset => |h| {
                 try self.retainShapeAsset(h.id);
-                errdefer self.releaseShapeAsset(h.id);
-                try self.collider_shape_assets.put(self.allocator, cid, h.id);
+                self.collider_shape_assets.putAssumeCapacity(cid, h.id);
             },
             else => {},
         }
@@ -976,6 +994,7 @@ pub const PhysicsService = struct {
 
     /// Destroys the separate collider attached to `entity`, bumping its generation.
     pub fn destroyColliderForEntity(self: *PhysicsService, entity: engine.EntityHandle) void {
+        _ = self.pending_collider_retries.remove(entity);
         if (self.collider_to_body.fetchRemove(entity)) |bkv| {
             const bid = bkv.value;
             if (self.body_to_colliders.getPtr(bid)) |list| {
@@ -1059,6 +1078,7 @@ pub const PhysicsService = struct {
     /// Destroys the joint associated with `entity`, bumping its handle generation.
     pub fn destroyJointForEntity(self: *PhysicsService, entity: engine.EntityHandle) void {
         _ = self.failed_joints.remove(entity);
+        _ = self.pending_joint_retries.remove(entity);
         if (self.entity_to_joint.fetchRemove(entity)) |kv| {
             const jid = kv.value;
             _ = self.live_joints.remove(jid);
@@ -1128,16 +1148,30 @@ pub const PhysicsService = struct {
         }
         if (self.backend) |b| {
             const f = b.vtable.update_joint orelse return error.UnsupportedPhysicsCapability;
-            f(b.context, joint_id, joint);
+            f(b.context, joint_id, joint) catch |err| return switch (err) {
+                error.UnsupportedPhysicsCapability => error.UnsupportedPhysicsCapability,
+                error.InvalidJointHandle => error.InvalidJointHandle,
+                error.InvalidBodyHandle => error.InvalidBodyHandle,
+                error.InvalidDescriptor => error.InvalidDescriptor,
+                else => error.BackendFailed,
+            };
             return;
         }
         return error.MissingPhysicsBackend;
     }
 
-    /// Updates parameters of an existing joint via its generational handle.
-    pub fn updateJoint(self: *PhysicsService, handle: components.PhysicsJointHandle, joint: components.Joint) capabilities.PhysicsError!void {
+    /// Updates parameters of an existing joint via its generational handle, returning the current
+    /// (possibly replaced) joint handle.
+    pub fn updateJoint(self: *PhysicsService, handle: components.PhysicsJointHandle, joint: components.Joint) capabilities.PhysicsError!components.PhysicsJointHandle {
         const jid = try self.validateJointHandle(handle);
+        const entity = self.live_joints.get(jid) orelse return error.InvalidJointHandle;
         try self.updateJointInternal(jid, joint);
+        const current_jid = self.entity_to_joint.get(entity) orelse jid;
+        return .{
+            .id = current_jid,
+            .generation = self.joint_generations.get(current_jid) orelse 0,
+            .epoch = self.backend_epoch,
+        };
     }
 
     /// Queries whether a breakable joint has broken.
@@ -1182,6 +1216,15 @@ pub const PhysicsService = struct {
         try validation.validateColliderUpdate(update);
         if (update.shape) |s| try self.validateShapeIfAsset(s);
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
+        if (update.shape) |new_shape| {
+            switch (new_shape) {
+                .asset => {
+                    self.shape_ref_counts.ensureUnusedCapacity(self.allocator, 1) catch return error.BackendFailed;
+                    self.collider_shape_assets.ensureUnusedCapacity(self.allocator, 1) catch return error.BackendFailed;
+                },
+                else => {},
+            }
+        }
         if (self.hasPluginBackend()) {
             try cabi.hostUpdateCollider(&self.slot, collider_id, update);
         } else if (self.backend) |b| {
@@ -1204,7 +1247,7 @@ pub const PhysicsService = struct {
             switch (new_shape) {
                 .asset => |h| {
                     try self.retainShapeAsset(h.id);
-                    self.collider_shape_assets.put(self.allocator, collider_id, h.id) catch return error.BackendFailed;
+                    self.collider_shape_assets.putAssumeCapacity(collider_id, h.id);
                 },
                 else => {},
             }

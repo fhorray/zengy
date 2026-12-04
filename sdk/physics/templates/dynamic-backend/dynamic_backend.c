@@ -1,6 +1,6 @@
 /**
  * @file dynamic_backend.c
- * @brief Minimal C11 dynamic physics backend template (`ae_plugin_entry` + `engine.physics.backend/5`).
+ * @brief Minimal C11 dynamic physics backend template (`ae_plugin_entry` + `engine.physics.backend/6`).
  *
  * Demonstrates how an external shared library (.so, .dylib, .dll) attaches a
  * custom physics solver to `PhysicsService` via `ZengyPhysicsSlot` and `ZengyPhysicsBackend`.

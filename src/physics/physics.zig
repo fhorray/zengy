@@ -2,7 +2,7 @@
 //!
 //! Provides declarative ECS physics components, descriptor validation, spatial queries,
 //! collision events, capability negotiation, and a pluggable `PhysicsBackendVTable`
-//! (`engine.physics/1`, `engine.physics.backend/5`, `engine.physics.c_api/1`).
+//! (`engine.physics/1`, `engine.physics.backend/6`, `engine.physics.c_api/2`).
 //! Runs in deterministic headless no-op mode when no backend is attached.
 
 pub const config = @import("config.zig");
@@ -24,6 +24,7 @@ pub const PhysicsConfig = config.PhysicsConfig;
 pub const BackendCapabilities = capabilities.BackendCapabilities;
 pub const PhysicsCapabilityRequirements = capabilities.PhysicsCapabilityRequirements;
 pub const PhysicsError = capabilities.PhysicsError;
+pub const ValidityToken = capabilities.ValidityToken;
 
 pub const RigidBodyType = components.RigidBodyType;
 pub const KinematicMode = components.KinematicMode;

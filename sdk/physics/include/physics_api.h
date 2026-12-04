@@ -1,8 +1,8 @@
 /**
  * @file physics_api.h
- * @brief C11 gameplay consumer API (`engine.physics.c_api/1`).
+ * @brief C11 gameplay consumer API (`engine.physics.c_api/2`).
  *
- * External C/C++/Rust gameplay plugins resolve `engine.physics.c_api` (major version 1)
+ * External C/C++/Rust gameplay plugins resolve `engine.physics.c_api` (major version 2)
  * via `AEHostApi.get_service` to issue spatial queries, apply impulses/forces, and
  * read/write body poses, velocities, and sleep state without panicking across the ABI.
  */
@@ -17,7 +17,7 @@ extern "C" {
 #endif
 
 /**
- * C-ABI consumer API exposed as `engine.physics.c_api/1`.
+ * C-ABI consumer API exposed as `engine.physics.c_api/2`.
  */
 typedef struct ZengyPhysicsApi {
     uint32_t abi_version;

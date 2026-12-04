@@ -211,6 +211,9 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(jolt_plugin_lib);
 
+    const test_options = b.addOptions();
+    test_options.addOptionPath("jolt_plugin_path", jolt_plugin_lib.getEmittedBin());
+
     const test_step = b.step("test", "Run physics_jolt backend tests");
     const jolt_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -223,6 +226,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "engine", .module = engine_mod },
                 .{ .name = "physics", .module = physics_mod },
                 .{ .name = "physics_jolt", .module = physics_jolt_mod },
+                .{ .name = "build_options", .module = test_options.createModule() },
             },
         }),
     });

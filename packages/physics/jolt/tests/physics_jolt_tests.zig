@@ -2,6 +2,7 @@ const std = @import("std");
 const engine = @import("engine");
 const physics = @import("physics");
 const physics_jolt = @import("physics_jolt");
+const build_options = @import("build_options");
 
 test "JoltBackend simulates gravity and floor collision" {
     var jolt = try physics_jolt.JoltBackend.init();
@@ -1299,4 +1300,159 @@ test "P1-05, P1-07, P1-09: ShapeRefC retention, transactional updateCollider, an
     const bob_pos = (try svc.getPoseHandle(bob_h)).?.pos;
     try std.testing.expect(bob_pos[1] > 7.5);
 }
+
+test "P0-01: Dynamic zengy_physics_jolt shared library loads against engine.physics.backend/6, simulates, and unloads cleanly" {
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+
+    try app.registerModule(physics.module());
+    try app.initialize();
+
+    const svc = app.resources.get(physics.PhysicsService).?;
+    try std.testing.expect(!svc.hasBackend());
+
+    const host = try app.ensurePluginHost();
+    const handle = try host.loadSharedLibrary(build_options.jolt_plugin_path);
+    try std.testing.expectEqual(engine.abi.AEStatus.ok, host.startPlugin(handle));
+    try std.testing.expect(svc.hasBackend());
+
+    const ball_ent = engine.EntityHandle{ .index = 1001, .generation = 1 };
+    const ball_h = try svc.createBody(.{
+        .entity = ball_ent,
+        .pose = .{ .pos = .{ 0, 5, 0 } },
+        .body = .{ .body_type = .dynamic },
+        .mass_properties = .{ .mass = 1.0 },
+        .initial_collider = .{ .shape = .{ .sphere = .{ .radius = 0.5 } } },
+    });
+    try svc.step(1.0 / 60.0);
+    const pose = (try svc.getPoseHandle(ball_h)).?;
+    try std.testing.expect(pose.pos[1] < 5.0);
+    try svc.destroyBodyHandle(ball_h);
+
+    try std.testing.expectEqual(engine.abi.AEStatus.ok, host.unloadPlugin(handle));
+    try std.testing.expect(!svc.hasBackend());
+}
+
+test "P0-02: JoltCharacterController survives JoltBackend removal and free via ValidityToken" {
+    var resources = engine.ResourceRegistry.init(std.testing.allocator);
+    defer resources.deinit();
+
+    try resources.insert(physics_jolt.JoltBackend, try physics_jolt.JoltBackend.init());
+    const backend = resources.get(physics_jolt.JoltBackend).?;
+
+    var controller = try backend.createCharacter(.{
+        .position = .{ 1.0, 2.0, 3.0 },
+    });
+
+    const initial_pos = controller.getPosition();
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), initial_pos[0], 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), initial_pos[1], 0.001);
+
+    // Destroy and free JoltBackend while controller is still alive.
+    try std.testing.expect(resources.remove(physics_jolt.JoltBackend));
+    try std.testing.expect(resources.get(physics_jolt.JoltBackend) == null);
+
+    // Controller must not UAF and must safely report MissingPhysicsBackend / fallback values.
+    try std.testing.expectError(
+        error.MissingPhysicsBackend,
+        controller.update(1.0 / 60.0, .{ 0.0, -9.81, 0.0 }, .{}),
+    );
+    const fallback_pos = controller.getPosition();
+    try std.testing.expectEqualSlices(f32, &.{ 0, 0, 0 }, &fallback_pos);
+
+    controller.deinit();
+    // Second deinit must also be a safe no-op.
+    controller.deinit();
+}
+
+test "P0-03: Auxiliary sensor creation/update on disabled body handles Jolt CreateBody == nullptr gracefully" {
+    var jolt = try physics_jolt.JoltBackend.initWithConfig(.{
+        .max_bodies = 64,
+        .max_body_pairs = 256,
+        .max_contact_constraints = 256,
+    });
+    defer jolt.deinit();
+
+    // Body 0: disabled body with one solid (non-inline) collider.
+    const body0 = try jolt.createBody(.{
+        .entity = .{ .index = 1, .generation = 1 },
+        .pose = .{ .pos = .{ 0, 0, 0 } },
+        .body = .{ .body_type = .kinematic },
+    });
+    jolt.setBodyEnabled(body0, false);
+    const solid_col = try jolt.createCollider(body0, .{
+        .entity = .{ .index = 2, .generation = 1 },
+        .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } },
+        .is_sensor = false,
+    });
+
+    // Fill the remaining 63 body slots (max_bodies = 64).
+    var i: u32 = 0;
+    while (i < 63) : (i += 1) {
+        _ = try jolt.createBody(.{
+            .entity = .{ .index = 10 + i, .generation = 1 },
+            .pose = .{ .pos = .{ @floatFromInt(i), 0, 0 } },
+            .body = .{ .body_type = .static },
+            .initial_collider = .{ .shape = .{ .sphere = .{ .radius = 0.25 } } },
+        });
+    }
+
+    // All 64 slots are now occupied; creating an auxiliary sensor body on disabled body0
+    // hits bi.CreateBody(aux_settings) == nullptr and must fail gracefully without segfaulting.
+    try std.testing.expectError(error.BackendFailed, jolt.createCollider(body0, .{
+        .entity = .{ .index = 200, .generation = 1 },
+        .shape = .{ .sphere = .{ .radius = 0.5 } },
+        .is_sensor = true,
+    }));
+
+    // Updating the existing solid collider on disabled body0 to a sensor also hits
+    // bi.CreateBody(aux_settings) == nullptr and must fail gracefully without segfaulting.
+    try std.testing.expectError(error.BackendFailed, jolt.updateCollider(solid_col, .{
+        .is_sensor = true,
+    }));
+}
+
+test "P1-01: JoltBackend.updateJoint returns BackendFailed on invalid joint ID and propagates through PhysicsService" {
+    var jolt = try physics_jolt.JoltBackend.init();
+    defer jolt.deinit();
+
+    var svc = physics.PhysicsService.init(std.testing.allocator);
+    defer svc.deinit();
+    try jolt.attachTo(&svc);
+
+    const e_a = engine.EntityHandle{ .index = 1101, .generation = 1 };
+    const e_b = engine.EntityHandle{ .index = 1102, .generation = 1 };
+    _ = try svc.createBody(.{
+        .entity = e_a,
+        .pose = .{ .pos = .{ 0, 5, 0 } },
+        .body = .{ .body_type = .static },
+        .initial_collider = .{ .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } } },
+    });
+    _ = try svc.createBody(.{
+        .entity = e_b,
+        .pose = .{ .pos = .{ 0, 3, 0 } },
+        .body = .{ .body_type = .dynamic },
+        .initial_collider = .{ .shape = .{ .box = .{ .half_x = 0.5, .half_y = 0.5, .half_z = 0.5 } } },
+    });
+
+    const bad_joint = physics.Joint{
+        .body_a = e_a,
+        .body_b = e_b,
+        .kind = .{ .distance = .{ .min_distance = 1.0, .max_distance = 2.0 } },
+    };
+
+    // Direct backend call fails with error.BackendFailed on invalid joint ID.
+    try std.testing.expectError(error.BackendFailed, jolt.updateJoint(999_999, bad_joint));
+
+    // Create a valid joint in PhysicsService, destroy it in Jolt directly so the backend
+    // rejects updateJoint, and verify PhysicsService propagates error.BackendFailed.
+    const jh = try svc.createJoint(.{ .index = 1103, .generation = 1 }, bad_joint);
+    jolt.destroyJoint(jh.id);
+    try std.testing.expectError(error.BackendFailed, svc.updateJoint(jh, .{
+        .body_a = e_a,
+        .body_b = e_b,
+        .kind = .{ .distance = .{ .min_distance = 1.5, .max_distance = 3.0 } },
+    }));
+}
+
 

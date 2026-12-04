@@ -1,11 +1,12 @@
-//! Stable C ABI (v5) between the engine and dynamically loaded physics backend plugins,
-//! plus the `ZengyPhysicsApi` C consumer struct (`engine.physics.c_api/1`).
+//! Stable C ABI (v6) between the engine and dynamically loaded physics backend plugins,
+//! plus the `ZengyPhysicsApi` C consumer struct (`engine.physics.c_api/2`).
 //!
 //! Everything crossing a shared-library boundary uses `extern` types and explicit status codes.
-//! Handshake: the host registers `engine.physics.backend` v5 whose API is a `Slot` carrying the
+//! Handshake: the host registers `engine.physics.backend` v6 whose API is a `Slot` carrying the
 //! host's `Config` and host-controlled attach/detach callbacks.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const engine = @import("engine");
 const capabilities = @import("../capabilities.zig");
 const components = @import("../components.zig");
@@ -15,15 +16,15 @@ const queries = @import("../queries/queries.zig");
 const interface = @import("interface.zig");
 
 /// Bump when any extern type below changes layout or semantics.
-pub const ABI_VERSION: u32 = 5;
+pub const ABI_VERSION: u32 = 6;
 
-/// ABI version for the `ZengyPhysicsApi` C consumer struct (`engine.physics.c_api/1`).
-pub const C_API_ABI_VERSION: u32 = 1;
+/// ABI version for the `ZengyPhysicsApi` C consumer struct (`engine.physics.c_api/2`).
+pub const C_API_ABI_VERSION: u32 = 2;
 
-/// Capability the host registers (major version 5) and backend plugins request.
+/// Capability the host registers (major version 6) and backend plugins request.
 pub const CAPABILITY = "engine.physics.backend";
 
-/// Capability the host registers (major version 1) for C-ABI gameplay consumers.
+/// Capability the host registers (major version 2) for C-ABI gameplay consumers.
 pub const C_API_CAPABILITY = "engine.physics.c_api";
 
 /// Explicit status codes returned by C-ABI backend callbacks and attachment helpers.
@@ -530,7 +531,7 @@ pub const Backend = extern struct {
     ) callconv(.c) bool = null,
     create_joint: ?*const fn (ctx: *anyopaque, body_a_id: u64, body_b_id: u64, desc: *const JointDesc, out_id: *u64) callconv(.c) i32 = null,
     destroy_joint: ?*const fn (ctx: *anyopaque, joint_id: u64) callconv(.c) void = null,
-    update_joint: ?*const fn (ctx: *anyopaque, joint_id: u64, desc: *const JointDesc) callconv(.c) void = null,
+    update_joint: ?*const fn (ctx: *anyopaque, joint_id: u64, desc: *const JointDesc) callconv(.c) i32 = null,
     is_joint_broken: ?*const fn (ctx: *anyopaque, joint_id: u64, out_broken: *bool) callconv(.c) bool = null,
     drain_events: ?*const fn (ctx: *anyopaque, out_events: [*]CollisionEvent, out_cap: usize) callconv(.c) usize = null,
     clear_events: ?*const fn (ctx: *anyopaque) callconv(.c) usize = null,
@@ -538,7 +539,7 @@ pub const Backend = extern struct {
     set_hooks: ?*const fn (ctx: *anyopaque, hooks: *const Hooks) callconv(.c) void = null,
 };
 
-/// C-ABI consumer API exposed as `engine.physics.c_api/1` for C/C++/Rust gameplay plugins.
+/// C-ABI consumer API exposed as `engine.physics.c_api/2` for C/C++/Rust gameplay plugins.
 pub const ZengyPhysicsApi = extern struct {
     abi_version: u32 = C_API_ABI_VERSION,
     struct_size: u32 = @sizeOf(ZengyPhysicsApi),
@@ -677,6 +678,15 @@ pub fn attachPlugin(slot: *Slot, owner_id: u64, vt: *const Backend, ctx: *anyopa
 /// Detaches a C-ABI plugin backend only if `owner_id` matches the active owner.
 pub fn detachPlugin(slot: *Slot, owner_id: u64) bool {
     if (owner_id == 0 or slot.owner_id != owner_id) return false;
+    if (slot.vtable) |vt| {
+        if (slot.ctx) |ctx| {
+            if (vt.set_hooks) |set_hooks_fn| {
+                const empty_hooks: Hooks = .{};
+                set_hooks_fn(ctx, &empty_hooks);
+            }
+            clearHooksForContext(ctx);
+        }
+    }
     if (slot.detach_fn) |fn_detach| {
         const hctx = slot.host_ctx orelse return false;
         return fn_detach(hctx, owner_id) == OK;
@@ -1150,6 +1160,65 @@ pub fn jointFromC(d: JointDesc) components.Joint {
     };
 }
 
+const HookSlot = struct {
+    c_hooks: Hooks = .{},
+};
+
+var hook_slots_lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+var hook_slots_map: std.AutoHashMapUnmanaged(usize, *HookSlot) = .empty;
+
+fn hookAllocator() std.mem.Allocator {
+    return if (builtin.link_libc) std.heap.c_allocator else std.heap.page_allocator;
+}
+
+fn lockHookSlots() void {
+    while (hook_slots_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+}
+
+fn unlockHookSlots() void {
+    hook_slots_lock.store(false, .release);
+}
+
+fn storeHooksForContext(ctx: *anyopaque, c_hooks: *const Hooks) ?*anyopaque {
+    const key = @intFromPtr(ctx);
+    const alloc = hookAllocator();
+    lockHookSlots();
+    defer unlockHookSlots();
+    const target: *HookSlot = if (hook_slots_map.get(key)) |existing|
+        existing
+    else blk: {
+        const created = alloc.create(HookSlot) catch return null;
+        created.* = .{};
+        hook_slots_map.put(alloc, key, created) catch {
+            alloc.destroy(created);
+            return null;
+        };
+        break :blk created;
+    };
+    target.c_hooks = c_hooks.*;
+    return @ptrCast(&target.c_hooks);
+}
+
+/// Removes and frees any C-ABI hook slot associated with backend context `ctx`.
+pub fn clearHooksForContext(ctx: *anyopaque) void {
+    const key = @intFromPtr(ctx);
+    lockHookSlots();
+    defer unlockHookSlots();
+    if (hook_slots_map.fetchRemove(key)) |kv| {
+        hookAllocator().destroy(kv.value);
+    }
+}
+
+/// Returns `true` if a C-ABI hook slot is currently registered for `ctx`.
+pub fn hasHooksForContext(ctx: *anyopaque) bool {
+    const key = @intFromPtr(ctx);
+    lockHookSlots();
+    defer unlockHookSlots();
+    return hook_slots_map.contains(key);
+}
+
 /// Builds a static C vtable from a Zig backend type `B` (plugin side).
 pub fn vtableFor(comptime B: type) *const Backend {
     const Impl = struct {
@@ -1617,8 +1686,13 @@ pub fn vtableFor(comptime B: type) *const Backend {
             self(ctx).destroyJoint(joint_id);
         }
 
-        fn updateJoint(ctx: *anyopaque, joint_id: u64, desc: *const JointDesc) callconv(.c) void {
-            self(ctx).updateJoint(joint_id, jointFromC(desc.*));
+        fn updateJoint(ctx: *anyopaque, joint_id: u64, desc: *const JointDesc) callconv(.c) i32 {
+            if (@typeInfo(@typeInfo(@TypeOf(B.updateJoint)).@"fn".return_type.?) == .error_union) {
+                self(ctx).updateJoint(joint_id, jointFromC(desc.*)) catch return FAILED;
+            } else {
+                self(ctx).updateJoint(joint_id, jointFromC(desc.*));
+            }
+            return OK;
         }
 
         fn isJointBroken(ctx: *anyopaque, joint_id: u64, out_broken: *bool) callconv(.c) bool {
@@ -1687,13 +1761,6 @@ pub fn vtableFor(comptime B: type) *const Backend {
             return n;
         }
 
-        const HookSlot = struct {
-            ctx_ptr: usize = 0,
-            c_hooks: Hooks = .{},
-        };
-        var hook_slots_lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
-        var hook_slots: [32]HookSlot = @splat(.{});
-
         fn trampolineFilterContact(raw_ctx: *anyopaque, a: engine.EntityHandle, b: engine.EntityHandle) bool {
             const slot_hooks: *const Hooks = @ptrCast(@alignCast(raw_ctx));
             const f = slot_hooks.filter_contact orelse return true;
@@ -1753,30 +1820,7 @@ pub fn vtableFor(comptime B: type) *const Backend {
         }
 
         fn setHooks(ctx: *anyopaque, c_hooks: *const Hooks) callconv(.c) void {
-            const key = @intFromPtr(ctx);
-            while (hook_slots_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-                std.atomic.spinLoopHint();
-            }
-            var target: ?*HookSlot = null;
-            for (&hook_slots) |*entry| {
-                if (entry.ctx_ptr == key) {
-                    target = entry;
-                    break;
-                }
-            }
-            if (target == null) {
-                for (&hook_slots) |*entry| {
-                    if (entry.ctx_ptr == 0) {
-                        entry.ctx_ptr = key;
-                        target = entry;
-                        break;
-                    }
-                }
-            }
-            if (target == null) target = &hook_slots[0];
-            target.?.c_hooks = c_hooks.*;
-            const hooks_ptr: *anyopaque = @ptrCast(&target.?.c_hooks);
-            hook_slots_lock.store(false, .release);
+            const hooks_ptr = storeHooksForContext(ctx, c_hooks) orelse return;
 
             self(ctx).setHooks(.{
                 .filter_contact = if (c_hooks.filter_contact != null) trampolineFilterContact else null,
@@ -2400,7 +2444,7 @@ pub fn hostUpdateJoint(slot: *const Slot, joint_id: u64, body_a_id: u64, body_b_
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.update_joint orelse return error.UnsupportedPhysicsCapability;
     const c_desc = jointToC(body_a_id, body_b_id, joint);
-    f(s.ctx, joint_id, &c_desc);
+    if (f(s.ctx, joint_id, &c_desc) != OK) return error.BackendFailed;
 }
 
 pub fn hostIsJointBroken(slot: *const Slot, joint_id: u64) capabilities.PhysicsError!?bool {

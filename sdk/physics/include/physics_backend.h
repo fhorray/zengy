@@ -1,8 +1,8 @@
 /**
  * @file physics_backend.h
- * @brief C11 backend vtable and attachment slot (`engine.physics.backend/5`).
+ * @brief C11 backend vtable and attachment slot (`engine.physics.backend/6`).
  *
- * Dynamic physics backend plugins resolve `engine.physics.backend` (major version 5),
+ * Dynamic physics backend plugins resolve `engine.physics.backend` (major version 6),
  * validate `ZengyPhysicsSlot`, and attach a `ZengyPhysicsBackend` vtable via `attach_fn`.
  */
 
@@ -130,7 +130,7 @@ typedef struct ZengyPhysicsBackend {
         uint64_t *out_id
     );
     void (*destroy_joint)(void *ctx, uint64_t joint_id);
-    void (*update_joint)(void *ctx, uint64_t joint_id, const ZengyPhysicsJointDesc *desc);
+    int32_t (*update_joint)(void *ctx, uint64_t joint_id, const ZengyPhysicsJointDesc *desc);
     bool (*is_joint_broken)(void *ctx, uint64_t joint_id, bool *out_broken);
     size_t (*drain_events)(void *ctx, ZengyPhysicsCollisionEvent *out_events, size_t out_cap);
     size_t (*clear_events)(void *ctx);
@@ -139,7 +139,7 @@ typedef struct ZengyPhysicsBackend {
 } ZengyPhysicsBackend;
 
 /**
- * Host-controlled attachment point registered under `engine.physics.backend/5`.
+ * Host-controlled attachment point registered under `engine.physics.backend/6`.
  */
 typedef struct ZengyPhysicsSlot {
     uint32_t abi_version;

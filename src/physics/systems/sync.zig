@@ -218,6 +218,10 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
     while (retry_it.next()) |ep| {
         try collider_dirty.put(svc.allocator, ep.*, {});
     }
+    var joint_retry_it = svc.pending_joint_retries.keyIterator();
+    while (joint_retry_it.next()) |ep| {
+        try joint_dirty.put(svc.allocator, ep.*, {});
+    }
 
     var q = try ctx.query(.{ .read = .{ components.RigidBody, LocalTransform3D } });
     defer q.deinit();
@@ -393,9 +397,12 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                 if (svc.colliderIdFor(e)) |cid| {
                     if (collider_dirty.contains(e)) {
                         if (ctx.world.getConst(e, components.Collider)) |col| {
-                            svc.updateColliderInternal(cid, buildColliderUpdate(ctx.world, e, col.*)) catch {
-                                ctx.diagnostics.log(.warn, "physics", "updateCollider failed") catch {};
-                            };
+                            if (svc.updateColliderInternal(cid, buildColliderUpdate(ctx.world, e, col.*))) |_| {
+                                _ = svc.pending_collider_retries.remove(e);
+                            } else |_| {
+                                try svc.pending_collider_retries.put(svc.allocator, e, {});
+                                ctx.diagnostics.log(.warn, "physics", "updateCollider failed; queuing retry") catch {};
+                            }
                         }
                     }
                 } else if (ctx.world.getConst(e, components.Collider)) |col| {
@@ -542,9 +549,12 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
                     svc.destroyColliderForEntity(ce);
                 } else {
                     if (collider_dirty.contains(ce)) {
-                        svc.updateColliderInternal(cid, buildColliderUpdate(ctx.world, ce, col.*)) catch {
-                            ctx.diagnostics.log(.warn, "physics", "updateCollider failed on child collider") catch {};
-                        };
+                        if (svc.updateColliderInternal(cid, buildColliderUpdate(ctx.world, ce, col.*))) |_| {
+                            _ = svc.pending_collider_retries.remove(ce);
+                        } else |_| {
+                            try svc.pending_collider_retries.put(svc.allocator, ce, {});
+                            ctx.diagnostics.log(.warn, "physics", "updateCollider failed on child collider; queuing retry") catch {};
+                        }
                     }
                     continue;
                 }
@@ -578,13 +588,15 @@ pub fn physicsSyncInSystem(ctx: *engine.SystemContext) !void {
             if (svc.jointIdFor(je)) |jid| {
                 if (joint_dirty.contains(je)) {
                     if (svc.updateJointInternal(jid, joint.*)) {
+                        _ = svc.pending_joint_retries.remove(je);
                         if (svc.jointHandleFor(je)) |new_jh| {
                             if (new_jh.id != jid) {
                                 try ctx.commands.set(je, components.PhysicsJointHandle, new_jh);
                             }
                         }
                     } else |_| {
-                        ctx.diagnostics.log(.warn, "physics", "updateJoint failed") catch {};
+                        try svc.pending_joint_retries.put(svc.allocator, je, {});
+                        ctx.diagnostics.log(.warn, "physics", "updateJoint failed; queuing retry") catch {};
                     }
                 }
                 continue;

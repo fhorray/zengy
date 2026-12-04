@@ -1755,9 +1755,14 @@ uint64_t jolt_world_create_collider(
         aux_settings.mCollideKinematicVsNonDynamic = true;
         aux_settings.mMotionQuality = EMotionQuality::LinearCast;
         aux_settings.mAllowSleeping = false;
-        BodyID aux_id = rec.enabled
-            ? bi.CreateAndAddBody(aux_settings, rec.body_type == 1 ? EActivation::DontActivate : EActivation::Activate)
-            : bi.CreateBody(aux_settings)->GetID();
+        BodyID aux_id;
+        if (rec.enabled) {
+            aux_id = bi.CreateAndAddBody(aux_settings, rec.body_type == 1 ? EActivation::DontActivate : EActivation::Activate);
+        } else {
+            Body *aux_body = bi.CreateBody(aux_settings);
+            if (!aux_body) return 0;
+            aux_id = aux_body->GetID();
+        }
         if (aux_id.IsInvalid()) return 0;
 
         crec.aux_sensor_body_id = aux_id;
@@ -1865,9 +1870,14 @@ bool jolt_world_update_collider(
         aux_settings.mCollideKinematicVsNonDynamic = true;
         aux_settings.mMotionQuality = EMotionQuality::LinearCast;
         aux_settings.mAllowSleeping = false;
-        BodyID aux_id = rec.enabled
-            ? bi.CreateAndAddBody(aux_settings, rec.body_type == 1 ? EActivation::DontActivate : EActivation::Activate)
-            : bi.CreateBody(aux_settings)->GetID();
+        BodyID aux_id;
+        if (rec.enabled) {
+            aux_id = bi.CreateAndAddBody(aux_settings, rec.body_type == 1 ? EActivation::DontActivate : EActivation::Activate);
+        } else {
+            Body *aux_body = bi.CreateBody(aux_settings);
+            if (!aux_body) return false;
+            aux_id = aux_body->GetID();
+        }
         if (aux_id.IsInvalid()) return false;
 
         if (has_shape && shape_desc) crec.shape_desc = *shape_desc;

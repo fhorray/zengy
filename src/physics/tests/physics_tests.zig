@@ -1301,7 +1301,7 @@ test "Phase 1-3: ZengyPhysicsApi C consumer API (engine.physics.c_api/1)" {
     try svc.registerBackend(702, MockBackend.vtable(), &mock);
     defer svc.unregisterBackend(702) catch {};
 
-    const c_api = try app.services.getTyped(physics.cabi.ZengyPhysicsApi, physics.cabi.C_API_CAPABILITY, 1);
+    const c_api = try app.services.getTyped(physics.cabi.ZengyPhysicsApi, physics.cabi.C_API_CAPABILITY, physics.cabi.C_API_ABI_VERSION);
     try std.testing.expectEqual(@as(u32, physics.cabi.C_API_ABI_VERSION), c_api.abi_version);
     try std.testing.expectEqual(@as(u32, @sizeOf(physics.cabi.ZengyPhysicsApi)), c_api.struct_size);
 
@@ -1677,7 +1677,7 @@ test "P1-12 & P2: cApiSetPose / cApiSetVelocity ECS sync and tristate raycast" {
     try svc.registerBackend(715, MockBackend.vtable(), &mock);
     defer svc.unregisterBackend(715) catch {};
 
-    const c_api = try app.services.getTyped(physics.cabi.ZengyPhysicsApi, physics.cabi.C_API_CAPABILITY, 1);
+    const c_api = try app.services.getTyped(physics.cabi.ZengyPhysicsApi, physics.cabi.C_API_CAPABILITY, physics.cabi.C_API_ABI_VERSION);
 
     const e = try app.world.spawn();
     try app.world.set(e, LocalTransform3D, .{ .translation = .{ 0, 5, 0 } });
@@ -1724,4 +1724,204 @@ test "P1-12 & P2: cApiSetPose / cApiSetVelocity ECS sync and tristate raycast" {
         .layers = 0xFFFF_FFFF,
     };
     try std.testing.expect(c_api.raycast.?(c_api.context, &bad_ray, &hit) < 0);
+}
+
+test "P0-01: reject old ABI v5 (engine.physics.backend/5) and old Consumer API v1 (engine.physics.c_api/1)" {
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+    try app.registerModule(physics.module());
+    try app.initialize();
+
+    try std.testing.expectError(
+        error.VersionMismatch,
+        app.services.getTyped(physics.cabi.Slot, physics.cabi.CAPABILITY, 5),
+    );
+    try std.testing.expectError(
+        error.VersionMismatch,
+        app.services.getTyped(physics.cabi.ZengyPhysicsApi, physics.cabi.C_API_CAPABILITY, 1),
+    );
+
+    _ = try app.services.getTyped(physics.cabi.Slot, physics.cabi.CAPABILITY, physics.cabi.ABI_VERSION);
+    _ = try app.services.getTyped(physics.cabi.ZengyPhysicsApi, physics.cabi.C_API_CAPABILITY, physics.cabi.C_API_ABI_VERSION);
+
+    var mock = MockBackend.init(std.testing.allocator);
+    defer mock.deinit();
+    const svc = app.resources.get(physics.PhysicsService).?;
+    var old_vt = physics.cabi.vtableFor(MockBackend).*;
+    old_vt.abi_version = 5;
+    try std.testing.expectError(error.BackendFailed, physics.cabi.attachPlugin(&svc.slot, 9001, &old_vt, &mock));
+}
+
+test "P0-04 & P1-07: >32 C-ABI hook registrations without collision and detachPlugin cleanup" {
+    const HookTest = struct {
+        fn filterA(_: ?*anyopaque, _: u64, _: u64) callconv(.c) bool {
+            return true;
+        }
+    };
+
+    const vt = physics.cabi.vtableFor(MockBackend);
+    var mocks: [40]MockBackend = undefined;
+    for (&mocks) |*m| {
+        m.* = MockBackend.init(std.testing.allocator);
+    }
+    defer for (&mocks) |*m| {
+        physics.cabi.clearHooksForContext(m);
+        m.deinit();
+    };
+
+    for (&mocks) |*m| {
+        const hooks = physics.cabi.Hooks{
+            .filter_contact = HookTest.filterA,
+            .context = m,
+        };
+        vt.set_hooks.?(m, &hooks);
+        try std.testing.expect(physics.cabi.hasHooksForContext(m));
+    }
+
+    // Verify each backend received its own distinct hook context without overwriting earlier slots.
+    for (0..mocks.len) |i| {
+        try std.testing.expect(mocks[i].hooks.context != null);
+        for (i + 1..mocks.len) |j| {
+            try std.testing.expect(mocks[i].hooks.context.? != mocks[j].hooks.context.?);
+        }
+    }
+
+    // Verify detachPlugin clears active hooks on the backend and frees the dynamic hook slot.
+    var svc = physics.PhysicsService.init(std.testing.allocator);
+    defer svc.deinit();
+    svc.bindSlot();
+    try physics.cabi.attachPlugin(&svc.slot, 777, vt, &mocks[0]);
+    const active_hooks = physics.cabi.Hooks{
+        .filter_contact = HookTest.filterA,
+        .context = &mocks[0],
+    };
+    physics.cabi.hostSetHooks(&svc.slot, active_hooks);
+    try std.testing.expect(mocks[0].hooks.filter_contact != null);
+    try std.testing.expect(physics.cabi.hasHooksForContext(&mocks[0]));
+
+    try std.testing.expect(physics.cabi.detachPlugin(&svc.slot, 777));
+    try std.testing.expect(!physics.cabi.hasHooksForContext(&mocks[0]));
+    try std.testing.expect(mocks[0].hooks.filter_contact == null);
+}
+
+test "P1-02 & P1-03: pending_collider_retries and pending_joint_retries recover after transient failure" {
+    var mock = MockBackend.init(std.testing.allocator);
+    defer mock.deinit();
+    mock.caps.multiple_colliders = true;
+    mock.caps.joints = true;
+
+    var app = engine.App.init(std.testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+    try app.registerModule(physics.module());
+    try app.initialize();
+
+    const svc = app.resources.get(physics.PhysicsService).?;
+    try svc.registerBackend(716, MockBackend.vtable(), &mock);
+    defer svc.unregisterBackend(716) catch {};
+
+    const e1 = try app.world.spawn();
+    try app.world.set(e1, LocalTransform3D, .{ .translation = .{ 0, 0, 0 } });
+    try app.world.set(e1, physics.RigidBody, .{ .body_type = .dynamic });
+    try app.world.set(e1, physics.Collider, .{ .shape = .{ .sphere = .{ .radius = 1.0 } } });
+
+    const e2 = try app.world.spawn();
+    try app.world.set(e2, LocalTransform3D, .{ .translation = .{ 2, 0, 0 } });
+    try app.world.set(e2, physics.RigidBody, .{ .body_type = .dynamic });
+    try app.world.set(e2, physics.Collider, .{ .shape = .{ .sphere = .{ .radius = 1.0 } } });
+
+    const je = try app.world.spawn();
+    try app.world.set(je, physics.Joint, .{
+        .body_a = e1,
+        .body_b = e2,
+        .collide_connected = false,
+        .kind = .{ .distance = .{ .min_distance = 1.0, .max_distance = 3.0 } },
+    });
+
+    try app.tickFixed();
+
+    // Inject transient collider update failure.
+    mock.fail_next_update_collider = true;
+    try app.world.set(e1, physics.Collider, .{ .shape = .{ .sphere = .{ .radius = 2.5 } } });
+    try app.tickFixed();
+    try std.testing.expect(svc.pending_collider_retries.contains(e1));
+    const cid = svc.colliderIdFor(e1).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), mock.colliders.get(cid).?.desc.shape.sphere.radius, 0.001);
+
+    // Next tick retries without needing another ECS write.
+    try app.tickFixed();
+    try std.testing.expect(!svc.pending_collider_retries.contains(e1));
+    try std.testing.expectApproxEqAbs(@as(f32, 2.5), mock.colliders.get(cid).?.desc.shape.sphere.radius, 0.001);
+
+    // Inject transient joint update failure.
+    mock.fail_next_update_joint = true;
+    try app.world.set(je, physics.Joint, .{
+        .body_a = e1,
+        .body_b = e2,
+        .collide_connected = true,
+        .kind = .{ .distance = .{ .min_distance = 1.0, .max_distance = 4.0 } },
+    });
+    try app.tickFixed();
+    try std.testing.expect(svc.pending_joint_retries.contains(je));
+    const jid = svc.jointIdFor(je).?;
+    try std.testing.expect(!mock.joints.get(jid).?.joint.collide_connected);
+
+    // Next tick retries without needing another ECS write.
+    try app.tickFixed();
+    try std.testing.expect(!svc.pending_joint_retries.contains(je));
+    try std.testing.expect(mock.joints.get(jid).?.joint.collide_connected);
+}
+
+test "P1-01 & P1-06: updateJoint propagates errors and returns updated PhysicsJointHandle" {
+    var mock = MockBackend.init(std.testing.allocator);
+    defer mock.deinit();
+    mock.caps.joints = true;
+
+    var svc = physics.PhysicsService.init(std.testing.allocator);
+    defer svc.deinit();
+    try svc.registerBackend(717, MockBackend.vtable(), &mock);
+    defer svc.unregisterBackend(717) catch {};
+
+    const e1 = engine.EntityHandle{ .index = 1, .generation = 1 };
+    const e2 = engine.EntityHandle{ .index = 2, .generation = 1 };
+    const e3 = engine.EntityHandle{ .index = 3, .generation = 1 };
+    const je = engine.EntityHandle{ .index = 4, .generation = 1 };
+
+    _ = try svc.createBody(.{ .entity = e1, .body = .{ .body_type = .dynamic } });
+    _ = try svc.createBody(.{ .entity = e2, .body = .{ .body_type = .dynamic } });
+    _ = try svc.createBody(.{ .entity = e3, .body = .{ .body_type = .dynamic } });
+
+    const jh = try svc.createJoint(je, .{
+        .body_a = e1,
+        .body_b = e2,
+        .kind = .{ .fixed = .{} },
+    });
+
+    mock.fail_next_update_joint = true;
+    try std.testing.expectError(error.BackendFailed, svc.updateJoint(jh, .{
+        .body_a = e1,
+        .body_b = e2,
+        .collide_connected = true,
+        .kind = .{ .fixed = .{} },
+    }));
+
+    // Changing body_b replaces the joint and returns the updated PhysicsJointHandle.
+    const new_jh = try svc.updateJoint(jh, .{
+        .body_a = e1,
+        .body_b = e3,
+        .kind = .{ .fixed = .{} },
+    });
+    try std.testing.expect(new_jh.id != jh.id);
+    try std.testing.expectError(error.InvalidJointHandle, svc.isJointBroken(jh));
+    _ = try svc.isJointBroken(new_jh);
+}
+
+test "P0-02 & P1-05: ValidityToken reference counting and invalidation" {
+    const tok = try physics.ValidityToken.createWithAllocator(std.testing.allocator);
+    try std.testing.expect(tok.isAlive());
+    tok.retain();
+    tok.invalidate();
+    try std.testing.expect(!tok.isAlive());
+    tok.release();
+    try std.testing.expect(!tok.isAlive());
+    tok.release();
 }

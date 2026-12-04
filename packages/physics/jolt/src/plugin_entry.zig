@@ -2,7 +2,7 @@
 //!
 //! Allows `zengy-runtime` (or any host implementing `include/engine_extension.h`)
 //! to load `zengy_physics_jolt.{dll,so,dylib}` dynamically and attach `JoltBackend`
-//! exclusively to the host's `engine.physics.backend/2` C-ABI slot.
+//! exclusively to the host's `engine.physics.backend/6` C-ABI slot.
 
 const std = @import("std");
 const physics = @import("physics");
@@ -93,7 +93,7 @@ fn pluginLoad(host: *const AEHostApi, out_state: *?*anyopaque) callconv(.c) i32 
     };
 
     if (host.log) |log_fn| {
-        log_fn(host.host_context, 1, AEStringView.fromSlice("official.physics.jolt attached to engine.physics.backend/5"));
+        log_fn(host.host_context, 1, AEStringView.fromSlice("official.physics.jolt attached to engine.physics.backend/6"));
     }
 
     out_state.* = st;

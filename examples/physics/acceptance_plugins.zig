@@ -13,7 +13,7 @@
 //!   7. Custom Backend Plugin (`TemplateBackend` from `native_backend.zig`)
 //!   8. Native Extension Plugin (`registerExtension` / `getExtension` with safe ownership)
 //!   9. Dynamic Consumer Plugin (`c_consumer_plugin.c` via `PluginHost` + `ZengyPhysicsApi`)
-//!  10. Dynamic Backend Template (`dynamic_backend.c` via `PluginHost` + `engine.physics.backend/5`)
+//!  10. Dynamic Backend Template (`dynamic_backend.c` via `PluginHost` + `engine.physics.backend/6`)
 //!  11. Backend Portability (same gameplay plugin on `ReferenceBackend` and `TemplateBackend`)
 //!  12. Debug Draw Verification (`collectDebugLines`)
 
@@ -888,7 +888,7 @@ const AcceptanceBackend = struct {
         }
     }
 
-    fn cbUpdateJoint(ctx: *anyopaque, joint_id: u64, joint: physics.Joint) void {
+    fn cbUpdateJoint(ctx: *anyopaque, joint_id: u64, joint: physics.Joint) anyerror!void {
         const self: *AcceptanceBackend = @ptrCast(@alignCast(ctx));
         if (self.joints.getPtr(joint_id)) |j| {
             j.joint = joint;
@@ -1327,7 +1327,7 @@ test "acceptance: Dynamic Consumer Plugin (c_consumer_plugin.c via PluginHost + 
     try testing.expectEqual(engine.abi.AEStatus.ok, host.unloadPlugin(handle));
 }
 
-test "acceptance: Dynamic Backend Template (dynamic_backend.c via PluginHost + engine.physics.backend/5)" {
+test "acceptance: Dynamic Backend Template (dynamic_backend.c via PluginHost + engine.physics.backend/6)" {
     var app = engine.App.init(testing.allocator, .{ .fixed_dt = 1.0 / 60.0 });
     defer app.deinit();
     try app.registerModule(physics.module());

@@ -237,7 +237,7 @@ pub const PhysicsBackendVTable = struct {
     /// Optional joints / constraints lifecycle.
     create_joint: ?*const fn (ctx: *anyopaque, body_a_id: u64, body_b_id: u64, joint: components.Joint) anyerror!u64 = null,
     destroy_joint: ?*const fn (ctx: *anyopaque, joint_id: u64) void = null,
-    update_joint: ?*const fn (ctx: *anyopaque, joint_id: u64, joint: components.Joint) void = null,
+    update_joint: ?*const fn (ctx: *anyopaque, joint_id: u64, joint: components.Joint) anyerror!void = null,
     is_joint_broken: ?*const fn (ctx: *anyopaque, joint_id: u64) ?bool = null,
 
     /// Optional event draining into caller-supplied buffer.

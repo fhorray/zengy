@@ -1,8 +1,8 @@
 /**
  * @file physics_types.h
- * @brief Self-contained C11 value types, descriptors, and status codes for zengy physics ABI v5.
+ * @brief Self-contained C11 value types, descriptors, and status codes for zengy physics ABI v6.
  *
- * All struct layouts match `src/physics/backend/cabi.zig` (ABI v5) and
+ * All struct layouts match `src/physics/backend/cabi.zig` (ABI v6) and
  * `src/physics/capabilities.zig` bit-for-bit.
  */
 
@@ -18,13 +18,13 @@ extern "C" {
 #endif
 
 /** Current major ABI version for `engine.physics.backend`. */
-#define ZENGY_PHYSICS_BACKEND_ABI_VERSION 5u
+#define ZENGY_PHYSICS_BACKEND_ABI_VERSION 6u
 /** Current major ABI version for `engine.physics.c_api`. */
-#define ZENGY_PHYSICS_C_API_ABI_VERSION 1u
+#define ZENGY_PHYSICS_C_API_ABI_VERSION 2u
 
-/** Capability identifier for the physics backend slot (`engine.physics.backend/5`). */
+/** Capability identifier for the physics backend slot (`engine.physics.backend/6`). */
 #define ZENGY_PHYSICS_BACKEND_CAPABILITY "engine.physics.backend"
-/** Capability identifier for the C consumer API (`engine.physics.c_api/1`). */
+/** Capability identifier for the C consumer API (`engine.physics.c_api/2`). */
 #define ZENGY_PHYSICS_C_API_CAPABILITY "engine.physics.c_api"
 
 /** Explicit status codes returned by physics C-ABI callbacks (`int32_t`). */

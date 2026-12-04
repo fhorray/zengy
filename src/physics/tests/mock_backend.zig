@@ -58,6 +58,8 @@ pub const MockBackend = struct {
     force_calls: u32 = 0,
     impulse_calls: u32 = 0,
     step_calls: u32 = 0,
+    fail_next_update_collider: bool = false,
+    fail_next_update_joint: bool = false,
     last_dt: f32 = 0,
     last_gravity: [3]f32 = .{ 0, 0, 0 },
     caps: physics.BackendCapabilities = .{
@@ -175,8 +177,8 @@ pub const MockBackend = struct {
         cbDestroyJoint(self, joint_id);
     }
 
-    pub fn updateJoint(self: *MockBackend, joint_id: u64, joint: physics.Joint) void {
-        cbUpdateJoint(self, joint_id, joint);
+    pub fn updateJoint(self: *MockBackend, joint_id: u64, joint: physics.Joint) anyerror!void {
+        return cbUpdateJoint(self, joint_id, joint);
     }
 
     pub fn isJointBroken(self: *MockBackend, joint_id: u64) ?bool {
@@ -340,6 +342,10 @@ pub const MockBackend = struct {
 
     fn cbUpdateCollider(ctx: *anyopaque, collider_id: u64, update: physics.ColliderUpdate) anyerror!void {
         const self: *MockBackend = @ptrCast(@alignCast(ctx));
+        if (self.fail_next_update_collider) {
+            self.fail_next_update_collider = false;
+            return error.BackendFailed;
+        }
         if (self.colliders.getPtr(collider_id)) |c| {
             if (update.shape) |s| c.desc.shape = s;
             c.desc.local_translation = update.local_translation;
@@ -818,8 +824,12 @@ pub const MockBackend = struct {
         _ = self.joints.remove(joint_id);
     }
 
-    fn cbUpdateJoint(ctx: *anyopaque, joint_id: u64, joint: physics.Joint) void {
+    fn cbUpdateJoint(ctx: *anyopaque, joint_id: u64, joint: physics.Joint) anyerror!void {
         const self: *MockBackend = @ptrCast(@alignCast(ctx));
+        if (self.fail_next_update_joint) {
+            self.fail_next_update_joint = false;
+            return error.BackendFailed;
+        }
         if (self.joints.getPtr(joint_id)) |j| j.joint = joint;
     }
 

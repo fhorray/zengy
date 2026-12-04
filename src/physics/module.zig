@@ -217,7 +217,7 @@ pub fn module() engine.Module {
         .descriptor = .{
             .id = "official.physics",
             .version = "0.3.0",
-            .provides_capabilities = &.{ "engine.physics/1", "engine.physics.backend/5", "engine.physics.c_api/1" },
+            .provides_capabilities = &.{ "engine.physics/1", "engine.physics.backend/6", "engine.physics.c_api/2" },
         },
         .build = buildModule,
         .rollback = stopModule,
