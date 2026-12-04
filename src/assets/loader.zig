@@ -246,10 +246,10 @@ pub const AssetLoadContext = struct {
     /// Stages a raw byte sub-asset under `<uri>#<label>`. Rolled back automatically if `load` fails.
     pub fn addSubAsset(self: *AssetLoadContext, label: []const u8, kind: []const u8, bytes: []const u8) !AssetHandle {
         if (label.len == 0) return error.InvalidSubAssetLabel;
+        try self.staged_sub_assets.ensureUnusedCapacity(self.allocator, 1);
         const sub_uri = try std.fmt.allocPrint(self.temp_allocator, "{s}#{s}", .{ self.uri, label });
         const handle = try self.host_vtable.stage_sub_asset_bytes(self.host_ptr, sub_uri, kind, bytes);
-        errdefer self.host_vtable.rollback_sub_asset(self.host_ptr, handle);
-        try self.staged_sub_assets.append(self.allocator, handle);
+        self.staged_sub_assets.appendAssumeCapacity(handle);
         return handle;
     }
 
@@ -265,6 +265,9 @@ pub const AssetLoadContext = struct {
         destroy_fn: *const fn (std.mem.Allocator, *anyopaque) void,
     ) !TypedAssetHandle(T) {
         if (label.len == 0) return error.InvalidSubAssetLabel;
+        // Reserve capacity before transferring ownership of `value_ptr` to the host so
+        // `addTypedSubAssetValue`'s `errdefer destroy(ptr)` can never double-free with rollback.
+        try self.staged_sub_assets.ensureUnusedCapacity(self.allocator, 1);
         const sub_uri = try std.fmt.allocPrint(self.temp_allocator, "{s}#{s}", .{ self.uri, label });
         const type_id = std.hash.Wyhash.hash(0, @typeName(T));
         const handle = try self.host_vtable.stage_sub_asset_typed(
@@ -277,8 +280,7 @@ pub const AssetLoadContext = struct {
             decode_fn,
             destroy_fn,
         );
-        errdefer self.host_vtable.rollback_sub_asset(self.host_ptr, handle);
-        try self.staged_sub_assets.append(self.allocator, handle);
+        self.staged_sub_assets.appendAssumeCapacity(handle);
         return .{ .raw = handle };
     }
 

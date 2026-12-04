@@ -18,7 +18,254 @@ const gltf_loader_vtable = assets.AssetLoaderVTable{
     .load = loadGltfAsset,
 };
 
-/// Registers the `.gltf` and `.glb` asset loaders on `svc` under `owner_id`.
+/// Typed glTF primitive asset preserving mesh geometry alongside skinning and morph target metadata.
+pub const GltfMeshAsset = struct {
+    allocator: std.mem.Allocator,
+    mesh_data: gltf.MeshData,
+    joint_indices: ?[][4]u16 = null,
+    joint_weights: ?[][4]f32 = null,
+    morph_target_count: u32 = 0,
+
+    pub fn deinit(self: *GltfMeshAsset) void {
+        self.mesh_data.deinit();
+        if (self.joint_indices) |ji| self.allocator.free(ji);
+        if (self.joint_weights) |jw| self.allocator.free(jw);
+    }
+
+    /// Deep-copies geometry and skinning buffers from a parsed `gltf.GltfPrimitive`.
+    pub fn fromPrimitive(allocator: std.mem.Allocator, prim: *const gltf.GltfPrimitive) !GltfMeshAsset {
+        var mesh_copy = try prim.mesh_data.clone(allocator);
+        errdefer mesh_copy.deinit();
+        const ji_copy = if (prim.joint_indices) |ji| try allocator.dupe([4]u16, ji) else null;
+        errdefer if (ji_copy) |ji| allocator.free(ji);
+        const jw_copy = if (prim.joint_weights) |jw| try allocator.dupe([4]f32, jw) else null;
+        return .{
+            .allocator = allocator,
+            .mesh_data = mesh_copy,
+            .joint_indices = ji_copy,
+            .joint_weights = jw_copy,
+            .morph_target_count = @intCast(prim.morph_target_count),
+        };
+    }
+};
+
+const MeshDataCodec = struct {
+    fn writeU32(list: *std.ArrayList(u8), allocator: std.mem.Allocator, v: u32) !void {
+        var buf: [4]u8 = undefined;
+        std.mem.writeInt(u32, &buf, v, .little);
+        try list.appendSlice(allocator, &buf);
+    }
+
+    fn writeF32(list: *std.ArrayList(u8), allocator: std.mem.Allocator, v: f32) !void {
+        try writeU32(list, allocator, @bitCast(v));
+    }
+
+    fn readU32(bytes: []const u8, off: usize) u32 {
+        return std.mem.readInt(u32, bytes[off..][0..4], .little);
+    }
+
+    fn readF32(bytes: []const u8, off: usize) f32 {
+        return @bitCast(readU32(bytes, off));
+    }
+
+    fn encode(allocator: std.mem.Allocator, raw_ptr: *const anyopaque) ![]u8 {
+        const mesh: *const gltf.MeshData = @ptrCast(@alignCast(raw_ptr));
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+
+        for (mesh.bounds_center) |c| try writeF32(&out, allocator, c);
+        try writeF32(&out, allocator, mesh.bounds_radius);
+        try writeU32(&out, allocator, @intCast(mesh.vertices.len));
+        try writeU32(&out, allocator, @intCast(mesh.indices.len));
+
+        for (mesh.vertices) |v| {
+            try writeF32(&out, allocator, v.x);
+            try writeF32(&out, allocator, v.y);
+            try writeF32(&out, allocator, v.z);
+            try writeF32(&out, allocator, v.nx);
+            try writeF32(&out, allocator, v.ny);
+            try writeF32(&out, allocator, v.nz);
+            try writeF32(&out, allocator, v.u);
+            try writeF32(&out, allocator, v.v);
+        }
+        for (mesh.indices) |idx| {
+            try writeU32(&out, allocator, idx);
+        }
+        return try out.toOwnedSlice(allocator);
+    }
+
+    fn decode(allocator: std.mem.Allocator, bytes: []const u8) !*anyopaque {
+        const header_size: usize = 24;
+        if (bytes.len < header_size) return error.InvalidCookedAsset;
+
+        const bounds_center = [3]f32{
+            readF32(bytes, 0),
+            readF32(bytes, 4),
+            readF32(bytes, 8),
+        };
+        const bounds_radius = readF32(bytes, 12);
+        const vert_count: usize = readU32(bytes, 16);
+        const idx_count: usize = readU32(bytes, 20);
+
+        const verts_bytes = std.math.mul(usize, vert_count, 32) catch return error.InvalidCookedAsset;
+        const inds_bytes = std.math.mul(usize, idx_count, 4) catch return error.InvalidCookedAsset;
+        const payload_bytes = std.math.add(usize, verts_bytes, inds_bytes) catch return error.InvalidCookedAsset;
+        const expected_len = std.math.add(usize, header_size, payload_bytes) catch return error.InvalidCookedAsset;
+        if (bytes.len != expected_len) return error.InvalidCookedAsset;
+
+        const verts = try allocator.alloc(gltf.Vertex3D, vert_count);
+        errdefer allocator.free(verts);
+        var off: usize = header_size;
+        for (verts) |*v| {
+            v.* = .{
+                .x = readF32(bytes, off + 0),
+                .y = readF32(bytes, off + 4),
+                .z = readF32(bytes, off + 8),
+                .nx = readF32(bytes, off + 12),
+                .ny = readF32(bytes, off + 16),
+                .nz = readF32(bytes, off + 20),
+                .u = readF32(bytes, off + 24),
+                .v = readF32(bytes, off + 28),
+            };
+            off += 32;
+        }
+
+        const inds = try allocator.alloc(u32, idx_count);
+        errdefer allocator.free(inds);
+        for (inds) |*idx| {
+            idx.* = readU32(bytes, off);
+            off += 4;
+        }
+
+        const ptr = try allocator.create(gltf.MeshData);
+        ptr.* = .{
+            .allocator = allocator,
+            .vertices = verts,
+            .indices = inds,
+            .bounds_center = bounds_center,
+            .bounds_radius = bounds_radius,
+        };
+        return @ptrCast(ptr);
+    }
+
+    fn destroy(allocator: std.mem.Allocator, raw_ptr: *anyopaque) void {
+        const mesh: *gltf.MeshData = @ptrCast(@alignCast(raw_ptr));
+        mesh.deinit();
+        allocator.destroy(mesh);
+    }
+};
+
+const GltfMaterialCodec = struct {
+    const NONE_U32: u32 = std.math.maxInt(u32);
+
+    fn writeU32(list: *std.ArrayList(u8), allocator: std.mem.Allocator, v: u32) !void {
+        var buf: [4]u8 = undefined;
+        std.mem.writeInt(u32, &buf, v, .little);
+        try list.appendSlice(allocator, &buf);
+    }
+
+    fn writeF32(list: *std.ArrayList(u8), allocator: std.mem.Allocator, v: f32) !void {
+        try writeU32(list, allocator, @bitCast(v));
+    }
+
+    fn writeOptIndex(list: *std.ArrayList(u8), allocator: std.mem.Allocator, v: ?usize) !void {
+        try writeU32(list, allocator, if (v) |idx| @intCast(idx) else NONE_U32);
+    }
+
+    fn readU32(bytes: []const u8, off: *usize) !u32 {
+        const end = std.math.add(usize, off.*, 4) catch return error.InvalidCookedAsset;
+        if (end > bytes.len) return error.InvalidCookedAsset;
+        const v = std.mem.readInt(u32, bytes[off.*..][0..4], .little);
+        off.* = end;
+        return v;
+    }
+
+    fn readF32(bytes: []const u8, off: *usize) !f32 {
+        return @bitCast(try readU32(bytes, off));
+    }
+
+    fn readOptIndex(bytes: []const u8, off: *usize) !?usize {
+        const v = try readU32(bytes, off);
+        return if (v == NONE_U32) null else @intCast(v);
+    }
+
+    fn encode(allocator: std.mem.Allocator, raw_ptr: *const anyopaque) ![]u8 {
+        const mat: *const gltf.GltfMaterial = @ptrCast(@alignCast(raw_ptr));
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+
+        if (mat.name) |n| {
+            try writeU32(&out, allocator, @intCast(n.len));
+            try out.appendSlice(allocator, n);
+        } else {
+            try writeU32(&out, allocator, NONE_U32);
+        }
+        for (mat.base_color_factor) |c| try writeF32(&out, allocator, c);
+        try writeF32(&out, allocator, mat.metallic_factor);
+        try writeF32(&out, allocator, mat.roughness_factor);
+        for (mat.emissive_factor) |e| try writeF32(&out, allocator, e);
+        try out.append(allocator, @intFromEnum(mat.alpha_mode));
+        try writeF32(&out, allocator, mat.alpha_cutoff);
+        try out.append(allocator, @intFromBool(mat.double_sided));
+        try writeOptIndex(&out, allocator, mat.base_color_tex);
+        try writeOptIndex(&out, allocator, mat.metallic_roughness_tex);
+        try writeOptIndex(&out, allocator, mat.normal_tex);
+        try writeOptIndex(&out, allocator, mat.occlusion_tex);
+        try writeOptIndex(&out, allocator, mat.emissive_tex);
+        return try out.toOwnedSlice(allocator);
+    }
+
+    fn decode(allocator: std.mem.Allocator, bytes: []const u8) !*anyopaque {
+        var off: usize = 0;
+        const name_len = try readU32(bytes, &off);
+        var name: ?[]u8 = null;
+        errdefer if (name) |n| allocator.free(n);
+        if (name_len != NONE_U32) {
+            const end = std.math.add(usize, off, name_len) catch return error.InvalidCookedAsset;
+            if (end > bytes.len) return error.InvalidCookedAsset;
+            name = try allocator.dupe(u8, bytes[off..end]);
+            off = end;
+        }
+
+        var mat = gltf.GltfMaterial{ .name = name };
+        for (&mat.base_color_factor) |*c| c.* = try readF32(bytes, &off);
+        mat.metallic_factor = try readF32(bytes, &off);
+        mat.roughness_factor = try readF32(bytes, &off);
+        for (&mat.emissive_factor) |*e| e.* = try readF32(bytes, &off);
+
+        if (off >= bytes.len) return error.InvalidCookedAsset;
+        const alpha_byte = bytes[off];
+        off += 1;
+        mat.alpha_mode = switch (alpha_byte) {
+            0 => .opaque_,
+            1 => .mask,
+            2 => .blend,
+            else => return error.InvalidCookedAsset,
+        };
+        mat.alpha_cutoff = try readF32(bytes, &off);
+        if (off >= bytes.len) return error.InvalidCookedAsset;
+        mat.double_sided = bytes[off] != 0;
+        off += 1;
+        mat.base_color_tex = try readOptIndex(bytes, &off);
+        mat.metallic_roughness_tex = try readOptIndex(bytes, &off);
+        mat.normal_tex = try readOptIndex(bytes, &off);
+        mat.occlusion_tex = try readOptIndex(bytes, &off);
+        mat.emissive_tex = try readOptIndex(bytes, &off);
+        if (off != bytes.len) return error.InvalidCookedAsset;
+
+        const ptr = try allocator.create(gltf.GltfMaterial);
+        ptr.* = mat;
+        return @ptrCast(ptr);
+    }
+
+    fn destroy(allocator: std.mem.Allocator, raw_ptr: *anyopaque) void {
+        const mat: *gltf.GltfMaterial = @ptrCast(@alignCast(raw_ptr));
+        mat.deinit(allocator);
+        allocator.destroy(mat);
+    }
+};
+
+/// Registers the `.gltf` and `.glb` asset loaders and typed glTF codecs on `svc` under `owner_id`.
 pub fn registerGltfLoaders(svc: *assets.AssetService, owner_id: u64) !void {
     try svc.registerLoader(.{
         .id = "render3d.gltf",
@@ -33,6 +280,26 @@ pub fn registerGltfLoaders(svc: *assets.AssetService, owner_id: u64) !void {
         .priority = 100,
         .owner_id = owner_id,
         .vtable = &gltf_loader_vtable,
+    });
+    try svc.registerCodec(.{
+        .id = "render3d.mesh_data",
+        .type_id = std.hash.Wyhash.hash(0, @typeName(gltf.MeshData)),
+        .type_name = @typeName(gltf.MeshData),
+        .kind = "mesh/gltf",
+        .owner_id = owner_id,
+        .encode = MeshDataCodec.encode,
+        .decode = MeshDataCodec.decode,
+        .destroy = MeshDataCodec.destroy,
+    });
+    try svc.registerCodec(.{
+        .id = "render3d.gltf_material",
+        .type_id = std.hash.Wyhash.hash(0, @typeName(gltf.GltfMaterial)),
+        .type_name = @typeName(gltf.GltfMaterial),
+        .kind = "material/gltf",
+        .owner_id = owner_id,
+        .encode = GltfMaterialCodec.encode,
+        .decode = GltfMaterialCodec.decode,
+        .destroy = GltfMaterialCodec.destroy,
     });
 }
 
@@ -53,13 +320,13 @@ fn loadGltfAsset(ctx: *assets.AssetLoadContext, source: []const u8) anyerror!voi
     {
         var parsed = try std.json.parseFromSlice(std.json.Value, ctx.temp_allocator, chunks.json_bytes, .{});
         defer parsed.deinit();
-        if (parsed.value != .object) return error.InvalidGltf;
-        const root = parsed.value.object;
+        const root = try gltf.jsonObject(parsed.value);
 
         if (root.get("buffers")) |bufs_val| {
-            for (bufs_val.array.items) |b_val| {
-                if (b_val.object.get("uri")) |uri_val| {
-                    const uri = uri_val.string;
+            for (try gltf.jsonArray(bufs_val)) |b_val| {
+                const b_obj = try gltf.jsonObject(b_val);
+                if (b_obj.get("uri")) |uri_val| {
+                    const uri = try gltf.jsonString(uri_val);
                     if (!std.mem.startsWith(u8, uri, "data:")) {
                         const dep_uri = try ctx.resolveRelativeUri(ctx.temp_allocator, uri);
                         const dep_handle = try ctx.loadDependency(dep_uri);
@@ -71,9 +338,10 @@ fn loadGltfAsset(ctx: *assets.AssetLoadContext, source: []const u8) anyerror!voi
         }
 
         if (root.get("images")) |imgs_val| {
-            for (imgs_val.array.items, 0..) |img_val, ii| {
-                if (img_val.object.get("uri")) |uri_val| {
-                    const uri = uri_val.string;
+            for (try gltf.jsonArray(imgs_val), 0..) |img_val, ii| {
+                const img_obj = try gltf.jsonObject(img_val);
+                if (img_obj.get("uri")) |uri_val| {
+                    const uri = try gltf.jsonString(uri_val);
                     if (!std.mem.startsWith(u8, uri, "data:")) {
                         const dep_uri = try ctx.resolveRelativeUri(ctx.temp_allocator, uri);
                         const dep_handle = try ctx.loadDependency(dep_uri);
@@ -105,6 +373,13 @@ fn loadGltfAsset(ctx: *assets.AssetLoadContext, source: []const u8) anyerror!voi
             errdefer if (!transferred) mesh_copy.deinit();
             _ = try ctx.addTypedSubAssetValue(gltf.MeshData, label, "mesh/gltf", mesh_copy);
             transferred = true;
+
+            const skin_label = try std.fmt.allocPrint(ctx.temp_allocator, "Mesh{d}/Primitive{d}/Skin", .{ mi, pi });
+            var skin_mesh_copy = try GltfMeshAsset.fromPrimitive(ctx.allocator, &prim);
+            var skin_transferred = false;
+            errdefer if (!skin_transferred) skin_mesh_copy.deinit();
+            _ = try ctx.addTypedSubAssetValue(GltfMeshAsset, skin_label, "mesh_skin/gltf", skin_mesh_copy);
+            skin_transferred = true;
         }
     }
 
@@ -158,15 +433,20 @@ fn loadGltfAsset(ctx: *assets.AssetLoadContext, source: []const u8) anyerror!voi
 }
 
 /// Headless-safe runtime bridge mapping glTF `AssetHandle`s to `pbr.MaterialHandle`s,
-/// runtime mesh IDs, and `AssetService` GPU residency states, while reacting to
-/// `AssetEvent` hot-reload and unload notifications.
+/// unique GPU texture IDs, runtime mesh IDs, and `AssetService` GPU residency states,
+/// while reacting to `AssetEvent` hot-reload and unload notifications.
 pub const GltfRuntimeBridge = struct {
     allocator: std.mem.Allocator,
     material_by_asset: std.AutoHashMapUnmanaged(u64, pbr.MaterialHandle) = .empty,
     asset_by_material: std.AutoHashMapUnmanaged(u64, assets.AssetHandle) = .empty,
     mesh_by_asset: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     asset_by_mesh: std.AutoHashMapUnmanaged(u64, assets.AssetHandle) = .empty,
+    texture_by_asset: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    asset_by_texture: std.AutoHashMapUnmanaged(u64, assets.AssetHandle) = .empty,
+    scene_by_asset: std.AutoHashMapUnmanaged(u64, assets.AssetHandle) = .empty,
+    uploaded_scenes: std.AutoHashMapUnmanaged(u64, void) = .empty,
     next_mesh_id: u64 = 1,
+    next_texture_id: u64 = 1,
     reloaded_count: usize = 0,
     removed_count: usize = 0,
 
@@ -179,9 +459,14 @@ pub const GltfRuntimeBridge = struct {
         self.asset_by_material.deinit(self.allocator);
         self.mesh_by_asset.deinit(self.allocator);
         self.asset_by_mesh.deinit(self.allocator);
+        self.texture_by_asset.deinit(self.allocator);
+        self.asset_by_texture.deinit(self.allocator);
+        self.scene_by_asset.deinit(self.allocator);
+        self.uploaded_scenes.deinit(self.allocator);
     }
 
-    /// Converts a parsed `gltf.GltfMaterial` into a `pbr.StandardMaterial`.
+    /// Converts a parsed `gltf.GltfMaterial` into a `pbr.StandardMaterial` without
+    /// scene-scoped texture bindings (all texture slots remain `0`).
     pub fn toStandardMaterial(gmat: *const gltf.GltfMaterial) pbr.StandardMaterial {
         return .{
             .base_color = gmat.base_color_factor,
@@ -191,12 +476,86 @@ pub const GltfRuntimeBridge = struct {
             .alpha_mode = gmat.alpha_mode,
             .alpha_cutoff = gmat.alpha_cutoff,
             .double_sided = gmat.double_sided,
-            .base_color_tex = if (gmat.base_color_tex) |ti| @as(u64, ti) + 1 else 0,
-            .metallic_roughness_tex = if (gmat.metallic_roughness_tex) |ti| @as(u64, ti) + 1 else 0,
-            .normal_tex = if (gmat.normal_tex) |ti| @as(u64, ti) + 1 else 0,
-            .ao_tex = if (gmat.occlusion_tex) |ti| @as(u64, ti) + 1 else 0,
-            .emissive_tex = if (gmat.emissive_tex) |ti| @as(u64, ti) + 1 else 0,
         };
+    }
+
+    fn resolveSceneTextureId(
+        self: *GltfRuntimeBridge,
+        asset_svc: *const assets.AssetService,
+        scene_handle: ?assets.AssetHandle,
+        tex_index: ?usize,
+    ) !u64 {
+        const sc_h = scene_handle orelse return 0;
+        const ti = tex_index orelse return 0;
+        var buf: [64]u8 = undefined;
+        const label = std.fmt.bufPrint(&buf, "Texture{d}", .{ti}) catch return 0;
+        const tex_sub = asset_svc.getSubAsset(sc_h, label) orelse return 0;
+        const tex_id = try self.registerTexture(asset_svc, tex_sub);
+        try self.scene_by_asset.put(self.allocator, @bitCast(tex_sub), sc_h);
+        return tex_id;
+    }
+
+    /// Converts `gmat` into a `pbr.StandardMaterial` and remaps any glTF texture indices
+    /// through `scene_handle`'s `#Texture{i}` sub-assets to unique runtime GPU texture IDs.
+    pub fn toStandardMaterialForScene(
+        self: *GltfRuntimeBridge,
+        asset_svc: *const assets.AssetService,
+        scene_handle: ?assets.AssetHandle,
+        gmat: *const gltf.GltfMaterial,
+    ) !pbr.StandardMaterial {
+        var std_mat = toStandardMaterial(gmat);
+        std_mat.base_color_tex = try self.resolveSceneTextureId(asset_svc, scene_handle, gmat.base_color_tex);
+        std_mat.metallic_roughness_tex = try self.resolveSceneTextureId(asset_svc, scene_handle, gmat.metallic_roughness_tex);
+        std_mat.normal_tex = try self.resolveSceneTextureId(asset_svc, scene_handle, gmat.normal_tex);
+        std_mat.ao_tex = try self.resolveSceneTextureId(asset_svc, scene_handle, gmat.occlusion_tex);
+        std_mat.emissive_tex = try self.resolveSceneTextureId(asset_svc, scene_handle, gmat.emissive_tex);
+        return std_mat;
+    }
+
+    /// Registers a `gltf.GltfTexture` sub-asset and assigns a unique runtime GPU texture ID.
+    pub fn registerTexture(
+        self: *GltfRuntimeBridge,
+        asset_svc: *const assets.AssetService,
+        tex_asset_handle: assets.AssetHandle,
+    ) !u64 {
+        const key: u64 = @bitCast(tex_asset_handle);
+        if (self.texture_by_asset.get(key)) |existing| return existing;
+
+        _ = asset_svc.getTyped(gltf.GltfTexture, tex_asset_handle) orelse return error.InvalidAssetHandle;
+        const tex_id = self.next_texture_id;
+        self.next_texture_id += 1;
+
+        try self.texture_by_asset.put(self.allocator, key, tex_id);
+        errdefer _ = self.texture_by_asset.remove(key);
+        try self.asset_by_texture.put(self.allocator, tex_id, tex_asset_handle);
+        return tex_id;
+    }
+
+    /// Registers a `gltf.GltfMaterial` sub-asset in `mat_reg` with texture bindings
+    /// resolved from `scene_handle` (when provided) and records the bidirectional mapping.
+    pub fn registerMaterialForScene(
+        self: *GltfRuntimeBridge,
+        asset_svc: *const assets.AssetService,
+        mat_reg: *pbr.MaterialRegistry,
+        scene_handle: ?assets.AssetHandle,
+        mat_asset_handle: assets.AssetHandle,
+    ) !pbr.MaterialHandle {
+        const key: u64 = @bitCast(mat_asset_handle);
+        if (self.material_by_asset.get(key)) |existing| return existing;
+
+        const gmat = asset_svc.getTyped(gltf.GltfMaterial, mat_asset_handle) orelse return error.InvalidAssetHandle;
+        const resolved_scene = scene_handle orelse self.scene_by_asset.get(key);
+        const std_mat = try self.toStandardMaterialForScene(asset_svc, resolved_scene, gmat);
+        const mat_h = try mat_reg.add(std_mat);
+        errdefer _ = mat_reg.remove(mat_h);
+
+        try self.material_by_asset.put(self.allocator, key, mat_h);
+        errdefer _ = self.material_by_asset.remove(key);
+        try self.asset_by_material.put(self.allocator, @bitCast(mat_h), mat_asset_handle);
+        if (resolved_scene) |sc_h| {
+            try self.scene_by_asset.put(self.allocator, key, sc_h);
+        }
+        return mat_h;
     }
 
     /// Registers a `gltf.GltfMaterial` sub-asset in `mat_reg` and records the bidirectional mapping.
@@ -206,17 +565,7 @@ pub const GltfRuntimeBridge = struct {
         mat_reg: *pbr.MaterialRegistry,
         mat_asset_handle: assets.AssetHandle,
     ) !pbr.MaterialHandle {
-        const key: u64 = @bitCast(mat_asset_handle);
-        if (self.material_by_asset.get(key)) |existing| return existing;
-
-        const gmat = asset_svc.getTyped(gltf.GltfMaterial, mat_asset_handle) orelse return error.InvalidAssetHandle;
-        const mat_h = try mat_reg.add(toStandardMaterial(gmat));
-        errdefer _ = mat_reg.remove(mat_h);
-
-        try self.material_by_asset.put(self.allocator, key, mat_h);
-        errdefer _ = self.material_by_asset.remove(key);
-        try self.asset_by_material.put(self.allocator, @bitCast(mat_h), mat_asset_handle);
-        return mat_h;
+        return self.registerMaterialForScene(asset_svc, mat_reg, null, mat_asset_handle);
     }
 
     /// Registers a `gltf.MeshData` sub-asset and assigns a runtime mesh ID.
@@ -238,6 +587,101 @@ pub const GltfRuntimeBridge = struct {
         return mesh_id;
     }
 
+    fn registerSceneResources(
+        self: *GltfRuntimeBridge,
+        asset_svc: *assets.AssetService,
+        mat_reg: *pbr.MaterialRegistry,
+        scene_handle: assets.AssetHandle,
+        mark_gpu_ready: bool,
+    ) !void {
+        const gscene = asset_svc.getTyped(gltf.GltfScene, scene_handle) orelse return error.InvalidAssetHandle;
+        try self.uploaded_scenes.put(self.allocator, @bitCast(scene_handle), {});
+
+        var buf: [64]u8 = undefined;
+        for (0..gscene.textures.len) |ti| {
+            const label = std.fmt.bufPrint(&buf, "Texture{d}", .{ti}) catch continue;
+            if (asset_svc.getSubAsset(scene_handle, label)) |tex_sub| {
+                _ = try self.registerTexture(asset_svc, tex_sub);
+                try self.scene_by_asset.put(self.allocator, @bitCast(tex_sub), scene_handle);
+                if (mark_gpu_ready) _ = asset_svc.setGpuState(tex_sub, .gpu_ready);
+            }
+        }
+
+        for (0..gscene.materials.len) |mi| {
+            const label = std.fmt.bufPrint(&buf, "Material{d}", .{mi}) catch continue;
+            if (asset_svc.getSubAsset(scene_handle, label)) |mat_sub| {
+                _ = try self.registerMaterialForScene(asset_svc, mat_reg, scene_handle, mat_sub);
+                if (mark_gpu_ready) _ = asset_svc.setGpuState(mat_sub, .gpu_ready);
+            }
+        }
+
+        for (gscene.meshes, 0..) |mesh, mi| {
+            for (0..mesh.primitives.len) |pi| {
+                const label = std.fmt.bufPrint(&buf, "Mesh{d}/Primitive{d}", .{ mi, pi }) catch continue;
+                if (asset_svc.getSubAsset(scene_handle, label)) |mesh_sub| {
+                    _ = try self.registerMesh(asset_svc, mesh_sub);
+                    try self.scene_by_asset.put(self.allocator, @bitCast(mesh_sub), scene_handle);
+                    if (mark_gpu_ready) _ = asset_svc.setGpuState(mesh_sub, .gpu_ready);
+                }
+            }
+        }
+
+        if (mark_gpu_ready) {
+            _ = asset_svc.setGpuState(scene_handle, .gpu_ready);
+        }
+    }
+
+    /// Registers all textures, materials, and mesh primitives of `scene_handle` with
+    /// unique GPU IDs, populates `mat_reg`, and marks the scene and its sub-assets `.gpu_ready`.
+    pub fn uploadScene(
+        self: *GltfRuntimeBridge,
+        asset_svc: *assets.AssetService,
+        mat_reg: *pbr.MaterialRegistry,
+        scene_handle: assets.AssetHandle,
+    ) !void {
+        try self.registerSceneResources(asset_svc, mat_reg, scene_handle, true);
+    }
+
+    /// Releases all runtime materials, meshes, and textures associated with `scene_handle`
+    /// and resets live sub-assets back to `.cpu_only`.
+    pub fn releaseScene(
+        self: *GltfRuntimeBridge,
+        asset_svc: *assets.AssetService,
+        mat_reg: *pbr.MaterialRegistry,
+        scene_handle: assets.AssetHandle,
+    ) void {
+        const scene_key: u64 = @bitCast(scene_handle);
+        _ = self.uploaded_scenes.remove(scene_key);
+        _ = asset_svc.setGpuState(scene_handle, .cpu_only);
+
+        var to_remove: std.ArrayList(assets.AssetHandle) = .empty;
+        defer to_remove.deinit(self.allocator);
+
+        var it = self.scene_by_asset.iterator();
+        while (it.next()) |entry| {
+            if (@as(u64, @bitCast(entry.value_ptr.*)) == scene_key) {
+                const sub_h: assets.AssetHandle = @bitCast(entry.key_ptr.*);
+                to_remove.append(self.allocator, sub_h) catch {};
+            }
+        }
+
+        for (to_remove.items) |sub_h| {
+            const sub_key: u64 = @bitCast(sub_h);
+            _ = self.scene_by_asset.remove(sub_key);
+            _ = asset_svc.setGpuState(sub_h, .cpu_only);
+            if (self.material_by_asset.fetchRemove(sub_key)) |kv| {
+                _ = self.asset_by_material.remove(@bitCast(kv.value));
+                _ = mat_reg.remove(kv.value);
+            }
+            if (self.mesh_by_asset.fetchRemove(sub_key)) |kv| {
+                _ = self.asset_by_mesh.remove(kv.value);
+            }
+            if (self.texture_by_asset.fetchRemove(sub_key)) |kv| {
+                _ = self.asset_by_texture.remove(kv.value);
+            }
+        }
+    }
+
     pub fn getMaterialHandle(self: *const GltfRuntimeBridge, asset_handle: assets.AssetHandle) ?pbr.MaterialHandle {
         return self.material_by_asset.get(@bitCast(asset_handle));
     }
@@ -252,6 +696,14 @@ pub const GltfRuntimeBridge = struct {
 
     pub fn getAssetForMesh(self: *const GltfRuntimeBridge, mesh_id: u64) ?assets.AssetHandle {
         return self.asset_by_mesh.get(mesh_id);
+    }
+
+    pub fn getTextureId(self: *const GltfRuntimeBridge, asset_handle: assets.AssetHandle) ?u64 {
+        return self.texture_by_asset.get(@bitCast(asset_handle));
+    }
+
+    pub fn getAssetForTexture(self: *const GltfRuntimeBridge, tex_id: u64) ?assets.AssetHandle {
+        return self.asset_by_texture.get(tex_id);
     }
 
     /// Marks `handle` as GPU-ready in `asset_svc`.
@@ -269,7 +721,7 @@ pub const GltfRuntimeBridge = struct {
         return asset_svc.getGpuState(handle) == .gpu_ready;
     }
 
-    /// Processes asset lifecycle events, updating or removing tracked materials/meshes
+    /// Processes asset lifecycle events, updating or removing tracked materials/meshes/textures
     /// and resetting GPU residency to `.cpu_only` when an asset is modified or invalidated.
     pub fn processEvents(
         self: *GltfRuntimeBridge,
@@ -284,21 +736,34 @@ pub const GltfRuntimeBridge = struct {
                     if (self.material_by_asset.get(key)) |mat_h| {
                         _ = asset_svc.setGpuState(ev.handle, .cpu_only);
                         if (asset_svc.getTyped(gltf.GltfMaterial, ev.handle)) |gmat| {
-                            _ = mat_reg.update(mat_h, toStandardMaterial(gmat));
+                            const sc_h = self.scene_by_asset.get(key);
+                            if (self.toStandardMaterialForScene(asset_svc, sc_h, gmat)) |std_mat| {
+                                _ = mat_reg.update(mat_h, std_mat);
+                            } else |_| {}
                         }
                         self.reloaded_count += 1;
-                    } else if (self.mesh_by_asset.contains(key)) {
+                    } else if (self.mesh_by_asset.contains(key) or self.texture_by_asset.contains(key)) {
                         _ = asset_svc.setGpuState(ev.handle, .cpu_only);
+                        self.reloaded_count += 1;
+                    } else if (self.uploaded_scenes.contains(key)) {
+                        _ = asset_svc.setGpuState(ev.handle, .cpu_only);
+                        self.registerSceneResources(asset_svc, mat_reg, ev.handle, false) catch {};
                         self.reloaded_count += 1;
                     }
                 },
                 .removed => {
+                    _ = self.scene_by_asset.remove(key);
                     if (self.material_by_asset.fetchRemove(key)) |kv| {
                         _ = self.asset_by_material.remove(@bitCast(kv.value));
                         _ = mat_reg.remove(kv.value);
                         self.removed_count += 1;
                     } else if (self.mesh_by_asset.fetchRemove(key)) |kv| {
                         _ = self.asset_by_mesh.remove(kv.value);
+                        self.removed_count += 1;
+                    } else if (self.texture_by_asset.fetchRemove(key)) |kv| {
+                        _ = self.asset_by_texture.remove(kv.value);
+                        self.removed_count += 1;
+                    } else if (self.uploaded_scenes.remove(key)) {
                         self.removed_count += 1;
                     }
                 },

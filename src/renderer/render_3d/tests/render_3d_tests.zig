@@ -1073,9 +1073,404 @@ test "GltfRuntimeBridge registers materials, tracks CPU vs GPU residency, and re
     try testing.expectEqual(@as(usize, 1), bridge.reloaded_count);
 
     // React to .removed event on unload -> removes material from MaterialRegistry and bridge
-    try testing.expect(svc.unload(mat_sub));
+    try testing.expect(try svc.unload(mat_sub));
     _ = try bridge.pollEvents(&svc, &mat_reg);
     try testing.expect(mat_reg.getConst(pbr_mat_h) == null);
     try testing.expect(bridge.getMaterialHandle(mat_sub) == null);
     try testing.expectEqual(@as(usize, 1), bridge.removed_count);
 }
+
+test "P0-04: malformed glTF JSON type mismatches, overflow offsets/strides, accessor type mismatches, and OOB indices return errors without panicking" {
+    // 1. componentType as string
+    const bad_comp_type =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "buffers": [{ "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAA", "byteLength": 12 }],
+        \\  "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 12 }],
+        \\  "accessors": [{ "bufferView": 0, "componentType": "5126", "count": 1, "type": "VEC3" }],
+        \\  "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }]
+        \\}
+    ;
+    try testing.expectError(error.InvalidGltf, render_3d.gltf.loadGltfSceneFromMemory(testing.allocator, bad_comp_type, null));
+    try testing.expectError(error.InvalidGltf, render_3d.gltf.loadGltfFromMemory(testing.allocator, bad_comp_type, null));
+
+    // 2. nodes as integer instead of array
+    const bad_nodes =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "nodes": 42
+        \\}
+    ;
+    try testing.expectError(error.InvalidGltf, render_3d.gltf.loadGltfSceneFromMemory(testing.allocator, bad_nodes, null));
+
+    // 3. Overflow byteOffset + byteLength
+    const overflow_off =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "buffers": [{ "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAA", "byteLength": 12 }],
+        \\  "bufferViews": [{ "buffer": 0, "byteOffset": 9223372036854775800, "byteLength": 12 }],
+        \\  "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 1, "type": "VEC3" }],
+        \\  "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }]
+        \\}
+    ;
+    try testing.expectError(error.InvalidGltf, render_3d.gltf.loadGltfSceneFromMemory(testing.allocator, overflow_off, null));
+
+    // 4. byteStride < elem_size (stride 4 for VEC3 f32 = 12 bytes)
+    const bad_stride =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "buffers": [{ "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "byteLength": 24 }],
+        \\  "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 24, "byteStride": 4 }],
+        \\  "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 2, "type": "VEC3" }],
+        \\  "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }]
+        \\}
+    ;
+    try testing.expectError(error.InvalidGltf, render_3d.gltf.loadGltfSceneFromMemory(testing.allocator, bad_stride, null));
+
+    // 5. Mismatched accessor types: SCALAR passed as JOINTS_0 (expects VEC4) and SCALAR as inverseBindMatrices (expects MAT4)
+    const bad_joints_type =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "buffers": [{ "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAA", "byteLength": 12 }],
+        \\  "bufferViews": [
+        \\    { "buffer": 0, "byteOffset": 0, "byteLength": 12 },
+        \\    { "buffer": 0, "byteOffset": 0, "byteLength": 1 }
+        \\  ],
+        \\  "accessors": [
+        \\    { "bufferView": 0, "componentType": 5126, "count": 1, "type": "VEC3" },
+        \\    { "bufferView": 1, "componentType": 5121, "count": 1, "type": "SCALAR" }
+        \\  ],
+        \\  "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0, "JOINTS_0": 1 } }] }]
+        \\}
+    ;
+    try testing.expectError(error.InvalidGltf, render_3d.gltf.loadGltfSceneFromMemory(testing.allocator, bad_joints_type, null));
+
+    const bad_ibm_type =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "buffers": [{ "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAA", "byteLength": 12 }],
+        \\  "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 4 }],
+        \\  "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 1, "type": "SCALAR" }],
+        \\  "skins": [{ "joints": [0], "inverseBindMatrices": 0 }]
+        \\}
+    ;
+    try testing.expectError(error.InvalidGltf, render_3d.gltf.loadGltfSceneFromMemory(testing.allocator, bad_ibm_type, null));
+
+    // 6. Out-of-bounds vertex index (index 5 >= vertex_count 1)
+    var oob_bin: [16]u8 = @splat(0);
+    std.mem.writeInt(u16, oob_bin[12..14], 5, .little);
+    var b64_buf: [32]u8 = undefined;
+    const b64 = std.base64.standard.Encoder.encode(&b64_buf, &oob_bin);
+    const oob_idx_json = try std.fmt.allocPrint(testing.allocator,
+        \\{{
+        \\  "asset": {{ "version": "2.0" }},
+        \\  "buffers": [{{ "uri": "data:application/octet-stream;base64,{s}", "byteLength": 16 }}],
+        \\  "bufferViews": [
+        \\    {{ "buffer": 0, "byteOffset": 0, "byteLength": 12 }},
+        \\    {{ "buffer": 0, "byteOffset": 12, "byteLength": 2 }}
+        \\  ],
+        \\  "accessors": [
+        \\    {{ "bufferView": 0, "componentType": 5126, "count": 1, "type": "VEC3" }},
+        \\    {{ "bufferView": 1, "componentType": 5123, "count": 1, "type": "SCALAR" }}
+        \\  ],
+        \\  "meshes": [{{ "primitives": [{{ "attributes": {{ "POSITION": 0 }}, "indices": 1 }}] }}]
+        \\}}
+    , .{b64});
+    defer testing.allocator.free(oob_idx_json);
+    try testing.expectError(error.InvalidGltf, render_3d.gltf.loadGltfSceneFromMemory(testing.allocator, oob_idx_json, null));
+}
+
+test "P0-04: deterministic fuzzing of loadGltfSceneFromMemory across mutated and truncated GLBs has zero panics and zero leaks" {
+    const base_glb = try buildTestCharacterGlb(testing.allocator);
+    defer testing.allocator.free(base_glb);
+
+    // Truncation sweep
+    for (0..@min(base_glb.len, 96)) |cut| {
+        if (render_3d.gltf.loadGltfSceneFromMemory(testing.allocator, base_glb[0..cut], null)) |sc_val| {
+            var sc = sc_val;
+            sc.deinit();
+        } else |_| {}
+    }
+
+    // Deterministic PRNG byte mutation sweep
+    var prng = std.Random.DefaultPrng.init(0x5EED_CAFE_1234_5678);
+    const rand = prng.random();
+    const work = try testing.allocator.dupe(u8, base_glb);
+    defer testing.allocator.free(work);
+
+    for (0..64) |_| {
+        @memcpy(work, base_glb);
+        const mutations = 1 + (rand.uintLessThan(usize, 6));
+        for (0..mutations) |_| {
+            const pos = rand.uintLessThan(usize, work.len);
+            work[pos] = rand.int(u8);
+        }
+        if (render_3d.gltf.loadGltfSceneFromMemory(testing.allocator, work, null)) |sc_val| {
+            var sc = sc_val;
+            sc.deinit();
+        } else |_| {}
+    }
+}
+
+test "P1-11: GltfRuntimeBridge remaps texture index 0 in two different GLBs to distinct GPU texture IDs and supports uploadScene/releaseScene" {
+    const glb_a = try buildTestCharacterGlb(testing.allocator);
+    defer testing.allocator.free(glb_a);
+    const glb_b = try buildTestCharacterGlb(testing.allocator);
+    defer testing.allocator.free(glb_b);
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("models/a.glb", glb_a);
+    try mem_src.put("models/b.glb", glb_b);
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    try render_3d.registerGltfLoaders(&svc, render_3d.MODULE_OWNER_ID);
+
+    var mat_reg = try pbr.MaterialRegistry.init(testing.allocator);
+    defer mat_reg.deinit();
+
+    var bridge = render_3d.GltfRuntimeBridge.init(testing.allocator);
+    defer bridge.deinit();
+
+    const scene_a = try svc.load(render_3d.gltf.GltfScene, "memory://models/a.glb");
+    const scene_b = try svc.load(render_3d.gltf.GltfScene, "memory://models/b.glb");
+
+    try bridge.uploadScene(&svc, &mat_reg, scene_a.raw);
+    try bridge.uploadScene(&svc, &mat_reg, scene_b.raw);
+
+    const mat_a_sub = svc.getSubAsset(scene_a.raw, "Material0").?;
+    const mat_b_sub = svc.getSubAsset(scene_b.raw, "Material0").?;
+    const tex_a_sub = svc.getSubAsset(scene_a.raw, "Texture0").?;
+    const tex_b_sub = svc.getSubAsset(scene_b.raw, "Texture0").?;
+
+    const mat_a_h = bridge.getMaterialHandle(mat_a_sub).?;
+    const mat_b_h = bridge.getMaterialHandle(mat_b_sub).?;
+    const std_a = mat_reg.getConst(mat_a_h).?;
+    const std_b = mat_reg.getConst(mat_b_h).?;
+
+    try testing.expect(std_a.base_color_tex != 0);
+    try testing.expect(std_b.base_color_tex != 0);
+    try testing.expect(std_a.base_color_tex != std_b.base_color_tex);
+    try testing.expectEqual(std_a.base_color_tex, bridge.getTextureId(tex_a_sub).?);
+    try testing.expectEqual(std_b.base_color_tex, bridge.getTextureId(tex_b_sub).?);
+    try testing.expect(bridge.isGpuReady(&svc, scene_a.raw));
+    try testing.expect(bridge.isGpuReady(&svc, tex_a_sub));
+
+    // releaseScene cleans up GPU resources and resets state to .cpu_only
+    bridge.releaseScene(&svc, &mat_reg, scene_a.raw);
+    try testing.expect(!bridge.isGpuReady(&svc, scene_a.raw));
+    try testing.expect(!bridge.isGpuReady(&svc, tex_a_sub));
+    try testing.expect(bridge.getMaterialHandle(mat_a_sub) == null);
+    try testing.expect(bridge.getTextureId(tex_a_sub) == null);
+    try testing.expect(mat_reg.getConst(mat_a_h) == null);
+    // Model B remains untouched
+    try testing.expect(bridge.isGpuReady(&svc, scene_b.raw));
+    try testing.expect(mat_reg.getConst(mat_b_h) != null);
+}
+
+fn buildTwoMeshOrOneMeshGlb(allocator: std.mem.Allocator, include_second_mesh: bool) ![]u8 {
+    var bin: std.ArrayList(u8) = .empty;
+    defer bin.deinit(allocator);
+    for ([_]f32{ 0, 1, 0, -1, -1, 0, 1, -1, 0 }) |f| try appendF32(&bin, allocator, f);
+    try appendU16(&bin, allocator, 0);
+    try appendU16(&bin, allocator, 1);
+    try appendU16(&bin, allocator, 2);
+    try bin.appendSlice(allocator, &.{ 0, 0 });
+
+    const meshes_json = if (include_second_mesh)
+        \\  "meshes": [
+        \\    { "name": "M0", "primitives": [{ "attributes": { "POSITION": 0 }, "indices": 1 }] },
+        \\    { "name": "M1", "primitives": [{ "attributes": { "POSITION": 0 }, "indices": 1 }] }
+        \\  ]
+    else
+        \\  "meshes": [
+        \\    { "name": "M0", "primitives": [{ "attributes": { "POSITION": 0 }, "indices": 1 }] }
+        \\  ]
+    ;
+
+    const json = try std.fmt.allocPrint(allocator,
+        \\{{
+        \\  "asset": {{ "version": "2.0" }},
+        \\  "buffers": [{{ "byteLength": {d} }}],
+        \\  "bufferViews": [
+        \\    {{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }},
+        \\    {{ "buffer": 0, "byteOffset": 36, "byteLength": 6 }}
+        \\  ],
+        \\  "accessors": [
+        \\    {{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" }},
+        \\    {{ "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" }}
+        \\  ],
+        \\{s}
+        \\}}
+    , .{ bin.items.len, meshes_json });
+    defer allocator.free(json);
+
+    const json_pad = (4 - (json.len % 4)) % 4;
+    const json_chunk_len: u32 = @intCast(json.len + json_pad);
+    const bin_chunk_len: u32 = @intCast(bin.items.len);
+    const total_len: u32 = 12 + 8 + json_chunk_len + 8 + bin_chunk_len;
+
+    var glb: std.ArrayList(u8) = .empty;
+    errdefer glb.deinit(allocator);
+    try appendU32(&glb, allocator, render_3d.gltf.GLB_MAGIC);
+    try appendU32(&glb, allocator, 2);
+    try appendU32(&glb, allocator, total_len);
+    try appendU32(&glb, allocator, json_chunk_len);
+    try appendU32(&glb, allocator, render_3d.gltf.GLB_CHUNK_JSON);
+    try glb.appendSlice(allocator, json);
+    for (0..json_pad) |_| try glb.append(allocator, ' ');
+    try appendU32(&glb, allocator, bin_chunk_len);
+    try appendU32(&glb, allocator, render_3d.gltf.GLB_CHUNK_BIN);
+    try glb.appendSlice(allocator, bin.items);
+    return try glb.toOwnedSlice(allocator);
+}
+
+test "Real GLB hot-reload preserves #Mesh0/Primitive0 handle, adds #Mesh1/Primitive0, retires removed sub-assets, and updates GltfRuntimeBridge" {
+    const glb_v1 = try buildTwoMeshOrOneMeshGlb(testing.allocator, false);
+    defer testing.allocator.free(glb_v1);
+    const glb_v2 = try buildTwoMeshOrOneMeshGlb(testing.allocator, true);
+    defer testing.allocator.free(glb_v2);
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("models/dynamic.glb", glb_v1);
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    try render_3d.registerGltfLoaders(&svc, render_3d.MODULE_OWNER_ID);
+
+    var mat_reg = try pbr.MaterialRegistry.init(testing.allocator);
+    defer mat_reg.deinit();
+    var bridge = render_3d.GltfRuntimeBridge.init(testing.allocator);
+    defer bridge.deinit();
+
+    const scene_h = try svc.load(render_3d.gltf.GltfScene, "memory://models/dynamic.glb");
+    try bridge.uploadScene(&svc, &mat_reg, scene_h.raw);
+    _ = try bridge.pollEvents(&svc, &mat_reg);
+
+    const mesh0_before = svc.getSubAsset(scene_h.raw, "Mesh0/Primitive0").?;
+    const mesh0_id_before = bridge.getMeshId(mesh0_before).?;
+    try testing.expect(svc.getSubAsset(scene_h.raw, "Mesh1/Primitive0") == null);
+
+    // Reload v1 -> v2 (adds Mesh1/Primitive0)
+    try mem_src.put("models/dynamic.glb", glb_v2);
+    _ = try svc.pollHotReload();
+    _ = try bridge.pollEvents(&svc, &mat_reg);
+
+    const mesh0_after = svc.getSubAsset(scene_h.raw, "Mesh0/Primitive0").?;
+    try testing.expectEqual(mesh0_before, mesh0_after);
+    try testing.expectEqual(mesh0_id_before, bridge.getMeshId(mesh0_after).?);
+    try testing.expect(!bridge.isGpuReady(&svc, mesh0_after));
+
+    const mesh1_added = svc.getSubAsset(scene_h.raw, "Mesh1/Primitive0").?;
+    try testing.expect(bridge.getMeshId(mesh1_added) != null);
+
+    // Reload v2 -> v1 (retires Mesh1/Primitive0)
+    try mem_src.put("models/dynamic.glb", glb_v1);
+    try svc.reloadUri("memory://models/dynamic.glb");
+    _ = try bridge.pollEvents(&svc, &mat_reg);
+
+    try testing.expect(svc.getSubAsset(scene_h.raw, "Mesh1/Primitive0") == null);
+    try testing.expect(bridge.getMeshId(mesh1_added) == null);
+    try testing.expect(bridge.removed_count >= 1);
+}
+
+test "AssetService.cookAsset + loadCookedBytes round-trips typed gltf.MeshData and GltfMeshAsset preserves skinning" {
+    const glb_bytes = try buildTestCharacterGlb(testing.allocator);
+    defer testing.allocator.free(glb_bytes);
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("models/character.glb", glb_bytes);
+
+    var svc1 = assets.AssetService.init(testing.allocator);
+    defer svc1.deinit();
+    try svc1.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    try render_3d.registerGltfLoaders(&svc1, render_3d.MODULE_OWNER_ID);
+
+    const char_h = try svc1.load(render_3d.gltf.GltfScene, "memory://models/character.glb");
+
+    // Verify GltfMeshAsset preserves skinning & morph target count
+    const skin_mesh = svc1.getSubAssetTyped(render_3d.GltfMeshAsset, char_h.raw, "Mesh0/Primitive0/Skin").?;
+    const skin_val = skin_mesh.get(&svc1).?;
+    try testing.expectEqual(@as(u32, 1), skin_val.morph_target_count);
+    try testing.expect(skin_val.joint_indices != null);
+    try testing.expect(skin_val.joint_weights != null);
+    try testing.expectEqual(@as(u16, 1), skin_val.joint_indices.?[0][1]);
+    try testing.expectApproxEqAbs(@as(f32, 0.75), skin_val.joint_weights.?[0][0], 1e-6);
+
+    // Cook & reconstruct MeshData via ZAST
+    const mesh0_sub = svc1.getSubAsset(char_h.raw, "Mesh0/Primitive0").?;
+    const cooked = try svc1.cookAsset(testing.allocator, mesh0_sub);
+    defer testing.allocator.free(cooked);
+
+    var svc2 = assets.AssetService.init(testing.allocator);
+    defer svc2.deinit();
+    try render_3d.registerGltfLoaders(&svc2, render_3d.MODULE_OWNER_ID);
+
+    const reconstructed = try svc2.loadCookedBytes("memory://cooked/mesh0.zast", cooked);
+    const decoded_mesh = svc2.getTyped(render_3d.gltf.MeshData, reconstructed).?;
+    try testing.expectEqual(@as(usize, 3), decoded_mesh.vertices.len);
+    try testing.expectEqual(@as(usize, 3), decoded_mesh.indices.len);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), decoded_mesh.vertices[0].y, 1e-6);
+}
+
+test "spawnGltfScene creates ECS hierarchy with LocalTransform3D, Parent, and MeshRef" {
+    const glb_bytes = try buildTestCharacterGlb(testing.allocator);
+    defer testing.allocator.free(glb_bytes);
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("models/character.glb", glb_bytes);
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    try render_3d.registerGltfLoaders(&svc, render_3d.MODULE_OWNER_ID);
+
+    var mat_reg = try pbr.MaterialRegistry.init(testing.allocator);
+    defer mat_reg.deinit();
+    var bridge = render_3d.GltfRuntimeBridge.init(testing.allocator);
+    defer bridge.deinit();
+
+    const char_h = try svc.load(render_3d.gltf.GltfScene, "memory://models/character.glb");
+    try bridge.uploadScene(&svc, &mat_reg, char_h.raw);
+
+    var world = engine.World.init(testing.allocator, @bitCast(@as(u64, 1)));
+    defer world.deinit();
+
+    try render_3d.spawnGltfScene(&world, &svc, &bridge, char_h.raw);
+
+    var lxf_q = try world.query(.{ .read = .{scene.incremental.LocalTransform3D} });
+    defer lxf_q.deinit();
+    var node_count: usize = 0;
+    var found_weapon_translation = false;
+    while (lxf_q.next()) |row| {
+        node_count += 1;
+        if (@abs(row.read(scene.incremental.LocalTransform3D).translation[0] - 2.0) < 1e-5) {
+            found_weapon_translation = true;
+        }
+    }
+    try testing.expectEqual(@as(usize, 4), node_count);
+    try testing.expect(found_weapon_translation);
+
+    var parent_q = try world.query(.{ .read = .{scene.Parent} });
+    defer parent_q.deinit();
+    var parent_count: usize = 0;
+    while (parent_q.next()) |_| parent_count += 1;
+    try testing.expectEqual(@as(usize, 2), parent_count);
+
+    var mesh_q = try world.query(.{ .read = .{render_3d.MeshRef} });
+    defer mesh_q.deinit();
+    var mesh_count: usize = 0;
+    while (mesh_q.next()) |row| {
+        mesh_count += 1;
+        try testing.expect(row.read(render_3d.MeshRef).mesh_asset != 0);
+        try testing.expect(row.read(render_3d.MeshRef).material_handle != null);
+    }
+    try testing.expectEqual(@as(usize, 2), mesh_count);
+}
+

@@ -20,9 +20,99 @@ pub const AssetProcessorDescriptor = struct {
     id: []const u8,
     target_kind: []const u8,
     priority: u32 = 100,
+    version: u32 = 1,
     owner_id: u64 = 0,
     vtable: *const AssetProcessorVTable,
     context: ?*anyopaque = null,
+};
+
+/// Typed serialization/deserialization codec for cooking and loading typed assets.
+pub const AssetCodec = struct {
+    id: []const u8 = "",
+    type_id: u64,
+    type_name: []const u8 = "",
+    kind: []const u8,
+    owner_id: u64 = 0,
+    encode: *const fn (allocator: std.mem.Allocator, value: *const anyopaque) anyerror![]u8,
+    decode: *const fn (allocator: std.mem.Allocator, bytes: []const u8) anyerror!*anyopaque,
+    destroy: *const fn (allocator: std.mem.Allocator, value: *anyopaque) void,
+};
+
+/// Registry of `AssetCodec` entries with kind/type lookup and per-owner cleanup.
+pub const CodecRegistry = struct {
+    allocator: std.mem.Allocator,
+    codecs: std.ArrayList(AssetCodec) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) CodecRegistry {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *CodecRegistry) void {
+        for (self.codecs.items) |c| {
+            self.allocator.free(c.id);
+            self.allocator.free(c.type_name);
+            self.allocator.free(c.kind);
+        }
+        self.codecs.deinit(self.allocator);
+    }
+
+    /// Registers a codec for `kind` and `type_id`.
+    pub fn registerCodec(self: *CodecRegistry, desc: AssetCodec) !void {
+        const id_copy = try self.allocator.dupe(u8, desc.id);
+        errdefer self.allocator.free(id_copy);
+        const type_name_copy = try self.allocator.dupe(u8, desc.type_name);
+        errdefer self.allocator.free(type_name_copy);
+        const kind_copy = try self.allocator.dupe(u8, desc.kind);
+        errdefer self.allocator.free(kind_copy);
+
+        try self.codecs.append(self.allocator, .{
+            .id = id_copy,
+            .type_id = desc.type_id,
+            .type_name = type_name_copy,
+            .kind = kind_copy,
+            .owner_id = desc.owner_id,
+            .encode = desc.encode,
+            .decode = desc.decode,
+            .destroy = desc.destroy,
+        });
+    }
+
+    /// Unregisters all codecs owned by `owner_id`.
+    pub fn unregisterCodecsByOwner(self: *CodecRegistry, owner_id: u64) usize {
+        var removed: usize = 0;
+        var i: usize = 0;
+        while (i < self.codecs.items.len) {
+            if (self.codecs.items[i].owner_id == owner_id) {
+                const c = self.codecs.orderedRemove(i);
+                self.allocator.free(c.id);
+                self.allocator.free(c.type_name);
+                self.allocator.free(c.kind);
+                removed += 1;
+            } else {
+                i += 1;
+            }
+        }
+        return removed;
+    }
+
+    /// Resolves a codec matching `kind`.
+    pub fn resolveCodecByKind(self: *const CodecRegistry, kind: []const u8) ?AssetCodec {
+        for (self.codecs.items) |c| {
+            if (std.mem.eql(u8, c.kind, kind)) return c;
+        }
+        return null;
+    }
+
+    /// Resolves a codec matching `type_id` (and optionally `kind` if non-empty).
+    pub fn resolveCodecByType(self: *const CodecRegistry, type_id: u64, kind: []const u8) ?AssetCodec {
+        for (self.codecs.items) |c| {
+            if (c.type_id == type_id and (kind.len == 0 or std.mem.eql(u8, c.kind, kind))) return c;
+        }
+        for (self.codecs.items) |c| {
+            if (c.type_id == type_id) return c;
+        }
+        return null;
+    }
 };
 
 /// Registry of `AssetProcessorDescriptor` entries with priority resolution and per-owner cleanup.
@@ -53,6 +143,7 @@ pub const ProcessorRegistry = struct {
             .id = id_copy,
             .target_kind = kind_copy,
             .priority = desc.priority,
+            .version = desc.version,
             .owner_id = desc.owner_id,
             .vtable = desc.vtable,
             .context = desc.context,
@@ -90,13 +181,15 @@ pub const ProcessorRegistry = struct {
     }
 };
 
-/// Binary cooked asset container (`"ZAST"` magic, format version 1, trailing CRC-32).
+/// Binary cooked asset container (`"ZAST"` magic, format version 2, trailing CRC-32).
 pub const CookedAsset = struct {
     pub const magic: [4]u8 = .{ 'Z', 'A', 'S', 'T' };
-    pub const format_version: u32 = 1;
+    pub const format_version: u32 = 2;
 
     kind: []u8,
     content_hash: u64,
+    processor_version: u32 = 1,
+    settings_hash: u64 = 0,
     dependencies: [][]u8,
     payload: []u8,
 
@@ -109,11 +202,25 @@ pub const CookedAsset = struct {
         self.* = undefined;
     }
 
-    /// Serializes an asset into the `"ZAST"` binary format with a trailing CRC-32 checksum.
+    /// Serializes an asset into the `"ZAST"` binary format with default metadata.
     pub fn cook(
         allocator: std.mem.Allocator,
         kind: []const u8,
         content_hash: u64,
+        dependencies: []const []const u8,
+        payload: []const u8,
+    ) ![]u8 {
+        return cookWithMeta(allocator, kind, content_hash, 1, 0, dependencies, payload);
+    }
+
+    /// Serializes an asset into the `"ZAST"` binary format with `processor_version`,
+    /// `settings_hash`, and a trailing CRC-32 checksum.
+    pub fn cookWithMeta(
+        allocator: std.mem.Allocator,
+        kind: []const u8,
+        content_hash: u64,
+        processor_version: u32,
+        settings_hash: u64,
         dependencies: []const []const u8,
         payload: []const u8,
     ) ![]u8 {
@@ -124,7 +231,7 @@ pub const CookedAsset = struct {
             return error.CookedAssetTooLarge;
         }
 
-        var total_len: usize = 4 + 4 + 8 + 4 + kind.len + 4 + 4 + payload.len + 4;
+        var total_len: usize = 4 + 4 + 8 + 4 + 8 + 4 + kind.len + 4 + 4 + payload.len + 4;
         for (dependencies) |dep| {
             if (dep.len > std.math.maxInt(u32)) return error.CookedAssetTooLarge;
             total_len += 4 + dep.len;
@@ -145,6 +252,14 @@ pub const CookedAsset = struct {
 
         // Content hash
         std.mem.writeInt(u64, out[cursor..][0..8], content_hash, .little);
+        cursor += 8;
+
+        // Processor version
+        std.mem.writeInt(u32, out[cursor..][0..4], processor_version, .little);
+        cursor += 4;
+
+        // Settings hash
+        std.mem.writeInt(u64, out[cursor..][0..8], settings_hash, .little);
         cursor += 8;
 
         // Kind
@@ -180,8 +295,8 @@ pub const CookedAsset = struct {
 
     /// Validates and deserializes a `"ZAST"` binary buffer into an owned `CookedAsset`.
     pub fn loadCooked(allocator: std.mem.Allocator, bytes: []const u8) !CookedAsset {
-        // Minimum: magic(4) + version(4) + hash(8) + kind_len(4) + dep_count(4) + payload_len(4) + crc(4) = 32
-        if (bytes.len < 32) return error.InvalidCookedAsset;
+        // Minimum: magic(4) + version(4) + hash(8) + proc_ver(4) + settings_hash(8) + kind_len(4) + dep_count(4) + payload_len(4) + crc(4) = 44
+        if (bytes.len < 44) return error.InvalidCookedAsset;
         if (!std.mem.eql(u8, bytes[0..4], &magic)) return error.InvalidCookedMagic;
 
         const version = std.mem.readInt(u32, bytes[4..8], .little);
@@ -194,6 +309,12 @@ pub const CookedAsset = struct {
 
         var cursor: usize = 8;
         const content_hash = std.mem.readInt(u64, bytes[cursor..][0..8], .little);
+        cursor += 8;
+
+        const processor_version = std.mem.readInt(u32, bytes[cursor..][0..4], .little);
+        cursor += 4;
+
+        const settings_hash = std.mem.readInt(u64, bytes[cursor..][0..8], .little);
         cursor += 8;
 
         if (cursor + 4 > data_end) return error.InvalidCookedAsset;
@@ -238,6 +359,8 @@ pub const CookedAsset = struct {
         return .{
             .kind = kind,
             .content_hash = content_hash,
+            .processor_version = processor_version,
+            .settings_hash = settings_hash,
             .dependencies = deps,
             .payload = payload,
         };

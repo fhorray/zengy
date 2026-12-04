@@ -38,7 +38,9 @@ pub const AssetEvent = events.AssetEvent;
 
 pub const AssetProcessorVTable = processor.AssetProcessorVTable;
 pub const AssetProcessorDescriptor = processor.AssetProcessorDescriptor;
+pub const AssetCodec = processor.AssetCodec;
 pub const CookedAsset = processor.CookedAsset;
+pub const normalizeUri = sources.AssetUri.normalize;
 
 /// Owner ID used when registering asset services and default importers.
 pub const MODULE_OWNER_ID: u64 = 2006;
@@ -77,6 +79,182 @@ pub const GpuResidencyState = enum {
     gpu_failed,
 };
 
+const StagedSubAsset = struct {
+    sub_uri: []u8,
+    kind: []u8,
+    bytes: []u8,
+    content_hash: u64,
+    typed_value: ?*anyopaque = null,
+    typed_type_id: u64 = 0,
+    typed_name: ?[]const u8 = null,
+    typed_decode: ?*const fn (std.mem.Allocator, []const u8) anyerror!*anyopaque = null,
+    typed_destroy: ?*const fn (std.mem.Allocator, *anyopaque) void = null,
+};
+
+const StagingHost = struct {
+    allocator: std.mem.Allocator,
+    service: ?*AssetService = null,
+    entries: std.ArrayList(StagedSubAsset) = .empty,
+    allow_main_thread_deps: bool = true,
+    needs_main_thread: bool = false,
+
+    const vtable = AssetLoadContext.HostVTable{
+        .load_uri = loadUriImpl,
+        .has_typed = hasTypedImpl,
+        .stage_sub_asset_bytes = stageBytesImpl,
+        .stage_sub_asset_typed = stageTypedImpl,
+        .rollback_sub_asset = rollbackImpl,
+        .get_bytes = getBytesImpl,
+    };
+
+    fn deinit(self: *StagingHost) void {
+        for (self.entries.items) |e| {
+            self.allocator.free(e.sub_uri);
+            self.allocator.free(e.kind);
+            self.allocator.free(e.bytes);
+            if (e.typed_value) |v| {
+                if (e.typed_destroy) |d| d(self.allocator, v);
+            }
+        }
+        self.entries.deinit(self.allocator);
+    }
+
+    fn finishCommit(self: *StagingHost) void {
+        for (self.entries.items) |e| {
+            self.allocator.free(e.sub_uri);
+        }
+        self.entries.deinit(self.allocator);
+    }
+
+    fn loadUriImpl(host: *anyopaque, uri: []const u8) anyerror!AssetHandle {
+        const self: *StagingHost = @ptrCast(@alignCast(host));
+        if (!self.allow_main_thread_deps or self.service == null) {
+            self.needs_main_thread = true;
+            return error.AsyncDependencyRequiresMainThread;
+        }
+        return self.service.?.loadUri(uri);
+    }
+
+    fn hasTypedImpl(host: *anyopaque, handle: AssetHandle, type_id: u64, type_name: []const u8) bool {
+        const self: *StagingHost = @ptrCast(@alignCast(host));
+        if (!self.allow_main_thread_deps or self.service == null) return false;
+        return self.service.?.hasTyped(handle, type_id, type_name);
+    }
+
+    fn getBytesImpl(host: *anyopaque, handle: AssetHandle) ?[]const u8 {
+        const self: *StagingHost = @ptrCast(@alignCast(host));
+        if (!self.allow_main_thread_deps or self.service == null) return null;
+        return self.service.?.getBytes(handle);
+    }
+
+    fn stageBytesImpl(host: *anyopaque, sub_uri: []const u8, kind: []const u8, bytes: []const u8) anyerror!AssetHandle {
+        const self: *StagingHost = @ptrCast(@alignCast(host));
+        for (self.entries.items) |e| {
+            if (std.mem.eql(u8, e.sub_uri, sub_uri)) return error.DuplicateSubAsset;
+        }
+        try self.entries.ensureUnusedCapacity(self.allocator, 1);
+        const sub_uri_copy = try self.allocator.dupe(u8, sub_uri);
+        errdefer self.allocator.free(sub_uri_copy);
+        const kind_copy = try self.allocator.dupe(u8, kind);
+        errdefer self.allocator.free(kind_copy);
+        const bytes_copy = try self.allocator.dupe(u8, bytes);
+        errdefer self.allocator.free(bytes_copy);
+
+        const idx: u32 = @intCast(self.entries.items.len);
+        self.entries.appendAssumeCapacity(.{
+            .sub_uri = sub_uri_copy,
+            .kind = kind_copy,
+            .bytes = bytes_copy,
+            .content_hash = std.hash.Wyhash.hash(0, bytes),
+        });
+        return .{ .index = idx, .generation = 0 };
+    }
+
+    fn stageTypedImpl(
+        host: *anyopaque,
+        sub_uri: []const u8,
+        kind: []const u8,
+        value: *anyopaque,
+        type_id: u64,
+        type_name: []const u8,
+        decode_fn: ?*const fn (std.mem.Allocator, []const u8) anyerror!*anyopaque,
+        destroy_fn: *const fn (std.mem.Allocator, *anyopaque) void,
+    ) anyerror!AssetHandle {
+        const self: *StagingHost = @ptrCast(@alignCast(host));
+        for (self.entries.items) |e| {
+            if (std.mem.eql(u8, e.sub_uri, sub_uri)) return error.DuplicateSubAsset;
+        }
+        try self.entries.ensureUnusedCapacity(self.allocator, 1);
+        const sub_uri_copy = try self.allocator.dupe(u8, sub_uri);
+        errdefer self.allocator.free(sub_uri_copy);
+        const kind_copy = try self.allocator.dupe(u8, kind);
+        errdefer self.allocator.free(kind_copy);
+        const empty_bytes = try self.allocator.dupe(u8, &.{});
+        errdefer self.allocator.free(empty_bytes);
+
+        const idx: u32 = @intCast(self.entries.items.len);
+        self.entries.appendAssumeCapacity(.{
+            .sub_uri = sub_uri_copy,
+            .kind = kind_copy,
+            .bytes = empty_bytes,
+            .content_hash = 0,
+            .typed_value = value,
+            .typed_type_id = type_id,
+            .typed_name = type_name,
+            .typed_decode = decode_fn,
+            .typed_destroy = destroy_fn,
+        });
+        return .{ .index = idx, .generation = 0 };
+    }
+
+    fn rollbackImpl(_: *anyopaque, _: AssetHandle) void {}
+};
+
+const PreparedLoaderPayload = struct {
+    allocator: std.mem.Allocator,
+    raw_bytes: []u8,
+    source_hash: u64,
+    needs_main_thread: bool = false,
+    loader_owner_id: u64 = 0,
+    primary_kind: ?[]u8 = null,
+    primary_bytes: ?[]u8 = null,
+    primary_typed_value: ?*anyopaque = null,
+    primary_typed_type_id: u64 = 0,
+    primary_typed_name: ?[]const u8 = null,
+    primary_typed_decode: ?*const fn (std.mem.Allocator, []const u8) anyerror!*anyopaque = null,
+    primary_typed_destroy: ?*const fn (std.mem.Allocator, *anyopaque) void = null,
+    staged_sub_assets: std.ArrayList(StagedSubAsset) = .empty,
+    diagnostics: std.ArrayList(AssetDiagnostic) = .empty,
+
+    fn deinit(self: *PreparedLoaderPayload) void {
+        self.allocator.free(self.raw_bytes);
+        if (self.primary_kind) |k| self.allocator.free(k);
+        if (self.primary_bytes) |b| self.allocator.free(b);
+        if (self.primary_typed_value) |v| {
+            if (self.primary_typed_destroy) |d| d(self.allocator, v);
+        }
+        for (self.staged_sub_assets.items) |e| {
+            self.allocator.free(e.sub_uri);
+            self.allocator.free(e.kind);
+            self.allocator.free(e.bytes);
+            if (e.typed_value) |v| {
+                if (e.typed_destroy) |d| d(self.allocator, v);
+            }
+        }
+        self.staged_sub_assets.deinit(self.allocator);
+        for (self.diagnostics.items) |d| self.allocator.free(d.message);
+        self.diagnostics.deinit(self.allocator);
+    }
+};
+
+const PreparedLoad = union(enum) {
+    artifact: struct {
+        artifact: AssetArtifact,
+        source_hash: u64,
+    },
+    loader: PreparedLoaderPayload,
+};
+
 const AsyncImportContext = struct {
     allocator: std.mem.Allocator,
     uri: []u8,
@@ -89,34 +267,133 @@ const AsyncImportContext = struct {
     }
 };
 
-fn runAsyncImport(ctx: AsyncImportContext, token: engine.CancellationToken, _: std.Io) anyerror!AssetArtifact {
+fn runAsyncImport(ctx: AsyncImportContext, token: engine.CancellationToken, _: std.Io) anyerror!PreparedLoad {
     if (token.isCancelled()) return error.Canceled;
     var artifact = try ctx.import_fn(ctx.allocator, ctx.uri, ctx.source);
     artifact.owner = ctx.allocator;
-    return artifact;
+    return .{ .artifact = .{
+        .artifact = artifact,
+        .source_hash = std.hash.Wyhash.hash(0, ctx.source),
+    } };
 }
 
-const AsyncSourceReadContext = struct {
+const AsyncSourceImportContext = struct {
     allocator: std.mem.Allocator,
+    uri: []u8,
     path: []u8,
     read_fn: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, path: []const u8) anyerror![]u8,
     source_ctx: *anyopaque,
+    import_fn: ImportFn,
 
-    fn deinit(_: std.mem.Allocator, self: *AsyncSourceReadContext) void {
+    fn deinit(_: std.mem.Allocator, self: *AsyncSourceImportContext) void {
+        self.allocator.free(self.uri);
         self.allocator.free(self.path);
     }
 };
 
-fn runAsyncSourceRead(ctx: AsyncSourceReadContext, token: engine.CancellationToken, _: std.Io) anyerror!AssetArtifact {
+fn runAsyncSourceAndImport(ctx: AsyncSourceImportContext, token: engine.CancellationToken, _: std.Io) anyerror!PreparedLoad {
     if (token.isCancelled()) return error.Canceled;
-    const bytes = try ctx.read_fn(ctx.source_ctx, ctx.allocator, ctx.path);
-    errdefer ctx.allocator.free(bytes);
-    const kind = try ctx.allocator.dupe(u8, "");
-    return .{
-        .kind = kind,
-        .bytes = bytes,
-        .owner = ctx.allocator,
+    const raw_bytes = try ctx.read_fn(ctx.source_ctx, ctx.allocator, ctx.path);
+    defer ctx.allocator.free(raw_bytes);
+    if (token.isCancelled()) return error.Canceled;
+    var artifact = try ctx.import_fn(ctx.allocator, ctx.uri, raw_bytes);
+    artifact.owner = ctx.allocator;
+    return .{ .artifact = .{
+        .artifact = artifact,
+        .source_hash = std.hash.Wyhash.hash(0, raw_bytes),
+    } };
+}
+
+const AsyncSourceLoaderContext = struct {
+    allocator: std.mem.Allocator,
+    uri: []u8,
+    scheme: []u8,
+    path: []u8,
+    read_fn: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, path: []const u8) anyerror![]u8,
+    source_ctx: *anyopaque,
+    load_fn: *const fn (context: *AssetLoadContext, source: []const u8) anyerror!void,
+    loader_ctx: ?*anyopaque,
+    loader_owner_id: u64,
+
+    fn deinit(_: std.mem.Allocator, self: *AsyncSourceLoaderContext) void {
+        self.allocator.free(self.uri);
+        self.allocator.free(self.scheme);
+        self.allocator.free(self.path);
+    }
+};
+
+fn runAsyncSourceAndLoader(ctx: AsyncSourceLoaderContext, token: engine.CancellationToken, _: std.Io) anyerror!PreparedLoad {
+    if (token.isCancelled()) return error.Canceled;
+    const raw_bytes = try ctx.read_fn(ctx.source_ctx, ctx.allocator, ctx.path);
+    errdefer ctx.allocator.free(raw_bytes);
+    if (token.isCancelled()) return error.Canceled;
+
+    const source_hash = std.hash.Wyhash.hash(0, raw_bytes);
+
+    var arena = std.heap.ArenaAllocator.init(ctx.allocator);
+    defer arena.deinit();
+
+    var staging = StagingHost{
+        .allocator = ctx.allocator,
+        .service = null,
+        .allow_main_thread_deps = false,
     };
+
+    var load_ctx = AssetLoadContext{
+        .uri = ctx.uri,
+        .scheme = ctx.scheme,
+        .path = ctx.path,
+        .allocator = ctx.allocator,
+        .temp_allocator = arena.allocator(),
+        .loader_context = ctx.loader_ctx,
+        .host_ptr = @ptrCast(&staging),
+        .host_vtable = &StagingHost.vtable,
+    };
+
+    ctx.load_fn(&load_ctx, raw_bytes) catch |err| {
+        load_ctx.rollback();
+        staging.deinit();
+        if (err == error.AsyncDependencyRequiresMainThread or staging.needs_main_thread) {
+            return .{ .loader = .{
+                .allocator = ctx.allocator,
+                .raw_bytes = raw_bytes,
+                .source_hash = source_hash,
+                .needs_main_thread = true,
+                .loader_owner_id = ctx.loader_owner_id,
+            } };
+        }
+        return err;
+    };
+
+    var payload = PreparedLoaderPayload{
+        .allocator = ctx.allocator,
+        .raw_bytes = raw_bytes,
+        .source_hash = source_hash,
+        .needs_main_thread = false,
+        .loader_owner_id = ctx.loader_owner_id,
+        .primary_kind = load_ctx.primary_kind,
+        .primary_bytes = load_ctx.primary_bytes,
+        .primary_typed_value = load_ctx.primary_typed_value,
+        .primary_typed_type_id = load_ctx.primary_typed_type_id,
+        .primary_typed_name = load_ctx.primary_typed_name,
+        .primary_typed_decode = load_ctx.primary_typed_decode,
+        .primary_typed_destroy = load_ctx.primary_typed_destroy,
+        .staged_sub_assets = staging.entries,
+        .diagnostics = load_ctx.diagnostics,
+    };
+    load_ctx.staged_sub_assets.deinit(ctx.allocator);
+    load_ctx.staged_dependencies.deinit(ctx.allocator);
+    staging.entries = .empty;
+    _ = &payload;
+    return .{ .loader = payload };
+}
+
+fn destroyPreparedLoad(pool_allocator: std.mem.Allocator, prepared: *PreparedLoad) void {
+    switch (prepared.*) {
+        .artifact => |*a| destroyAsyncArtifact(pool_allocator, &a.artifact),
+        .loader => |*l| l.deinit(),
+    }
+    prepared.* = undefined;
 }
 
 fn destroyAsyncArtifact(pool_allocator: std.mem.Allocator, artifact: *AssetArtifact) void {
@@ -126,21 +403,19 @@ fn destroyAsyncArtifact(pool_allocator: std.mem.Allocator, artifact: *AssetArtif
     artifact.* = undefined;
 }
 
-const RequestMode = enum { importer_artifact, loader_raw_source };
-
 /// Import or load request whose output can be polled and committed on the caller thread.
 pub const AssetRequest = struct {
     allocator: std.mem.Allocator,
     service: *AssetService,
     uri: []u8,
     source_hash: u64,
-    task: engine.TaskHandle(AssetArtifact),
+    task: engine.TaskHandle(PreparedLoad),
     state_cache: ?AssetRequestState = null,
     result_handle: ?AssetHandle = null,
     pending_token: u64,
     owner_identity: ?OwnerTaskIdentity = null,
+    secondary_owner_id: u64 = 0,
     pending_owned: bool = true,
-    mode: RequestMode = .importer_artifact,
 
     /// Returns the request state without waiting for worker completion.
     pub fn state(self: *const AssetRequest) AssetRequestState {
@@ -168,22 +443,29 @@ pub const AssetRequest = struct {
         const task_state = self.task.state();
         if (task_state == .queued or task_state == .running) return null;
         defer self.finishPending();
-        const artifact = self.task.take() catch |err| {
+        var prepared = self.task.take() catch |err| {
             self.state_cache = if (task_state == .cancelled) .cancelled else .failed;
             try self.task.deinit();
             return err;
         };
 
-        const handle = switch (self.mode) {
-            .importer_artifact => self.service.commitImportedArtifact(self.uri, artifact, self.source_hash) catch |err| {
+        const handle = switch (prepared) {
+            .artifact => |a| self.service.commitImportedArtifact(self.uri, a.artifact, a.source_hash) catch |err| {
                 self.state_cache = .failed;
                 try self.task.deinit();
                 return err;
             },
-            .loader_raw_source => blk: {
-                var owned_artifact = artifact;
-                defer freeArtifact(self.allocator, &owned_artifact);
-                break :blk self.service.loadWithLoaderFromBytes(self.uri, owned_artifact.bytes, null, null, 0, null) catch |err| {
+            .loader => |*pl| blk: {
+                if (pl.needs_main_thread) {
+                    defer pl.deinit();
+                    break :blk self.service.loadWithLoaderFromBytes(self.uri, pl.raw_bytes, null, null, 0, null, 0, null, null) catch |err| {
+                        self.state_cache = .failed;
+                        try self.task.deinit();
+                        return err;
+                    };
+                }
+                break :blk self.service.commitPreparedLoader(self.uri, pl) catch |err| {
+                    pl.deinit();
                     self.state_cache = .failed;
                     try self.task.deinit();
                     return err;
@@ -198,16 +480,13 @@ pub const AssetRequest = struct {
 
     /// Cancels and joins unfinished work, then releases the handle and copied URI.
     pub fn deinit(self: *AssetRequest) void {
+        self.finishPending();
         if (self.state_cache == null) {
             const current = self.task.state();
             if (current == .queued or current == .running) _ = self.task.cancel();
             self.task.wait() catch {};
-            // Leave an unclaimed successful artifact in the task outcome. TaskHandle.deinit()
-            // invokes result_deinit for it; calling take() here would transfer ownership and
-            // immediately discard the buffers without releasing them.
             self.task.deinit() catch {};
         }
-        self.finishPending();
         self.allocator.free(self.uri);
         self.* = undefined;
     }
@@ -215,6 +494,7 @@ pub const AssetRequest = struct {
     fn finishPending(self: *AssetRequest) void {
         if (!self.pending_owned) return;
         self.service.finishImport(self.uri, self.pending_token);
+        if (self.secondary_owner_id != 0) self.service.unregisterSourceTaskWaiter(self.secondary_owner_id, self.pending_token);
         if (self.owner_identity) |identity| self.service.releaseOwnerTask(identity);
         self.pending_owned = false;
     }
@@ -239,6 +519,13 @@ const AssetSlot = struct {
     gpu_state: GpuResidencyState = .cpu_only,
     ref_count: u32 = 0,
     source_last_modified: ?i128 = null,
+    loader_owner_id: u64 = 0,
+    codec_owner_id: u64 = 0,
+    settings_hash: u64 = 0,
+    settings_ptr: ?*anyopaque = null,
+    settings_type_id: u64 = 0,
+    settings_type_name: ?[]const u8 = null,
+    settings_destroy: ?*const fn (std.mem.Allocator, *anyopaque) void = null,
     /// Assets this one was built from (e.g. a material's textures); see `addDependency`.
     dependencies: std.ArrayList(AssetHandle) = .empty,
     sub_assets: std.ArrayList(AssetHandle) = .empty,
@@ -250,7 +537,11 @@ const AssetSlot = struct {
     typed_destroy: ?*const fn (std.mem.Allocator, *anyopaque) void = null,
 };
 
-const RetiredTyped = struct { value: *anyopaque, destroy: *const fn (std.mem.Allocator, *anyopaque) void };
+const RetiredTyped = struct {
+    value: *anyopaque,
+    destroy: *const fn (std.mem.Allocator, *anyopaque) void,
+    owner_id: u64 = 0,
+};
 const OwnerTaskIdentity = struct {
     owner_id: u64,
     group: engine.TaskGroup,
@@ -262,6 +553,12 @@ const OwnerTaskGroup = struct {
     generation: u64,
     active_requests: usize = 0,
 };
+const ActiveTaskWaiter = struct {
+    token: u64,
+    task_base: *anyopaque,
+    cancel_fn: *const fn (*anyopaque) void,
+    wait_fn: *const fn (*anyopaque) void,
+};
 
 /// Optional asset registry, source/loader/importer/processor resolver, and artifact cache.
 pub const AssetService = struct {
@@ -270,6 +567,7 @@ pub const AssetService = struct {
     source_registry: sources.SourceRegistry,
     loader_registry: loader.LoaderRegistry,
     processor_registry: processor.ProcessorRegistry,
+    codec_registry: processor.CodecRegistry,
     event_queue: events.EventQueue,
     event_bus: ?*engine.EventBus = null,
     assets: std.ArrayList(AssetSlot),
@@ -278,8 +576,11 @@ pub const AssetService = struct {
     retired_typed: std.ArrayList(RetiredTyped) = .empty,
     uri_to_index: std.StringHashMapUnmanaged(u32),
     pending_imports: std.StringHashMapUnmanaged(u64),
+    in_flight_uris: std.StringHashMapUnmanaged(void) = .empty,
+    source_owner_tasks: std.AutoHashMapUnmanaged(u64, std.ArrayList(ActiveTaskWaiter)) = .empty,
     next_request_token: u64 = 1,
     next_owner_generation: u64 = 1,
+    hot_reload_cursor: usize = 0,
     owner_task_groups: std.AutoHashMapUnmanaged(u64, OwnerTaskGroup),
 
     pub fn init(allocator: std.mem.Allocator) AssetService {
@@ -289,6 +590,7 @@ pub const AssetService = struct {
             .source_registry = sources.SourceRegistry.init(allocator),
             .loader_registry = loader.LoaderRegistry.init(allocator),
             .processor_registry = processor.ProcessorRegistry.init(allocator),
+            .codec_registry = processor.CodecRegistry.init(allocator),
             .event_queue = events.EventQueue.init(allocator),
             .assets = .empty,
             .free_indices = .empty,
@@ -314,6 +616,11 @@ pub const AssetService = struct {
         self.event_queue.clear();
     }
 
+    /// Returns the number of events dropped due to allocation failure.
+    pub fn droppedEvents(self: *const AssetService) u64 {
+        return self.event_queue.dropped_events;
+    }
+
     pub fn collectGarbage(self: *AssetService) void {
         for (self.retired_allocs.items) |buf| {
             self.allocator.free(buf);
@@ -325,6 +632,16 @@ pub const AssetService = struct {
 
     /// Releases assets and owner task groups after all `AssetRequest` values have been deinitialized.
     pub fn deinit(self: *AssetService) void {
+        var source_tasks = self.source_owner_tasks.valueIterator();
+        while (source_tasks.next()) |list| {
+            for (list.items) |waiter| {
+                waiter.cancel_fn(waiter.task_base);
+                waiter.wait_fn(waiter.task_base);
+            }
+            list.deinit(self.allocator);
+        }
+        self.source_owner_tasks.deinit(self.allocator);
+
         var owner_groups = self.owner_task_groups.valueIterator();
         while (owner_groups.next()) |registration| {
             _ = registration.pool.cancelAndWaitGroup(registration.group);
@@ -337,6 +654,9 @@ pub const AssetService = struct {
             if (slot.uri.len > 0) self.allocator.free(slot.uri);
             if (slot.alive) {
                 if (slot.typed_value) |value| slot.typed_destroy.?(self.allocator, value);
+                if (slot.settings_ptr) |sp| {
+                    if (slot.settings_destroy) |sd| sd(self.allocator, sp);
+                }
                 self.allocator.free(slot.kind);
                 self.allocator.free(slot.bytes);
             }
@@ -357,15 +677,19 @@ pub const AssetService = struct {
         self.source_registry.deinit();
         self.loader_registry.deinit();
         self.processor_registry.deinit();
+        self.codec_registry.deinit();
         self.uri_to_index.deinit(self.allocator);
         var pending = self.pending_imports.keyIterator();
         while (pending.next()) |uri| self.allocator.free(uri.*);
         self.pending_imports.deinit(self.allocator);
+        var inflight = self.in_flight_uris.keyIterator();
+        while (inflight.next()) |uri| self.allocator.free(uri.*);
+        self.in_flight_uris.deinit(self.allocator);
         self.owner_task_groups.deinit(self.allocator);
     }
 
     // -------------------------------------------------------------------------
-    // Registries: Sources, Loaders, Importers, Processors
+    // Registries: Sources, Loaders, Importers, Processors, Codecs
     // -------------------------------------------------------------------------
 
     /// Registers an asset source for a URI scheme (e.g. `"project"`, `"memory"`).
@@ -373,9 +697,11 @@ pub const AssetService = struct {
         try self.source_registry.registerSource(desc);
     }
 
-    /// Unregisters all sources owned by `owner_id`.
+    /// Unregisters all sources owned by `owner_id` and waits for any in-flight tasks using them.
     pub fn unregisterSourcesByOwner(self: *AssetService, owner_id: u64) usize {
-        return self.source_registry.unregisterSourcesByOwner(owner_id);
+        const removed = self.source_registry.unregisterSourcesByOwner(owner_id);
+        self.cancelAndWaitOwnerTasks(owner_id);
+        return removed;
     }
 
     /// Resolves the highest-priority source for `scheme`.
@@ -388,12 +714,12 @@ pub const AssetService = struct {
         try self.loader_registry.registerLoader(desc);
     }
 
-    /// Unregisters all loaders owned by `owner_id` and cancels any owned async tasks.
+    /// Unregisters all loaders owned by `owner_id`, cancels any owned async tasks,
+    /// and destroys/invalidates typed payloads whose callbacks belong to `owner_id`.
     pub fn unregisterLoadersByOwner(self: *AssetService, owner_id: u64) usize {
         const removed = self.loader_registry.unregisterLoadersByOwner(owner_id);
-        if (self.owner_task_groups.fetchRemove(owner_id)) |entry| {
-            _ = entry.value.pool.cancelAndWaitGroup(entry.value.group);
-        }
+        self.cancelAndWaitOwnerTasks(owner_id);
+        if (owner_id != 0) self.retireCallbacksByOwner(owner_id);
         return removed;
     }
 
@@ -415,6 +741,23 @@ pub const AssetService = struct {
     /// Resolves the highest-priority processor for `kind`.
     pub fn resolveProcessor(self: *const AssetService, kind: []const u8) ?AssetProcessorDescriptor {
         return self.processor_registry.resolveProcessor(kind);
+    }
+
+    /// Registers a typed `AssetCodec` for cooking and loading cooked typed assets.
+    pub fn registerCodec(self: *AssetService, desc: AssetCodec) !void {
+        try self.codec_registry.registerCodec(desc);
+    }
+
+    /// Unregisters all codecs owned by `owner_id` and retires any typed callbacks owned by `owner_id`.
+    pub fn unregisterCodecsByOwner(self: *AssetService, owner_id: u64) usize {
+        const removed = self.codec_registry.unregisterCodecsByOwner(owner_id);
+        if (owner_id != 0) self.retireCallbacksByOwner(owner_id);
+        return removed;
+    }
+
+    /// Resolves a registered `AssetCodec` matching `kind`.
+    pub fn resolveCodec(self: *const AssetService, kind: []const u8) ?AssetCodec {
+        return self.codec_registry.resolveCodecByKind(kind);
     }
 
     /// Registers an importer for a file extension (e.g., `.png`, `.novaui`, `.json`).
@@ -448,10 +791,52 @@ pub const AssetService = struct {
                 i += 1;
             }
         }
+        self.cancelAndWaitOwnerTasks(owner_id);
+        return removed;
+    }
+
+    fn cancelAndWaitOwnerTasks(self: *AssetService, owner_id: u64) void {
         if (self.owner_task_groups.fetchRemove(owner_id)) |entry| {
             _ = entry.value.pool.cancelAndWaitGroup(entry.value.group);
         }
-        return removed;
+        if (self.source_owner_tasks.fetchRemove(owner_id)) |kv| {
+            var list = kv.value;
+            for (list.items) |waiter| {
+                waiter.cancel_fn(waiter.task_base);
+                waiter.wait_fn(waiter.task_base);
+            }
+            list.deinit(self.allocator);
+        }
+    }
+
+    fn retireCallbacksByOwner(self: *AssetService, owner_id: u64) void {
+        var i: usize = 0;
+        while (i < self.retired_typed.items.len) {
+            if (self.retired_typed.items[i].owner_id == owner_id) {
+                const entry = self.retired_typed.swapRemove(i);
+                entry.destroy(self.allocator, entry.value);
+            } else {
+                i += 1;
+            }
+        }
+
+        for (self.assets.items, 0..) |*slot, idx| {
+            if (!slot.alive) continue;
+            if (slot.loader_owner_id != owner_id and slot.codec_owner_id != owner_id) continue;
+            if (slot.typed_value) |val| {
+                if (slot.typed_destroy) |destroy_fn| destroy_fn(self.allocator, val);
+                slot.typed_value = null;
+            }
+            slot.typed_type_id = 0;
+            slot.typed_name = null;
+            slot.typed_decode = null;
+            slot.typed_destroy = null;
+            if (slot.loader_owner_id == owner_id) slot.loader_owner_id = 0;
+            if (slot.codec_owner_id == owner_id) slot.codec_owner_id = 0;
+            slot.version += 1;
+            const h: AssetHandle = .{ .index = @intCast(idx), .generation = slot.generation };
+            self.event_queue.emit(self.event_bus, .invalidated, h, slot.uri, slot.version, null);
+        }
     }
 
     /// Selects the highest-priority importer matching the URI's extension (case-insensitive).
@@ -474,29 +859,75 @@ pub const AssetService = struct {
     // Loading (Bytes, URIs, Typed, Settings, Async)
     // -------------------------------------------------------------------------
 
+    fn hashImportSettings(comptime T: type, value: *const T) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update(@typeName(T));
+        hashSettingsValue(&hasher, T, value.*);
+        return hasher.final();
+    }
+
+    fn hashSettingsValue(hasher: *std.hash.Wyhash, comptime T: type, val: T) void {
+        switch (@typeInfo(T)) {
+            .int, .float, .bool, .@"enum" => hasher.update(std.mem.asBytes(&val)),
+            .optional => {
+                const present: u8 = if (val != null) 1 else 0;
+                hasher.update(&.{present});
+                if (val) |inner| hashSettingsValue(hasher, @TypeOf(inner), inner);
+            },
+            .array => |arr| {
+                for (val) |elem| hashSettingsValue(hasher, arr.child, elem);
+            },
+            .pointer => |ptr| {
+                if (ptr.size == .slice) {
+                    const len_u64: u64 = val.len;
+                    hasher.update(std.mem.asBytes(&len_u64));
+                    if (ptr.child == u8) {
+                        hasher.update(val);
+                    } else {
+                        for (val) |elem| hashSettingsValue(hasher, ptr.child, elem);
+                    }
+                } else {
+                    hasher.update(std.mem.asBytes(&val));
+                }
+            },
+            .@"struct" => |st| {
+                inline for (st.field_names, st.field_types) |fname, ftype| {
+                    hashSettingsValue(hasher, ftype, @field(val, fname));
+                }
+            },
+            else => hasher.update(std.mem.asBytes(&val)),
+        }
+    }
+
+    const SettingsCloneFn = *const fn (std.mem.Allocator, *const anyopaque) anyerror!*anyopaque;
+    const SettingsDestroyFn = *const fn (std.mem.Allocator, *anyopaque) void;
+
     /// Imports `raw_source` for `uri` or returns the cached `AssetHandle` if already loaded.
     pub fn loadFromBytes(self: *AssetService, uri: []const u8, raw_source: []const u8) !AssetHandle {
-        if (self.uri_to_index.get(uri)) |idx| {
+        const norm_uri = try normalizeUri(self.allocator, uri);
+        defer self.allocator.free(norm_uri);
+
+        if (self.uri_to_index.get(norm_uri)) |idx| {
             const slot = &self.assets.items[idx];
             if (slot.alive) {
                 return .{ .index = idx, .generation = slot.generation };
             }
         }
 
-        const importer = self.resolveImporter(uri) orelse return error.ImporterNotFound;
-        const artifact = try importer.import_fn(self.allocator, uri, raw_source);
-        return self.commitImportedArtifact(uri, artifact, std.hash.Wyhash.hash(0, raw_source));
+        const importer = self.resolveImporter(norm_uri) orelse return error.ImporterNotFound;
+        const artifact = try importer.import_fn(self.allocator, norm_uri, raw_source);
+        return self.commitImportedArtifact(norm_uri, artifact, std.hash.Wyhash.hash(0, raw_source));
     }
 
     /// Loads an asset by URI using a registered `AssetSource` and `AssetLoader` or `Importer`.
     /// Supports `#label` fragments to resolve sub-assets produced by the parent asset's loader.
     pub fn loadUri(self: *AssetService, uri: []const u8) !AssetHandle {
-        return self.loadUriInternal(uri, null, 0, null);
+        return self.loadUriInternal(uri, null, 0, null, 0, null, null);
     }
 
     /// Loads an asset by URI and returns a strongly typed handle `TypedAssetHandle(T)`.
     pub fn load(self: *AssetService, comptime T: type, uri: []const u8) !TypedAssetHandle(T) {
-        const handle = try self.loadUriInternal(uri, null, 0, null);
+        const handle = try self.loadUriInternal(uri, null, 0, null, 0, null, null);
         const type_id = std.hash.Wyhash.hash(0, @typeName(T));
         if (!self.hasTyped(handle, type_id, @typeName(T))) return error.AssetTypeMismatch;
         return .{ .raw = handle };
@@ -508,8 +939,32 @@ pub const AssetService = struct {
         const info = @typeInfo(SettingsType);
         const ptr: *const anyopaque = if (info == .pointer) @ptrCast(settings) else @ptrCast(&settings);
         const RawSettings = if (info == .pointer) info.pointer.child else SettingsType;
+        const typed_settings_ptr: *const RawSettings = @ptrCast(@alignCast(ptr));
+        const settings_hash = hashImportSettings(RawSettings, typed_settings_ptr);
         const settings_type_id = std.hash.Wyhash.hash(0, @typeName(RawSettings));
-        const handle = try self.loadUriInternal(uri, ptr, settings_type_id, @typeName(RawSettings));
+
+        const Adapter = struct {
+            fn cloneErased(allocator: std.mem.Allocator, src: *const anyopaque) anyerror!*anyopaque {
+                const typed_src: *const RawSettings = @ptrCast(@alignCast(src));
+                const copy = try allocator.create(RawSettings);
+                copy.* = typed_src.*;
+                return @ptrCast(copy);
+            }
+            fn destroyErased(allocator: std.mem.Allocator, erased: *anyopaque) void {
+                const typed_ptr: *RawSettings = @ptrCast(@alignCast(erased));
+                allocator.destroy(typed_ptr);
+            }
+        };
+
+        const handle = try self.loadUriInternal(
+            uri,
+            ptr,
+            settings_type_id,
+            @typeName(RawSettings),
+            settings_hash,
+            Adapter.cloneErased,
+            Adapter.destroyErased,
+        );
         const type_id = std.hash.Wyhash.hash(0, @typeName(T));
         if (!self.hasTyped(handle, type_id, @typeName(T))) return error.AssetTypeMismatch;
         return .{ .raw = handle };
@@ -521,13 +976,24 @@ pub const AssetService = struct {
         settings_ptr: ?*const anyopaque,
         settings_type_id: u64,
         settings_type_name: ?[]const u8,
+        settings_hash: u64,
+        settings_clone: ?SettingsCloneFn,
+        settings_destroy: ?SettingsDestroyFn,
     ) !AssetHandle {
-        const parsed = try AssetUri.parse(uri);
+        const norm_uri = try normalizeUri(self.allocator, uri);
+        defer self.allocator.free(norm_uri);
+
+        const parsed = try AssetUri.parse(norm_uri);
 
         // Fast path: exact URI already cached
-        if (self.uri_to_index.get(uri)) |idx| {
+        if (self.uri_to_index.get(norm_uri)) |idx| {
             const slot = &self.assets.items[idx];
-            if (slot.alive) return .{ .index = idx, .generation = slot.generation };
+            if (slot.alive) {
+                if (settings_hash != 0 and slot.settings_hash != settings_hash) {
+                    return error.ImportSettingsMismatch;
+                }
+                return .{ .index = idx, .generation = slot.generation };
+            }
         }
 
         const base_uri = try parsed.formatBase(self.allocator);
@@ -536,13 +1002,32 @@ pub const AssetService = struct {
         if (parsed.label == null) {
             if (self.uri_to_index.get(base_uri)) |idx| {
                 const slot = &self.assets.items[idx];
-                if (slot.alive) return .{ .index = idx, .generation = slot.generation };
+                if (slot.alive) {
+                    if (settings_hash != 0 and slot.settings_hash != settings_hash) {
+                        return error.ImportSettingsMismatch;
+                    }
+                    return .{ .index = idx, .generation = slot.generation };
+                }
             }
         }
 
         // Ensure base asset is loaded
         const base_already_loaded = if (self.uri_to_index.get(base_uri)) |idx| self.assets.items[idx].alive else false;
         if (!base_already_loaded) {
+            if (self.in_flight_uris.contains(base_uri)) {
+                return error.CyclicAssetDependency;
+            }
+            const in_flight_key = try self.allocator.dupe(u8, base_uri);
+            var in_flight_inserted = false;
+            errdefer if (!in_flight_inserted) self.allocator.free(in_flight_key);
+            try self.in_flight_uris.put(self.allocator, in_flight_key, {});
+            in_flight_inserted = true;
+            defer {
+                if (self.in_flight_uris.fetchRemove(in_flight_key)) |kv| {
+                    self.allocator.free(kv.key);
+                }
+            }
+
             const source = self.resolveSource(parsed.scheme) orelse {
                 self.event_queue.emit(self.event_bus, .failed, .{ .index = 0, .generation = 0 }, base_uri, 0, "AssetSourceNotFound");
                 return error.AssetSourceNotFound;
@@ -556,7 +1041,17 @@ pub const AssetService = struct {
             const mtime = if (source.vtable.last_modified) |lm| lm(source.context, parsed.path) else null;
 
             if (self.resolveLoader(base_uri) != null) {
-                _ = try self.loadWithLoaderFromBytes(base_uri, raw_bytes, mtime, settings_ptr, settings_type_id, settings_type_name);
+                _ = try self.loadWithLoaderFromBytes(
+                    base_uri,
+                    raw_bytes,
+                    mtime,
+                    settings_ptr,
+                    settings_type_id,
+                    settings_type_name,
+                    settings_hash,
+                    settings_clone,
+                    settings_destroy,
+                );
             } else if (self.resolveImporter(base_uri)) |importer| {
                 const artifact = importer.import_fn(self.allocator, base_uri, raw_bytes) catch |err| {
                     self.event_queue.emit(self.event_bus, .failed, .{ .index = 0, .generation = 0 }, base_uri, 0, @errorName(err));
@@ -596,6 +1091,9 @@ pub const AssetService = struct {
         settings_ptr: ?*const anyopaque,
         settings_type_id: u64,
         settings_type_name: ?[]const u8,
+        settings_hash: u64,
+        settings_clone: ?SettingsCloneFn,
+        settings_destroy: ?SettingsDestroyFn,
     ) !AssetHandle {
         const ldr = self.resolveLoader(base_uri) orelse return error.LoaderNotFound;
         const parsed = try AssetUri.parse(base_uri);
@@ -623,7 +1121,18 @@ pub const AssetService = struct {
             return err;
         };
 
-        return self.commitLoaderContext(&ctx, std.hash.Wyhash.hash(0, raw_bytes), source_mtime) catch |err| {
+        return self.commitLoaderContext(
+            &ctx,
+            std.hash.Wyhash.hash(0, raw_bytes),
+            source_mtime,
+            ldr.owner_id,
+            settings_ptr,
+            settings_type_id,
+            settings_type_name,
+            settings_hash,
+            settings_clone,
+            settings_destroy,
+        ) catch |err| {
             ctx.rollback();
             self.event_queue.emit(self.event_bus, .failed, .{ .index = 0, .generation = 0 }, base_uri, 0, @errorName(err));
             return err;
@@ -635,26 +1144,80 @@ pub const AssetService = struct {
         ctx: *AssetLoadContext,
         source_hash: u64,
         source_mtime: ?i128,
+        loader_owner_id: u64,
+        settings_ptr: ?*const anyopaque,
+        settings_type_id: u64,
+        settings_type_name: ?[]const u8,
+        settings_hash: u64,
+        settings_clone: ?SettingsCloneFn,
+        settings_destroy: ?SettingsDestroyFn,
     ) !AssetHandle {
+        // Phase 1: Validate all dependencies & pre-allocate ALL memory BEFORE mutating any state.
+        for (ctx.staged_dependencies.items) |dep| {
+            if (self.getSlotMut(dep) == null) return error.InvalidAssetHandle;
+        }
+
         const kind_owned = ctx.primary_kind orelse try self.allocator.dupe(u8, "asset/loaded");
-        ctx.primary_kind = null;
-        errdefer self.allocator.free(kind_owned);
+        var kind_moved = false;
+        errdefer if (!kind_moved and ctx.primary_kind == null) self.allocator.free(kind_owned);
 
         const bytes_owned = ctx.primary_bytes orelse try self.allocator.dupe(u8, &.{});
-        ctx.primary_bytes = null;
-        errdefer self.allocator.free(bytes_owned);
+        var bytes_moved = false;
+        errdefer if (!bytes_moved and ctx.primary_bytes == null) self.allocator.free(bytes_owned);
 
         const uri_copy = try self.allocator.dupe(u8, ctx.uri);
         errdefer self.allocator.free(uri_copy);
 
+        var cloned_settings: ?*anyopaque = null;
+        if (settings_ptr) |sp| {
+            if (settings_clone) |clone_fn| {
+                cloned_settings = try clone_fn(self.allocator, sp);
+            }
+        }
+        errdefer if (cloned_settings) |cs| {
+            if (settings_destroy) |sd| sd(self.allocator, cs);
+        };
+
         try self.uri_to_index.ensureUnusedCapacity(self.allocator, 1);
-        if (self.free_indices.items.len == 0) try self.assets.ensureUnusedCapacity(self.allocator, 1);
+
+        if (self.free_indices.items.len > 0) {
+            const reused_idx = self.free_indices.items[self.free_indices.items.len - 1];
+            const slot = &self.assets.items[reused_idx];
+            try slot.dependencies.ensureTotalCapacity(self.allocator, ctx.staged_dependencies.items.len);
+            try slot.sub_assets.ensureTotalCapacity(self.allocator, ctx.staged_sub_assets.items.len);
+            try slot.diagnostics.ensureTotalCapacity(self.allocator, ctx.diagnostics.items.len);
+        } else {
+            try self.assets.ensureUnusedCapacity(self.allocator, 1);
+        }
+
+        // For append path, prepare local lists BEFORE mutating `self.assets` or `self.uri_to_index`
+        var new_deps: std.ArrayList(AssetHandle) = .empty;
+        errdefer new_deps.deinit(self.allocator);
+        var new_subs: std.ArrayList(AssetHandle) = .empty;
+        errdefer new_subs.deinit(self.allocator);
+        var new_diags: std.ArrayList(AssetDiagnostic) = .empty;
+        errdefer new_diags.deinit(self.allocator);
+
+        if (self.free_indices.items.len == 0) {
+            try new_deps.ensureTotalCapacity(self.allocator, ctx.staged_dependencies.items.len);
+            try new_subs.ensureTotalCapacity(self.allocator, ctx.staged_sub_assets.items.len);
+            try new_diags.ensureTotalCapacity(self.allocator, ctx.diagnostics.items.len);
+        }
+
+        // Phase 2: Publication — zero fallible operations from this point on!
+        ctx.primary_kind = null;
+        ctx.primary_bytes = null;
+        kind_moved = true;
+        bytes_moved = true;
 
         const handle: AssetHandle = blk: {
             if (self.free_indices.pop()) |reused_idx| {
                 const slot = &self.assets.items[reused_idx];
                 const gen = if (slot.generation == 0) @as(u32, 1) else slot.generation;
                 self.uri_to_index.putAssumeCapacity(uri_copy, reused_idx);
+                slot.dependencies.clearRetainingCapacity();
+                slot.sub_assets.clearRetainingCapacity();
+                slot.diagnostics.clearRetainingCapacity();
                 slot.* = .{
                     .uri = uri_copy,
                     .kind = kind_owned,
@@ -667,6 +1230,12 @@ pub const AssetService = struct {
                     .gpu_state = .cpu_only,
                     .ref_count = 0,
                     .source_last_modified = source_mtime,
+                    .loader_owner_id = loader_owner_id,
+                    .settings_hash = settings_hash,
+                    .settings_ptr = cloned_settings,
+                    .settings_type_id = settings_type_id,
+                    .settings_type_name = settings_type_name,
+                    .settings_destroy = settings_destroy,
                     .dependencies = slot.dependencies,
                     .sub_assets = slot.sub_assets,
                     .diagnostics = slot.diagnostics,
@@ -691,6 +1260,15 @@ pub const AssetService = struct {
                 .gpu_state = .cpu_only,
                 .ref_count = 0,
                 .source_last_modified = source_mtime,
+                .loader_owner_id = loader_owner_id,
+                .settings_hash = settings_hash,
+                .settings_ptr = cloned_settings,
+                .settings_type_id = settings_type_id,
+                .settings_type_name = settings_type_name,
+                .settings_destroy = settings_destroy,
+                .dependencies = new_deps,
+                .sub_assets = new_subs,
+                .diagnostics = new_diags,
                 .typed_value = ctx.primary_typed_value,
                 .typed_type_id = ctx.primary_typed_type_id,
                 .typed_name = ctx.primary_typed_name,
@@ -700,6 +1278,7 @@ pub const AssetService = struct {
             self.uri_to_index.putAssumeCapacity(uri_copy, idx);
             break :blk .{ .index = idx, .generation = 1 };
         };
+        cloned_settings = null;
 
         // Transfer ownership of typed primary, dependencies, sub-assets, and diagnostics
         ctx.primary_typed_value = null;
@@ -707,15 +1286,23 @@ pub const AssetService = struct {
 
         const slot = self.getSlotMut(handle).?;
         for (ctx.staged_dependencies.items) |dep| {
-            self.addDependency(handle, dep) catch {};
+            var dup = false;
+            for (slot.dependencies.items) |existing| {
+                if (std.meta.eql(existing, dep)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) slot.dependencies.appendAssumeCapacity(dep);
         }
-        try slot.sub_assets.appendSlice(self.allocator, ctx.staged_sub_assets.items);
-        try slot.diagnostics.appendSlice(self.allocator, ctx.diagnostics.items);
+        slot.sub_assets.appendSliceAssumeCapacity(ctx.staged_sub_assets.items);
+        slot.diagnostics.appendSliceAssumeCapacity(ctx.diagnostics.items);
         ctx.diagnostics.clearRetainingCapacity();
 
-        // Emit added events for staged sub-assets, then primary asset
+        // Set loader_owner_id and emit added events for staged sub-assets, then primary asset
         for (slot.sub_assets.items) |sub_h| {
             if (self.getSlotMut(sub_h)) |sub_slot| {
+                sub_slot.loader_owner_id = loader_owner_id;
                 self.event_queue.emit(self.event_bus, .added, sub_h, sub_slot.uri, sub_slot.version, null);
             }
         }
@@ -725,6 +1312,189 @@ pub const AssetService = struct {
         }
 
         ctx.finishCommit();
+        return handle;
+    }
+
+    fn commitPreparedLoader(self: *AssetService, base_uri: []const u8, payload: *PreparedLoaderPayload) !AssetHandle {
+        if (self.uri_to_index.get(base_uri)) |idx| {
+            const slot = &self.assets.items[idx];
+            if (slot.alive) {
+                payload.deinit();
+                return .{ .index = idx, .generation = slot.generation };
+            }
+        }
+
+        const sub_count = payload.staged_sub_assets.items.len;
+        for (payload.staged_sub_assets.items) |e| {
+            if (self.uri_to_index.get(e.sub_uri)) |idx| {
+                if (self.assets.items[idx].alive) return error.DuplicateSubAsset;
+            }
+        }
+
+        const kind_owned = payload.primary_kind orelse try self.allocator.dupe(u8, "asset/loaded");
+        var kind_moved = false;
+        errdefer if (!kind_moved and payload.primary_kind == null) self.allocator.free(kind_owned);
+
+        const bytes_owned = payload.primary_bytes orelse try self.allocator.dupe(u8, &.{});
+        var bytes_moved = false;
+        errdefer if (!bytes_moved and payload.primary_bytes == null) self.allocator.free(bytes_owned);
+
+        const uri_copy = try self.allocator.dupe(u8, base_uri);
+        errdefer self.allocator.free(uri_copy);
+
+        // Pre-allocate capacities for primary + all staged sub-assets
+        const total_slots = 1 + sub_count;
+        try self.uri_to_index.ensureUnusedCapacity(self.allocator, @intCast(total_slots));
+        if (self.free_indices.items.len < total_slots) {
+            try self.assets.ensureUnusedCapacity(self.allocator, total_slots - self.free_indices.items.len);
+        }
+
+        var primary_subs: std.ArrayList(AssetHandle) = .empty;
+        errdefer primary_subs.deinit(self.allocator);
+        try primary_subs.ensureTotalCapacity(self.allocator, sub_count);
+
+        var primary_diags: std.ArrayList(AssetDiagnostic) = .empty;
+        errdefer primary_diags.deinit(self.allocator);
+        try primary_diags.ensureTotalCapacity(self.allocator, payload.diagnostics.items.len);
+
+        // Publication phase: zero fallible operations!
+        payload.primary_kind = null;
+        payload.primary_bytes = null;
+        kind_moved = true;
+        bytes_moved = true;
+
+        for (payload.staged_sub_assets.items) |*e| {
+            const sub_h: AssetHandle = blk: {
+                if (self.free_indices.pop()) |reused_idx| {
+                    const sub_slot = &self.assets.items[reused_idx];
+                    const gen = if (sub_slot.generation == 0) @as(u32, 1) else sub_slot.generation;
+                    self.uri_to_index.putAssumeCapacity(e.sub_uri, reused_idx);
+                    sub_slot.* = .{
+                        .uri = e.sub_uri,
+                        .kind = e.kind,
+                        .bytes = e.bytes,
+                        .content_hash = e.content_hash,
+                        .version = 1,
+                        .generation = gen,
+                        .alive = true,
+                        .load_state = .ready,
+                        .gpu_state = .cpu_only,
+                        .ref_count = 0,
+                        .loader_owner_id = payload.loader_owner_id,
+                        .dependencies = sub_slot.dependencies,
+                        .sub_assets = sub_slot.sub_assets,
+                        .diagnostics = sub_slot.diagnostics,
+                        .typed_value = e.typed_value,
+                        .typed_type_id = e.typed_type_id,
+                        .typed_name = e.typed_name,
+                        .typed_decode = e.typed_decode,
+                        .typed_destroy = e.typed_destroy,
+                    };
+                    break :blk .{ .index = reused_idx, .generation = gen };
+                }
+                const s_idx: u32 = @intCast(self.assets.items.len);
+                self.assets.appendAssumeCapacity(.{
+                    .uri = e.sub_uri,
+                    .kind = e.kind,
+                    .bytes = e.bytes,
+                    .content_hash = e.content_hash,
+                    .version = 1,
+                    .generation = 1,
+                    .alive = true,
+                    .load_state = .ready,
+                    .gpu_state = .cpu_only,
+                    .ref_count = 0,
+                    .loader_owner_id = payload.loader_owner_id,
+                    .typed_value = e.typed_value,
+                    .typed_type_id = e.typed_type_id,
+                    .typed_name = e.typed_name,
+                    .typed_decode = e.typed_decode,
+                    .typed_destroy = e.typed_destroy,
+                });
+                self.uri_to_index.putAssumeCapacity(e.sub_uri, s_idx);
+                break :blk .{ .index = s_idx, .generation = 1 };
+            };
+            e.sub_uri = &.{};
+            e.kind = &.{};
+            e.bytes = &.{};
+            e.typed_value = null;
+            e.typed_destroy = null;
+            primary_subs.appendAssumeCapacity(sub_h);
+        }
+
+        primary_diags.appendSliceAssumeCapacity(payload.diagnostics.items);
+        payload.diagnostics.clearRetainingCapacity();
+
+        const handle: AssetHandle = blk: {
+            if (self.free_indices.pop()) |reused_idx| {
+                const slot = &self.assets.items[reused_idx];
+                const gen = if (slot.generation == 0) @as(u32, 1) else slot.generation;
+                self.uri_to_index.putAssumeCapacity(uri_copy, reused_idx);
+                slot.dependencies.clearRetainingCapacity();
+                slot.sub_assets.deinit(self.allocator);
+                slot.diagnostics.deinit(self.allocator);
+                slot.* = .{
+                    .uri = uri_copy,
+                    .kind = kind_owned,
+                    .bytes = bytes_owned,
+                    .content_hash = payload.source_hash,
+                    .version = 1,
+                    .generation = gen,
+                    .alive = true,
+                    .load_state = .ready,
+                    .gpu_state = .cpu_only,
+                    .ref_count = 0,
+                    .loader_owner_id = payload.loader_owner_id,
+                    .dependencies = slot.dependencies,
+                    .sub_assets = primary_subs,
+                    .diagnostics = primary_diags,
+                    .typed_value = payload.primary_typed_value,
+                    .typed_type_id = payload.primary_typed_type_id,
+                    .typed_name = payload.primary_typed_name,
+                    .typed_decode = payload.primary_typed_decode,
+                    .typed_destroy = payload.primary_typed_destroy,
+                };
+                break :blk .{ .index = reused_idx, .generation = gen };
+            }
+            const idx: u32 = @intCast(self.assets.items.len);
+            self.assets.appendAssumeCapacity(.{
+                .uri = uri_copy,
+                .kind = kind_owned,
+                .bytes = bytes_owned,
+                .content_hash = payload.source_hash,
+                .version = 1,
+                .generation = 1,
+                .alive = true,
+                .load_state = .ready,
+                .gpu_state = .cpu_only,
+                .ref_count = 0,
+                .loader_owner_id = payload.loader_owner_id,
+                .sub_assets = primary_subs,
+                .diagnostics = primary_diags,
+                .typed_value = payload.primary_typed_value,
+                .typed_type_id = payload.primary_typed_type_id,
+                .typed_name = payload.primary_typed_name,
+                .typed_decode = payload.primary_typed_decode,
+                .typed_destroy = payload.primary_typed_destroy,
+            });
+            self.uri_to_index.putAssumeCapacity(uri_copy, idx);
+            break :blk .{ .index = idx, .generation = 1 };
+        };
+
+        payload.primary_typed_value = null;
+        payload.primary_typed_destroy = null;
+
+        for (primary_subs.items) |sub_h| {
+            if (self.getSlotMut(sub_h)) |sub_slot| {
+                self.event_queue.emit(self.event_bus, .added, sub_h, sub_slot.uri, sub_slot.version, null);
+            }
+        }
+        self.event_queue.emit(self.event_bus, .added, handle, uri_copy, 1, null);
+        if (self.isLoadedWithDependencies(handle)) {
+            self.event_queue.emit(self.event_bus, .loaded_with_dependencies, handle, uri_copy, 1, null);
+        }
+
+        payload.deinit();
         return handle;
     }
 
@@ -793,7 +1563,10 @@ pub const AssetService = struct {
         const uri_copy = try self.allocator.dupe(u8, sub_uri);
         errdefer self.allocator.free(uri_copy);
         try self.uri_to_index.ensureUnusedCapacity(self.allocator, 1);
-        if (self.free_indices.items.len == 0) try self.assets.ensureUnusedCapacity(self.allocator, 1);
+        if (self.free_indices.items.len == 0) {
+            try self.assets.ensureUnusedCapacity(self.allocator, 1);
+            try self.free_indices.ensureUnusedCapacity(self.allocator, 1);
+        }
 
         const hash = std.hash.Wyhash.hash(0, bytes_owned);
         if (self.free_indices.pop()) |reused_idx| {
@@ -847,7 +1620,33 @@ pub const AssetService = struct {
 
     fn hostRollbackSubAsset(host: *anyopaque, handle: AssetHandle) void {
         const self: *AssetService = @ptrCast(@alignCast(host));
-        _ = self.unloadInternal(handle, false);
+        const slot = self.getSlotMut(handle) orelse return;
+        slot.dependencies.clearRetainingCapacity();
+        slot.sub_assets.clearRetainingCapacity();
+        for (slot.diagnostics.items) |d| self.allocator.free(d.message);
+        slot.diagnostics.clearRetainingCapacity();
+        _ = self.uri_to_index.remove(slot.uri);
+        self.allocator.free(slot.uri);
+        slot.uri = &.{};
+        self.allocator.free(@constCast(slot.kind));
+        slot.kind = &.{};
+        self.allocator.free(slot.bytes);
+        slot.bytes = &.{};
+        if (slot.typed_value) |value| {
+            if (slot.typed_destroy) |destroy_fn| destroy_fn(self.allocator, value);
+        }
+        slot.typed_value = null;
+        slot.typed_type_id = 0;
+        slot.typed_name = null;
+        slot.typed_decode = null;
+        slot.typed_destroy = null;
+        slot.ref_count = 0;
+        slot.source_last_modified = null;
+        slot.alive = false;
+        slot.generation +%= 1;
+        if (slot.generation == 0) slot.generation = 1;
+        // Capacity was guaranteed in `insertSubAssetSlot`.
+        self.free_indices.appendAssumeCapacity(handle.index);
     }
 
     fn hostGetBytes(host: *anyopaque, handle: AssetHandle) ?[]const u8 {
@@ -855,39 +1654,59 @@ pub const AssetService = struct {
         return self.getBytes(handle);
     }
 
+    fn normalizeUriWithBuf(allocator: std.mem.Allocator, uri: []const u8, stack_buf: *[512]u8, heap_out: *?[]u8) ![]const u8 {
+        heap_out.* = null;
+        if (uri.len <= 500) {
+            var fba = std.heap.FixedBufferAllocator.init(stack_buf);
+            if (normalizeUri(fba.allocator(), uri)) |s| {
+                return s;
+            } else |err| {
+                if (err != error.OutOfMemory) return err;
+            }
+        }
+        const h = try normalizeUri(allocator, uri);
+        heap_out.* = h;
+        return h;
+    }
+
     /// Schedules import work on a shared task pool. The request owns copies of source bytes and
     /// URI, and `complete` publishes the result into this service on the calling thread.
     pub fn requestImport(self: *AssetService, pool: *engine.TaskPool, uri: []const u8, raw_source: []const u8) !AssetRequest {
-        if (self.uri_to_index.get(uri)) |idx| {
+        var norm_buf: [512]u8 = undefined;
+        var norm_heap: ?[]u8 = null;
+        defer if (norm_heap) |h| self.allocator.free(h);
+        const norm_uri = try normalizeUriWithBuf(self.allocator, uri, &norm_buf, &norm_heap);
+
+        if (self.uri_to_index.get(norm_uri)) |idx| {
             if (self.assets.items[idx].alive) return error.AssetAlreadyLoaded;
         }
-        if (self.pending_imports.contains(uri)) return error.AssetImportAlreadyPending;
-        const importer = self.resolveImporter(uri) orelse return error.ImporterNotFound;
+        if (self.pending_imports.contains(norm_uri)) return error.AssetImportAlreadyPending;
+        const importer = self.resolveImporter(norm_uri) orelse return error.ImporterNotFound;
         const owner_id = importer.owner_id;
         const owner_identity = if (owner_id == 0) null else try self.taskGroupForOwner(pool, owner_id);
         const group = if (owner_identity) |identity| identity.group else engine.TaskGroup.none;
         errdefer if (owner_identity) |identity| self.removeIdleOwnerTaskGroup(identity);
-        const request_uri = try self.allocator.dupe(u8, uri);
+        const request_uri = try self.allocator.dupe(u8, norm_uri);
         errdefer self.allocator.free(request_uri);
-        const context_uri = try self.allocator.dupe(u8, uri);
+        const context_uri = try self.allocator.dupe(u8, norm_uri);
         errdefer self.allocator.free(context_uri);
         const context_source = try self.allocator.dupe(u8, raw_source);
         errdefer self.allocator.free(context_source);
-        const pending_uri = try self.allocator.dupe(u8, uri);
+        const pending_uri = try self.allocator.dupe(u8, norm_uri);
         var pending_inserted = false;
         errdefer if (!pending_inserted) self.allocator.free(pending_uri);
         const token = self.next_request_token;
         self.next_request_token = std.math.add(u64, token, 1) catch return error.RequestTokenExhausted;
         try self.pending_imports.put(self.allocator, pending_uri, token);
         pending_inserted = true;
-        errdefer self.finishImport(uri, token);
+        errdefer self.finishImport(norm_uri, token);
         const context = AsyncImportContext{
             .allocator = self.allocator,
             .uri = context_uri,
             .source = context_source,
             .import_fn = importer.import_fn,
         };
-        const task = try pool.submitOwned(AssetArtifact, context, runAsyncImport, .{ .class = .io, .group = group }, AsyncImportContext.deinit, destroyAsyncArtifact);
+        const task = try pool.submitOwned(PreparedLoad, context, runAsyncImport, .{ .class = .io, .group = group }, AsyncImportContext.deinit, destroyPreparedLoad);
         if (owner_identity) |identity| self.owner_task_groups.getPtr(identity.owner_id).?.active_requests += 1;
         return .{
             .allocator = self.allocator,
@@ -897,14 +1716,53 @@ pub const AssetService = struct {
             .task = task,
             .pending_token = token,
             .owner_identity = owner_identity,
-            .mode = .importer_artifact,
         };
     }
 
-    /// Schedules an asynchronous URI load on `pool`. Source I/O runs on the worker thread;
-    /// `AssetRequest.complete()` publishes the asset on the caller thread.
+    fn registerSourceTaskWaiter(self: *AssetService, owner_id: u64, token: u64, task: engine.TaskHandle(PreparedLoad)) !void {
+        const Adapter = struct {
+            fn cancelFn(raw_base: *anyopaque) void {
+                const h: engine.TaskHandle(PreparedLoad) = .{ .base = @ptrCast(@alignCast(raw_base)) };
+                _ = h.cancel();
+            }
+            fn waitFn(raw_base: *anyopaque) void {
+                const h: engine.TaskHandle(PreparedLoad) = .{ .base = @ptrCast(@alignCast(raw_base)) };
+                h.wait() catch {};
+            }
+        };
+        const gop = try self.source_owner_tasks.getOrPut(self.allocator, owner_id);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        try gop.value_ptr.append(self.allocator, .{
+            .token = token,
+            .task_base = @ptrCast(task.base),
+            .cancel_fn = Adapter.cancelFn,
+            .wait_fn = Adapter.waitFn,
+        });
+    }
+
+    fn unregisterSourceTaskWaiter(self: *AssetService, owner_id: u64, token: u64) void {
+        const list = self.source_owner_tasks.getPtr(owner_id) orelse return;
+        for (list.items, 0..) |w, i| {
+            if (w.token == token) {
+                _ = list.swapRemove(i);
+                break;
+            }
+        }
+        if (list.items.len == 0) {
+            if (self.source_owner_tasks.fetchRemove(owner_id)) |kv| {
+                var empty_list = kv.value;
+                empty_list.deinit(self.allocator);
+            }
+        }
+    }
+
+    /// Schedules an asynchronous URI load on `pool`. Source I/O and loader/importer preparation
+    /// run on the worker thread; `AssetRequest.complete()` publishes the asset on the caller thread.
     pub fn requestLoad(self: *AssetService, pool: *engine.TaskPool, uri: []const u8) !AssetRequest {
-        const parsed = try AssetUri.parse(uri);
+        const norm_uri = try normalizeUri(self.allocator, uri);
+        defer self.allocator.free(norm_uri);
+
+        const parsed = try AssetUri.parse(norm_uri);
         const base_uri = try parsed.formatBase(self.allocator);
         defer self.allocator.free(base_uri);
 
@@ -916,13 +1774,18 @@ pub const AssetService = struct {
         const source = self.resolveSource(parsed.scheme) orelse return error.AssetSourceNotFound;
 
         if (self.resolveLoader(base_uri)) |ldr| {
-            const owner_id = ldr.owner_id;
-            const owner_identity = if (owner_id == 0) null else try self.taskGroupForOwner(pool, owner_id);
+            const primary_owner_id = if (ldr.owner_id != 0) ldr.owner_id else source.owner_id;
+            const secondary_owner_id = if (source.owner_id != 0 and source.owner_id != primary_owner_id) source.owner_id else 0;
+            const owner_identity = if (primary_owner_id == 0) null else try self.taskGroupForOwner(pool, primary_owner_id);
             const group = if (owner_identity) |identity| identity.group else engine.TaskGroup.none;
             errdefer if (owner_identity) |identity| self.removeIdleOwnerTaskGroup(identity);
 
             const request_uri = try self.allocator.dupe(u8, base_uri);
             errdefer self.allocator.free(request_uri);
+            const ctx_uri = try self.allocator.dupe(u8, base_uri);
+            errdefer self.allocator.free(ctx_uri);
+            const ctx_scheme = try self.allocator.dupe(u8, parsed.scheme);
+            errdefer self.allocator.free(ctx_scheme);
             const path_copy = try self.allocator.dupe(u8, parsed.path);
             errdefer self.allocator.free(path_copy);
             const pending_uri = try self.allocator.dupe(u8, base_uri);
@@ -934,13 +1797,27 @@ pub const AssetService = struct {
             pending_inserted = true;
             errdefer self.finishImport(base_uri, token);
 
-            const context = AsyncSourceReadContext{
+            const context = AsyncSourceLoaderContext{
                 .allocator = self.allocator,
+                .uri = ctx_uri,
+                .scheme = ctx_scheme,
                 .path = path_copy,
                 .read_fn = source.vtable.read,
                 .source_ctx = source.context,
+                .load_fn = ldr.vtable.load,
+                .loader_ctx = ldr.context,
+                .loader_owner_id = ldr.owner_id,
             };
-            const task = try pool.submitOwned(AssetArtifact, context, runAsyncSourceRead, .{ .class = .io, .group = group }, AsyncSourceReadContext.deinit, destroyAsyncArtifact);
+            const task = try pool.submitOwned(PreparedLoad, context, runAsyncSourceAndLoader, .{ .class = .io, .group = group }, AsyncSourceLoaderContext.deinit, destroyPreparedLoad);
+            if (secondary_owner_id != 0) {
+                self.registerSourceTaskWaiter(secondary_owner_id, token, task) catch |err| {
+                    var t = task;
+                    _ = t.cancel();
+                    t.wait() catch {};
+                    t.deinit() catch {};
+                    return err;
+                };
+            }
             if (owner_identity) |identity| self.owner_task_groups.getPtr(identity.owner_id).?.active_requests += 1;
             return .{
                 .allocator = self.allocator,
@@ -950,13 +1827,61 @@ pub const AssetService = struct {
                 .task = task,
                 .pending_token = token,
                 .owner_identity = owner_identity,
-                .mode = .loader_raw_source,
+                .secondary_owner_id = secondary_owner_id,
             };
         }
 
-        const raw_bytes = try source.vtable.read(source.context, self.allocator, parsed.path);
-        defer self.allocator.free(raw_bytes);
-        return self.requestImport(pool, base_uri, raw_bytes);
+        const importer = self.resolveImporter(base_uri) orelse return error.ImporterNotFound;
+        const primary_owner_id = if (importer.owner_id != 0) importer.owner_id else source.owner_id;
+        const secondary_owner_id = if (source.owner_id != 0 and source.owner_id != primary_owner_id) source.owner_id else 0;
+        const owner_identity = if (primary_owner_id == 0) null else try self.taskGroupForOwner(pool, primary_owner_id);
+        const group = if (owner_identity) |identity| identity.group else engine.TaskGroup.none;
+        errdefer if (owner_identity) |identity| self.removeIdleOwnerTaskGroup(identity);
+
+        const request_uri = try self.allocator.dupe(u8, base_uri);
+        errdefer self.allocator.free(request_uri);
+        const ctx_uri = try self.allocator.dupe(u8, base_uri);
+        errdefer self.allocator.free(ctx_uri);
+        const path_copy = try self.allocator.dupe(u8, parsed.path);
+        errdefer self.allocator.free(path_copy);
+        const pending_uri = try self.allocator.dupe(u8, base_uri);
+        var pending_inserted = false;
+        errdefer if (!pending_inserted) self.allocator.free(pending_uri);
+        const token = self.next_request_token;
+        self.next_request_token = std.math.add(u64, token, 1) catch return error.RequestTokenExhausted;
+        try self.pending_imports.put(self.allocator, pending_uri, token);
+        pending_inserted = true;
+        errdefer self.finishImport(base_uri, token);
+
+        const context = AsyncSourceImportContext{
+            .allocator = self.allocator,
+            .uri = ctx_uri,
+            .path = path_copy,
+            .read_fn = source.vtable.read,
+            .source_ctx = source.context,
+            .import_fn = importer.import_fn,
+        };
+        const task = try pool.submitOwned(PreparedLoad, context, runAsyncSourceAndImport, .{ .class = .io, .group = group }, AsyncSourceImportContext.deinit, destroyPreparedLoad);
+        if (secondary_owner_id != 0) {
+            self.registerSourceTaskWaiter(secondary_owner_id, token, task) catch |err| {
+                var t = task;
+                _ = t.cancel();
+                t.wait() catch {};
+                t.deinit() catch {};
+                return err;
+            };
+        }
+        if (owner_identity) |identity| self.owner_task_groups.getPtr(identity.owner_id).?.active_requests += 1;
+        return .{
+            .allocator = self.allocator,
+            .service = self,
+            .uri = request_uri,
+            .source_hash = 0,
+            .task = task,
+            .pending_token = token,
+            .owner_identity = owner_identity,
+            .secondary_owner_id = secondary_owner_id,
+        };
     }
 
     fn taskGroupForOwner(self: *AssetService, pool: *engine.TaskPool, owner_id: u64) !OwnerTaskIdentity {
@@ -1006,14 +1931,17 @@ pub const AssetService = struct {
     pub fn commitImportedArtifact(self: *AssetService, uri: []const u8, artifact: AssetArtifact, source_hash: u64) !AssetHandle {
         var pending = artifact;
         errdefer freeArtifact(self.allocator, &pending);
-        if (self.uri_to_index.get(uri)) |idx| {
+        const norm_uri = try normalizeUri(self.allocator, uri);
+        defer self.allocator.free(norm_uri);
+
+        if (self.uri_to_index.get(norm_uri)) |idx| {
             const slot = &self.assets.items[idx];
             if (slot.alive) {
                 freeArtifact(self.allocator, &pending);
                 return .{ .index = idx, .generation = slot.generation };
             }
         }
-        const uri_copy = try self.allocator.dupe(u8, uri);
+        const uri_copy = try self.allocator.dupe(u8, norm_uri);
         errdefer self.allocator.free(uri_copy);
         try self.uri_to_index.ensureUnusedCapacity(self.allocator, 1);
         if (self.free_indices.items.len == 0) try self.assets.ensureUnusedCapacity(self.allocator, 1);
@@ -1248,7 +2176,11 @@ pub const AssetService = struct {
         self.retired_allocs.appendAssumeCapacity(@constCast(slot.kind));
         self.retired_allocs.appendAssumeCapacity(slot.bytes);
         if (slot.typed_value) |old_value| {
-            self.retired_typed.appendAssumeCapacity(.{ .value = old_value, .destroy = slot.typed_destroy.? });
+            self.retired_typed.appendAssumeCapacity(.{
+                .value = old_value,
+                .destroy = slot.typed_destroy.?,
+                .owner_id = if (slot.loader_owner_id != 0) slot.loader_owner_id else slot.codec_owner_id,
+            });
             slot.typed_value = replacement_typed;
             replacement_typed = null;
         }
@@ -1260,10 +2192,13 @@ pub const AssetService = struct {
     }
 
     /// Reloads an already-loaded asset from its `AssetSource` by URI.
-    /// Preserves the previous version and emits `.failed` on error; bumps version and
-    /// invalidates dependents on success.
+    /// Preserves the previous version and emits `.failed` on error; bumps version,
+    /// reconciles sub-assets & dependencies, and invalidates dependents on success.
     pub fn reloadUri(self: *AssetService, uri: []const u8) !void {
-        const parsed = try AssetUri.parse(uri);
+        const norm_uri = try normalizeUri(self.allocator, uri);
+        defer self.allocator.free(norm_uri);
+
+        const parsed = try AssetUri.parse(norm_uri);
         const base_uri = try parsed.formatBase(self.allocator);
         defer self.allocator.free(base_uri);
 
@@ -1271,6 +2206,20 @@ pub const AssetService = struct {
         const existing_slot = &self.assets.items[idx];
         if (!existing_slot.alive) return error.AssetNotFound;
         const handle: AssetHandle = .{ .index = idx, .generation = existing_slot.generation };
+
+        if (self.in_flight_uris.contains(base_uri)) {
+            return error.CyclicAssetDependency;
+        }
+        const in_flight_key = try self.allocator.dupe(u8, base_uri);
+        var in_flight_inserted = false;
+        errdefer if (!in_flight_inserted) self.allocator.free(in_flight_key);
+        try self.in_flight_uris.put(self.allocator, in_flight_key, {});
+        in_flight_inserted = true;
+        defer {
+            if (self.in_flight_uris.fetchRemove(in_flight_key)) |kv| {
+                self.allocator.free(kv.key);
+            }
+        }
 
         const source = self.resolveSource(parsed.scheme) orelse {
             self.event_queue.emit(self.event_bus, .failed, handle, base_uri, existing_slot.version, "AssetSourceNotFound");
@@ -1287,6 +2236,12 @@ pub const AssetService = struct {
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             defer arena.deinit();
 
+            var staging = StagingHost{
+                .allocator = self.allocator,
+                .service = self,
+                .allow_main_thread_deps = true,
+            };
+
             var ctx = AssetLoadContext{
                 .uri = base_uri,
                 .scheme = parsed.scheme,
@@ -1294,17 +2249,26 @@ pub const AssetService = struct {
                 .allocator = self.allocator,
                 .temp_allocator = arena.allocator(),
                 .loader_context = ldr.context,
-                .host_ptr = @ptrCast(self),
-                .host_vtable = &host_vtable,
+                .settings_ptr = existing_slot.settings_ptr,
+                .settings_type_id = existing_slot.settings_type_id,
+                .settings_type_name = existing_slot.settings_type_name,
+                .host_ptr = @ptrCast(&staging),
+                .host_vtable = &StagingHost.vtable,
             };
 
             ldr.vtable.load(&ctx, raw_bytes) catch |err| {
                 ctx.rollback();
+                staging.deinit();
                 self.event_queue.emit(self.event_bus, .failed, handle, base_uri, existing_slot.version, @errorName(err));
                 return err;
             };
 
-            try self.swapReloadedLoaderContext(handle, &ctx, std.hash.Wyhash.hash(0, raw_bytes), mtime);
+            self.swapReloadedLoaderContext(handle, &ctx, &staging, ldr.owner_id, std.hash.Wyhash.hash(0, raw_bytes), mtime) catch |err| {
+                ctx.rollback();
+                staging.deinit();
+                self.event_queue.emit(self.event_bus, .failed, handle, base_uri, existing_slot.version, @errorName(err));
+                return err;
+            };
         } else {
             _ = try self.reloadAndInvalidate(handle, raw_bytes);
             if (self.getSlotMut(handle)) |slot| {
@@ -1317,65 +2281,292 @@ pub const AssetService = struct {
         self: *AssetService,
         handle: AssetHandle,
         ctx: *AssetLoadContext,
+        staging: *StagingHost,
+        loader_owner_id: u64,
         source_hash: u64,
         source_mtime: ?i128,
     ) !void {
-        const slot = self.getSlotMut(handle) orelse {
-            ctx.rollback();
-            return error.InvalidAssetHandle;
-        };
+        const slot = self.getSlotMut(handle) orelse return error.InvalidAssetHandle;
 
-        const kind_owned = ctx.primary_kind orelse try self.allocator.dupe(u8, "asset/loaded");
-        ctx.primary_kind = null;
-        errdefer self.allocator.free(kind_owned);
+        // Phase 1: Validate dependencies & compute dependents BEFORE any mutation.
+        for (ctx.staged_dependencies.items) |dep| {
+            if (self.getSlotMut(dep) == null) return error.InvalidAssetHandle;
+            if (std.meta.eql(handle, dep) or self.dependsOn(dep, handle)) return error.DependencyCycle;
+        }
+        const dependents = try self.dependentsOf(self.allocator, handle);
+        defer self.allocator.free(dependents);
 
-        const bytes_owned = ctx.primary_bytes orelse try self.allocator.dupe(u8, &.{});
-        ctx.primary_bytes = null;
-        errdefer self.allocator.free(bytes_owned);
+        // Classify staged sub-assets vs existing slot.sub_assets
+        var matched_old = try self.allocator.alloc(bool, slot.sub_assets.items.len);
+        defer self.allocator.free(matched_old);
+        @memset(matched_old, false);
 
-        try self.retired_allocs.ensureUnusedCapacity(self.allocator, 2);
-        if (slot.typed_value != null) try self.retired_typed.ensureUnusedCapacity(self.allocator, 1);
+        var matched_new_to_old = try self.allocator.alloc(?usize, staging.entries.items.len);
+        defer self.allocator.free(matched_new_to_old);
+        @memset(matched_new_to_old, null);
 
-        self.retired_allocs.appendAssumeCapacity(@constCast(slot.kind));
-        self.retired_allocs.appendAssumeCapacity(slot.bytes);
-        if (slot.typed_value) |old_val| {
-            self.retired_typed.appendAssumeCapacity(.{ .value = old_val, .destroy = slot.typed_destroy.? });
+        var new_sub_count: usize = 0;
+        var retire_alloc_count: usize = 2; // primary kind + bytes
+        var retire_typed_count: usize = if (slot.typed_value != null) 1 else 0;
+        var freed_slot_count: usize = 0;
+
+        for (staging.entries.items, 0..) |entry, new_i| {
+            var found_old: ?usize = null;
+            for (slot.sub_assets.items, 0..) |old_h, old_i| {
+                if (self.getSlotMut(old_h)) |old_sub| {
+                    if (std.mem.eql(u8, old_sub.uri, entry.sub_uri)) {
+                        found_old = old_i;
+                        matched_old[old_i] = true;
+                        retire_alloc_count += 2;
+                        if (old_sub.typed_value != null) retire_typed_count += 1;
+                        break;
+                    }
+                }
+            }
+            matched_new_to_old[new_i] = found_old;
+            if (found_old == null) {
+                if (self.uri_to_index.get(entry.sub_uri)) |existing_idx| {
+                    if (self.assets.items[existing_idx].alive) return error.DuplicateSubAsset;
+                }
+                new_sub_count += 1;
+            }
         }
 
-        slot.kind = kind_owned;
-        slot.bytes = bytes_owned;
-        slot.content_hash = source_hash;
-        slot.source_last_modified = source_mtime;
-        slot.typed_value = ctx.primary_typed_value;
-        slot.typed_type_id = ctx.primary_typed_type_id;
-        slot.typed_name = ctx.primary_typed_name;
-        slot.typed_decode = ctx.primary_typed_decode;
-        slot.typed_destroy = ctx.primary_typed_destroy;
+        for (slot.sub_assets.items, 0..) |old_h, old_i| {
+            if (!matched_old[old_i]) {
+                if (self.getSlotMut(old_h)) |old_sub| {
+                    retire_alloc_count += 2;
+                    if (old_sub.typed_value != null) retire_typed_count += 1;
+                    freed_slot_count += 1;
+                }
+            }
+        }
+
+        const kind_owned = ctx.primary_kind orelse try self.allocator.dupe(u8, "asset/loaded");
+        var kind_moved = false;
+        errdefer if (!kind_moved and ctx.primary_kind == null) self.allocator.free(kind_owned);
+
+        const bytes_owned = ctx.primary_bytes orelse try self.allocator.dupe(u8, &.{});
+        var bytes_moved = false;
+        errdefer if (!bytes_moved and ctx.primary_bytes == null) self.allocator.free(bytes_owned);
+
+        // Pre-allocate ALL containers before mutating anything
+        try self.retired_allocs.ensureUnusedCapacity(self.allocator, retire_alloc_count);
+        if (retire_typed_count > 0) try self.retired_typed.ensureUnusedCapacity(self.allocator, retire_typed_count);
+        if (freed_slot_count > 0) try self.free_indices.ensureUnusedCapacity(self.allocator, freed_slot_count);
+        if (new_sub_count > 0) {
+            try self.uri_to_index.ensureUnusedCapacity(self.allocator, @intCast(new_sub_count));
+            if (self.free_indices.items.len < new_sub_count) {
+                try self.assets.ensureUnusedCapacity(self.allocator, new_sub_count - self.free_indices.items.len);
+            }
+        }
+
+        try slot.dependencies.ensureTotalCapacity(self.allocator, ctx.staged_dependencies.items.len);
+        try slot.diagnostics.ensureTotalCapacity(self.allocator, ctx.diagnostics.items.len);
+
+        var new_sub_handles: std.ArrayList(AssetHandle) = .empty;
+        errdefer new_sub_handles.deinit(self.allocator);
+        try new_sub_handles.ensureTotalCapacity(self.allocator, staging.entries.items.len);
+
+        // Re-fetch `slot` in case `self.assets.ensureUnusedCapacity` reallocated `self.assets.items`!
+        const mut_slot = self.getSlotMut(handle).?;
+
+        // Phase 2: Publication — zero fallible operations from here on!
+        ctx.primary_kind = null;
+        ctx.primary_bytes = null;
+        kind_moved = true;
+        bytes_moved = true;
+
+        self.retired_allocs.appendAssumeCapacity(@constCast(mut_slot.kind));
+        self.retired_allocs.appendAssumeCapacity(mut_slot.bytes);
+        if (mut_slot.typed_value) |old_val| {
+            self.retired_typed.appendAssumeCapacity(.{
+                .value = old_val,
+                .destroy = mut_slot.typed_destroy.?,
+                .owner_id = if (mut_slot.loader_owner_id != 0) mut_slot.loader_owner_id else mut_slot.codec_owner_id,
+            });
+        }
+
+        mut_slot.kind = kind_owned;
+        mut_slot.bytes = bytes_owned;
+        mut_slot.content_hash = source_hash;
+        mut_slot.source_last_modified = source_mtime;
+        mut_slot.loader_owner_id = loader_owner_id;
+        mut_slot.typed_value = ctx.primary_typed_value;
+        mut_slot.typed_type_id = ctx.primary_typed_type_id;
+        mut_slot.typed_name = ctx.primary_typed_name;
+        mut_slot.typed_decode = ctx.primary_typed_decode;
+        mut_slot.typed_destroy = ctx.primary_typed_destroy;
         ctx.primary_typed_value = null;
         ctx.primary_typed_destroy = null;
 
-        for (slot.diagnostics.items) |d| self.allocator.free(d.message);
-        slot.diagnostics.clearRetainingCapacity();
-        try slot.diagnostics.appendSlice(self.allocator, ctx.diagnostics.items);
+        for (mut_slot.diagnostics.items) |d| self.allocator.free(d.message);
+        mut_slot.diagnostics.clearRetainingCapacity();
+        mut_slot.diagnostics.appendSliceAssumeCapacity(ctx.diagnostics.items);
         ctx.diagnostics.clearRetainingCapacity();
 
+        // Replace dependencies
+        mut_slot.dependencies.clearRetainingCapacity();
         for (ctx.staged_dependencies.items) |dep| {
-            self.addDependency(handle, dep) catch {};
+            var dup = false;
+            for (mut_slot.dependencies.items) |existing| {
+                if (std.meta.eql(existing, dep)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) mut_slot.dependencies.appendAssumeCapacity(dep);
         }
-        try slot.sub_assets.appendSlice(self.allocator, ctx.staged_sub_assets.items);
 
-        slot.version += 1;
-        self.event_queue.emit(self.event_bus, .modified, handle, slot.uri, slot.version, null);
+        // Reconcile removed sub-assets
+        for (mut_slot.sub_assets.items, 0..) |old_h, old_i| {
+            if (!matched_old[old_i]) {
+                if (self.getSlotMut(old_h)) |old_sub| {
+                    self.event_queue.emit(self.event_bus, .removed, old_h, old_sub.uri, old_sub.version, null);
+                    self.event_queue.emit(self.event_bus, .invalidated, old_h, old_sub.uri, old_sub.version, null);
+                    old_sub.dependencies.clearRetainingCapacity();
+                    old_sub.sub_assets.clearRetainingCapacity();
+                    for (old_sub.diagnostics.items) |d| self.allocator.free(d.message);
+                    old_sub.diagnostics.clearRetainingCapacity();
+                    _ = self.uri_to_index.remove(old_sub.uri);
+                    self.allocator.free(old_sub.uri);
+                    old_sub.uri = &.{};
+                    self.retired_allocs.appendAssumeCapacity(@constCast(old_sub.kind));
+                    old_sub.kind = &.{};
+                    self.retired_allocs.appendAssumeCapacity(old_sub.bytes);
+                    old_sub.bytes = &.{};
+                    if (old_sub.typed_value) |v| {
+                        self.retired_typed.appendAssumeCapacity(.{
+                            .value = v,
+                            .destroy = old_sub.typed_destroy.?,
+                            .owner_id = old_sub.loader_owner_id,
+                        });
+                    }
+                    old_sub.typed_value = null;
+                    old_sub.typed_type_id = 0;
+                    old_sub.typed_name = null;
+                    old_sub.typed_decode = null;
+                    old_sub.typed_destroy = null;
+                    old_sub.ref_count = 0;
+                    old_sub.alive = false;
+                    old_sub.generation +%= 1;
+                    if (old_sub.generation == 0) old_sub.generation = 1;
+                    self.free_indices.appendAssumeCapacity(old_h.index);
+                }
+            }
+        }
 
-        const deps = try self.dependentsOf(self.allocator, handle);
-        defer self.allocator.free(deps);
-        for (deps) |d| {
+        // Reconcile matched & newly added sub-assets
+        for (staging.entries.items, 0..) |*entry, new_i| {
+            if (matched_new_to_old[new_i]) |old_i| {
+                const sub_h = mut_slot.sub_assets.items[old_i];
+                const sub_slot = self.getSlotMut(sub_h).?;
+                self.retired_allocs.appendAssumeCapacity(@constCast(sub_slot.kind));
+                self.retired_allocs.appendAssumeCapacity(sub_slot.bytes);
+                if (sub_slot.typed_value) |old_v| {
+                    self.retired_typed.appendAssumeCapacity(.{
+                        .value = old_v,
+                        .destroy = sub_slot.typed_destroy.?,
+                        .owner_id = sub_slot.loader_owner_id,
+                    });
+                }
+                sub_slot.kind = entry.kind;
+                sub_slot.bytes = entry.bytes;
+                sub_slot.content_hash = entry.content_hash;
+                sub_slot.loader_owner_id = loader_owner_id;
+                sub_slot.typed_value = entry.typed_value;
+                sub_slot.typed_type_id = entry.typed_type_id;
+                sub_slot.typed_name = entry.typed_name;
+                sub_slot.typed_decode = entry.typed_decode;
+                sub_slot.typed_destroy = entry.typed_destroy;
+                sub_slot.version += 1;
+
+                self.allocator.free(entry.sub_uri);
+                entry.sub_uri = &.{};
+                entry.kind = &.{};
+                entry.bytes = &.{};
+                entry.typed_value = null;
+                entry.typed_destroy = null;
+
+                self.event_queue.emit(self.event_bus, .modified, sub_h, sub_slot.uri, sub_slot.version, null);
+                new_sub_handles.appendAssumeCapacity(sub_h);
+            } else {
+                const sub_h: AssetHandle = blk: {
+                    if (self.free_indices.pop()) |reused_idx| {
+                        const sub_slot = &self.assets.items[reused_idx];
+                        const gen = if (sub_slot.generation == 0) @as(u32, 1) else sub_slot.generation;
+                        self.uri_to_index.putAssumeCapacity(entry.sub_uri, reused_idx);
+                        sub_slot.* = .{
+                            .uri = entry.sub_uri,
+                            .kind = entry.kind,
+                            .bytes = entry.bytes,
+                            .content_hash = entry.content_hash,
+                            .version = 1,
+                            .generation = gen,
+                            .alive = true,
+                            .load_state = .ready,
+                            .gpu_state = .cpu_only,
+                            .ref_count = 0,
+                            .loader_owner_id = loader_owner_id,
+                            .dependencies = sub_slot.dependencies,
+                            .sub_assets = sub_slot.sub_assets,
+                            .diagnostics = sub_slot.diagnostics,
+                            .typed_value = entry.typed_value,
+                            .typed_type_id = entry.typed_type_id,
+                            .typed_name = entry.typed_name,
+                            .typed_decode = entry.typed_decode,
+                            .typed_destroy = entry.typed_destroy,
+                        };
+                        break :blk .{ .index = reused_idx, .generation = gen };
+                    }
+                    const s_idx: u32 = @intCast(self.assets.items.len);
+                    self.assets.appendAssumeCapacity(.{
+                        .uri = entry.sub_uri,
+                        .kind = entry.kind,
+                        .bytes = entry.bytes,
+                        .content_hash = entry.content_hash,
+                        .version = 1,
+                        .generation = 1,
+                        .alive = true,
+                        .load_state = .ready,
+                        .gpu_state = .cpu_only,
+                        .ref_count = 0,
+                        .loader_owner_id = loader_owner_id,
+                        .typed_value = entry.typed_value,
+                        .typed_type_id = entry.typed_type_id,
+                        .typed_name = entry.typed_name,
+                        .typed_decode = entry.typed_decode,
+                        .typed_destroy = entry.typed_destroy,
+                    });
+                    self.uri_to_index.putAssumeCapacity(entry.sub_uri, s_idx);
+                    break :blk .{ .index = s_idx, .generation = 1 };
+                };
+                const emitted_uri = entry.sub_uri;
+                entry.sub_uri = &.{};
+                entry.kind = &.{};
+                entry.bytes = &.{};
+                entry.typed_value = null;
+                entry.typed_destroy = null;
+
+                self.event_queue.emit(self.event_bus, .added, sub_h, emitted_uri, 1, null);
+                new_sub_handles.appendAssumeCapacity(sub_h);
+            }
+        }
+
+        mut_slot.sub_assets.deinit(self.allocator);
+        mut_slot.sub_assets = new_sub_handles;
+
+        mut_slot.version += 1;
+        self.event_queue.emit(self.event_bus, .modified, handle, mut_slot.uri, mut_slot.version, null);
+
+        for (dependents) |d| {
             if (self.getSlotMut(d)) |dep_slot| {
                 dep_slot.version += 1;
                 self.event_queue.emit(self.event_bus, .invalidated, d, dep_slot.uri, dep_slot.version, null);
             }
         }
 
+        staging.entries.deinit(self.allocator);
         ctx.finishCommit();
     }
 
@@ -1386,38 +2577,78 @@ pub const AssetService = struct {
         const count = self.assets.items.len;
         var i: usize = 0;
         while (i < count) : (i += 1) {
-            const slot = &self.assets.items[i];
-            if (!slot.alive) continue;
-            const recorded_mtime = slot.source_last_modified orelse continue;
-
-            const parsed = AssetUri.parse(slot.uri) catch continue;
-            if (parsed.label != null) continue;
-
-            const source = self.resolveSource(parsed.scheme) orelse continue;
-            const lm_fn = source.vtable.last_modified orelse continue;
-            const current_mtime = lm_fn(source.context, parsed.path) orelse continue;
-
-            if (current_mtime != recorded_mtime) {
-                const uri_copy = try self.allocator.dupe(u8, slot.uri);
-                defer self.allocator.free(uri_copy);
-                self.reloadUri(uri_copy) catch continue;
-                reloaded += 1;
-            }
+            if (try self.checkAndReloadSlot(i)) reloaded += 1;
         }
         return reloaded;
+    }
+
+    /// Polls up to `max_checks` live slots starting from a rotating cursor so hot-reload
+    /// overhead can be amortized across frames.
+    pub fn pollHotReloadBudgeted(self: *AssetService, max_checks: usize) !usize {
+        const count = self.assets.items.len;
+        if (count == 0 or max_checks == 0) return 0;
+
+        const checks = @min(max_checks, count);
+        var reloaded: usize = 0;
+        var step: usize = 0;
+        while (step < checks) : (step += 1) {
+            const idx = (self.hot_reload_cursor + step) % count;
+            if (try self.checkAndReloadSlot(idx)) reloaded += 1;
+        }
+        self.hot_reload_cursor = (self.hot_reload_cursor + checks) % count;
+        return reloaded;
+    }
+
+    fn checkAndReloadSlot(self: *AssetService, idx: usize) !bool {
+        if (idx >= self.assets.items.len) return false;
+        const slot = &self.assets.items[idx];
+        if (!slot.alive) return false;
+        const recorded_mtime = slot.source_last_modified orelse return false;
+
+        const parsed = AssetUri.parse(slot.uri) catch return false;
+        if (parsed.label != null) return false;
+
+        const source = self.resolveSource(parsed.scheme) orelse return false;
+        const lm_fn = source.vtable.last_modified orelse return false;
+        const current_mtime = lm_fn(source.context, parsed.path) orelse return false;
+
+        if (current_mtime != recorded_mtime) {
+            const uri_copy = try self.allocator.dupe(u8, slot.uri);
+            defer self.allocator.free(uri_copy);
+            self.reloadUri(uri_copy) catch return false;
+            return true;
+        }
+        return false;
     }
 
     // -------------------------------------------------------------------------
     // Unloading & Dependency Graph
     // -------------------------------------------------------------------------
 
-    /// Releases an asset, bumps its generation so stale handles are rejected, and queues slot reuse.
-    ///
-    /// Payloads are retired (not freed) so slices from `getBytes` stay valid until
-    /// `collectGarbage()`. Returns false, leaving the asset loaded and unchanged, when the handle
-    /// is stale or the bookkeeping memory could not be reserved.
-    pub fn unload(self: *AssetService, handle: AssetHandle) bool {
+    /// Releases an asset if its `ref_count == 0`, bumps its generation so stale handles are
+    /// rejected, cleans up unreferenced child sub-assets, and queues slot reuse.
+    /// Returns `error.AssetInUse` if `ref_count > 0`.
+    pub fn unload(self: *AssetService, handle: AssetHandle) error{AssetInUse}!bool {
+        const slot = self.getSlotMut(handle) orelse return false;
+        if (slot.ref_count > 0) return error.AssetInUse;
         return self.unloadInternal(handle, true);
+    }
+
+    /// Forces removal of `handle` even if `ref_count > 0`.
+    pub fn forceUnload(self: *AssetService, handle: AssetHandle) bool {
+        return self.unloadInternal(handle, true);
+    }
+
+    fn hasOtherDependents(self: *const AssetService, target: AssetHandle, ignore_parent: AssetHandle) bool {
+        for (self.assets.items, 0..) |slot, i| {
+            if (!slot.alive) continue;
+            const h: AssetHandle = .{ .index = @intCast(i), .generation = slot.generation };
+            if (std.meta.eql(h, target) or std.meta.eql(h, ignore_parent)) continue;
+            for (slot.dependencies.items) |d| {
+                if (std.meta.eql(d, target)) return true;
+            }
+        }
+        return false;
     }
 
     fn unloadInternal(self: *AssetService, handle: AssetHandle, emit_event: bool) bool {
@@ -1431,9 +2662,17 @@ pub const AssetService = struct {
         }
 
         slot.dependencies.clearRetainingCapacity();
-        slot.sub_assets.clearRetainingCapacity();
         for (slot.diagnostics.items) |d| self.allocator.free(d.message);
         slot.diagnostics.clearRetainingCapacity();
+
+        if (slot.settings_ptr) |sp| {
+            if (slot.settings_destroy) |sd| sd(self.allocator, sp);
+            slot.settings_ptr = null;
+            slot.settings_destroy = null;
+        }
+        slot.settings_hash = 0;
+        slot.settings_type_id = 0;
+        slot.settings_type_name = null;
 
         _ = self.uri_to_index.remove(slot.uri);
         self.allocator.free(slot.uri);
@@ -1442,18 +2681,34 @@ pub const AssetService = struct {
         slot.kind = &.{};
         self.retired_allocs.appendAssumeCapacity(slot.bytes);
         slot.bytes = &.{};
-        if (slot.typed_value) |value| self.retired_typed.appendAssumeCapacity(.{ .value = value, .destroy = slot.typed_destroy.? });
+        if (slot.typed_value) |value| self.retired_typed.appendAssumeCapacity(.{
+            .value = value,
+            .destroy = slot.typed_destroy.?,
+            .owner_id = if (slot.loader_owner_id != 0) slot.loader_owner_id else slot.codec_owner_id,
+        });
         slot.typed_value = null;
         slot.typed_type_id = 0;
         slot.typed_name = null;
         slot.typed_decode = null;
         slot.typed_destroy = null;
+        slot.loader_owner_id = 0;
+        slot.codec_owner_id = 0;
         slot.ref_count = 0;
         slot.source_last_modified = null;
         slot.alive = false;
         slot.generation +%= 1;
         if (slot.generation == 0) slot.generation = 1;
         self.free_indices.appendAssumeCapacity(handle.index);
+
+        // Clean up unreferenced child sub-assets
+        for (slot.sub_assets.items) |sub_h| {
+            if (self.getSlotMut(sub_h)) |sub_slot| {
+                if (sub_slot.ref_count == 0 and !self.hasOtherDependents(sub_h, handle)) {
+                    _ = self.unloadInternal(sub_h, emit_event);
+                }
+            }
+        }
+        slot.sub_assets.clearRetainingCapacity();
         return true;
     }
 
@@ -1479,13 +2734,36 @@ pub const AssetService = struct {
 
     /// True when `asset` reaches `target` through its (transitive) dependencies.
     pub fn dependsOn(self: *const AssetService, asset: AssetHandle, target: AssetHandle) bool {
-        return self.dependsOnDepth(asset, target, self.assets.items.len);
+        var visited: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer visited.deinit(self.allocator);
+        var stack: std.ArrayList(AssetHandle) = .empty;
+        defer stack.deinit(self.allocator);
+
+        stack.append(self.allocator, asset) catch {
+            return self.dependsOnDepthFallback(asset, target, self.assets.items.len);
+        };
+
+        while (stack.pop()) |curr| {
+            if (visited.contains(curr.index)) continue;
+            visited.put(self.allocator, curr.index, {}) catch {
+                return self.dependsOnDepthFallback(asset, target, self.assets.items.len);
+            };
+            for (self.dependenciesOf(curr)) |d| {
+                if (std.meta.eql(d, target)) return true;
+                if (!visited.contains(d.index)) {
+                    stack.append(self.allocator, d) catch {
+                        return self.dependsOnDepthFallback(asset, target, self.assets.items.len);
+                    };
+                }
+            }
+        }
+        return false;
     }
 
-    fn dependsOnDepth(self: *const AssetService, asset: AssetHandle, target: AssetHandle, budget: usize) bool {
-        if (budget == 0) return true; // longer than the asset table: only possible with a cycle
+    fn dependsOnDepthFallback(self: *const AssetService, asset: AssetHandle, target: AssetHandle, budget: usize) bool {
+        if (budget == 0) return true;
         for (self.dependenciesOf(asset)) |d| {
-            if (std.meta.eql(d, target) or self.dependsOnDepth(d, target, budget - 1)) return true;
+            if (std.meta.eql(d, target) or self.dependsOnDepthFallback(d, target, budget - 1)) return true;
         }
         return false;
     }
@@ -1514,7 +2792,7 @@ pub const AssetService = struct {
                 if (std.meta.eql(d, asset) and !std.meta.eql(h, asset)) return false;
             }
         }
-        return self.unload(asset);
+        return self.unload(asset) catch false;
     }
 
     /// Reloads `asset` from `new_source` and bumps the version of every transitive dependent so
@@ -1537,12 +2815,24 @@ pub const AssetService = struct {
     // Cooking & Cooked Loading (`"ZAST"`)
     // -------------------------------------------------------------------------
 
-    /// Processes (if a matching `AssetProcessorDescriptor` is registered) and serializes `handle`
-    /// into the `"ZAST"` binary cooked format. Caller owns the returned slice.
+    /// Encodes (via registered `AssetCodec` if typed), processes (if a matching
+    /// `AssetProcessorDescriptor` is registered), and serializes `handle` into the `"ZAST"`
+    /// binary cooked format. Caller owns the returned slice.
     pub fn cookAsset(self: *const AssetService, allocator: std.mem.Allocator, handle: AssetHandle) ![]u8 {
         if (handle.index >= self.assets.items.len) return error.InvalidAssetHandle;
         const slot = &self.assets.items[handle.index];
         if (!slot.alive or slot.generation != handle.generation) return error.InvalidAssetHandle;
+
+        var encoded_bytes: ?[]u8 = null;
+        defer if (encoded_bytes) |eb| allocator.free(eb);
+
+        var input_bytes: []const u8 = slot.bytes;
+        if (slot.typed_value) |tv| {
+            if (self.codec_registry.resolveCodecByType(slot.typed_type_id, slot.kind)) |codec| {
+                encoded_bytes = try codec.encode(allocator, tv);
+                input_bytes = encoded_bytes.?;
+            }
+        }
 
         var processed_artifact: ?AssetArtifact = null;
         defer if (processed_artifact) |art| {
@@ -1551,12 +2841,14 @@ pub const AssetService = struct {
         };
 
         var out_kind: []const u8 = slot.kind;
-        var out_bytes: []const u8 = slot.bytes;
+        var out_bytes: []const u8 = input_bytes;
+        var proc_version: u32 = 1;
         if (self.resolveProcessor(slot.kind)) |proc| {
-            const art = try proc.vtable.process(proc.context orelse @ptrFromInt(1), allocator, slot.kind, slot.bytes);
+            const art = try proc.vtable.process(proc.context orelse @ptrFromInt(1), allocator, slot.kind, input_bytes);
             processed_artifact = art;
             out_kind = art.kind;
             out_bytes = art.bytes;
+            proc_version = proc.version;
         }
 
         var dep_uris = try allocator.alloc([]const u8, slot.dependencies.items.len);
@@ -1572,52 +2864,166 @@ pub const AssetService = struct {
             }
         }
 
-        return CookedAsset.cook(allocator, out_kind, slot.content_hash, dep_uris[0..dep_count], out_bytes);
+        return CookedAsset.cookWithMeta(allocator, out_kind, slot.content_hash, proc_version, slot.settings_hash, dep_uris[0..dep_count], out_bytes);
     }
 
-    /// Deserializes a `"ZAST"` cooked asset buffer and commits it into `AssetService` under `uri`
-    /// without requiring an importer or loader.
+    /// Deserializes a `"ZAST"` cooked asset buffer, validates/loads all listed dependencies
+    /// (returning `error.MissingCookedDependency` if any cannot be resolved or are not `.ready`),
+    /// decodes typed payloads via any registered `AssetCodec`, and commits into `AssetService`.
     pub fn loadCookedBytes(self: *AssetService, uri: []const u8, cooked_bytes: []const u8) !AssetHandle {
-        if (self.uri_to_index.get(uri)) |idx| {
+        const norm_uri = try normalizeUri(self.allocator, uri);
+        defer self.allocator.free(norm_uri);
+
+        if (self.uri_to_index.get(norm_uri)) |idx| {
             const slot = &self.assets.items[idx];
             if (slot.alive) return .{ .index = idx, .generation = slot.generation };
         }
 
-        const cooked = try CookedAsset.loadCooked(self.allocator, cooked_bytes);
-        var kind_moved = false;
-        var payload_moved = false;
-        errdefer {
-            if (!kind_moved) self.allocator.free(cooked.kind);
-            if (!payload_moved) self.allocator.free(cooked.payload);
-            for (cooked.dependencies) |d| self.allocator.free(d);
-            self.allocator.free(cooked.dependencies);
+        if (self.in_flight_uris.contains(norm_uri)) {
+            return error.CyclicAssetDependency;
         }
-
-        const artifact = AssetArtifact{
-            .kind = cooked.kind,
-            .bytes = cooked.payload,
-        };
-        kind_moved = true;
-        payload_moved = true;
-
-        const handle = try self.commitImportedArtifact(uri, artifact, cooked.content_hash);
-
-        for (cooked.dependencies) |dep_uri| {
-            if (self.uri_to_index.get(dep_uri)) |dep_idx| {
-                const dep_slot = &self.assets.items[dep_idx];
-                if (dep_slot.alive) {
-                    self.addDependency(handle, .{ .index = dep_idx, .generation = dep_slot.generation }) catch {};
-                }
-            } else {
-                const dep_h = self.loadUri(dep_uri) catch continue;
-                self.addDependency(handle, dep_h) catch {};
+        const in_flight_key = try self.allocator.dupe(u8, norm_uri);
+        var in_flight_inserted = false;
+        errdefer if (!in_flight_inserted) self.allocator.free(in_flight_key);
+        try self.in_flight_uris.put(self.allocator, in_flight_key, {});
+        in_flight_inserted = true;
+        defer {
+            if (self.in_flight_uris.fetchRemove(in_flight_key)) |kv| {
+                self.allocator.free(kv.key);
             }
         }
-        for (cooked.dependencies) |d| self.allocator.free(d);
-        self.allocator.free(cooked.dependencies);
 
+        var cooked = try CookedAsset.loadCooked(self.allocator, cooked_bytes);
+        defer cooked.deinit(self.allocator);
+
+        // Validate and resolve all dependencies BEFORE committing
+        var dep_handles: std.ArrayList(AssetHandle) = .empty;
+        defer dep_handles.deinit(self.allocator);
+        try dep_handles.ensureTotalCapacity(self.allocator, cooked.dependencies.len);
+
+        for (cooked.dependencies) |dep_uri| {
+            const norm_dep = normalizeUri(self.allocator, dep_uri) catch return error.MissingCookedDependency;
+            defer self.allocator.free(norm_dep);
+
+            if (self.uri_to_index.get(norm_dep)) |dep_idx| {
+                const dep_slot = &self.assets.items[dep_idx];
+                if (!dep_slot.alive or dep_slot.load_state != .ready) return error.MissingCookedDependency;
+                dep_handles.appendAssumeCapacity(.{ .index = dep_idx, .generation = dep_slot.generation });
+            } else {
+                const dep_h = self.loadUri(norm_dep) catch |err| {
+                    if (err == error.CyclicAssetDependency) return err;
+                    return error.MissingCookedDependency;
+                };
+                const dep_slot = self.getSlotMut(dep_h) orelse return error.MissingCookedDependency;
+                if (dep_slot.load_state != .ready) return error.MissingCookedDependency;
+                dep_handles.appendAssumeCapacity(dep_h);
+            }
+        }
+
+        // Decode typed payload if a codec is registered for `cooked.kind`
+        var decoded_typed: ?*anyopaque = null;
+        var decoded_codec: ?AssetCodec = null;
+        if (self.codec_registry.resolveCodecByKind(cooked.kind)) |codec| {
+            decoded_typed = try codec.decode(self.allocator, cooked.payload);
+            decoded_codec = codec;
+        }
+        errdefer if (decoded_typed) |dt| decoded_codec.?.destroy(self.allocator, dt);
+
+        const kind_copy = try self.allocator.dupe(u8, cooked.kind);
+        errdefer self.allocator.free(kind_copy);
+        const payload_copy = try self.allocator.dupe(u8, cooked.payload);
+        errdefer self.allocator.free(payload_copy);
+        const uri_copy = try self.allocator.dupe(u8, norm_uri);
+        errdefer self.allocator.free(uri_copy);
+
+        try self.uri_to_index.ensureUnusedCapacity(self.allocator, 1);
+        if (self.free_indices.items.len > 0) {
+            const reused_idx = self.free_indices.items[self.free_indices.items.len - 1];
+            try self.assets.items[reused_idx].dependencies.ensureTotalCapacity(self.allocator, dep_handles.items.len);
+        } else {
+            try self.assets.ensureUnusedCapacity(self.allocator, 1);
+        }
+
+        var new_deps: std.ArrayList(AssetHandle) = .empty;
+        errdefer new_deps.deinit(self.allocator);
+        if (self.free_indices.items.len == 0) {
+            try new_deps.ensureTotalCapacity(self.allocator, dep_handles.items.len);
+        }
+
+        // Publication phase: zero fallible operations!
+        const handle: AssetHandle = blk: {
+            if (self.free_indices.pop()) |reused_idx| {
+                const slot = &self.assets.items[reused_idx];
+                const gen = if (slot.generation == 0) @as(u32, 1) else slot.generation;
+                self.uri_to_index.putAssumeCapacity(uri_copy, reused_idx);
+                slot.dependencies.clearRetainingCapacity();
+                slot.sub_assets.clearRetainingCapacity();
+                slot.diagnostics.clearRetainingCapacity();
+                slot.* = .{
+                    .uri = uri_copy,
+                    .kind = kind_copy,
+                    .bytes = payload_copy,
+                    .content_hash = cooked.content_hash,
+                    .settings_hash = cooked.settings_hash,
+                    .version = 1,
+                    .generation = gen,
+                    .alive = true,
+                    .load_state = .ready,
+                    .gpu_state = .cpu_only,
+                    .ref_count = 0,
+                    .codec_owner_id = if (decoded_codec) |dc| dc.owner_id else 0,
+                    .dependencies = slot.dependencies,
+                    .sub_assets = slot.sub_assets,
+                    .diagnostics = slot.diagnostics,
+                    .typed_value = decoded_typed,
+                    .typed_type_id = if (decoded_codec) |dc| dc.type_id else 0,
+                    .typed_name = if (decoded_codec) |dc| dc.type_name else null,
+                    .typed_decode = if (decoded_codec) |dc| dc.decode else null,
+                    .typed_destroy = if (decoded_codec) |dc| dc.destroy else null,
+                };
+                break :blk .{ .index = reused_idx, .generation = gen };
+            }
+            const idx: u32 = @intCast(self.assets.items.len);
+            self.assets.appendAssumeCapacity(.{
+                .uri = uri_copy,
+                .kind = kind_copy,
+                .bytes = payload_copy,
+                .content_hash = cooked.content_hash,
+                .settings_hash = cooked.settings_hash,
+                .version = 1,
+                .generation = 1,
+                .alive = true,
+                .load_state = .ready,
+                .gpu_state = .cpu_only,
+                .ref_count = 0,
+                .codec_owner_id = if (decoded_codec) |dc| dc.owner_id else 0,
+                .dependencies = new_deps,
+                .typed_value = decoded_typed,
+                .typed_type_id = if (decoded_codec) |dc| dc.type_id else 0,
+                .typed_name = if (decoded_codec) |dc| dc.type_name else null,
+                .typed_decode = if (decoded_codec) |dc| dc.decode else null,
+                .typed_destroy = if (decoded_codec) |dc| dc.destroy else null,
+            });
+            self.uri_to_index.putAssumeCapacity(uri_copy, idx);
+            break :blk .{ .index = idx, .generation = 1 };
+        };
+        decoded_typed = null;
+
+        const slot = self.getSlotMut(handle).?;
+        for (dep_handles.items) |dep| {
+            var dup = false;
+            for (slot.dependencies.items) |existing| {
+                if (std.meta.eql(existing, dep)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) slot.dependencies.appendAssumeCapacity(dep);
+        }
+
+        self.event_queue.emit(self.event_bus, .added, handle, uri_copy, 1, null);
         if (self.isLoadedWithDependencies(handle)) {
-            self.event_queue.emit(self.event_bus, .loaded_with_dependencies, handle, uri, self.getVersion(handle) orelse 1, null);
+            self.event_queue.emit(self.event_bus, .loaded_with_dependencies, handle, uri_copy, 1, null);
         }
 
         return handle;

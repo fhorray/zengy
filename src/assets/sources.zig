@@ -7,6 +7,7 @@
 //! - `FilesystemAssetSource`: `std.Io.Dir`-backed filesystem source with path traversal rejection (`..`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// Parsed representation of an asset URI (`scheme://path#label`).
 pub const AssetUri = struct {
@@ -60,6 +61,66 @@ pub const AssetUri = struct {
     /// Formats `scheme://path` (without `#label`) into `allocator`.
     pub fn formatBase(self: AssetUri, allocator: std.mem.Allocator) ![]u8 {
         return std.fmt.allocPrint(allocator, "{s}://{s}", .{ self.scheme, self.path });
+    }
+
+    /// Normalizes a URI to canonical `scheme://clean_path[#label]` form:
+    /// - Lowercases `scheme`
+    /// - Converts `\` to `/`, collapses `.` and empty segments, resolves `..` within the path
+    /// - Rejects `..` traversal past the root with `error.PathTraversalRejected`
+    pub fn normalize(allocator: std.mem.Allocator, uri: []const u8) ![]u8 {
+        const parsed = try parse(uri);
+
+        var segments: std.ArrayList([]const u8) = .empty;
+        defer segments.deinit(allocator);
+
+        var start: usize = 0;
+        var i: usize = 0;
+        while (i <= parsed.path.len) : (i += 1) {
+            if (i == parsed.path.len or parsed.path[i] == '/' or parsed.path[i] == '\\') {
+                const seg = parsed.path[start..i];
+                start = i + 1;
+                if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+                if (std.mem.eql(u8, seg, "..")) {
+                    if (segments.items.len == 0) return error.PathTraversalRejected;
+                    _ = segments.pop();
+                } else {
+                    try segments.append(allocator, seg);
+                }
+            }
+        }
+
+        if (segments.items.len == 0) return error.InvalidAssetUri;
+
+        var path_len: usize = segments.items.len - 1;
+        for (segments.items) |seg| path_len += seg.len;
+
+        const label_len: usize = if (parsed.label) |lbl| 1 + lbl.len else 0;
+        const total_len = parsed.scheme.len + 3 + path_len + label_len;
+
+        const out = try allocator.alloc(u8, total_len);
+        var cursor: usize = 0;
+        for (parsed.scheme) |c| {
+            out[cursor] = std.ascii.toLower(c);
+            cursor += 1;
+        }
+        @memcpy(out[cursor .. cursor + 3], "://");
+        cursor += 3;
+        for (segments.items, 0..) |seg, idx| {
+            if (idx > 0) {
+                out[cursor] = '/';
+                cursor += 1;
+            }
+            @memcpy(out[cursor .. cursor + seg.len], seg);
+            cursor += seg.len;
+        }
+        if (parsed.label) |lbl| {
+            out[cursor] = '#';
+            cursor += 1;
+            @memcpy(out[cursor .. cursor + lbl.len], lbl);
+            cursor += lbl.len;
+        }
+        std.debug.assert(cursor == total_len);
+        return out;
     }
 };
 
@@ -248,18 +309,23 @@ pub const FilesystemAssetSource = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     root_path: []const u8,
+    canonical_root: ?[:0]u8 = null,
     max_file_bytes: usize = 64 * 1024 * 1024,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, root_path: []const u8) !FilesystemAssetSource {
         const root_copy = try allocator.dupe(u8, root_path);
+        errdefer allocator.free(root_copy);
+        const canonical = std.Io.Dir.cwd().realPathFileAlloc(io, root_path, allocator) catch null;
         return .{
             .allocator = allocator,
             .io = io,
             .root_path = root_copy,
+            .canonical_root = canonical,
         };
     }
 
     pub fn deinit(self: *FilesystemAssetSource) void {
+        if (self.canonical_root) |cr| self.allocator.free(cr);
         self.allocator.free(self.root_path);
         self.* = undefined;
     }
@@ -321,6 +387,39 @@ pub const FilesystemAssetSource = struct {
         return std.fmt.allocPrint(allocator, "{s}/{s}", .{ trimmed_root, clean_rel });
     }
 
+    fn isPathInsideRoot(root: []const u8, candidate: []const u8) bool {
+        if (candidate.len < root.len) return false;
+        const prefix_matches = if (builtin.os.tag == .windows)
+            std.ascii.eqlIgnoreCase(candidate[0..root.len], root)
+        else
+            std.mem.eql(u8, candidate[0..root.len], root);
+        if (!prefix_matches) return false;
+        if (candidate.len == root.len) return true;
+        if (root.len > 0 and (root[root.len - 1] == '/' or root[root.len - 1] == '\\')) return true;
+        return candidate[root.len] == '/' or candidate[root.len] == '\\';
+    }
+
+    fn resolveConfinedPath(self: *const FilesystemAssetSource, allocator: std.mem.Allocator, rel_path: []const u8) ![:0]u8 {
+        const full_path = try self.resolveFullPath(allocator, rel_path);
+        defer allocator.free(full_path);
+
+        var owned_root: ?[:0]u8 = null;
+        defer if (owned_root) |r| allocator.free(r);
+        const real_root: []const u8 = if (self.canonical_root) |cr| cr else blk: {
+            const r = try std.Io.Dir.cwd().realPathFileAlloc(self.io, self.root_path, allocator);
+            owned_root = r;
+            break :blk r;
+        };
+
+        const real_target = try std.Io.Dir.cwd().realPathFileAlloc(self.io, full_path, allocator);
+        errdefer allocator.free(real_target);
+
+        if (!isPathInsideRoot(real_root, real_target)) {
+            return error.PathTraversal;
+        }
+        return real_target;
+    }
+
     /// Returns an `AssetSourceDescriptor` backed by this `FilesystemAssetSource`.
     pub fn descriptor(self: *FilesystemAssetSource, id: []const u8, scheme: []const u8, priority: u32, owner_id: u64) AssetSourceDescriptor {
         return .{
@@ -341,24 +440,24 @@ pub const FilesystemAssetSource = struct {
 
     fn readImpl(ctx: *anyopaque, allocator: std.mem.Allocator, path: []const u8) anyerror![]u8 {
         const self: *FilesystemAssetSource = @ptrCast(@alignCast(ctx));
-        const full_path = try self.resolveFullPath(allocator, path);
-        defer allocator.free(full_path);
-        return std.Io.Dir.cwd().readFileAlloc(self.io, full_path, allocator, .limited(self.max_file_bytes));
+        const real_path = try self.resolveConfinedPath(allocator, path);
+        defer allocator.free(real_path);
+        return std.Io.Dir.cwd().readFileAlloc(self.io, real_path, allocator, .limited(self.max_file_bytes));
     }
 
     fn lastModifiedImpl(ctx: *anyopaque, path: []const u8) ?i128 {
         const self: *FilesystemAssetSource = @ptrCast(@alignCast(ctx));
-        const full_path = self.resolveFullPath(self.allocator, path) catch return null;
-        defer self.allocator.free(full_path);
-        const stat = std.Io.Dir.cwd().statFile(self.io, full_path, .{}) catch return null;
+        const real_path = self.resolveConfinedPath(self.allocator, path) catch return null;
+        defer self.allocator.free(real_path);
+        const stat = std.Io.Dir.cwd().statFile(self.io, real_path, .{}) catch return null;
         return @as(i128, stat.mtime.nanoseconds);
     }
 
     fn existsImpl(ctx: *anyopaque, path: []const u8) bool {
         const self: *FilesystemAssetSource = @ptrCast(@alignCast(ctx));
-        const full_path = self.resolveFullPath(self.allocator, path) catch return false;
-        defer self.allocator.free(full_path);
-        std.Io.Dir.cwd().access(self.io, full_path, .{}) catch return false;
+        const real_path = self.resolveConfinedPath(self.allocator, path) catch return false;
+        defer self.allocator.free(real_path);
+        std.Io.Dir.cwd().access(self.io, real_path, .{}) catch return false;
         return true;
     }
 };

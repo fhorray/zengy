@@ -41,6 +41,7 @@ pub const EventQueue = struct {
 
     allocator: std.mem.Allocator,
     items: std.ArrayList(OwnedEvent) = .empty,
+    dropped_events: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator) EventQueue {
         return .{ .allocator = allocator };
@@ -62,7 +63,9 @@ pub const EventQueue = struct {
         version: u32,
         error_name: ?[]const u8,
     ) void {
-        self.appendOwned(kind, handle, uri, version, error_name) catch {};
+        self.appendOwned(kind, handle, uri, version, error_name) catch {
+            self.dropped_events += 1;
+        };
 
         if (event_bus) |bus| {
             var buf: [512]u8 = undefined;

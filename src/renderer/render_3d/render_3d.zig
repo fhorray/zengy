@@ -16,6 +16,7 @@ pub const math3d = @import("math3d.zig");
 pub const brdf_math = @import("brdf_math.zig");
 pub const gltf = @import("gltf.zig");
 pub const gltf_asset_loader = @import("gltf_asset_loader.zig");
+pub const GltfMeshAsset = gltf_asset_loader.GltfMeshAsset;
 pub const GltfRuntimeBridge = gltf_asset_loader.GltfRuntimeBridge;
 pub const registerGltfLoaders = gltf_asset_loader.registerGltfLoaders;
 pub const pbr = @import("pbr.zig");
@@ -539,10 +540,120 @@ fn buildModule(raw_app: *anyopaque) !void {
     });
 }
 
+fn decomposeMatrixToTrs(m: [16]f32) scene.incremental.LocalTransform3D {
+    const t = [3]f32{ m[12], m[13], m[14] };
+    var sx = @sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+    var sy = @sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6]);
+    var sz = @sqrt(m[8] * m[8] + m[9] * m[9] + m[10] * m[10]);
+    if (sx < 1e-6) sx = 1.0;
+    if (sy < 1e-6) sy = 1.0;
+    if (sz < 1e-6) sz = 1.0;
+
+    const r00 = m[0] / sx;
+    const r10 = m[1] / sx;
+    const r20 = m[2] / sx;
+    const r01 = m[4] / sy;
+    const r11 = m[5] / sy;
+    const r21 = m[6] / sy;
+    const r02 = m[8] / sz;
+    const r12 = m[9] / sz;
+    const r22 = m[10] / sz;
+
+    const trace = r00 + r11 + r22;
+    var q: [4]f32 = undefined;
+    if (trace > 0.0) {
+        const s = @sqrt(trace + 1.0) * 2.0;
+        q = .{ (r21 - r12) / s, (r02 - r20) / s, (r10 - r01) / s, 0.25 * s };
+    } else if (r00 > r11 and r00 > r22) {
+        const s = @sqrt(1.0 + r00 - r11 - r22) * 2.0;
+        q = .{ 0.25 * s, (r01 + r10) / s, (r02 + r20) / s, (r21 - r12) / s };
+    } else if (r11 > r22) {
+        const s = @sqrt(1.0 + r11 - r00 - r22) * 2.0;
+        q = .{ (r01 + r10) / s, 0.25 * s, (r12 + r21) / s, (r02 - r20) / s };
+    } else {
+        const s = @sqrt(1.0 + r22 - r00 - r11) * 2.0;
+        q = .{ (r02 + r20) / s, (r12 + r21) / s, 0.25 * s, (r10 - r01) / s };
+    }
+    return .{ .translation = t, .rotation = q, .scale = .{ sx, sy, sz } };
+}
+
+/// Instantiates a loaded `gltf.GltfScene` into `world` by spawning an entity per node
+/// with `scene.incremental.LocalTransform3D`, `scene.Parent`, and `MeshRef` components.
+pub fn spawnGltfScene(
+    world: *engine.World,
+    svc: *assets.AssetService,
+    bridge: *GltfRuntimeBridge,
+    scene_handle: assets.AssetHandle,
+) !void {
+    const gscene = svc.getTyped(gltf.GltfScene, scene_handle) orelse return error.InvalidAssetHandle;
+    if (gscene.nodes.len == 0) return;
+
+    const entities = try bridge.allocator.alloc(engine.EntityHandle, gscene.nodes.len);
+    defer bridge.allocator.free(entities);
+
+    for (gscene.nodes, 0..) |node, ni| {
+        const ent = try world.spawn();
+        entities[ni] = ent;
+        const lxf: scene.incremental.LocalTransform3D = if (node.matrix) |m|
+            decomposeMatrixToTrs(m)
+        else
+            .{ .translation = node.translation, .rotation = node.rotation, .scale = node.scale };
+        try world.set(ent, scene.incremental.LocalTransform3D, lxf);
+        try world.set(ent, scene.incremental.GlobalTransform3D, .{});
+    }
+
+    var label_buf: [64]u8 = undefined;
+    for (gscene.nodes, 0..) |node, ni| {
+        const parent_ent = entities[ni];
+        for (node.children) |child_idx| {
+            if (child_idx < entities.len) {
+                try world.set(entities[child_idx], scene.Parent, .{ .entity = parent_ent });
+            }
+        }
+
+        if (node.mesh) |mi| {
+            if (mi < gscene.meshes.len) {
+                const gmesh = gscene.meshes[mi];
+                for (gmesh.primitives, 0..) |prim, pi| {
+                    const mesh_label = std.fmt.bufPrint(&label_buf, "Mesh{d}/Primitive{d}", .{ mi, pi }) catch continue;
+                    const mesh_sub = svc.getSubAsset(scene_handle, mesh_label) orelse continue;
+                    const mesh_id = bridge.getMeshId(mesh_sub) orelse try bridge.registerMesh(svc, mesh_sub);
+
+                    var mat_h: ?pbr.MaterialHandle = null;
+                    if (prim.material_index) |mat_i| {
+                        const mat_label = std.fmt.bufPrint(&label_buf, "Material{d}", .{mat_i}) catch continue;
+                        if (svc.getSubAsset(scene_handle, mat_label)) |mat_sub| {
+                            mat_h = bridge.getMaterialHandle(mat_sub);
+                        }
+                    }
+
+                    const mesh_ref = MeshRef{
+                        .mesh_asset = mesh_id,
+                        .material_handle = mat_h,
+                        .bounds_radius = prim.mesh_data.bounds_radius,
+                        .bounds_offset = prim.mesh_data.bounds_center,
+                    };
+
+                    if (gmesh.primitives.len == 1) {
+                        try world.set(parent_ent, MeshRef, mesh_ref);
+                    } else {
+                        const prim_ent = try world.spawn();
+                        try world.set(prim_ent, scene.incremental.LocalTransform3D, .{});
+                        try world.set(prim_ent, scene.incremental.GlobalTransform3D, .{});
+                        try world.set(prim_ent, scene.Parent, .{ .entity = parent_ent });
+                        try world.set(prim_ent, MeshRef, mesh_ref);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn stopModule(raw_app: *anyopaque) void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
     if (app.resources.get(assets.AssetService)) |asset_svc| {
         _ = asset_svc.unregisterLoadersByOwner(MODULE_OWNER_ID);
+        _ = asset_svc.unregisterCodecsByOwner(MODULE_OWNER_ID);
     }
     _ = app.services.unregisterByOwner(MODULE_OWNER_ID);
     if (app.resources.get(ModuleOwnership)) |ownership| {
