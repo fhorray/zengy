@@ -430,3 +430,318 @@ test "typed asset payloads decode once and refresh atomically on reload" {
     service.collectGarbage();
     try testing.expectEqual(@as(u32, 42), typed.get(&service).?.*);
 }
+
+test "AssetUri.parse handles schemes, default scheme, fragments, and invalid URIs" {
+    const full = try assets.AssetUri.parse("project://models/hero.gltf#Mesh0");
+    try testing.expectEqualStrings("project", full.scheme);
+    try testing.expectEqualStrings("models/hero.gltf", full.path);
+    try testing.expectEqualStrings("Mesh0", full.label.?);
+
+    const mem = try assets.AssetUri.parse("memory://textures/albedo.png");
+    try testing.expectEqualStrings("memory", mem.scheme);
+    try testing.expectEqualStrings("textures/albedo.png", mem.path);
+    try testing.expect(mem.label == null);
+
+    const defaulted = try assets.AssetUri.parse("shaders/pbr.wgsl#Vert");
+    try testing.expectEqualStrings("project", defaulted.scheme);
+    try testing.expectEqualStrings("shaders/pbr.wgsl", defaulted.path);
+    try testing.expectEqualStrings("Vert", defaulted.label.?);
+
+    try testing.expectError(error.InvalidAssetUri, assets.AssetUri.parse(""));
+    try testing.expectError(error.InvalidAssetUri, assets.AssetUri.parse("://a"));
+    try testing.expectError(error.InvalidAssetUri, assets.AssetUri.parse("project://"));
+    try testing.expectError(error.InvalidAssetUri, assets.AssetUri.parse("project://#Mesh0"));
+    try testing.expectError(error.InvalidAssetUri, assets.AssetUri.parse("project://hero.gltf#"));
+}
+
+test "MemoryAssetSource, FilesystemAssetSource path traversal rejection, and source owner cleanup" {
+    // Path normalization & traversal rejection
+    try testing.expectError(error.PathTraversalRejected, assets.FilesystemAssetSource.normalizeRelativePath(testing.allocator, "../secret.txt"));
+    try testing.expectError(error.PathTraversalRejected, assets.FilesystemAssetSource.normalizeRelativePath(testing.allocator, "a/../../secret.txt"));
+    try testing.expectError(error.PathTraversalRejected, assets.FilesystemAssetSource.normalizeRelativePath(testing.allocator, "/etc/passwd"));
+    try testing.expectError(error.PathTraversalRejected, assets.FilesystemAssetSource.normalizeRelativePath(testing.allocator, "C:\\secret.txt"));
+
+    const clean = try assets.FilesystemAssetSource.normalizeRelativePath(testing.allocator, "models/./hero//mesh.bin");
+    defer testing.allocator.free(clean);
+    try testing.expectEqualStrings("models/hero/mesh.bin", clean);
+
+    // FilesystemAssetSource real file read + mtime + exists via std.testing.io
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "hello.txt", .data = "fs-content" });
+
+    var tmp_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_path_len = try tmp_dir.dir.realPath(testing.io, &tmp_path_buf);
+    var fs_src = try assets.FilesystemAssetSource.init(testing.allocator, testing.io, tmp_path_buf[0..tmp_path_len]);
+    defer fs_src.deinit();
+
+    const fs_desc = fs_src.descriptor("fs", "project", 100, 0);
+    try testing.expect(fs_desc.vtable.exists.?(fs_desc.context, "hello.txt"));
+    try testing.expect(!fs_desc.vtable.exists.?(fs_desc.context, "../escape.txt"));
+    try testing.expect(fs_desc.vtable.last_modified.?(fs_desc.context, "hello.txt") != null);
+    const fs_bytes = try fs_desc.vtable.read(fs_desc.context, testing.allocator, "hello.txt");
+    defer testing.allocator.free(fs_bytes);
+    try testing.expectEqualStrings("fs-content", fs_bytes);
+
+    // MemoryAssetSource + priority + owner cleanup
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("cfg.json", "{}");
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(mem_src.descriptor("mem-low", "memory", 10, 501));
+    try svc.registerSource(mem_src.descriptor("mem-high", "memory", 200, 502));
+    try testing.expectEqualStrings("mem-high", svc.resolveSource("memory").?.id);
+    try testing.expectEqual(@as(usize, 1), svc.unregisterSourcesByOwner(502));
+    try testing.expectEqualStrings("mem-low", svc.resolveSource("memory").?.id);
+    try testing.expectEqual(@as(usize, 1), svc.unregisterSourcesByOwner(501));
+    try testing.expect(svc.resolveSource("memory") == null);
+}
+
+test "AssetLoaderVTable, sub-assets, relative dependencies, ImportSettings, diagnostics, and rollback" {
+    const MaterialData = struct {
+        scale: u32,
+    };
+    const ImportSettings = struct {
+        scale: u32,
+    };
+    const GltfLoader = struct {
+        fn load(ctx: *assets.AssetLoadContext, source: []const u8) !void {
+            if (std.mem.eql(u8, source, "fail-after-stage")) {
+                _ = try ctx.addSubAsset("TempMesh", "mesh/raw", "temp");
+                try ctx.addDiagnostic(.err, "simulated parse error");
+                return error.SimulatedLoaderFailure;
+            }
+
+            const dep_uri = try ctx.resolveRelativeUri(ctx.temp_allocator, "textures/albedo.raw");
+            _ = try ctx.loadDependency(dep_uri);
+
+            _ = try ctx.addSubAsset("Mesh0", "mesh/raw", "vertex-data");
+            const settings = ctx.getImportSettings(ImportSettings);
+            const scale: u32 = if (settings) |s| s.scale else 1;
+            _ = try ctx.addTypedSubAssetValue(MaterialData, "Material0", "material/typed", .{ .scale = scale * 2 });
+            try ctx.setPrimaryTyped(MaterialData, "scene/gltf", .{ .scale = scale });
+            try ctx.addDiagnostic(.info, "loaded gltf");
+        }
+    };
+    const RawTexImporter = struct {
+        fn importFn(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {
+            return .{ .kind = try allocator.dupe(u8, "tex/raw"), .bytes = try allocator.dupe(u8, raw) };
+        }
+    };
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("models/textures/albedo.raw", "rgba");
+    try mem_src.put("models/hero.gltf", "gltf-ok");
+    try mem_src.put("models/broken.gltf", "fail-after-stage");
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    try svc.registerImporter(.{ .id = "raw", .extension = ".raw", .import_fn = RawTexImporter.importFn });
+    const loader_vtable = assets.AssetLoaderVTable{ .load = GltfLoader.load };
+    try svc.registerLoader(.{ .id = "gltf", .extension = ".gltf", .vtable = &loader_vtable });
+
+    // Transactional rollback on failure: staged #TempMesh must not remain in service
+    try testing.expectError(error.SimulatedLoaderFailure, svc.loadUri("memory://models/broken.gltf"));
+    try testing.expect(!svc.uri_to_index.contains("memory://models/broken.gltf#TempMesh"));
+    try testing.expect(!svc.uri_to_index.contains("memory://models/broken.gltf"));
+
+    // Load with ImportSettings
+    const typed_scene = try svc.loadWithSettings(MaterialData, "memory://models/hero.gltf", ImportSettings{ .scale = 5 });
+    try testing.expectEqual(@as(u32, 5), typed_scene.get(&svc).?.scale);
+    try testing.expect(svc.isLoadedWithDependencies(typed_scene.raw));
+    try testing.expectEqual(assets.AssetLoadState.ready, svc.getLoadState(typed_scene.raw).?);
+    try testing.expectEqual(assets.GpuResidencyState.cpu_only, svc.getGpuState(typed_scene.raw).?);
+    try testing.expect(svc.setGpuState(typed_scene.raw, .gpu_ready));
+    try testing.expectEqual(assets.GpuResidencyState.gpu_ready, svc.getGpuState(typed_scene.raw).?);
+    try testing.expectEqual(@as(usize, 1), svc.getDiagnostics(typed_scene.raw).len);
+    try testing.expectEqualStrings("loaded gltf", svc.getDiagnostics(typed_scene.raw)[0].message);
+
+    // Sub-assets via parent handle & via #label URI
+    const mesh_sub = svc.getSubAsset(typed_scene.raw, "Mesh0").?;
+    try testing.expectEqualStrings("vertex-data", svc.getBytes(mesh_sub).?);
+    const mesh_by_uri = try svc.loadUri("memory://models/hero.gltf#Mesh0");
+    try testing.expectEqual(mesh_sub, mesh_by_uri);
+
+    const mat_sub = svc.getSubAssetTyped(MaterialData, typed_scene.raw, "Material0").?;
+    try testing.expectEqual(@as(u32, 10), mat_sub.get(&svc).?.scale);
+}
+
+test "retain/release refCount protects assets in unloadIfUnreferenced" {
+    const RawImp = struct {
+        fn importFn(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {
+            return .{ .kind = try allocator.dupe(u8, "raw"), .bytes = try allocator.dupe(u8, raw) };
+        }
+    };
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerImporter(.{ .id = "raw", .extension = ".raw", .import_fn = RawImp.importFn });
+
+    const h = try svc.loadFromBytes("project://retained.raw", "data");
+    try testing.expectEqual(@as(u32, 0), svc.refCount(h));
+    try svc.retain(h);
+    try svc.retain(h);
+    try testing.expectEqual(@as(u32, 2), svc.refCount(h));
+    try testing.expect(!svc.unloadIfUnreferenced(h));
+
+    svc.release(h);
+    try testing.expectEqual(@as(u32, 1), svc.refCount(h));
+    try testing.expect(!svc.unloadIfUnreferenced(h));
+
+    svc.release(h);
+    try testing.expectEqual(@as(u32, 0), svc.refCount(h));
+    try testing.expect(svc.unloadIfUnreferenced(h));
+}
+
+test "AssetEvent lifecycle and EventBus forwarding + hot reload polling" {
+    const TextImp = struct {
+        fn importFn(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {
+            if (std.mem.eql(u8, raw, "BAD")) return error.InvalidText;
+            return .{ .kind = try allocator.dupe(u8, "text"), .bytes = try allocator.dupe(u8, raw) };
+        }
+    };
+
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(assets.module());
+    try app.initialize();
+
+    var bus_events_received: usize = 0;
+    const BusCounter = struct {
+        fn onEvent(user_data: ?*anyopaque, env: engine.EventEnvelope) void {
+            _ = env;
+            const ptr: *usize = @ptrCast(@alignCast(user_data.?));
+            ptr.* += 1;
+        }
+    };
+    _ = try app.events.subscribe(999, "assets.event", BusCounter.onEvent, &bus_events_received);
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("shader.wgsl", "v1");
+    try mem_src.put("mat.json", "mat-v1");
+
+    const svc = app.resources.get(assets.AssetService).?;
+    try svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    try svc.registerImporter(.{ .id = "wgsl", .extension = ".wgsl", .import_fn = TextImp.importFn });
+    try svc.registerImporter(.{ .id = "json", .extension = ".json", .import_fn = TextImp.importFn });
+
+    const shader = try svc.loadUri("memory://shader.wgsl");
+    const mat = try svc.loadUri("memory://mat.json");
+    try svc.addDependency(mat, shader);
+
+    var drained: std.ArrayList(assets.AssetEvent) = .empty;
+    defer drained.deinit(testing.allocator);
+    try svc.drainEvents(&drained);
+    try testing.expect(drained.items.len >= 2);
+    try testing.expectEqual(assets.AssetEventKind.added, drained.items[0].kind);
+    drained.clearRetainingCapacity();
+
+    // Failed hot reload preserves v1 and emits .failed
+    try mem_src.put("shader.wgsl", "BAD");
+    try testing.expectEqual(@as(usize, 0), try svc.pollHotReload());
+    try testing.expectEqualStrings("v1", svc.getBytes(shader).?);
+    try testing.expectEqual(@as(?u32, 1), svc.getVersion(shader));
+
+    try svc.drainEvents(&drained);
+    try testing.expectEqual(@as(usize, 1), drained.items.len);
+    try testing.expectEqual(assets.AssetEventKind.failed, drained.items[0].kind);
+    try testing.expectEqualStrings("InvalidText", drained.items[0].error_name.?);
+    drained.clearRetainingCapacity();
+
+    // Successful hot reload bumps shader + invalidates mat
+    try mem_src.put("shader.wgsl", "v2");
+    try testing.expectEqual(@as(usize, 1), try svc.pollHotReload());
+    try testing.expectEqualStrings("v2", svc.getBytes(shader).?);
+    try testing.expectEqual(@as(?u32, 2), svc.getVersion(shader));
+    try testing.expectEqual(@as(?u32, 2), svc.getVersion(mat));
+
+    try svc.drainEvents(&drained);
+    try testing.expectEqual(@as(usize, 2), drained.items.len);
+    try testing.expectEqual(assets.AssetEventKind.modified, drained.items[0].kind);
+    try testing.expectEqual(assets.AssetEventKind.invalidated, drained.items[1].kind);
+
+    try testing.expect(svc.unload(mat));
+    try testing.expect(svc.unload(shader));
+    _ = app.events.drain();
+    try testing.expect(bus_events_received >= 5);
+}
+
+test "AssetProcessor and CookedAsset ZAST round-trip and CRC-32 corruption rejection" {
+    const RawImp = struct {
+        fn importFn(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {
+            return .{ .kind = try allocator.dupe(u8, "raw/mesh"), .bytes = try allocator.dupe(u8, raw) };
+        }
+    };
+    const UpperProc = struct {
+        fn process(_: *anyopaque, allocator: std.mem.Allocator, _: []const u8, input: []const u8) !assets.AssetArtifact {
+            const out = try allocator.dupe(u8, input);
+            for (out) |*c| c.* = std.ascii.toUpper(c.*);
+            return .{ .kind = try allocator.dupe(u8, "cooked/mesh"), .bytes = out };
+        }
+    };
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerImporter(.{ .id = "raw", .extension = ".raw", .import_fn = RawImp.importFn });
+    const proc_vtable = assets.AssetProcessorVTable{ .process = UpperProc.process };
+    try svc.registerProcessor(.{ .id = "upper", .target_kind = "raw/mesh", .vtable = &proc_vtable });
+
+    const dep = try svc.loadFromBytes("project://dep.raw", "tex");
+    const mesh = try svc.loadFromBytes("project://mesh.raw", "verts");
+    try svc.addDependency(mesh, dep);
+
+    const cooked_bytes = try svc.cookAsset(testing.allocator, mesh);
+    defer testing.allocator.free(cooked_bytes);
+
+    // Corrupt a byte and verify CRC-32 rejection
+    const corrupted = try testing.allocator.dupe(u8, cooked_bytes);
+    defer testing.allocator.free(corrupted);
+    corrupted[corrupted.len - 5] ^= 0xFF;
+    try testing.expectError(error.CookedAssetCorrupted, assets.CookedAsset.loadCooked(testing.allocator, corrupted));
+
+    // Bad magic & truncated
+    corrupted[0] = 'X';
+    try testing.expectError(error.InvalidCookedMagic, assets.CookedAsset.loadCooked(testing.allocator, corrupted));
+    try testing.expectError(error.InvalidCookedAsset, assets.CookedAsset.loadCooked(testing.allocator, cooked_bytes[0..8]));
+
+    // Valid round-trip loadCookedBytes without needing an importer
+    var svc2 = assets.AssetService.init(testing.allocator);
+    defer svc2.deinit();
+    const dep2 = try svc2.commitImportedArtifact("project://dep.raw", .{
+        .kind = try testing.allocator.dupe(u8, "raw/mesh"),
+        .bytes = try testing.allocator.dupe(u8, "tex"),
+    }, 1);
+    const loaded_cooked = try svc2.loadCookedBytes("project://cooked_mesh.zast", cooked_bytes);
+    try testing.expectEqualStrings("VERTS", svc2.getBytes(loaded_cooked).?);
+    try testing.expect(svc2.dependsOn(loaded_cooked, dep2));
+}
+
+test "async requestLoad with AssetLoaderVTable runs I/O on TaskPool and commits on host" {
+    const Loader = struct {
+        fn load(ctx: *assets.AssetLoadContext, source: []const u8) !void {
+            try ctx.setPrimaryBytes("async/loader", source);
+        }
+    };
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("async_scene.scn", "scene-bytes");
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    const vtable = assets.AssetLoaderVTable{ .load = Loader.load };
+    try svc.registerLoader(.{ .id = "scn", .extension = ".scn", .vtable = &vtable });
+
+    var pool = try engine.TaskPool.init(testing.allocator, testing.io, .{});
+    defer pool.deinit();
+
+    var req = try svc.requestLoad(&pool, "memory://async_scene.scn");
+    defer req.deinit();
+    try testing.expect(try pool.runOne());
+    const h = (try req.complete()).?;
+    try testing.expectEqualStrings("scene-bytes", svc.getBytes(h).?);
+}

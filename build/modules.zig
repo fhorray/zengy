@@ -369,6 +369,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     render_3d_mod.addImport("engine", engine_mod);
     render_3d_mod.addImport("camera", camera_mod);
     render_3d_mod.addImport("scene", scene_mod);
+    render_3d_mod.addImport("assets", assets_mod);
 
     const gizmos_mod = b.createModule(.{
         .root_source_file = b.path("src/renderer/gizmos/gizmos.zig"),

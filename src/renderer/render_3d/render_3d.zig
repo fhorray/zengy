@@ -11,9 +11,13 @@ const std = @import("std");
 const engine = @import("engine");
 const camera = @import("camera");
 const scene = @import("scene");
+const assets = @import("assets");
 pub const math3d = @import("math3d.zig");
 pub const brdf_math = @import("brdf_math.zig");
 pub const gltf = @import("gltf.zig");
+pub const gltf_asset_loader = @import("gltf_asset_loader.zig");
+pub const GltfRuntimeBridge = gltf_asset_loader.GltfRuntimeBridge;
+pub const registerGltfLoaders = gltf_asset_loader.registerGltfLoaders;
 pub const pbr = @import("pbr.zig");
 pub const ibl = @import("ibl.zig");
 pub const cluster = @import("cluster.zig");
@@ -520,6 +524,10 @@ fn buildModule(raw_app: *anyopaque) !void {
         .run = extract3DSystem,
     });
 
+    if (app.resources.get(assets.AssetService)) |asset_svc| {
+        try gltf_asset_loader.registerGltfLoaders(asset_svc, MODULE_OWNER_ID);
+    }
+
     try app.services.register(.{
         .capability = "engine.render.3d",
         .major_version = 1,
@@ -533,6 +541,9 @@ fn buildModule(raw_app: *anyopaque) !void {
 
 fn stopModule(raw_app: *anyopaque) void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
+    if (app.resources.get(assets.AssetService)) |asset_svc| {
+        _ = asset_svc.unregisterLoadersByOwner(MODULE_OWNER_ID);
+    }
     _ = app.services.unregisterByOwner(MODULE_OWNER_ID);
     if (app.resources.get(ModuleOwnership)) |ownership| {
         const owns_render_service = ownership.owns_render_service;

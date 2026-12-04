@@ -20,3 +20,34 @@ test "FileWatcherService registers and resolves watch paths via lookout" {
     try testing.expectEqualStrings("player.png", file_watcher.FileWatcherService.relativeTo("/project/assets", "/project/assets/player.png").?);
     try testing.expect(!file_watcher.FileWatcherService.isWithin("/project/assets", "/project/other/x.png"));
 }
+
+test "DirectoryWatcher detects file size and mtime changes via pollModifiedFiles" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "watched.txt", .data = "v1" });
+    const full_path = try std.fs.path.join(testing.allocator, &.{ ".zig-cache/tmp", &tmp.sub_path, "watched.txt" });
+    defer testing.allocator.free(full_path);
+
+    var watcher = file_watcher.DirectoryWatcher.init(testing.allocator, testing.io);
+    defer watcher.deinit();
+
+    try watcher.watchFile(full_path);
+    try testing.expectEqual(@as(usize, 1), watcher.watchedCount());
+
+    var modified: std.ArrayList([]const u8) = .empty;
+    defer modified.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 0), try file_watcher.FileWatcherService.pollModifiedFiles(&watcher, &modified));
+    try testing.expectEqual(@as(usize, 0), modified.items.len);
+
+    // Modify file size so change is detected even on coarse-grained filesystem clocks
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "watched.txt", .data = "v2-updated" });
+
+    try testing.expectEqual(@as(usize, 1), try watcher.pollModifiedFiles(&modified));
+    try testing.expectEqual(@as(usize, 1), modified.items.len);
+    try testing.expectEqualStrings(full_path, modified.items[0]);
+
+    try testing.expect(watcher.unwatchFile(full_path));
+    try testing.expectEqual(@as(usize, 0), watcher.watchedCount());
+}

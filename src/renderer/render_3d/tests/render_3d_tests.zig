@@ -10,6 +10,7 @@ const window = @import("window");
 const graphics = @import("graphics");
 const scene = @import("scene");
 const camera = @import("camera");
+const assets = @import("assets");
 const render_3d = @import("render_3d");
 const pbr = render_3d.pbr;
 
@@ -736,4 +737,345 @@ test "layer masks: lights default to every layer, meshes to layer 0, and overlap
     // Bits above the 24 usable layers never match.
     try testing.expect(!pbr_local.layersOverlap(0xFF00_0000, 0xFF00_0000));
     try testing.expectEqual(@as(u32, 0x00FF_FFFF), pbr_local.ALL_LAYERS);
+}
+
+fn appendF32(list: *std.ArrayList(u8), allocator: std.mem.Allocator, v: f32) !void {
+    var buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &buf, @bitCast(v), .little);
+    try list.appendSlice(allocator, &buf);
+}
+
+fn appendU16(list: *std.ArrayList(u8), allocator: std.mem.Allocator, v: u16) !void {
+    var buf: [2]u8 = undefined;
+    std.mem.writeInt(u16, &buf, v, .little);
+    try list.appendSlice(allocator, &buf);
+}
+
+fn appendU32(list: *std.ArrayList(u8), allocator: std.mem.Allocator, v: u32) !void {
+    var buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &buf, v, .little);
+    try list.appendSlice(allocator, &buf);
+}
+
+fn buildTestCharacterGlb(allocator: std.mem.Allocator) ![]u8 {
+    var bin: std.ArrayList(u8) = .empty;
+    defer bin.deinit(allocator);
+
+    // 0: POSITION (3 * vec3 f32 = 36 bytes)
+    const pos_off = bin.items.len;
+    for ([_]f32{ 0, 1, 0, -1, -1, 0, 1, -1, 0 }) |f| try appendF32(&bin, allocator, f);
+
+    // 1: NORMAL (3 * vec3 f32 = 36 bytes)
+    const norm_off = bin.items.len;
+    for ([_]f32{ 0, 0, 1, 0, 0, 1, 0, 0, 1 }) |f| try appendF32(&bin, allocator, f);
+
+    // 2: TEXCOORD_0 (3 * vec2 f32 = 24 bytes)
+    const uv_off = bin.items.len;
+    for ([_]f32{ 0.5, 0.0, 0.0, 1.0, 1.0, 1.0 }) |f| try appendF32(&bin, allocator, f);
+
+    // 3: JOINTS_0 (3 * vec4 u8 = 12 bytes)
+    const joints_off = bin.items.len;
+    try bin.appendSlice(allocator, &.{ 0, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0 });
+
+    // 4: WEIGHTS_0 (3 * vec4 f32 = 48 bytes)
+    const weights_off = bin.items.len;
+    for ([_]f32{ 0.75, 0.25, 0, 0, 0.5, 0.5, 0, 0, 1.0, 0, 0, 0 }) |f| try appendF32(&bin, allocator, f);
+
+    // 5: indices (3 * u16 = 6 bytes + 2 bytes pad)
+    const idx_off = bin.items.len;
+    try appendU16(&bin, allocator, 0);
+    try appendU16(&bin, allocator, 1);
+    try appendU16(&bin, allocator, 2);
+    try bin.appendSlice(allocator, &.{ 0, 0 });
+
+    // 6: inverseBindMatrices (2 * mat4 f32 = 128 bytes)
+    const ibm_off = bin.items.len;
+    const id_mat = [16]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    for (id_mat) |f| try appendF32(&bin, allocator, f);
+    for (id_mat) |f| try appendF32(&bin, allocator, f);
+
+    // 7: animation input times (2 * f32 = 8 bytes)
+    const time_off = bin.items.len;
+    try appendF32(&bin, allocator, 0.0);
+    try appendF32(&bin, allocator, 1.0);
+
+    // 8: animation output translations (2 * vec3 f32 = 24 bytes)
+    const anim_val_off = bin.items.len;
+    for ([_]f32{ 0, 0, 0, 0, 2, 0 }) |f| try appendF32(&bin, allocator, f);
+
+    // 9: embedded image bytes (4 bytes)
+    const img_off = bin.items.len;
+    try bin.appendSlice(allocator, &.{ 0x89, 'P', 'N', 'G' });
+
+    while (bin.items.len % 4 != 0) try bin.append(allocator, 0);
+
+    const json = try std.fmt.allocPrint(allocator,
+        \\{{
+        \\  "asset": {{ "version": "2.0" }},
+        \\  "scene": 0,
+        \\  "scenes": [{{ "name": "MainScene", "nodes": [0, 1] }}],
+        \\  "nodes": [
+        \\    {{ "name": "Root", "mesh": 0, "skin": 0, "children": [2] }},
+        \\    {{ "name": "Weapon", "mesh": 1, "translation": [2.0, 0.0, 0.0] }},
+        \\    {{ "name": "Bone0", "children": [3] }},
+        \\    {{ "name": "Bone1" }}
+        \\  ],
+        \\  "buffers": [{{ "byteLength": {d} }}],
+        \\  "bufferViews": [
+        \\    {{ "buffer": 0, "byteOffset": {d}, "byteLength": 36 }},
+        \\    {{ "buffer": 0, "byteOffset": {d}, "byteLength": 36 }},
+        \\    {{ "buffer": 0, "byteOffset": {d}, "byteLength": 24 }},
+        \\    {{ "buffer": 0, "byteOffset": {d}, "byteLength": 12 }},
+        \\    {{ "buffer": 0, "byteOffset": {d}, "byteLength": 48 }},
+        \\    {{ "buffer": 0, "byteOffset": {d}, "byteLength": 6 }},
+        \\    {{ "buffer": 0, "byteOffset": {d}, "byteLength": 128 }},
+        \\    {{ "buffer": 0, "byteOffset": {d}, "byteLength": 8 }},
+        \\    {{ "buffer": 0, "byteOffset": {d}, "byteLength": 24 }},
+        \\    {{ "buffer": 0, "byteOffset": {d}, "byteLength": 4 }}
+        \\  ],
+        \\  "accessors": [
+        \\    {{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" }},
+        \\    {{ "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3" }},
+        \\    {{ "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2" }},
+        \\    {{ "bufferView": 3, "componentType": 5121, "count": 3, "type": "VEC4" }},
+        \\    {{ "bufferView": 4, "componentType": 5126, "count": 3, "type": "VEC4" }},
+        \\    {{ "bufferView": 5, "componentType": 5123, "count": 3, "type": "SCALAR" }},
+        \\    {{ "bufferView": 6, "componentType": 5126, "count": 2, "type": "MAT4" }},
+        \\    {{ "bufferView": 7, "componentType": 5126, "count": 2, "type": "SCALAR" }},
+        \\    {{ "bufferView": 8, "componentType": 5126, "count": 2, "type": "VEC3" }}
+        \\  ],
+        \\  "materials": [{{
+        \\    "name": "ArmorMat",
+        \\    "pbrMetallicRoughness": {{
+        \\      "baseColorFactor": [0.8, 0.2, 0.1, 1.0],
+        \\      "metallicFactor": 0.9,
+        \\      "roughnessFactor": 0.25,
+        \\      "baseColorTexture": {{ "index": 0 }}
+        \\    }},
+        \\    "alphaMode": "MASK",
+        \\    "alphaCutoff": 0.4,
+        \\    "doubleSided": true
+        \\  }}],
+        \\  "images": [{{ "name": "Albedo", "bufferView": 9, "mimeType": "image/png" }}],
+        \\  "textures": [{{ "name": "AlbedoTex", "source": 0 }}],
+        \\  "meshes": [
+        \\    {{ "name": "Body", "primitives": [{{
+        \\      "attributes": {{ "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "JOINTS_0": 3, "WEIGHTS_0": 4 }},
+        \\      "indices": 5,
+        \\      "material": 0,
+        \\      "targets": [{{ "POSITION": 0 }}]
+        \\    }}] }},
+        \\    {{ "name": "Sword", "primitives": [{{
+        \\      "attributes": {{ "POSITION": 0 }},
+        \\      "indices": 5,
+        \\      "material": 0
+        \\    }}] }}
+        \\  ],
+        \\  "skins": [{{ "name": "Armature", "skeleton": 2, "joints": [2, 3], "inverseBindMatrices": 6 }}],
+        \\  "animations": [{{
+        \\    "name": "Idle",
+        \\    "samplers": [{{ "input": 7, "output": 8, "interpolation": "LINEAR" }}],
+        \\    "channels": [{{ "sampler": 0, "target": {{ "node": 2, "path": "translation" }} }}]
+        \\  }}]
+        \\}}
+    , .{ bin.items.len, pos_off, norm_off, uv_off, joints_off, weights_off, idx_off, ibm_off, time_off, anim_val_off, img_off });
+    defer allocator.free(json);
+
+    const json_pad = (4 - (json.len % 4)) % 4;
+    const json_chunk_len: u32 = @intCast(json.len + json_pad);
+    const bin_chunk_len: u32 = @intCast(bin.items.len);
+    const total_len: u32 = 12 + 8 + json_chunk_len + 8 + bin_chunk_len;
+
+    var glb: std.ArrayList(u8) = .empty;
+    errdefer glb.deinit(allocator);
+
+    try appendU32(&glb, allocator, render_3d.gltf.GLB_MAGIC);
+    try appendU32(&glb, allocator, 2);
+    try appendU32(&glb, allocator, total_len);
+
+    try appendU32(&glb, allocator, json_chunk_len);
+    try appendU32(&glb, allocator, render_3d.gltf.GLB_CHUNK_JSON);
+    try glb.appendSlice(allocator, json);
+    for (0..json_pad) |_| try glb.append(allocator, ' ');
+
+    try appendU32(&glb, allocator, bin_chunk_len);
+    try appendU32(&glb, allocator, render_3d.gltf.GLB_CHUNK_BIN);
+    try glb.appendSlice(allocator, bin.items);
+
+    return try glb.toOwnedSlice(allocator);
+}
+
+test "loadGltfSceneFromMemory parses multi-mesh GLB with materials, textures, skins, animations, morph targets, and hierarchy" {
+    const glb_bytes = try buildTestCharacterGlb(testing.allocator);
+    defer testing.allocator.free(glb_bytes);
+
+    var sc = try render_3d.gltf.loadGltfSceneFromMemory(testing.allocator, glb_bytes, null);
+    defer sc.deinit();
+
+    try testing.expectEqual(@as(usize, 2), sc.meshes.len);
+    try testing.expectEqualStrings("Body", sc.meshes[0].name.?);
+    try testing.expectEqual(@as(usize, 1), sc.meshes[0].primitives[0].morph_target_count);
+    try testing.expect(sc.meshes[0].primitives[0].joint_indices != null);
+    try testing.expect(sc.meshes[0].primitives[0].joint_weights != null);
+    try testing.expectApproxEqAbs(@as(f32, 0.75), sc.meshes[0].primitives[0].joint_weights.?[0][0], 1e-6);
+
+    try testing.expectEqual(@as(usize, 1), sc.materials.len);
+    try testing.expectEqualStrings("ArmorMat", sc.materials[0].name.?);
+    try testing.expectApproxEqAbs(@as(f32, 0.9), sc.materials[0].metallic_factor, 1e-6);
+    try testing.expectEqual(pbr.AlphaMode.mask, sc.materials[0].alpha_mode);
+    try testing.expect(sc.materials[0].double_sided);
+    try testing.expectEqual(@as(?usize, 0), sc.materials[0].base_color_tex);
+
+    try testing.expectEqual(@as(usize, 1), sc.images.len);
+    try testing.expectEqualSlices(u8, &.{ 0x89, 'P', 'N', 'G' }, sc.images[0].data.?);
+    try testing.expectEqual(@as(usize, 1), sc.textures.len);
+    try testing.expectEqual(@as(?usize, 0), sc.textures[0].source);
+
+    try testing.expectEqual(@as(usize, 1), sc.skins.len);
+    try testing.expectEqual(@as(?usize, 2), sc.skins[0].skeleton_root);
+    try testing.expectEqual(@as(usize, 2), sc.skins[0].joints.len);
+    try testing.expectEqual(@as(usize, 2), sc.skins[0].inverse_bind_matrices.len);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), sc.skins[0].inverse_bind_matrices[0][0], 1e-6);
+
+    try testing.expectEqual(@as(usize, 1), sc.animations.len);
+    try testing.expectEqualStrings("Idle", sc.animations[0].name.?);
+    try testing.expectEqual(@as(usize, 1), sc.animations[0].samplers.len);
+    try testing.expectEqual(@as(usize, 2), sc.animations[0].samplers[0].input_times.len);
+    try testing.expectEqual(@as(usize, 6), sc.animations[0].samplers[0].output_values.len);
+    try testing.expectEqual(render_3d.gltf.GltfAnimationPath.translation, sc.animations[0].channels[0].path);
+
+    try testing.expectEqual(@as(usize, 4), sc.nodes.len);
+    try testing.expectEqual(@as(usize, 1), sc.scenes.len);
+    try testing.expectEqual(@as(?usize, 0), sc.default_scene);
+}
+
+test "AssetService loads GLB via gltf_asset_loader and publishes typed sub-assets and external dependencies" {
+    const glb_bytes = try buildTestCharacterGlb(testing.allocator);
+    defer testing.allocator.free(glb_bytes);
+
+    // Also test .gltf with external .bin dependency
+    var raw_bin: [42]u8 = @splat(0);
+    for ([_]f32{ 0, 1, 0, -1, -1, 0, 1, -1, 0 }, 0..) |f, i| {
+        std.mem.writeInt(u32, raw_bin[i * 4 ..][0..4], @bitCast(f), .little);
+    }
+    std.mem.writeInt(u16, raw_bin[36..38], 0, .little);
+    std.mem.writeInt(u16, raw_bin[38..40], 1, .little);
+    std.mem.writeInt(u16, raw_bin[40..42], 2, .little);
+
+    const ext_gltf =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "buffers": [{ "uri": "ext_mesh.bin", "byteLength": 42 }],
+        \\  "bufferViews": [
+        \\    { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+        \\    { "buffer": 0, "byteOffset": 36, "byteLength": 6 }
+        \\  ],
+        \\  "accessors": [
+        \\    { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+        \\    { "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" }
+        \\  ],
+        \\  "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "indices": 1 }] }]
+        \\}
+    ;
+
+    const BinImporter = struct {
+        fn importFn(allocator: std.mem.Allocator, _: []const u8, raw: []const u8) !assets.AssetArtifact {
+            return .{ .kind = try allocator.dupe(u8, "bin/raw"), .bytes = try allocator.dupe(u8, raw) };
+        }
+    };
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("models/character.glb", glb_bytes);
+    try mem_src.put("models/ext_mesh.bin", &raw_bin);
+    try mem_src.put("models/ext.gltf", ext_gltf);
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    try svc.registerImporter(.{ .id = "bin", .extension = ".bin", .import_fn = BinImporter.importFn });
+    try render_3d.registerGltfLoaders(&svc, render_3d.MODULE_OWNER_ID);
+
+    const char_handle = try svc.load(render_3d.gltf.GltfScene, "memory://models/character.glb");
+    const char_scene = char_handle.get(&svc).?;
+    try testing.expectEqual(@as(usize, 2), char_scene.meshes.len);
+
+    const mesh0 = svc.getSubAssetTyped(render_3d.gltf.MeshData, char_handle.raw, "Mesh0/Primitive0").?;
+    try testing.expectEqual(@as(usize, 3), mesh0.get(&svc).?.vertices.len);
+    const mesh1 = svc.getSubAssetTyped(render_3d.gltf.MeshData, char_handle.raw, "Mesh1/Primitive0").?;
+    try testing.expectEqual(@as(usize, 3), mesh1.get(&svc).?.indices.len);
+
+    const mat0 = svc.getSubAssetTyped(render_3d.gltf.GltfMaterial, char_handle.raw, "Material0").?;
+    try testing.expectEqualStrings("ArmorMat", mat0.get(&svc).?.name.?);
+    const tex0 = svc.getSubAssetTyped(render_3d.gltf.GltfTexture, char_handle.raw, "Texture0").?;
+    try testing.expectEqual(@as(?usize, 0), tex0.get(&svc).?.source);
+    const skel0 = svc.getSubAssetTyped(render_3d.gltf.GltfSkin, char_handle.raw, "Skeleton0").?;
+    try testing.expectEqual(@as(usize, 2), skel0.get(&svc).?.joints.len);
+    const anim0 = svc.getSubAssetTyped(render_3d.gltf.GltfAnimation, char_handle.raw, "Animation0").?;
+    try testing.expectEqualStrings("Idle", anim0.get(&svc).?.name.?);
+    const scene0 = svc.getSubAssetTyped(render_3d.gltf.GltfSceneRoot, char_handle.raw, "Scene0").?;
+    try testing.expectEqual(@as(usize, 2), scene0.get(&svc).?.nodes.len);
+
+    // External .bin dependency resolution
+    const ext_handle = try svc.load(render_3d.gltf.GltfScene, "memory://models/ext.gltf");
+    try testing.expectEqual(@as(usize, 1), svc.dependenciesOf(ext_handle.raw).len);
+    try testing.expect(svc.isLoadedWithDependencies(ext_handle.raw));
+}
+
+test "GltfRuntimeBridge registers materials, tracks CPU vs GPU residency, and reacts to AssetEvent hot reload and unload" {
+    const glb_bytes = try buildTestCharacterGlb(testing.allocator);
+    defer testing.allocator.free(glb_bytes);
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("models/character.glb", glb_bytes);
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    try render_3d.registerGltfLoaders(&svc, render_3d.MODULE_OWNER_ID);
+
+    var mat_reg = try pbr.MaterialRegistry.init(testing.allocator);
+    defer mat_reg.deinit();
+
+    var bridge = render_3d.GltfRuntimeBridge.init(testing.allocator);
+    defer bridge.deinit();
+
+    const char_handle = try svc.load(render_3d.gltf.GltfScene, "memory://models/character.glb");
+    const mat_sub = svc.getSubAsset(char_handle.raw, "Material0").?;
+    const mesh_sub = svc.getSubAsset(char_handle.raw, "Mesh0/Primitive0").?;
+
+    // Drain initial .added events
+    _ = try bridge.pollEvents(&svc, &mat_reg);
+
+    // Register material & mesh
+    const pbr_mat_h = try bridge.registerMaterial(&svc, &mat_reg, mat_sub);
+    const mesh_id = try bridge.registerMesh(&svc, mesh_sub);
+    try testing.expectEqual(pbr_mat_h, bridge.getMaterialHandle(mat_sub).?);
+    try testing.expectEqual(mat_sub, bridge.getAssetForMaterial(pbr_mat_h).?);
+    try testing.expectEqual(mesh_id, bridge.getMeshId(mesh_sub).?);
+    try testing.expectEqual(mesh_sub, bridge.getAssetForMesh(mesh_id).?);
+    try testing.expectApproxEqAbs(@as(f32, 0.9), mat_reg.getConst(pbr_mat_h).?.metallic, 1e-6);
+
+    // Distinguish CPU vs GPU residency
+    try testing.expect(!bridge.isGpuReady(&svc, mat_sub));
+    try testing.expect(bridge.markGpuReady(&svc, mat_sub));
+    try testing.expect(bridge.isGpuReady(&svc, mat_sub));
+    try testing.expectEqual(assets.GpuResidencyState.gpu_ready, svc.getGpuState(mat_sub).?);
+
+    // React to .modified / .invalidated events -> drops GPU residency back to .cpu_only
+    const mod_events = [_]assets.AssetEvent{
+        .{ .kind = .modified, .handle = mat_sub, .uri = "memory://models/character.glb#Material0", .version = 2 },
+    };
+    bridge.processEvents(&svc, &mat_reg, &mod_events);
+    try testing.expect(!bridge.isGpuReady(&svc, mat_sub));
+    try testing.expectEqual(assets.GpuResidencyState.cpu_only, svc.getGpuState(mat_sub).?);
+    try testing.expectEqual(@as(usize, 1), bridge.reloaded_count);
+
+    // React to .removed event on unload -> removes material from MaterialRegistry and bridge
+    try testing.expect(svc.unload(mat_sub));
+    _ = try bridge.pollEvents(&svc, &mat_reg);
+    try testing.expect(mat_reg.getConst(pbr_mat_h) == null);
+    try testing.expect(bridge.getMaterialHandle(mat_sub) == null);
+    try testing.expectEqual(@as(usize, 1), bridge.removed_count);
 }
