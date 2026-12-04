@@ -904,15 +904,52 @@ pub const GltfRuntimeBridge = struct {
             }
         }
 
-        for (0..gscene.materials.len) |mi| {
+        for (gscene.materials, 0..) |gmat, mi| {
             const label = std.fmt.bufPrint(&buf, "Material{d}", .{mi}) catch continue;
             if (asset_svc.getSubAsset(scene_handle, label)) |mat_sub| {
                 const mat_key: u64 = @bitCast(mat_sub);
                 const already_tracked = self.material_by_asset.contains(mat_key);
+                const tex_slots = [_]struct { idx: ?usize, cs: ColorSpace }{
+                    .{ .idx = gmat.base_color_tex, .cs = .srgb },
+                    .{ .idx = gmat.emissive_tex, .cs = .srgb },
+                    .{ .idx = gmat.metallic_roughness_tex, .cs = .linear },
+                    .{ .idx = gmat.normal_tex, .cs = .linear },
+                    .{ .idx = gmat.occlusion_tex, .cs = .linear },
+                };
+                var pre_exists: [5]bool = .{ false, false, false, false, false };
+                var slot_keys: [5]?TextureCacheKey = .{ null, null, null, null, null };
+                var tex_buf: [64]u8 = undefined;
+                for (tex_slots, 0..) |slot, si| {
+                    if (slot.idx) |ti| {
+                        const tex_label = std.fmt.bufPrint(&tex_buf, "Texture{d}", .{ti}) catch continue;
+                        if (asset_svc.getSubAsset(scene_handle, tex_label)) |tex_sub| {
+                            const ck: TextureCacheKey = .{ .asset = tex_sub, .color_space = slot.cs };
+                            slot_keys[si] = ck;
+                            pre_exists[si] = self.texture_by_asset.contains(ck);
+                        }
+                    }
+                }
                 failed_sub = mat_sub;
                 if (!already_tracked) try uploaded_materials.ensureUnusedCapacity(self.allocator, 1);
+                try uploaded_textures.ensureUnusedCapacity(self.allocator, 5);
                 try ready_assets.ensureUnusedCapacity(self.allocator, 1);
                 _ = try self.registerMaterialForScene(asset_svc, mat_reg, scene_handle, mat_sub);
+                for (slot_keys, pre_exists) |ck_opt, existed| {
+                    if (!existed) {
+                        if (ck_opt) |ck| {
+                            if (self.texture_by_asset.contains(ck)) {
+                                var dup = false;
+                                for (uploaded_textures.items) |existing_ck| {
+                                    if (std.meta.eql(existing_ck, ck)) {
+                                        dup = true;
+                                        break;
+                                    }
+                                }
+                                if (!dup) uploaded_textures.appendAssumeCapacity(ck);
+                            }
+                        }
+                    }
+                }
                 if (!already_tracked) uploaded_materials.appendAssumeCapacity(mat_sub);
                 ready_assets.appendAssumeCapacity(mat_sub);
                 failed_sub = null;

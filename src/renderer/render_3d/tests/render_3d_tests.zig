@@ -2599,24 +2599,24 @@ test "P1 (audit 9): texture_versions tracks sRGB and linear variants independent
             self.destroyed_textures.deinit(alloc);
         }
 
-        fn uploadMesh(_: ?*anyopaque, _: *const render_3d.gltf.MeshData) anyerror!u64 {
+        fn uploadMesh(_: *anyopaque, _: *const render_3d.gltf.MeshData) anyerror!u64 {
             return 1;
         }
-        fn destroyMesh(_: ?*anyopaque, _: u64) void {}
+        fn destroyMesh(_: *anyopaque, _: u64) void {}
         fn uploadTexture(
-            ctx_ptr: ?*anyopaque,
+            ctx_ptr: *anyopaque,
             _: *const render_3d.gltf.GltfTexture,
             _: ?*const render_3d.gltf.GltfImage,
             cs: render_3d.ColorSpace,
         ) anyerror!u64 {
-            const self: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
             try self.uploaded_color_spaces.append(std.testing.allocator, cs);
             const h = self.next_tex;
             self.next_tex += 1;
             return h;
         }
-        fn destroyTexture(ctx_ptr: ?*anyopaque, gpu_h: u64) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
+        fn destroyTexture(ctx_ptr: *anyopaque, gpu_h: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
             self.destroyed_textures.append(std.testing.allocator, gpu_h) catch {};
         }
     };

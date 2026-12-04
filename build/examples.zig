@@ -693,6 +693,36 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const run_visual_3d_step = b.step("run-visual-3d", "Open the Phase E 3D Foundation demo");
     run_visual_3d_step.dependOn(&run_visual_3d.step);
 
+    // Visual glTF 2.0 / GLB Loader & Runtime Bridge demo. Run with `zig build run-visual-gltf -Dzengy-profile=desktop`.
+    const visual_gltf_mod = b.createModule(.{
+        .root_source_file = b.path("examples/visual-gltf/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    visual_gltf_mod.addImport("zengy", mods.zengy_mod);
+    visual_gltf_mod.addImport("engine", engine_mod);
+    visual_gltf_mod.addImport("assets", assets_mod);
+    visual_gltf_mod.addImport("window", window_mod);
+    visual_gltf_mod.addImport("window_sdl3", window_sdl3_mod);
+    visual_gltf_mod.addImport("graphics", graphics_mod);
+    visual_gltf_mod.addImport("gpu_3d", gpu_3d_mod);
+    visual_gltf_mod.addImport("camera", camera_mod);
+    visual_gltf_mod.addImport("render_3d", render_3d_mod);
+
+    const visual_gltf_exe = b.addExecutable(.{
+        .name = "visual-gltf",
+        .root_module = visual_gltf_mod,
+    });
+    if (wgpu_missing) |fail| visual_gltf_exe.step.dependOn(&fail.step) else b.installArtifact(visual_gltf_exe);
+
+    const run_visual_gltf = b.addSystemCommand(&.{b.fmt("zig-out/bin/visual-gltf{s}", .{target.result.exeFileExt()})});
+    run_visual_gltf.setCwd(b.path("."));
+    run_visual_gltf.step.dependOn(b.getInstallStep());
+    if (wgpu_missing) |fail| run_visual_gltf.step.dependOn(&fail.step);
+    const run_visual_gltf_step = b.step("run-visual-gltf", "Open the Visual glTF 2.0 / GLB Runtime Bridge demo");
+    run_visual_gltf_step.dependOn(&run_visual_gltf.step);
+
     // Visual 3D Physics Showcase. Run with `zig build run-visual-physics -Dzengy-profile=desktop`.
     const visual_physics_mod = b.createModule(.{
         .root_source_file = b.path("examples/physics/visual.zig"),
