@@ -590,12 +590,19 @@ pub const SceneInstance = struct {
     allocator: std.mem.Allocator,
     scene_handle: assets.AssetHandle,
     entities: []engine.EntityHandle = &.{},
+    node_entities: []?engine.EntityHandle = &.{},
     root_entity: ?engine.EntityHandle = null,
     named_nodes: std.StringHashMapUnmanaged(engine.EntityHandle) = .empty,
 
     /// Returns the first root node entity of the spawned scene, if any.
     pub fn root(self: *const SceneInstance) ?engine.EntityHandle {
         return self.root_entity;
+    }
+
+    /// Looks up a spawned node entity by its glTF node index.
+    pub fn getNodeEntity(self: *const SceneInstance, node_index: usize) ?engine.EntityHandle {
+        if (node_index >= self.node_entities.len) return null;
+        return self.node_entities[node_index];
     }
 
     /// Looks up a spawned node entity by its glTF node name.
@@ -609,6 +616,7 @@ pub const SceneInstance = struct {
             _ = world.despawn(ent) catch {};
         }
         if (self.entities.len > 0) self.allocator.free(self.entities);
+        if (self.node_entities.len > 0) self.allocator.free(self.node_entities);
         var it = self.named_nodes.keyIterator();
         while (it.next()) |k| self.allocator.free(k.*);
         self.named_nodes.deinit(self.allocator);
@@ -675,7 +683,7 @@ pub fn spawnGltfScene(
     }
 
     const node_entities = try allocator.alloc(?engine.EntityHandle, gscene.nodes.len);
-    defer allocator.free(node_entities);
+    errdefer allocator.free(node_entities);
     @memset(node_entities, null);
 
     var spawned_entities: std.ArrayList(engine.EntityHandle) = .empty;
@@ -782,6 +790,7 @@ pub fn spawnGltfScene(
         .allocator = allocator,
         .scene_handle = scene_handle,
         .entities = entities_slice,
+        .node_entities = node_entities,
         .root_entity = root_entity,
         .named_nodes = named_nodes,
     };

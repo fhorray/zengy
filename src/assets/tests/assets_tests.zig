@@ -1481,4 +1481,151 @@ test "Audit2 P1-08: async requestLoad preserves source_last_modified for pollHot
     try testing.expectEqualStrings("v2", svc.getBytes(h).?);
 }
 
+test "Audit3 P0-01: async requestLoad with separate loader and source owners unloads without UAF" {
+    const Loader = struct {
+        fn load(ctx: *assets.AssetLoadContext, source: []const u8) !void {
+            try ctx.setPrimaryBytes("async/p001", source);
+        }
+    };
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("dual_owner.scn", "payload");
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(mem_src.descriptor("mem", "memory", 100, 702));
+    const vtable = assets.AssetLoaderVTable{ .load = Loader.load };
+    try svc.registerLoader(.{ .id = "scn", .extension = ".scn", .owner_id = 701, .vtable = &vtable });
+
+    var pool = try engine.TaskPool.init(testing.allocator, testing.io, .{});
+    defer pool.deinit();
+
+    var req = try svc.requestLoad(&pool, "memory://dual_owner.scn");
+    // Complete task on worker before unloading owners
+    try testing.expect(try pool.runOne());
+    try testing.expectEqual(assets.AssetRequestState.ready, req.state());
+
+    // Unload Plugin A (loader owner 701) first, then Plugin B (source owner 702), then req.deinit()
+    try testing.expectEqual(@as(usize, 1), svc.unregisterLoadersByOwner(701));
+    try testing.expectEqual(@as(usize, 1), svc.unregisterSourcesByOwner(702));
+    try testing.expectEqual(assets.AssetRequestState.cancelled, req.state());
+    req.deinit();
+}
+
+test "Audit3 P0-02: reloadUri preserves existing_version on failure after assets reallocation" {
+    const State = struct {
+        var should_fail: bool = false;
+    };
+    State.should_fail = false;
+
+    const DepLoader = struct {
+        fn load(ctx: *assets.AssetLoadContext, source: []const u8) !void {
+            try ctx.setPrimaryBytes("dep/raw", source);
+        }
+    };
+    const MainLoader = struct {
+        fn load(ctx: *assets.AssetLoadContext, source: []const u8) !void {
+            if (State.should_fail) {
+                // Load enough new dependencies to force `self.assets` reallocation before failing
+                var i: usize = 0;
+                while (i < 64) : (i += 1) {
+                    const dep_uri = try std.fmt.allocPrint(ctx.temp_allocator, "memory://dep_{d}.dep", .{i});
+                    _ = try ctx.loadDependency(dep_uri);
+                }
+                return error.SimulatedReloadFailure;
+            }
+            try ctx.setPrimaryBytes("main/raw", source);
+        }
+    };
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("main.main", "v1");
+    var i: usize = 0;
+    while (i < 64) : (i += 1) {
+        const name = try std.fmt.allocPrint(testing.allocator, "dep_{d}.dep", .{i});
+        defer testing.allocator.free(name);
+        try mem_src.put(name, "dep");
+    }
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    const dep_vtable = assets.AssetLoaderVTable{ .load = DepLoader.load };
+    const main_vtable = assets.AssetLoaderVTable{ .load = MainLoader.load };
+    try svc.registerLoader(.{ .id = "dep", .extension = ".dep", .vtable = &dep_vtable });
+    try svc.registerLoader(.{ .id = "main", .extension = ".main", .vtable = &main_vtable });
+
+    const h = try svc.loadUri("memory://main.main");
+    try testing.expectEqual(@as(?u32, 1), svc.getVersion(h));
+
+    // Drain initial events
+    var events: std.ArrayList(assets.AssetEvent) = .empty;
+    defer events.deinit(testing.allocator);
+    try svc.drainEvents(&events);
+    events.clearRetainingCapacity();
+
+    // Trigger failing reload that reallocates `self.assets`
+    State.should_fail = true;
+    try testing.expectError(error.SimulatedReloadFailure, svc.reloadUri("memory://main.main"));
+
+    try svc.drainEvents(&events);
+    var saw_failed = false;
+    for (events.items) |ev| {
+        if (ev.kind == .failed and std.mem.eql(u8, ev.uri, "memory://main.main")) {
+            try testing.expectEqual(h, ev.handle);
+            try testing.expectEqual(@as(u32, 1), ev.version);
+            saw_failed = true;
+        }
+    }
+    try testing.expect(saw_failed);
+    svc.collectGarbage();
+}
+
+test "Audit3 P1-06: unregisterLoadersByOwner invalidates load_state and cache lookup for typed assets" {
+    const AssetData = struct {
+        value: u32,
+    };
+    const LoaderV1 = struct {
+        fn load(ctx: *assets.AssetLoadContext, _: []const u8) !void {
+            try ctx.setPrimaryTyped(AssetData, "typed/p106", .{ .value = 10 });
+        }
+    };
+    const LoaderV2 = struct {
+        fn load(ctx: *assets.AssetLoadContext, _: []const u8) !void {
+            try ctx.setPrimaryTyped(AssetData, "typed/p106", .{ .value = 20 });
+        }
+    };
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("item.p106", "data");
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    const vt1 = assets.AssetLoaderVTable{ .load = LoaderV1.load };
+    try svc.registerLoader(.{ .id = "v1", .extension = ".p106", .owner_id = 901, .vtable = &vt1 });
+
+    const th1 = try svc.load(AssetData, "memory://item.p106");
+    try testing.expectEqual(@as(u32, 10), th1.get(&svc).?.value);
+    try testing.expectEqual(assets.AssetLoadState.ready, svc.getLoadState(th1.raw).?);
+    try testing.expect(svc.isLoadedWithDependencies(th1.raw));
+
+    // Unload loader owner 901: typed payload destroyed, state becomes .failed, cache entry removed
+    try testing.expectEqual(@as(usize, 1), svc.unregisterLoadersByOwner(901));
+    try testing.expectEqual(assets.AssetLoadState.failed, svc.getLoadState(th1.raw).?);
+    try testing.expect(!svc.isLoadedWithDependencies(th1.raw));
+    try testing.expect(svc.getTyped(AssetData, th1.raw) == null);
+
+    // Re-register new provider and re-load cleanly
+    const vt2 = assets.AssetLoaderVTable{ .load = LoaderV2.load };
+    try svc.registerLoader(.{ .id = "v2", .extension = ".p106", .owner_id = 902, .vtable = &vt2 });
+
+    const th2 = try svc.load(AssetData, "memory://item.p106");
+    try testing.expectEqual(@as(u32, 20), th2.get(&svc).?.value);
+    try testing.expectEqual(assets.AssetLoadState.ready, svc.getLoadState(th2.raw).?);
+    try testing.expect(svc.isLoadedWithDependencies(th2.raw));
+}
 

@@ -894,10 +894,14 @@ pub const AssetService = struct {
     fn invalidatePendingRequestsByOwner(self: *AssetService, owner_id: u64) void {
         var it = self.pending_requests.iterator();
         while (it.next()) |kv| {
+            const token = kv.key_ptr.*;
             const entry = kv.value_ptr;
             if (entry.invalidated) continue;
             if (entry.owner_id != owner_id and entry.secondary_owner_id != owner_id) continue;
             entry.invalidated = true;
+            if (entry.secondary_owner_id != 0) {
+                self.unregisterSourceTaskWaiter(entry.secondary_owner_id, token);
+            }
             var t = entry.task;
             const st = t.state();
             if (st == .queued or st == .running) {
@@ -930,6 +934,8 @@ pub const AssetService = struct {
                 if (slot.typed_value) |val| {
                     if (slot.typed_destroy) |destroy_fn| destroy_fn(self.allocator, val);
                     slot.typed_value = null;
+                    slot.load_state = .failed;
+                    _ = self.uri_to_index.remove(slot.uri);
                 }
                 slot.typed_type_id = 0;
                 slot.typed_name = null;
@@ -2194,6 +2200,7 @@ pub const AssetService = struct {
         const existing_slot = &self.assets.items[idx];
         if (!existing_slot.alive) return error.AssetNotFound;
         const handle: AssetHandle = .{ .index = idx, .generation = existing_slot.generation };
+        const existing_version = existing_slot.version;
 
         if (self.in_flight_uris.contains(base_uri)) {
             return error.CyclicAssetDependency;
@@ -2210,11 +2217,11 @@ pub const AssetService = struct {
         }
 
         const source = self.resolveSource(parsed.scheme) orelse {
-            self.event_queue.emit(self.event_bus, .failed, handle, base_uri, existing_slot.version, "AssetSourceNotFound");
+            self.event_queue.emit(self.event_bus, .failed, handle, base_uri, existing_version, "AssetSourceNotFound");
             return error.AssetSourceNotFound;
         };
         const raw_bytes = source.vtable.read(source.context, self.allocator, parsed.path) catch |err| {
-            self.event_queue.emit(self.event_bus, .failed, handle, base_uri, existing_slot.version, @errorName(err));
+            self.event_queue.emit(self.event_bus, .failed, handle, base_uri, existing_version, @errorName(err));
             return err;
         };
         defer self.allocator.free(raw_bytes);
@@ -2247,14 +2254,14 @@ pub const AssetService = struct {
             ldr.vtable.load(&ctx, raw_bytes) catch |err| {
                 ctx.rollback();
                 staging.deinit();
-                self.event_queue.emit(self.event_bus, .failed, handle, base_uri, existing_slot.version, @errorName(err));
+                self.event_queue.emit(self.event_bus, .failed, handle, base_uri, existing_version, @errorName(err));
                 return err;
             };
 
             self.swapReloadedLoaderContext(handle, &ctx, &staging, ldr.owner_id, std.hash.Wyhash.hash(0, raw_bytes), mtime) catch |err| {
                 ctx.rollback();
                 staging.deinit();
-                self.event_queue.emit(self.event_bus, .failed, handle, base_uri, existing_slot.version, @errorName(err));
+                self.event_queue.emit(self.event_bus, .failed, handle, base_uri, existing_version, @errorName(err));
                 return err;
             };
         } else {

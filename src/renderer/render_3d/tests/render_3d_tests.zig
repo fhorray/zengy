@@ -1255,10 +1255,11 @@ test "P1-11: GltfRuntimeBridge remaps texture index 0 in two different GLBs to d
     try testing.expect(std_a.base_color_tex != std_b.base_color_tex);
     try testing.expectEqual(std_a.base_color_tex, bridge.getTextureId(tex_a_sub).?);
     try testing.expectEqual(std_b.base_color_tex, bridge.getTextureId(tex_b_sub).?);
-    try testing.expect(bridge.isGpuReady(&svc, scene_a.raw));
-    try testing.expect(bridge.isGpuReady(&svc, tex_a_sub));
+    try testing.expect(!bridge.isGpuReady(&svc, scene_a.raw));
+    try testing.expect(!bridge.isGpuReady(&svc, tex_a_sub));
+    try testing.expectEqual(assets.GpuResidencyState.cpu_only, svc.getGpuState(scene_a.raw).?);
 
-    // releaseScene cleans up GPU resources and resets state to .cpu_only
+    // releaseScene cleans up runtime resources and keeps state .cpu_only
     bridge.releaseScene(&svc, &mat_reg, scene_a.raw);
     try testing.expect(!bridge.isGpuReady(&svc, scene_a.raw));
     try testing.expect(!bridge.isGpuReady(&svc, tex_a_sub));
@@ -1266,7 +1267,6 @@ test "P1-11: GltfRuntimeBridge remaps texture index 0 in two different GLBs to d
     try testing.expect(bridge.getTextureId(tex_a_sub) == null);
     try testing.expect(mat_reg.getConst(mat_a_h) == null);
     // Model B remains untouched
-    try testing.expect(bridge.isGpuReady(&svc, scene_b.raw));
     try testing.expect(mat_reg.getConst(mat_b_h) != null);
 }
 
@@ -1682,7 +1682,7 @@ test "P1-02: GltfRuntimeBridge invokes GpuResourceHooks, rolls back on upload fa
     var gpu_be = MockGpuBackend{ .fail_on_mesh_call = 1 };
     var bridge = render_3d.GltfRuntimeBridge.init(testing.allocator);
     defer bridge.deinit();
-    bridge.setGpuHooks(gpu_be.hooks());
+    try bridge.setGpuHooks(gpu_be.hooks());
 
     const char_h = try svc.load(render_3d.gltf.GltfScene, "memory://models/character.glb");
     const tex0_sub = svc.getSubAsset(char_h.raw, "Texture0").?;
@@ -1785,4 +1785,275 @@ test "P1-03: spawnGltfScene filters by scene_index and rolls back transactionall
         }
     }
 }
+
+fn buildHotReloadableGlb(allocator: std.mem.Allocator, base_color_r: f32) ![]u8 {
+    var bin: std.ArrayList(u8) = .empty;
+    defer bin.deinit(allocator);
+    for ([_]f32{ 0, 1, 0, -1, -1, 0, 1, -1, 0 }) |f| try appendF32(&bin, allocator, f);
+    try appendU16(&bin, allocator, 0);
+    try appendU16(&bin, allocator, 1);
+    try appendU16(&bin, allocator, 2);
+    try bin.appendSlice(allocator, &.{ 0, 0 });
+
+    const json = try std.fmt.allocPrint(allocator,
+        \\{{
+        \\  "asset": {{ "version": "2.0" }},
+        \\  "scene": 0,
+        \\  "scenes": [{{ "nodes": [0] }}],
+        \\  "nodes": [{{ "name": "MeshNode", "mesh": 0 }}],
+        \\  "buffers": [{{ "byteLength": {d} }}],
+        \\  "bufferViews": [
+        \\    {{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }},
+        \\    {{ "buffer": 0, "byteOffset": 36, "byteLength": 6 }}
+        \\  ],
+        \\  "accessors": [
+        \\    {{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" }},
+        \\    {{ "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" }}
+        \\  ],
+        \\  "materials": [{{
+        \\    "name": "Mat0",
+        \\    "pbrMetallicRoughness": {{ "baseColorFactor": [{d:.3}, 0.2, 0.2, 1.0], "metallicFactor": 0.5, "roughnessFactor": 0.5 }}
+        \\  }}],
+        \\  "meshes": [{{
+        \\    "name": "M0",
+        \\    "primitives": [{{ "attributes": {{ "POSITION": 0 }}, "indices": 1, "material": 0 }}]
+        \\  }}]
+        \\}}
+    , .{ bin.items.len, base_color_r });
+    defer allocator.free(json);
+
+    const json_pad = (4 - (json.len % 4)) % 4;
+    const json_chunk_len: u32 = @intCast(json.len + json_pad);
+    const bin_chunk_len: u32 = @intCast(bin.items.len);
+    const total_len: u32 = 12 + 8 + json_chunk_len + 8 + bin_chunk_len;
+
+    var glb: std.ArrayList(u8) = .empty;
+    errdefer glb.deinit(allocator);
+    try appendU32(&glb, allocator, render_3d.gltf.GLB_MAGIC);
+    try appendU32(&glb, allocator, 2);
+    try appendU32(&glb, allocator, total_len);
+    try appendU32(&glb, allocator, json_chunk_len);
+    try appendU32(&glb, allocator, render_3d.gltf.GLB_CHUNK_JSON);
+    try glb.appendSlice(allocator, json);
+    for (0..json_pad) |_| try glb.append(allocator, ' ');
+    try appendU32(&glb, allocator, bin_chunk_len);
+    try appendU32(&glb, allocator, render_3d.gltf.GLB_CHUNK_BIN);
+    try glb.appendSlice(allocator, bin.items);
+    return try glb.toOwnedSlice(allocator);
+}
+
+test "P1-01: hot reload with GpuResourceHooks preserves logical MeshRef IDs and MaterialHandles while replacing GPU handles" {
+    const glb_v1 = try buildHotReloadableGlb(testing.allocator, 0.1);
+    defer testing.allocator.free(glb_v1);
+    const glb_v2 = try buildHotReloadableGlb(testing.allocator, 0.9);
+    defer testing.allocator.free(glb_v2);
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("models/prop.glb", glb_v1);
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    try render_3d.registerGltfLoaders(&svc, render_3d.MODULE_OWNER_ID);
+
+    var mat_reg = try pbr.MaterialRegistry.init(testing.allocator);
+    defer mat_reg.deinit();
+
+    const MockGpu = struct {
+        next_mesh: u64 = 500,
+        next_tex: u64 = 900,
+        uploaded_meshes: usize = 0,
+        destroyed_meshes: usize = 0,
+        last_destroyed_mesh: u64 = 0,
+
+        fn uploadMesh(ctx: *anyopaque, _: *const render_3d.gltf.MeshData) anyerror!u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.uploaded_meshes += 1;
+            const h = self.next_mesh;
+            self.next_mesh += 1;
+            return h;
+        }
+        fn destroyMesh(ctx: *anyopaque, h: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.destroyed_meshes += 1;
+            self.last_destroyed_mesh = h;
+        }
+        fn uploadTex(ctx: *anyopaque, _: *const render_3d.gltf.GltfTexture, _: ?*const render_3d.gltf.GltfImage) anyerror!u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const h = self.next_tex;
+            self.next_tex += 1;
+            return h;
+        }
+        fn destroyTex(_: *anyopaque, _: u64) void {}
+        fn hooks(self: *@This()) render_3d.GpuResourceHooks {
+            return .{
+                .context = self,
+                .upload_mesh = uploadMesh,
+                .destroy_mesh = destroyMesh,
+                .upload_texture = uploadTex,
+                .destroy_texture = destroyTex,
+            };
+        }
+    };
+
+    var gpu = MockGpu{};
+    var bridge = render_3d.GltfRuntimeBridge.init(testing.allocator);
+    defer bridge.deinit();
+    try bridge.setGpuHooks(gpu.hooks());
+
+    const sc_h = try svc.load(render_3d.gltf.GltfScene, "memory://models/prop.glb");
+    try bridge.uploadScene(&svc, &mat_reg, sc_h.raw);
+    _ = try bridge.pollEvents(&svc, &mat_reg);
+
+    var world = engine.World.init(testing.allocator, @bitCast(@as(u64, 1)));
+    defer world.deinit();
+
+    var inst = try render_3d.spawnGltfScene(testing.allocator, &world, &svc, &bridge, sc_h.raw, .{});
+    defer inst.deinit(&world, &svc);
+
+    const mesh_ent = inst.findNode("MeshNode").?;
+    const mesh_ref_before = world.getConst(mesh_ent, render_3d.MeshRef).?.*;
+    const mesh0_sub = svc.getSubAsset(sc_h.raw, "Mesh0/Primitive0").?;
+    const mat0_sub = svc.getSubAsset(sc_h.raw, "Material0").?;
+
+    try testing.expectEqual(bridge.getMeshId(mesh0_sub).?, mesh_ref_before.mesh_asset);
+    try testing.expectEqual(bridge.getMaterialHandle(mat0_sub).?, mesh_ref_before.material_handle.?);
+    const gpu_h_before = bridge.getGpuMeshHandle(mesh_ref_before.mesh_asset).?;
+    try testing.expectEqual(@as(u64, 500), gpu_h_before);
+    try testing.expectApproxEqAbs(@as(f32, 0.1), mat_reg.getConst(mesh_ref_before.material_handle.?).?.base_color[0], 1e-3);
+
+    // Hot-reload the GLB
+    try mem_src.put("models/prop.glb", glb_v2);
+    try svc.reloadUri("memory://models/prop.glb");
+    _ = try bridge.pollEvents(&svc, &mat_reg);
+
+    // Old GPU handle destroyed, new GPU handle uploaded once
+    try testing.expectEqual(@as(usize, 1), gpu.destroyed_meshes);
+    try testing.expectEqual(gpu_h_before, gpu.last_destroyed_mesh);
+    try testing.expectEqual(@as(usize, 2), gpu.uploaded_meshes);
+
+    // Entity's MeshRef remains valid and points to the same logical mesh ID and MaterialHandle,
+    // which now resolve to the updated GPU mesh handle and updated material properties.
+    const mesh_ref_after = world.getConst(mesh_ent, render_3d.MeshRef).?;
+    try testing.expectEqual(mesh_ref_before.mesh_asset, mesh_ref_after.mesh_asset);
+    try testing.expectEqual(mesh_ref_before.material_handle.?, mesh_ref_after.material_handle.?);
+    try testing.expectEqual(bridge.getMeshId(mesh0_sub).?, mesh_ref_after.mesh_asset);
+    try testing.expectEqual(bridge.getMaterialHandle(mat0_sub).?, mesh_ref_after.material_handle.?);
+
+    const gpu_h_after = bridge.getGpuMeshHandle(mesh_ref_after.mesh_asset).?;
+    try testing.expectEqual(@as(u64, 501), gpu_h_after);
+    try testing.expectApproxEqAbs(@as(f32, 0.9), mat_reg.getConst(mesh_ref_after.material_handle.?).?.base_color[0], 1e-3);
+}
+
+test "P1-02: uploadScene keeps .cpu_only without gpu_hooks, sets .gpu_ready with gpu_hooks, and setGpuHooks rejects swap while active" {
+    const glb_bytes = try buildHotReloadableGlb(testing.allocator, 0.5);
+    defer testing.allocator.free(glb_bytes);
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("models/prop.glb", glb_bytes);
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    try render_3d.registerGltfLoaders(&svc, render_3d.MODULE_OWNER_ID);
+
+    var mat_reg = try pbr.MaterialRegistry.init(testing.allocator);
+    defer mat_reg.deinit();
+
+    const sc_h = try svc.load(render_3d.gltf.GltfScene, "memory://models/prop.glb");
+    const mesh0_sub = svc.getSubAsset(sc_h.raw, "Mesh0/Primitive0").?;
+
+    // 1. Without gpu_hooks: uploadScene keeps .cpu_only
+    var bridge = render_3d.GltfRuntimeBridge.init(testing.allocator);
+    defer bridge.deinit();
+    try bridge.uploadScene(&svc, &mat_reg, sc_h.raw);
+    try testing.expectEqual(assets.GpuResidencyState.cpu_only, svc.getGpuState(sc_h.raw).?);
+    try testing.expectEqual(assets.GpuResidencyState.cpu_only, svc.getGpuState(mesh0_sub).?);
+    bridge.releaseScene(&svc, &mat_reg, sc_h.raw);
+
+    // 2. With gpu_hooks: uploadScene marks .gpu_ready, and setGpuHooks rejects swap while active
+    const DummyGpu = struct {
+        destroyed: usize = 0,
+        fn uploadMesh(_: *anyopaque, _: *const render_3d.gltf.MeshData) anyerror!u64 {
+            return 42;
+        }
+        fn destroyMesh(ctx: *anyopaque, _: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.destroyed += 1;
+        }
+        fn uploadTex(_: *anyopaque, _: *const render_3d.gltf.GltfTexture, _: ?*const render_3d.gltf.GltfImage) anyerror!u64 {
+            return 99;
+        }
+        fn destroyTex(_: *anyopaque, _: u64) void {}
+        fn hooks(self: *@This()) render_3d.GpuResourceHooks {
+            return .{
+                .context = self,
+                .upload_mesh = uploadMesh,
+                .destroy_mesh = destroyMesh,
+                .upload_texture = uploadTex,
+                .destroy_texture = destroyTex,
+            };
+        }
+    };
+
+    var dummy = DummyGpu{};
+    try bridge.setGpuHooks(dummy.hooks());
+    try bridge.uploadScene(&svc, &mat_reg, sc_h.raw);
+    try testing.expectEqual(assets.GpuResidencyState.gpu_ready, svc.getGpuState(sc_h.raw).?);
+    try testing.expectEqual(assets.GpuResidencyState.gpu_ready, svc.getGpuState(mesh0_sub).?);
+
+    // Rejects swap while GPU resources are active
+    try testing.expectError(error.ActiveGpuResources, bridge.setGpuHooks(null));
+
+    // Succeeds after releaseScene destroys active GPU resources
+    bridge.releaseScene(&svc, &mat_reg, sc_h.raw);
+    try testing.expectEqual(@as(usize, 1), dummy.destroyed);
+    try bridge.setGpuHooks(null);
+}
+
+test "P1-05: SceneInstance.getNodeEntity returns exact EntityHandle for spawned nodes and null for unspawned or OOB indices" {
+    const multi_scene_gltf =
+        \\{
+        \\  "asset": { "version": "2.0" },
+        \\  "scene": 0,
+        \\  "scenes": [
+        \\    { "name": "Main", "nodes": [0] },
+        \\    { "name": "Extra", "nodes": [2] }
+        \\  ],
+        \\  "nodes": [
+        \\    { "name": "MainRoot", "children": [1] },
+        \\    { "name": "MainChild" },
+        \\    { "name": "UnrelatedNode" }
+        \\  ]
+        \\}
+    ;
+
+    var mem_src = assets.MemoryAssetSource.init(testing.allocator);
+    defer mem_src.deinit();
+    try mem_src.put("models/multi_nodes.gltf", multi_scene_gltf);
+
+    var svc = assets.AssetService.init(testing.allocator);
+    defer svc.deinit();
+    try svc.registerSource(mem_src.descriptor("mem", "memory", 100, 0));
+    try render_3d.registerGltfLoaders(&svc, render_3d.MODULE_OWNER_ID);
+
+    var bridge = render_3d.GltfRuntimeBridge.init(testing.allocator);
+    defer bridge.deinit();
+
+    const sc_h = try svc.load(render_3d.gltf.GltfScene, "memory://models/multi_nodes.gltf");
+
+    var world = engine.World.init(testing.allocator, @bitCast(@as(u64, 1)));
+    defer world.deinit();
+
+    var inst = try render_3d.spawnGltfScene(testing.allocator, &world, &svc, &bridge, sc_h.raw, .{});
+    defer inst.deinit(&world, &svc);
+
+    try testing.expectEqual(inst.findNode("MainRoot").?, inst.getNodeEntity(0).?);
+    try testing.expectEqual(inst.findNode("MainChild").?, inst.getNodeEntity(1).?);
+    try testing.expect(inst.getNodeEntity(2) == null);
+    try testing.expect(inst.getNodeEntity(99) == null);
+}
+
 

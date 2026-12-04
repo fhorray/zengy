@@ -363,6 +363,11 @@ pub const AssetLoadContext = struct {
 
     /// Registers a callback invoked during commit to remap temporary staged sub-asset handles
     /// stored in the primary typed payload to their final committed `AssetHandle`s.
+    ///
+    /// `user_data` MUST outlive `load()` until commit completes — never allocate `user_data` from
+    /// `temp_allocator`, which is freed as soon as `load()` returns (use `self.allocator`,
+    /// `loader_context`, or static storage instead).
+    /// The `HandleRemapTable` passed to `callback` covers all staged sub-assets of this asset.
     pub fn setOnCommitRemap(self: *AssetLoadContext, callback: OnCommitRemapFn, user_data: ?*anyopaque) void {
         self.on_commit_remap = callback;
         self.on_commit_user_data = user_data;
