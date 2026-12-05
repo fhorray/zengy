@@ -185,7 +185,9 @@ fn quatMul(a: [4]f32, b: [4]f32) [4]f32 {
 
 const EvalResult = struct {
     sample: clip_mod.TargetSample = .{},
-    weight: f32 = 0.0,
+    translation_weight: f32 = 0.0,
+    rotation_weight: f32 = 0.0,
+    scale_weight: f32 = 0.0,
 };
 
 /// Evaluates an `AnimationGraph` node for `target` (respecting `AnimationMask`, `.blend`, and `.add`).
@@ -238,89 +240,115 @@ fn evalGraphNodeImpl(
                 }
                 if (!found) break :blk .{};
             }
-            break :blk .{ .sample = c.sampleTarget(target, t), .weight = cn.weight * act_w };
+            const s = c.sampleTarget(target, t);
+            const eff_w = cn.weight * act_w;
+            break :blk .{
+                .sample = s,
+                .translation_weight = if (s.has_translation) eff_w else 0.0,
+                .rotation_weight = if (s.has_rotation) eff_w else 0.0,
+                .scale_weight = if (s.has_scale) eff_w else 0.0,
+            };
         },
         .blend => |bn| blk: {
             const ra = evalGraphNodeImpl(graph, svc, player_opt, bn.a, target, depth + 1, next_mask, memo);
             const rb = evalGraphNodeImpl(graph, svc, player_opt, bn.b, target, depth + 1, next_mask, memo);
             const bw = std.math.clamp(bn.weight, 0.0, 1.0);
-            const wa = ra.weight * (1.0 - bw);
-            const wb = rb.weight * bw;
-            if (wa <= 0.0 and wb <= 0.0) break :blk .{};
-            if (wb <= 0.0) break :blk .{ .sample = ra.sample, .weight = wa };
-            if (wa <= 0.0) break :blk .{ .sample = rb.sample, .weight = wb };
-            const total_w = wa + wb;
-            const w = wb / total_w;
             const sa = ra.sample;
             const sb = rb.sample;
-            var out = sa;
-            if (sa.has_translation and sb.has_translation) {
-                out.translation = .{
-                    sa.translation[0] + (sb.translation[0] - sa.translation[0]) * w,
-                    sa.translation[1] + (sb.translation[1] - sa.translation[1]) * w,
-                    sa.translation[2] + (sb.translation[2] - sa.translation[2]) * w,
-                };
-            } else if (sb.has_translation) {
-                out.translation = sb.translation;
+            var out = clip_mod.TargetSample{};
+
+            const tw_a = ra.translation_weight * (1.0 - bw);
+            const tw_b = rb.translation_weight * bw;
+            const tw_total = tw_a + tw_b;
+            if (tw_total > 0.0) {
                 out.has_translation = true;
+                if (tw_b <= 0.0) {
+                    out.translation = sa.translation;
+                } else if (tw_a <= 0.0) {
+                    out.translation = sb.translation;
+                } else {
+                    const wt = tw_b / tw_total;
+                    out.translation = .{
+                        sa.translation[0] + (sb.translation[0] - sa.translation[0]) * wt,
+                        sa.translation[1] + (sb.translation[1] - sa.translation[1]) * wt,
+                        sa.translation[2] + (sb.translation[2] - sa.translation[2]) * wt,
+                    };
+                }
             }
-            if (sa.has_rotation and sb.has_rotation) {
-                out.rotation = clip_mod.slerp(sa.rotation, sb.rotation, w);
-            } else if (sb.has_rotation) {
-                out.rotation = sb.rotation;
+
+            const rw_a = ra.rotation_weight * (1.0 - bw);
+            const rw_b = rb.rotation_weight * bw;
+            const rw_total = rw_a + rw_b;
+            if (rw_total > 0.0) {
                 out.has_rotation = true;
+                if (rw_b <= 0.0) {
+                    out.rotation = sa.rotation;
+                } else if (rw_a <= 0.0) {
+                    out.rotation = sb.rotation;
+                } else {
+                    out.rotation = clip_mod.slerp(sa.rotation, sb.rotation, rw_b / rw_total);
+                }
             }
-            if (sa.has_scale and sb.has_scale) {
-                out.scale = .{
-                    sa.scale[0] + (sb.scale[0] - sa.scale[0]) * w,
-                    sa.scale[1] + (sb.scale[1] - sa.scale[1]) * w,
-                    sa.scale[2] + (sb.scale[2] - sa.scale[2]) * w,
-                };
-            } else if (sb.has_scale) {
-                out.scale = sb.scale;
+
+            const sw_a = ra.scale_weight * (1.0 - bw);
+            const sw_b = rb.scale_weight * bw;
+            const sw_total = sw_a + sw_b;
+            if (sw_total > 0.0) {
                 out.has_scale = true;
+                if (sw_b <= 0.0) {
+                    out.scale = sa.scale;
+                } else if (sw_a <= 0.0) {
+                    out.scale = sb.scale;
+                } else {
+                    const ws = sw_b / sw_total;
+                    out.scale = .{
+                        sa.scale[0] + (sb.scale[0] - sa.scale[0]) * ws,
+                        sa.scale[1] + (sb.scale[1] - sa.scale[1]) * ws,
+                        sa.scale[2] + (sb.scale[2] - sa.scale[2]) * ws,
+                    };
+                }
             }
-            break :blk .{ .sample = out, .weight = total_w };
+
+            break :blk .{
+                .sample = out,
+                .translation_weight = tw_total,
+                .rotation_weight = rw_total,
+                .scale_weight = sw_total,
+            };
         },
         .add => |an| blk: {
             const r_base = evalGraphNodeImpl(graph, svc, player_opt, an.base, target, depth + 1, next_mask, memo);
             if (!std.math.isFinite(an.weight) or an.weight == 0.0) break :blk r_base;
             const r_add = evalGraphNodeImpl(graph, svc, player_opt, an.additive, target, depth + 1, next_mask, memo);
-            const w = an.weight * r_add.weight;
-            if (!std.math.isFinite(w) or w <= 0.0) break :blk r_base;
             var base = r_base.sample;
             const add_s = r_add.sample;
-            if (add_s.has_translation) {
-                if (!base.has_translation) {
-                    base.translation = .{ 0, 0, 0 };
-                    base.has_translation = true;
-                }
+            const wt = an.weight * r_add.translation_weight;
+            if (add_s.has_translation and base.has_translation and std.math.isFinite(wt) and wt > 0.0) {
                 base.translation = .{
-                    base.translation[0] + add_s.translation[0] * w,
-                    base.translation[1] + add_s.translation[1] * w,
-                    base.translation[2] + add_s.translation[2] * w,
+                    base.translation[0] + add_s.translation[0] * wt,
+                    base.translation[1] + add_s.translation[1] * wt,
+                    base.translation[2] + add_s.translation[2] * wt,
                 };
             }
-            if (add_s.has_rotation) {
-                if (!base.has_rotation) {
-                    base.rotation = .{ 0, 0, 0, 1 };
-                    base.has_rotation = true;
-                }
-                const scaled_rot = clip_mod.slerp(.{ 0, 0, 0, 1 }, add_s.rotation, std.math.clamp(w, 0.0, 1.0));
+            const wr = an.weight * r_add.rotation_weight;
+            if (add_s.has_rotation and base.has_rotation and std.math.isFinite(wr) and wr > 0.0) {
+                const scaled_rot = clip_mod.slerp(.{ 0, 0, 0, 1 }, add_s.rotation, std.math.clamp(wr, 0.0, 1.0));
                 base.rotation = quatMul(base.rotation, scaled_rot);
             }
-            if (add_s.has_scale) {
-                if (!base.has_scale) {
-                    base.scale = .{ 1, 1, 1 };
-                    base.has_scale = true;
-                }
+            const ws = an.weight * r_add.scale_weight;
+            if (add_s.has_scale and base.has_scale and std.math.isFinite(ws) and ws > 0.0) {
                 base.scale = .{
-                    base.scale[0] + (add_s.scale[0] - 1.0) * w,
-                    base.scale[1] + (add_s.scale[1] - 1.0) * w,
-                    base.scale[2] + (add_s.scale[2] - 1.0) * w,
+                    base.scale[0] + (add_s.scale[0] - 1.0) * ws,
+                    base.scale[1] + (add_s.scale[1] - 1.0) * ws,
+                    base.scale[2] + (add_s.scale[2] - 1.0) * ws,
                 };
             }
-            break :blk .{ .sample = base, .weight = @max(r_base.weight, w) };
+            break :blk .{
+                .sample = base,
+                .translation_weight = r_base.translation_weight,
+                .rotation_weight = r_base.rotation_weight,
+                .scale_weight = r_base.scale_weight,
+            };
         },
     };
     memo[node_idx] = res;

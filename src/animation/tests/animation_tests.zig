@@ -363,13 +363,13 @@ test "AnimationGraph zero-weight blend input does not leak channels and additive
     pl.play(id_rot, .looping);
     pl.play(id_add, .looping);
     pl.get(id_trans).?.weight = 1.0;
-    pl.get(id_rot).?.weight = 0.0;
+    pl.get(id_rot).?.weight = 1.0;
     pl.get(id_add).?.weight = 0.1;
 
     var graph = animation.AnimationGraph{};
     const n_t = try graph.addNode(.{ .clip = .{ .clip_id = id_trans } });
     const n_r = try graph.addNode(.{ .clip = .{ .clip_id = id_rot } });
-    const n_b = try graph.addNode(.{ .blend = .{ .a = n_t, .b = n_r, .weight = 0.5 } });
+    const n_b = try graph.addNode(.{ .blend = .{ .a = n_t, .b = n_r, .weight = 0.0 } });
     const n_a_clip = try graph.addNode(.{ .clip = .{ .clip_id = id_add } });
     const n_add = try graph.addNode(.{ .add = .{ .base = n_b, .additive = n_a_clip, .weight = 0.5 } });
 

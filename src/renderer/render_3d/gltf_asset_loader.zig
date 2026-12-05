@@ -1204,6 +1204,7 @@ pub const GltfRuntimeBridge = struct {
             const key: u64 = @bitCast(ev.handle);
             switch (ev.kind) {
                 .modified, .invalidated => {
+                    self.invalidateSceneClips(ev.handle);
                     if (self.material_by_asset.get(key)) |mat_h| {
                         if (asset_svc.getTyped(gltf.GltfMaterial, ev.handle)) |gmat| {
                             const sc_h = self.scene_by_asset.get(key);
