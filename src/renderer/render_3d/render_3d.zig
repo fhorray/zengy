@@ -1031,11 +1031,15 @@ pub fn spawnGltfScene(
             }
 
             if (opts.animation_service) |anim_svc| {
-                const resolved_scene_idx: u64 = opts.scene_index orelse gscene.default_scene orelse 0;
-                const scene_key: u64 = @as(u64, @bitCast(scene_handle)) ^ (resolved_scene_idx *% 0x9e3779b97f4a7c15);
+                const resolved_scene_idx: usize = opts.scene_index orelse gscene.default_scene orelse 0;
+                const scene_key = gltf_asset_loader.SceneClipCacheKey{ .asset = scene_handle, .scene_index = resolved_scene_idx };
                 if (bridge.scene_clips.get(scene_key)) |cached_clips| {
                     try clips_list.appendSlice(allocator, cached_clips);
                 } else {
+                    var clips_committed = false;
+                    errdefer if (!clips_committed) for (clips_list.items) |cid| {
+                        _ = anim_svc.removeClip(cid);
+                    };
                     for (gscene.animations) |ganim| {
                     var max_t: f32 = 0.0;
                     for (ganim.samplers) |s| {
@@ -1101,14 +1105,12 @@ pub fn spawnGltfScene(
                     clip_owned = false;
                     clips_list.appendAssumeCapacity(cid);
                 }
-                errdefer for (clips_list.items) |cid| {
-                    _ = anim_svc.removeClip(cid);
-                };
                 if (clips_list.items.len > 0) {
                     const cached = try bridge.allocator.dupe(u64, clips_list.items);
                     errdefer bridge.allocator.free(cached);
                     try bridge.scene_clips.put(bridge.allocator, scene_key, cached);
                 }
+                clips_committed = true;
                 }
             }
         }

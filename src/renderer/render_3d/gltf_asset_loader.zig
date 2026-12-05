@@ -482,6 +482,11 @@ pub const TextureCacheKey = struct {
     color_space: ColorSpace,
 };
 
+pub const SceneClipCacheKey = struct {
+    asset: assets.AssetHandle,
+    scene_index: usize,
+};
+
 pub const GltfRuntimeBridge = struct {
     allocator: std.mem.Allocator,
     gpu_hooks: ?GpuResourceHooks = null,
@@ -499,12 +504,34 @@ pub const GltfRuntimeBridge = struct {
     texture_versions: std.AutoHashMapUnmanaged(TextureCacheKey, u32) = .empty,
     scene_by_asset: std.AutoHashMapUnmanaged(u64, assets.AssetHandle) = .empty,
     skin_by_mesh: std.AutoHashMapUnmanaged(u64, assets.AssetHandle) = .empty,
-    scene_clips: std.AutoHashMapUnmanaged(u64, []u64) = .empty,
+    scene_clips: std.AutoHashMapUnmanaged(SceneClipCacheKey, []u64) = .empty,
     uploaded_scenes: std.AutoHashMapUnmanaged(u64, void) = .empty,
     next_mesh_id: u64 = 1,
     next_texture_id: u64 = 1,
     reloaded_count: usize = 0,
     removed_count: usize = 0,
+
+    /// Removes and frees all cached clip lists associated with `asset`.
+    pub fn invalidateSceneClips(self: *GltfRuntimeBridge, asset: assets.AssetHandle) void {
+        var to_remove: [16]SceneClipCacheKey = undefined;
+        while (true) {
+            var count: usize = 0;
+            var it = self.scene_clips.keyIterator();
+            while (it.next()) |kp| {
+                if (std.meta.eql(kp.asset, asset)) {
+                    to_remove[count] = kp.*;
+                    count += 1;
+                    if (count == to_remove.len) break;
+                }
+            }
+            if (count == 0) break;
+            for (to_remove[0..count]) |k| {
+                if (self.scene_clips.fetchRemove(k)) |kv| {
+                    self.allocator.free(kv.value);
+                }
+            }
+        }
+    }
 
     pub fn init(allocator: std.mem.Allocator) GltfRuntimeBridge {
         return .{ .allocator = allocator };
@@ -1330,9 +1357,7 @@ pub const GltfRuntimeBridge = struct {
                 .removed => {
                     _ = self.scene_by_asset.remove(key);
                     _ = self.asset_versions.remove(key);
-                    if (self.scene_clips.fetchRemove(key)) |sc_kv| {
-                        self.allocator.free(sc_kv.value);
-                    }
+                    self.invalidateSceneClips(ev.handle);
                     if (self.material_by_asset.fetchRemove(key)) |kv| {
                         _ = self.asset_by_material.remove(@bitCast(kv.value));
                         _ = mat_reg.remove(kv.value);

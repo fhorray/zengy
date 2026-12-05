@@ -246,8 +246,10 @@ fn evalGraphNodeImpl(
             const bw = std.math.clamp(bn.weight, 0.0, 1.0);
             const wa = ra.weight * (1.0 - bw);
             const wb = rb.weight * bw;
+            if (wa <= 0.0 and wb <= 0.0) break :blk .{};
+            if (wb <= 0.0) break :blk .{ .sample = ra.sample, .weight = wa };
+            if (wa <= 0.0) break :blk .{ .sample = rb.sample, .weight = wb };
             const total_w = wa + wb;
-            if (total_w <= 0.0) break :blk .{};
             const w = wb / total_w;
             const sa = ra.sample;
             const sb = rb.sample;
@@ -282,10 +284,10 @@ fn evalGraphNodeImpl(
         },
         .add => |an| blk: {
             const r_base = evalGraphNodeImpl(graph, svc, player_opt, an.base, target, depth + 1, next_mask, memo);
-            const w = an.weight;
-            if (!std.math.isFinite(w) or w == 0.0) break :blk r_base;
+            if (!std.math.isFinite(an.weight) or an.weight == 0.0) break :blk r_base;
             const r_add = evalGraphNodeImpl(graph, svc, player_opt, an.additive, target, depth + 1, next_mask, memo);
-            if (r_add.weight <= 0.0) break :blk r_base;
+            const w = an.weight * r_add.weight;
+            if (!std.math.isFinite(w) or w <= 0.0) break :blk r_base;
             var base = r_base.sample;
             const add_s = r_add.sample;
             if (add_s.has_translation) {
@@ -318,7 +320,7 @@ fn evalGraphNodeImpl(
                     base.scale[2] + (add_s.scale[2] - 1.0) * w,
                 };
             }
-            break :blk .{ .sample = base, .weight = r_base.weight };
+            break :blk .{ .sample = base, .weight = @max(r_base.weight, w) };
         },
     };
     memo[node_idx] = res;

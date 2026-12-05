@@ -267,7 +267,7 @@ test "AnimationTransitions preserves interrupted weights and AnimationGraph eval
     const s = animation.evaluateGraphNode(&graph, svc, &pl, na, tid, 0);
     try std.testing.expectApproxEqAbs(@as(f32, 8.0), s.translation[0], 1e-4);
     try std.testing.expectApproxEqAbs(@as(f32, 2.0), s.translation[1], 1e-4);
-    try std.testing.expectApproxEqAbs(@as(f32, 5.0), s.translation[2], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), s.translation[2], 1e-4);
 
     const s_masked = animation.evaluateGraphNode(&graph, svc, &pl, na, other_tid, 0);
     try std.testing.expect(!s_masked.has_translation);
@@ -321,4 +321,83 @@ fn buildClipForOomTest(allocator: std.mem.Allocator) !void {
 
 test "AnimationClip exhaustive allocation failure safety" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, buildClipForOomTest, .{});
+}
+
+test "AnimationTransitions resumes same clip after stopAll" {
+    var pl = animation.AnimationPlayer{};
+    var tr = animation.AnimationTransitions{};
+    tr.play(&pl, 1, .looping, 0.2);
+    try std.testing.expectEqual(@as(usize, 1), pl.active_count);
+
+    pl.stopAll();
+    try std.testing.expectEqual(@as(usize, 0), pl.active_count);
+
+    tr.play(&pl, 1, .looping, 0.2);
+    try std.testing.expectEqual(@as(usize, 1), pl.active_count);
+}
+
+test "AnimationGraph zero-weight blend input does not leak channels and additive respects active weight" {
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    try app.registerModule(animation.module());
+    try app.initialize();
+
+    const svc = app.resources.get(animation.AnimationService).?;
+    const tid: animation.TargetId = 1;
+
+    var c_trans = try animation.AnimationClip.init(std.testing.allocator, 1.0, "trans");
+    try c_trans.addVec3Track(tid, .translation, &.{ 0.0, 1.0 }, &.{ .{ 4, 0, 0 }, .{ 4, 0, 0 } }, .step);
+    const id_trans = try svc.registerClip(c_trans);
+
+    var c_rot = try animation.AnimationClip.init(std.testing.allocator, 1.0, "rot");
+    try c_rot.addQuatTrack(tid, &.{ 0.0, 1.0 }, &.{ .{ 0, 1, 0, 0 }, .{ 0, 1, 0, 0 } }, .step);
+    const id_rot = try svc.registerClip(c_rot);
+
+    var c_add = try animation.AnimationClip.init(std.testing.allocator, 1.0, "add");
+    try c_add.addVec3Track(tid, .translation, &.{ 0.0, 1.0 }, &.{ .{ 10, 0, 0 }, .{ 10, 0, 0 } }, .step);
+    const id_add = try svc.registerClip(c_add);
+
+    var pl = animation.AnimationPlayer{};
+    pl.play(id_trans, .looping);
+    pl.play(id_rot, .looping);
+    pl.play(id_add, .looping);
+    pl.get(id_trans).?.weight = 1.0;
+    pl.get(id_rot).?.weight = 0.0;
+    pl.get(id_add).?.weight = 0.1;
+
+    var graph = animation.AnimationGraph{};
+    const n_t = try graph.addNode(.{ .clip = .{ .clip_id = id_trans } });
+    const n_r = try graph.addNode(.{ .clip = .{ .clip_id = id_rot } });
+    const n_b = try graph.addNode(.{ .blend = .{ .a = n_t, .b = n_r, .weight = 0.5 } });
+    const n_a_clip = try graph.addNode(.{ .clip = .{ .clip_id = id_add } });
+    const n_add = try graph.addNode(.{ .add = .{ .base = n_b, .additive = n_a_clip, .weight = 0.5 } });
+
+    const s = animation.evaluateGraphNode(&graph, svc, &pl, n_add, tid, 0);
+    // Zero-weight rot must NOT leak into result.
+    try std.testing.expect(!s.has_rotation);
+    // Additive: 4.0 + 10.0 * (0.5 * 0.1) = 4.5
+    try std.testing.expectApproxEqAbs(@as(f32, 4.5), s.translation[0], 1e-4);
+}
+
+test "AnimationGraph 32-node diamond DAG evaluates in linear time via memoization" {
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    try app.registerModule(animation.module());
+    try app.initialize();
+
+    const svc = app.resources.get(animation.AnimationService).?;
+    const tid: animation.TargetId = 1;
+    var c = try animation.AnimationClip.init(std.testing.allocator, 1.0, "base");
+    try c.addVec3Track(tid, .translation, &.{ 0.0, 1.0 }, &.{ .{ 3, 0, 0 }, .{ 3, 0, 0 } }, .step);
+    const cid = try svc.registerClip(c);
+
+    var graph = animation.AnimationGraph{};
+    var prev = try graph.addNode(.{ .clip = .{ .clip_id = cid } });
+    for (1..animation.AnimationGraph.MAX_NODES) |_| {
+        prev = try graph.addNode(.{ .blend = .{ .a = prev, .b = prev, .weight = 0.5 } });
+    }
+    const s = animation.evaluateGraphNode(&graph, svc, null, prev, tid, 0);
+    try std.testing.expectApproxEqAbs(@as(f32, 3.0), s.translation[0], 1e-4);
 }
