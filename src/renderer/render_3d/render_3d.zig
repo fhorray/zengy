@@ -751,7 +751,7 @@ pub const SceneInstance = struct {
     }
 
     /// Destroys all spawned entities in `world`, frees instance metadata, and releases `scene_handle`.
-    pub fn deinit(self: *SceneInstance, world: *engine.World, svc: *assets.AssetService) void {
+    pub fn deinit(self: *SceneInstance, world: *engine.World, svc: ?*assets.AssetService) void {
         for (self.entities) |ent| {
             _ = world.despawn(ent) catch {};
         }
@@ -760,7 +760,7 @@ pub const SceneInstance = struct {
         var it = self.named_nodes.keyIterator();
         while (it.next()) |k| self.allocator.free(k.*);
         self.named_nodes.deinit(self.allocator);
-        svc.release(self.scene_handle);
+        if (svc) |s| s.release(self.scene_handle);
         self.* = undefined;
     }
 };

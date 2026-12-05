@@ -244,8 +244,7 @@ pub fn main(init: std.process.Init) !void {
     const a_entry = try app.services.getService("engine.assets", 1);
     const asset_svc: *assets.AssetService = @ptrCast(@alignCast(@constCast(a_entry.api_ptr)));
 
-    var mat_reg = try render_3d.pbr.MaterialRegistry.init(allocator);
-    defer mat_reg.deinit();
+    const mat_reg = app.resources.get(render_3d.pbr.MaterialRegistry) orelse return error.MissingMaterialRegistry;
 
     var bridge = render_3d.GltfRuntimeBridge.init(allocator);
     defer bridge.deinit();
@@ -283,8 +282,15 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("[visual-gltf] scene uri: {s}\n", .{uri});
 
     const scene_handle = try asset_svc.load(render_3d.gltf.GltfScene, uri);
-    try bridge.uploadScene(asset_svc, &mat_reg, scene_handle.raw);
-    _ = try render_3d.spawnGltfScene(allocator, &app.world, asset_svc, &bridge, scene_handle.raw, .{});
+    try bridge.uploadScene(asset_svc, mat_reg, scene_handle.raw);
+    var scene_instance = try render_3d.spawnGltfScene(allocator, &app.world, asset_svc, &bridge, scene_handle.raw, .{});
+    defer {
+        const live_svc: ?*assets.AssetService = if (app.services.getService("engine.assets", 1)) |entry|
+            @ptrCast(@alignCast(@constCast(entry.api_ptr)))
+        else |_|
+            null;
+        scene_instance.deinit(&app.world, live_svc);
+    }
 
     const cam_entity = try app.world.spawn();
     try app.world.set(cam_entity, camera.Camera, .{ .order = 0 });
