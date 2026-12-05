@@ -1,10 +1,3 @@
-# `formats/json` (`official.format.json`)
+# Json
 
-Optional JSON format adapter (`engine.format.json/1`).
-
-## Features
-
-- **Dual backend support**:
-  - `std_json`: Native Zig `std.json` parser with zero external C code (ideal for small configs).
-  - `yyjson`: High-throughput `yyjson` C parser (ideal for large 100 KB–100 MB scene/asset payloads).
-- **Core isolation**: Keeps JSON dependencies out of `src/core/`.
+This is a first-party engine source directory. For supported APIs and usage, see [the public reference](../../../docs/reference/serialization.md). For development and validation, see [Contributing](../../../docs/contributing/README.md). The source is authoritative for implementation details; historical plans are not maintained here.

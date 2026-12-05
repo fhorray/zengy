@@ -1,5 +1,3 @@
-# `audio-sdl3` (`official.audio.sdl3`)
+# Sdl3
 
-SDL3 `SDL_AudioStream` & `SDL_LoadWAV_IO` provider implementing `AudioBackendVTable` for `official.audio` (`engine.audio/1`).
-
-Supports WAV and raw `pcm_f32` streams with per-playback volume, pause, speed/pitch, looping, and spatial attenuation. For compressed formats like `.ogg`/`.mp3`/`.flac`, a `miniaudio` (`zig-gamedev/zaudio`) backend can plug into the same `AudioBackendVTable`.
+This is a first-party engine source directory. For supported APIs and usage, see [the public reference](../../../../docs/reference/audio.md). For development and validation, see [Contributing](../../../../docs/contributing/README.md). The source is authoritative for implementation details; historical plans are not maintained here.

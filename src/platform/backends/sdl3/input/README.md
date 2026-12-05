@@ -1,8 +1,3 @@
-# `input-sdl3` (`official.input.sdl3`)
+# Input
 
-SDL3 hardware provider for `official.input` (`Gamepads`) and `official.input.haptics` (`HapticService`).
-
-## Features
-
-- Polls up to 4 connected gamepads via `SDL_Gamepad` (PS5 DualSense, Xbox, Switch, generic controllers), including D-Pad, face buttons, bumpers, analog triggers, thumbsticks, and DualSense touchpad click.
-- Implements `HapticBackendVTable` with `SDL_RumbleGamepad` and `SDL_RumbleGamepadTriggers`.
+This is a first-party engine source directory. For supported APIs and usage, see [the public reference](../../../../../docs/reference/input.md). For development and validation, see [Contributing](../../../../../docs/contributing/README.md). The source is authoritative for implementation details; historical plans are not maintained here.

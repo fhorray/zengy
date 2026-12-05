@@ -1,7 +1,3 @@
-# `audio` (`official.audio`)
+# Audio
 
-Agnostic audio playback contract (`engine.audio/1`) for `zengy`.
-
-- `AudioService`: source loading (`loadFromBytes`, `loadFromFile`), generational `AudioSourceHandle` & `AudioPlaybackHandle`, volume/pause/speed control.
-- `AudioPlayer` & `SpatialListener`: ECS components processed in `.post_update` with distance attenuation and `.once`/`.loop`/`.despawn`/`.remove_component` lifecycle modes.
-- Backends implement `AudioBackendVTable` (for example `official.audio.sdl3`).
+This is a first-party engine source directory. For supported APIs and usage, see [the public reference](../../docs/reference/audio.md). For development and validation, see [Contributing](../../docs/contributing/README.md). The source is authoritative for implementation details; historical plans are not maintained here.

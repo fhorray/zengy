@@ -1,7 +1,5 @@
-# Runtime application (`apps/runtime`)
+# Zengy runtime
 
-Manifest-driven game runtime built as the `zengy-runtime` executable (`zig build`, installed to `zig-out/bin`).
+Manifest-driven application launched by `zengy run`. Reads `game.toml` in the current directory, initializes selected capabilities, loads native packages and invokes supported script hooks. It is not the Zig compiler or a generic script-language selector.
 
-- Reads `game.toml` from the current working directory, composes the declared modules and providers, loads native plugins (`plugin_paths.zig`), tracks script hooks (`hook_tracker.zig`) and runs Lua/Python scripts.
-- `--headless` runs without a window; `--ticks <n>` bounds the number of ticks.
-- The `zengy` CLI launches this executable as a process (`zengy run`); it does not import these sources.
+See [run](../../docs/cli/run.md), [project configuration](../../docs/cli/project-configuration.md) and [building from source](../../docs/contributing/building-from-source.md).

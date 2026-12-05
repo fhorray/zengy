@@ -1,8 +1,3 @@
-# `input-haptics` (`official.input.haptics`)
+# Haptics
 
-Agnostic controller rumble & trigger haptics contract (`engine.input.haptics/1`).
-
-## Features
-
-- **`HapticService`**: `playRumble(slot, low_freq, high_freq, duration_ms)`, `playTriggerRumble(slot, left_trigger, right_trigger, duration_ms)`, `setAdaptiveTrigger(slot, side, effect)` (`off`, `feedback`, `weapon`, `vibration`), and `stop(slot)`.
-- **`HapticBackendVTable`**: Plugs in any concrete hardware backend (such as `official.input.sdl3` for PS5 DualSense / Xbox rumble) while running deterministically in headless tests.
+This is a first-party engine source directory. For supported APIs and usage, see [the public reference](../../../../docs/reference/input.md). For development and validation, see [Contributing](../../../../docs/contributing/README.md). The source is authoritative for implementation details; historical plans are not maintained here.

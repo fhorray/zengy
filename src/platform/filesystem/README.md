@@ -1,8 +1,3 @@
-# `tooling/file-watcher` (`official.tooling.file_watcher`)
+# Filesystem
 
-Optional filesystem watcher adapter (`engine.tooling.file_watcher/1`) wrapping the `lookout` library.
-
-## Features
-
-- **Hot reload support**: Watches scripts, UI markup, and asset directories for changes without adding OS watcher code to `src/core/`.
-- **Modular isolation**: Only compiled and active when explicitly registered by tooling or development builds.
+This is a first-party engine source directory. For supported APIs and usage, see [the public reference](../../../docs/reference/assets.md). For development and validation, see [Contributing](../../../docs/contributing/README.md). The source is authoritative for implementation details; historical plans are not maintained here.

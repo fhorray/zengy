@@ -1,5 +1,3 @@
-# `audio-zaudio` (`official.audio.zaudio`)
+# Zaudio
 
-`zig-gamedev/zaudio` (`miniaudio`) provider implementing `AudioBackendVTable` for `official.audio` (`engine.audio/1`).
-
-Supports decoding and playing WAV, OGG Vorbis, FLAC, and MP3 audio buffers from memory on top of `audio-core` without leaking `miniaudio` types into `src/core/`.
+This is a first-party engine source directory. For supported APIs and usage, see [the public reference](../../../../docs/reference/audio.md). For development and validation, see [Contributing](../../../../docs/contributing/README.md). The source is authoritative for implementation details; historical plans are not maintained here.

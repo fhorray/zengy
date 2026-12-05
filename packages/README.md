@@ -1,25 +1,19 @@
-# Optional integrations
+# Zengy packages
 
-`packages/` contains integrations that can be removed independently from the integrated engine in `src/`.
-The canonical application entrypoint is `@import("zengy")`; built-in engine domains are not installable packages.
-
-## Approved package roots
+See the [public package catalog](../docs/packages/official/README.md) for availability and setup. This directory contains optional integrations maintained alongside the engine; not every directory is a standalone CLI-installable package.
 
 | Public name | Source directory | Role |
 |---|---|---|
-| `physics-jolt` | [`physics/jolt`](physics/jolt/) | Optional Jolt physics provider |
-| `physics-rapier` | [`physics/rapier`](physics/rapier/) | Optional Rapier physics provider |
-| `scripting-lua` | [`scripting/lua`](scripting/lua/) | Optional Lua runtime |
-| `scripting-python` | [`scripting/python`](scripting/python/) | Optional Python subset runtime |
-| `ui-markup` | [`ui/markup`](ui/markup/) | Optional markup frontend for UI |
-| `remote` | [`remote`](remote/) | Remote development and inspection |
-
-The architecture checker rejects any other source directory under `packages/`.
+| `physics-jolt` | `physics/jolt` | Optional native solver |
+| `physics-rapier` | `physics/rapier` | Optional native solver |
+| `scripting-lua` | `scripting/lua` | Embedded runtime |
+| `scripting-python` | `scripting/python` | Embedded runtime |
+| `ui-markup` | `ui/markup` | Optional UI frontend |
+| `remote` | `remote` | Development inspection |
 
 ## Module classification
 
-This table tracks public `b.addModule` roots in `build/modules.zig`. Most applications should use `zengy`;
-the other rows are exposed for legitimate provider, native dependency, or focused test boundaries.
+This table is consumed by `tools/ci/check_architecture.py`. Keep it synchronized with the public build module declarations.
 
 | Module | Class | Catalog name |
 |---|---|---|
@@ -28,5 +22,3 @@ the other rows are exposed for legitimate provider, native dependency, or focuse
 | `physics` | sdk | |
 | `zengy` | sdk | |
 | `zengy_testing` | sdk | |
-
-Native dependencies remain isolated behind their providers. `src/core/` never depends on `packages/`.

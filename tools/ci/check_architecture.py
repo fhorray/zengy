@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lightweight architecture guard for zengy (see docs/adr/ADR-008-application-package-boundaries.md).
+"""Lightweight architecture guard for zengy (see docs/contributing/repository-structure.md).
 
 Checks, without modifying any file:
   * core (`src/core/`, `src/engine.zig`) does not import packages/apps/tools/examples through build wiring or relative paths;

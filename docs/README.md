@@ -1,66 +1,23 @@
-# Zig Modular Engine (`zengy`) Documentation
+# Zengy documentation
 
-Welcome to the `zengy` documentation. This engine is built around a **minimal headless Zig core** (`src/core/`) with zero mandatory dependencies on windowing, GPUs, UI, or scripting VMs. Every higher-level feature is an optional package composed through capabilities and services.
+Choose the path that fits your goal. You do not need to compile the engine repository to use a compatible prebuilt runtime.
 
-## Documentation Index
+| Path | Start here |
+| --- | --- |
+| Build a game | [Getting started](getting-started/README.md), then [Learn](learn/README.md) |
+| Find a command | [CLI](cli/README.md) |
+| Extend your game | [Packages](packages/README.md) |
+| Explore working examples | [Examples](examples/README.md) |
+| Look up Zig APIs | [API reference](reference/README.md) |
+| Contribute to the project | [Contributing](contributing/README.md) |
 
-- **Guides & Workflows**
-  - [Getting Started](getting-started.md) — setup, first app, and running headless/visual examples
-  - [Headless GPU Testing](headless-gpu-testing.md) — offscreen/lavapipe verification and GPU smoke checks
-  - [Benchmarks Baseline](benchmarks-baseline.md) — ECS, Scene Graph, and parallel scheduler baselines
-  - [Releasing, CI/CD & Distribution](releasing.md) — CLI scope, release archives, and platform requirements
-  - [Package Catalog](../packages/README.md) — all optional packages, including [PocketPy Python](../packages/scripting/python/README.md), [wgpu](../src/renderer/gpu/wgpu/README.md), [2D](../src/renderer/render_2d/README.md), and [3D](../src/renderer/render_3d/README.md)
-- **API Reference**
-  - [Core App, ECS, Scheduler, Commands, Events & Diagnostics](api/core-app-and-ecs.md)
-  - [Async Tasks and Parallel Queries](api/async-tasks.md)
-  - [Data Infrastructure](api/data-infrastructure.md)
-  - [Gameplay Foundation](api/gameplay-foundation.md)
-  - [Modules, Services & Runtime Reflection](api/modules-services-and-reflection.md)
-  - [C ABI Extensions & Native Plugins](api/c-abi-extensions.md)
-  - [Optional Packages, Playground & CLI](api/optional-packages.md)
-- **Architecture & Decisions**
-  - [Architecture Plan & Roadmap](architecture/zig_modular_engine_architecture_plan.md)
-  - [Agnostic Physics Roadmap](roadmap/physics.md)
-  - [External Plugins & Local Build Workflow](roadmap/external-plugins.md)
-  - [ADR-001: Minimal Core Scope](adr/ADR-001-minimal-core.md)
-  - [ADR-002: Module Contract, Lifecycle, and Scopes](adr/ADR-002-module-lifecycle.md)
-  - [ADR-003: Capability and Provider Resolution](adr/ADR-003-service-resolution.md)
-  - [ADR-004: Dual Strategy — Zig Native SDK vs Dynamic C ABI](adr/ADR-004-dual-abi.md)
-  - [ADR-005: IDs, Generations, and Ownership](adr/ADR-005-ids-and-ownership.md)
-  - [ADR-006: Scheduler, Commands, Borrows, and Thread Affinity](adr/ADR-006-scheduler-commands.md)
-  - [ADR-007: ECS Backend Facade](adr/ADR-007-ecs-facade.md)
-  - [ADR-008: Application and Package Boundaries](adr/ADR-008-application-package-boundaries.md)
+## Version and availability
 
-## Quickstart Commands
+Source baseline: `1ca549efea4f577a7674b0d8fa34eb70ef8459d5`, branch `feat/physics`, manifest version 0.3.0. Documentation is source-reviewed, not execution-certified. The minimum Zig version declared by this checkout is 0.17.1. A released binary and installed native package must target compatible SDK/ABI revisions.
 
-Requires **Zig `0.17.1`**:
+- **Current:** present in the inspected source.
+- **Provider-dependent:** a contract exists, but the chosen provider determines availability.
+- **Partial:** a subset or demonstration exists; do not infer production completeness.
+- **Proposed:** not available in this checkout. In particular `zeng`, `-t`/`--template`, and unified package operations are the intended future UX. The existing binary is `zengy`.
 
-```bash
-# Run all 76 test steps (Debug / ReleaseSafe)
-zig build test --summary all
-zig build test -Doptimize=ReleaseSafe --summary all
-
-# Headless, benchmark & integrated playground
-zig build run-headless
-zig build run-playground
-zig build run-bench -Doptimize=ReleaseFast
-
-# Diagnostic CLI
-zig build run-cli
-zig build run-cli -Dcli-cmd=packages
-zig build run-cli -Dcli-cmd=test-scenario
-
-# Visual demos
-zig build run-visual-hello
-zig build run-visual-gpu
-zig build run-visual-2d
-zig build run-visual-plume
-zig build run-visual-ui
-zig build run-visual-playground
-zig build run-visual-python
-zig build run-visual-3d -Dzengy-profile=desktop
-zig build run-visual-camera
-zig build run-visual-gamepad
-zig build run-visual-audio
-zig build run-visual-pbr
-```
+Use the Zig SDK for full engine access. Script pages document their specific supported APIs, not a promise of parity. This manual is for users and contributors; historical ADRs, internal plans and audits are not part of the public documentation tree.

@@ -1,19 +1,3 @@
-# `official.log` (`src/diagnostics/logging`)
+# Logging
 
-Configurable logging, subsystem filtering, and pluggable sinks for `zengy` (`engine.log/1`).
-
-## Features
-
-- **Subsystem & level filtering (`LogConfig`):** Set global `level` and comma-separated `filter` rules (e.g. `"wgpu=warn,picking=debug,info"`).
-- **Pluggable sinks (`LogSinkVTable`):** Built-in ANSI console output, custom sinks (file, UI console, telemetry), and a recent-record ring buffer for editor tooling and `remote` (`zengy/get_logs`).
-- **`Diagnostics` & `std.log` integration:** Automatically mirrors `App.diagnostics` entries during `.post_update` and provides `stdLogBridge` for `std.Options.logFn`.
-
-## Usage
-
-```zig
-try app.resources.insert(log.LogConfig, .{
-    .level = .info,
-    .filter = "wgpu=warn,picking=debug",
-});
-try app.registerModule(log.module());
-```
+This is a first-party engine source directory. For supported APIs and usage, see [the public reference](../../../docs/reference/diagnostics.md). For development and validation, see [Contributing](../../../docs/contributing/README.md). The source is authoritative for implementation details; historical plans are not maintained here.

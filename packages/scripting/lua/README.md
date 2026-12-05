@@ -1,9 +1,5 @@
-# `scripting-lua` (`official.script.lua`)
+# Lua runtime
 
-Optional **Lua 5.4.7** scripting runtime registered with `official.script.host` (`engine.script.host/1`).
+Lua 5.4.7 is available through the SDK and current manifest runtime. Create a `.lua` file manually and set `entry_script` in `game.toml`. The provider supplies `engine.log`, `engine.spawn_entity` and `engine.post_event`. It is not in the current CLI installable catalog, and no language-selection CLI flag is intended.
 
-## Features
-
-- **Pure C99/C11 compilation**: Compiles official Lua 5.4.7 sources natively for Linux, Windows, and macOS via Zig.
-- **Core isolation**: `src/core/` has zero references to Lua; scripts interact exclusively through `ScriptEngineBridge`.
-- **Safe error capture**: Syntax and runtime errors are caught via `lua_pcall` and returned in `ScriptResult`.
+See [official package documentation](../../../docs/packages/official/scripting-lua.md) and [package usage](../../../docs/packages/using-packages.md).

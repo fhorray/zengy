@@ -1,9 +1,3 @@
-# `scripting-host` (`official.script.host`)
+# Scripting
 
-Optional language-agnostic scripting host protocol (`engine.script.host/1`).
-
-## Features
-
-- **Multi-runtime coexistence**: Allows multiple scripting VMs (Lua, Python, or custom runtimes) to register under a unified `ScriptingHost` interface without coupling `src/core/`.
-- **Safe handle lifecycle**: `ScriptModuleHandle` carries runtime and module generations invalidated on unload.
-- **Bridge & ownership**: Scripts interact with the engine via `ScriptEngineBridge`; destroying a runtime automatically revokes its `EventBus` subscriptions.
+This is a first-party engine source directory. For supported APIs and usage, see [the public reference](../../docs/reference/scripting.md). For development and validation, see [Contributing](../../docs/contributing/README.md). The source is authoritative for implementation details; historical plans are not maintained here.
