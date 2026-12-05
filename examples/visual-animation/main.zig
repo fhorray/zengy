@@ -87,10 +87,14 @@ fn playClip(state: *DemoAnimState, idx: usize, repeat: bool) void {
     const player = state.app.world.get(pe, animation.AnimationPlayer) orelse return;
     if (state.active_clip_idx == idx and !state.manual_override) return;
 
-    player.stopAll();
     const clip_handle = state.clips[idx];
     const mode: animation.PlaybackMode = if (repeat) .looping else .once;
-    player.play(clip_handle, mode);
+    if (state.app.world.get(pe, animation.AnimationTransitions)) |trans| {
+        trans.play(player, clip_handle, mode, 0.18);
+    } else {
+        player.stopAll();
+        player.play(clip_handle, mode);
+    }
     state.active_clip_idx = idx;
     const clip_name = if (state.anim_svc.getClip(clip_handle)) |c| (c.name orelse "<unnamed>") else "<unknown>";
     std.debug.print("[visual-animation] playing clip [{d}/{d}]: {s}\n", .{ idx, state.clips.len, clip_name });
@@ -100,32 +104,32 @@ fn demoUpdateSystem(ctx: *engine.SystemContext) !void {
     const state = ctx.resources.get(DemoAnimState) orelse return;
     const dt: f32 = @floatCast(ctx.dt);
 
-    if (state.input.isKeyDown(27)) {
+    if (state.input.isKeyDown(41)) { // Esc
         state.app.quit();
         return;
     }
 
-    // Camera orbit
-    if (state.input.isKeyDown('q')) state.cam_yaw -= 1.8 * dt;
-    if (state.input.isKeyDown('e')) state.cam_yaw += 1.8 * dt;
+    // Camera orbit (Q / E)
+    if (state.input.isKeyDown(20)) state.cam_yaw -= 1.8 * dt;
+    if (state.input.isKeyDown(8)) state.cam_yaw += 1.8 * dt;
 
-    // Reset position
-    if (state.input.isKeyDown('r')) {
+    // Reset position (R)
+    if (state.input.isKeyDown(21)) {
         state.pos = .{ 0, 0, 0 };
         state.yaw = 0.0;
         state.manual_override = false;
     }
 
-    // Toggle crouch
-    const c_down = state.input.isKeyDown('c');
+    // Toggle crouch (C)
+    const c_down = state.input.isKeyDown(6);
     if (c_down and !state.prev_c) {
         state.crouching = !state.crouching;
         state.manual_override = false;
     }
     state.prev_c = c_down;
 
-    // Toggle pause
-    const p_down = state.input.isKeyDown('p');
+    // Toggle pause (P)
+    const p_down = state.input.isKeyDown(19);
     if (p_down and !state.prev_p) {
         state.paused = !state.paused;
         if (state.player_entity) |pe| {
@@ -140,8 +144,8 @@ fn demoUpdateSystem(ctx: *engine.SystemContext) !void {
     state.prev_p = p_down;
 
     // Cycle clips with [ and ]
-    const bl_down = state.input.isKeyDown('[');
-    const br_down = state.input.isKeyDown(']');
+    const bl_down = state.input.isKeyDown(47);
+    const br_down = state.input.isKeyDown(48);
     if (bl_down and !state.prev_bracket_l and state.clips.len > 0) {
         state.manual_override = true;
         const next_idx = if (state.active_clip_idx == 0) state.clips.len - 1 else state.active_clip_idx - 1;
@@ -156,7 +160,7 @@ fn demoUpdateSystem(ctx: *engine.SystemContext) !void {
     state.prev_bracket_r = br_down;
 
     // Space: dance / action
-    const space_down = state.input.isKeyDown(' ');
+    const space_down = state.input.isKeyDown(44);
     if (space_down and !state.prev_space and state.clips.len > 0) {
         if (findFirstClip(state.anim_svc, state.clips, &.{ "Dance_Loop", "Jump_Start", "Attack_01" })) |idx| {
             state.manual_override = true;
@@ -165,16 +169,16 @@ fn demoUpdateSystem(ctx: *engine.SystemContext) !void {
     }
     state.prev_space = space_down;
 
-    // Movement input
+    // Movement input (WASD + Arrows)
     var move_x: f32 = 0.0;
     var move_z: f32 = 0.0;
-    if (state.input.isKeyDown('w')) move_z -= 1.0;
-    if (state.input.isKeyDown('s')) move_z += 1.0;
-    if (state.input.isKeyDown('a')) move_x -= 1.0;
-    if (state.input.isKeyDown('d')) move_x += 1.0;
+    if (state.input.isKeyDown(26) or state.input.isKeyDown(82)) move_z -= 1.0; // W / Up
+    if (state.input.isKeyDown(22) or state.input.isKeyDown(81)) move_z += 1.0; // S / Down
+    if (state.input.isKeyDown(4) or state.input.isKeyDown(80)) move_x -= 1.0; // A / Left
+    if (state.input.isKeyDown(7) or state.input.isKeyDown(79)) move_x += 1.0; // D / Right
 
     const moving = (move_x != 0.0 or move_z != 0.0);
-    const sprinting = state.input.isKeyDown(16);
+    const sprinting = state.input.isKeyDown(225) or state.input.isKeyDown(229); // LShift / RShift
 
     if (moving) {
         state.manual_override = false;
@@ -214,8 +218,10 @@ fn demoUpdateSystem(ctx: *engine.SystemContext) !void {
     }
 
     // Apply character root transform
-    if (ctx.world.get(state.char_root, render_3d.Transform3D)) |tr| {
-        tr.position = state.pos;
+    if (ctx.world.get(state.char_root, scene.incremental.LocalTransform3D)) |tr| {
+        tr.translation = state.pos;
+        const half_yaw = state.yaw * 0.5;
+        tr.rotation = .{ 0, @sin(half_yaw), 0, @cos(half_yaw) };
     }
 
     // Update third-person camera
@@ -356,6 +362,10 @@ pub fn main(init: std.process.Init) !void {
     });
 
     std.debug.print("[visual-animation] loaded '{s}' with {d} animation clips\n", .{ glb_path, scene_instance.clips.len });
+
+    if (scene_instance.player_entity) |pe| {
+        try app.world.set(pe, animation.AnimationTransitions, .{});
+    }
 
     const px = window_sdl3.pixelSize(&app);
     const px_w: u32 = if (px) |p| p.width else 1280;

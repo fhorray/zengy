@@ -193,9 +193,13 @@ pub const Gpu = struct {
     pbr_skinned_opaque: gpu.RenderPipelineHandle = undefined,
     pbr_skinned_double_sided: gpu.RenderPipelineHandle = undefined,
     pbr_skinned_blend: gpu.RenderPipelineHandle = undefined,
+    pbr_skinned_reuse: gpu.RenderPipelineHandle = undefined,
+    pbr_skinned_reuse_double_sided: gpu.RenderPipelineHandle = undefined,
     pbr_skinned_opaque_no_motion: gpu.RenderPipelineHandle = undefined,
     pbr_skinned_double_sided_no_motion: gpu.RenderPipelineHandle = undefined,
     pbr_skinned_blend_no_motion: gpu.RenderPipelineHandle = undefined,
+    pbr_skinned_reuse_no_motion: gpu.RenderPipelineHandle = undefined,
+    pbr_skinned_reuse_double_sided_no_motion: gpu.RenderPipelineHandle = undefined,
 
     // Pipelines: depth-only.
     shadow_opaque: gpu.RenderPipelineHandle = undefined,
@@ -512,9 +516,13 @@ pub const Gpu = struct {
         self.pbr_skinned_opaque = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, false, false, false, false, true);
         self.pbr_skinned_double_sided = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, true, false, false, false, true);
         self.pbr_skinned_blend = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, true, true, false, false, true);
+        self.pbr_skinned_reuse = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, false, false, true, false, true);
+        self.pbr_skinned_reuse_double_sided = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, true, false, true, false, true);
         self.pbr_skinned_opaque_no_motion = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, false, false, false, false, false);
         self.pbr_skinned_double_sided_no_motion = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, true, false, false, false, false);
         self.pbr_skinned_blend_no_motion = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, true, true, false, false, false);
+        self.pbr_skinned_reuse_no_motion = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, false, false, true, false, false);
+        self.pbr_skinned_reuse_double_sided_no_motion = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, true, false, true, false, false);
 
         // --- depth-only pipelines
         const shadow_pl = try self.newPipelineLayout(&.{ self.l_empty, self.l_vs_shadow });

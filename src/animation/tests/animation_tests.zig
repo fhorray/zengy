@@ -273,3 +273,39 @@ test "AnimationTransitions preserves interrupted weights and AnimationGraph eval
     try std.testing.expect(!s_masked.has_translation);
     _ = pe;
 }
+
+test "AnimationTransitions A -> B -> A preserves weight without snapping" {
+    var pl = animation.AnimationPlayer{};
+    var tr = animation.AnimationTransitions{};
+    tr.play(&pl, 1, .looping, 0.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), pl.get(1).?.weight, 1e-4);
+
+    // A -> B (50% through)
+    tr.play(&pl, 2, .looping, 1.0);
+    tr.update(&pl, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), pl.get(1).?.weight, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), pl.get(2).?.weight, 1e-4);
+
+    // Interrupt back to A while A is still at 0.5: weight must NOT snap to 0.001
+    tr.play(&pl, 1, .looping, 1.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), pl.get(1).?.weight, 1e-4);
+    tr.update(&pl, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), pl.get(1).?.weight, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), pl.get(2).?.weight, 1e-4);
+}
+
+test "AnimationGraph cycle protection terminates cleanly" {
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    try app.registerModule(animation.module());
+    try app.initialize();
+
+    const svc = app.resources.get(animation.AnimationService).?;
+    var graph = animation.AnimationGraph{};
+    const n0 = try graph.addNode(.{ .blend = .{ .a = 0, .b = 0, .weight = 0.5 } });
+    const s = animation.evaluateGraphNode(&graph, svc, null, n0, 1, 0);
+    try std.testing.expect(!s.has_translation);
+    try std.testing.expect(!s.has_rotation);
+    try std.testing.expect(!s.has_scale);
+}

@@ -108,12 +108,22 @@ pub const AnimationTransitions = struct {
     main_clip: ?u64 = null,
     fade_duration_s: f32 = 0.0,
     fade_elapsed_s: f32 = 0.0,
+    start_clips: [AnimationPlayer.MAX_ACTIVE]u64 = @splat(0),
     start_weights: [AnimationPlayer.MAX_ACTIVE]f32 = @splat(0.0),
+    start_count: usize = 0,
+
+    fn findStartWeight(self: *const AnimationTransitions, clip_id: u64) f32 {
+        for (self.start_clips[0..self.start_count], 0..) |cid, i| {
+            if (cid == clip_id) return self.start_weights[i];
+        }
+        return 0.0;
+    }
 
     /// Starts playing `clip_id` with a linear crossfade over `fade_duration_s`,
-    /// preserving the current weights of any already-fading clips.
+    /// preserving the current weights of any already-active clips (including `clip_id` itself).
     pub fn play(self: *AnimationTransitions, player: *AnimationPlayer, clip_id: u64, mode: PlaybackMode, fade_duration_s: f32) void {
         if (self.main_clip != null and self.main_clip.? == clip_id) return;
+        const was_active = player.get(clip_id) != null;
         self.main_clip = clip_id;
         self.fade_duration_s = if (std.math.isFinite(fade_duration_s)) @max(fade_duration_s, 0.0) else 0.0;
         self.fade_elapsed_s = 0.0;
@@ -122,10 +132,13 @@ pub const AnimationTransitions = struct {
             for (player.active[0..player.active_count]) |*a| {
                 a.weight = if (a.clip_id == clip_id) 1.0 else 0.0;
             }
+            self.start_count = 0;
             self.pruneZeroWeight(player);
         } else {
+            self.start_count = player.active_count;
             for (player.active[0..player.active_count], 0..) |*a, i| {
-                if (a.clip_id == clip_id) {
+                self.start_clips[i] = a.clip_id;
+                if (a.clip_id == clip_id and !was_active) {
                     a.weight = 0.001;
                     self.start_weights[i] = 0.0;
                 } else {
@@ -141,15 +154,17 @@ pub const AnimationTransitions = struct {
         const main_id = self.main_clip orelse return;
         self.fade_elapsed_s = @min(self.fade_elapsed_s + dt, self.fade_duration_s);
         const alpha = self.fade_elapsed_s / self.fade_duration_s;
-        for (player.active[0..player.active_count], 0..) |*a, i| {
+        for (player.active[0..player.active_count]) |*a| {
+            const w0 = self.findStartWeight(a.clip_id);
             if (a.clip_id == main_id) {
-                a.weight = alpha;
+                a.weight = w0 + (1.0 - w0) * alpha;
             } else {
-                a.weight = self.start_weights[i] * (1.0 - alpha);
+                a.weight = w0 * (1.0 - alpha);
             }
         }
         if (alpha >= 1.0) {
             self.fade_duration_s = 0.0;
+            self.start_count = 0;
             self.pruneZeroWeight(player);
         }
     }

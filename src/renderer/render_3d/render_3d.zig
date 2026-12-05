@@ -12,7 +12,7 @@ const engine = @import("engine");
 const camera = @import("camera");
 const scene = @import("scene");
 const assets = @import("assets");
-const animation = @import("animation");
+pub const animation = @import("animation");
 pub const math3d = @import("math3d.zig");
 pub const brdf_math = @import("brdf_math.zig");
 pub const gltf = @import("gltf.zig");
@@ -916,11 +916,15 @@ pub fn spawnGltfScene(
                         scene.incremental.identity4;
                 }
                 var sm = try scene.skin.SkinnedMesh.init(allocator, joint_ents, ibms);
-                errdefer sm.deinit();
+                var sm_owned = true;
+                errdefer if (sm_owned) sm.deinit();
                 var jm = try scene.skin.JointMatrices.init(allocator, gskin.joints.len);
-                errdefer jm.deinit();
+                var jm_owned = true;
+                errdefer if (jm_owned) jm.deinit();
                 try world.set(parent_ent, scene.skin.SkinnedMesh, sm);
+                sm_owned = false;
                 try world.set(parent_ent, scene.skin.JointMatrices, jm);
+                jm_owned = false;
             }
         }
 
@@ -930,7 +934,12 @@ pub fn spawnGltfScene(
                 for (gmesh.primitives, 0..) |prim, pi| {
                     const mesh_label = std.fmt.bufPrint(&label_buf, "Mesh{d}/Primitive{d}", .{ mi, pi }) catch continue;
                     const mesh_sub = svc.getSubAsset(scene_handle, mesh_label) orelse continue;
-                    const mesh_id = bridge.getMeshId(mesh_sub) orelse try bridge.registerMesh(svc, mesh_sub);
+                    var skin_label_buf: [64]u8 = undefined;
+                    const skin_sub = if (std.fmt.bufPrint(&skin_label_buf, "Mesh{d}/Primitive{d}/Skin", .{ mi, pi })) |sl|
+                        svc.getSubAsset(scene_handle, sl)
+                    else |_|
+                        null;
+                    const mesh_id = bridge.getMeshId(mesh_sub) orelse try bridge.registerMeshWithSkin(svc, mesh_sub, skin_sub);
 
                     var mat_h: ?pbr.MaterialHandle = null;
                     if (prim.material_index) |mat_i| {
@@ -966,6 +975,7 @@ pub fn spawnGltfScene(
             }
         }
     }
+    try scene.graph.rebuildLinks(world);
 
     var root_entity: ?engine.EntityHandle = null;
     for (scene_root.nodes) |r_idx| {
@@ -1084,10 +1094,14 @@ pub fn spawnGltfScene(
                         }
                     }
 
+                    try clips_list.ensureUnusedCapacity(allocator, 1);
                     const cid = try anim_svc.registerClip(clip);
                     clip_owned = false;
-                    try clips_list.append(allocator, cid);
+                    clips_list.appendAssumeCapacity(cid);
                 }
+                errdefer for (clips_list.items) |cid| {
+                    _ = anim_svc.removeClip(cid);
+                };
                 if (clips_list.items.len > 0) {
                     const cached = try bridge.allocator.dupe(u64, clips_list.items);
                     errdefer bridge.allocator.free(cached);

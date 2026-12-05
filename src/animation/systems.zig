@@ -73,9 +73,9 @@ fn advanceClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock, dt
         }
 
         for (player.active[0..player.active_count]) |*act| {
-            if (act.paused or act.completed or !std.math.isFinite(act.speed) or act.speed == 0.0) continue;
             if (!std.math.isFinite(act.weight)) act.weight = 0.0;
             if (!std.math.isFinite(act.seek_time)) act.seek_time = 0.0;
+            if (act.paused or act.completed or !std.math.isFinite(act.speed) or act.speed == 0.0) continue;
             const c = svc.getClip(act.clip_id) orelse continue;
             if (!std.math.isFinite(c.duration_s) or c.duration_s <= 0.0) {
                 if (act.mode == .once) act.completed = true;
@@ -101,8 +101,8 @@ fn advanceClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock, dt
                     if (act.speed > 0.0 and next_t >= c.duration_s) {
                         try emitCrossedEvents(ctx, row.entity, act.clip_id, c, prev_t, c.duration_s, act.weight);
                         const total_loops_f = @floor(next_t / c.duration_s);
-                        const full_loops: usize = if (total_loops_f > 1.0)
-                            @min(@as(usize, @intFromFloat(total_loops_f - 1.0)), 16)
+                        const full_loops: usize = if (std.math.isFinite(total_loops_f) and total_loops_f > 1.0)
+                            @intFromFloat(@min(@max(total_loops_f - 1.0, 0.0), 16.0))
                         else
                             0;
                         if (c.events.items.len > 0) {
@@ -115,7 +115,10 @@ fn advanceClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock, dt
                     } else if (act.speed < 0.0 and next_t < 0.0) {
                         try emitCrossedEvents(ctx, row.entity, act.clip_id, c, prev_t, 0.0, act.weight);
                         const full_loops_f = @floor((-next_t) / c.duration_s);
-                        const full_loops: usize = @min(@as(usize, @intFromFloat(full_loops_f)), 16);
+                        const full_loops: usize = if (std.math.isFinite(full_loops_f))
+                            @intFromFloat(@min(@max(full_loops_f, 0.0), 16.0))
+                        else
+                            0;
                         if (c.events.items.len > 0) {
                             for (0..full_loops) |_| {
                                 try emitCrossedEvents(ctx, row.entity, act.clip_id, c, c.duration_s, 0.0, act.weight);
@@ -123,7 +126,9 @@ fn advanceClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock, dt
                         }
                         next_t = @mod(next_t, c.duration_s);
                         if (next_t < 0.0) next_t += c.duration_s;
-                        try emitCrossedEvents(ctx, row.entity, act.clip_id, c, c.duration_s, next_t, act.weight);
+                        if (next_t > 0.0) {
+                            try emitCrossedEvents(ctx, row.entity, act.clip_id, c, c.duration_s, next_t, act.weight);
+                        }
                     } else {
                         try emitCrossedEvents(ctx, row.entity, act.clip_id, c, prev_t, next_t, act.weight);
                     }
@@ -187,27 +192,47 @@ pub fn evaluateGraphNode(
     target: clip_mod.TargetId,
     depth: usize,
 ) clip_mod.TargetSample {
+    return evalGraphNodeImpl(graph, svc, player_opt, node_idx, target, depth, 0);
+}
+
+fn evalGraphNodeImpl(
+    graph: *const player_mod.AnimationGraph,
+    svc: *const AnimationService,
+    player_opt: ?*const player_mod.AnimationPlayer,
+    node_idx: usize,
+    target: clip_mod.TargetId,
+    depth: usize,
+    visited_mask: u32,
+) clip_mod.TargetSample {
     if (node_idx >= graph.node_count or depth >= player_mod.AnimationGraph.MAX_NODES) return .{};
+    const bit: u32 = @as(u32, 1) << @intCast(node_idx);
+    if ((visited_mask & bit) != 0) return .{};
+    const next_mask = visited_mask | bit;
     switch (graph.nodes[node_idx]) {
         .clip => |cn| {
+            if (!std.math.isFinite(cn.weight) or cn.weight <= 0.0) return .{};
             if (cn.mask) |*m| {
                 if (!m.allows(target)) return .{};
             }
             const c = svc.getClip(cn.clip_id) orelse return .{};
             var t: f32 = 0.0;
             if (player_opt) |pl| {
+                var found = false;
                 for (pl.active[0..pl.active_count]) |act| {
                     if (act.clip_id == cn.clip_id) {
+                        if (!std.math.isFinite(act.weight) or act.weight <= 0.0) return .{};
                         t = act.seek_time;
+                        found = true;
                         break;
                     }
                 }
+                if (!found) return .{};
             }
             return c.sampleTarget(target, t);
         },
         .blend => |bn| {
-            const sa = evaluateGraphNode(graph, svc, player_opt, bn.a, target, depth + 1);
-            const sb = evaluateGraphNode(graph, svc, player_opt, bn.b, target, depth + 1);
+            const sa = evalGraphNodeImpl(graph, svc, player_opt, bn.a, target, depth + 1, next_mask);
+            const sb = evalGraphNodeImpl(graph, svc, player_opt, bn.b, target, depth + 1, next_mask);
             const w = std.math.clamp(bn.weight, 0.0, 1.0);
             var out = sa;
             if (sa.has_translation and sb.has_translation) {
@@ -239,8 +264,8 @@ pub fn evaluateGraphNode(
             return out;
         },
         .add => |an| {
-            var base = evaluateGraphNode(graph, svc, player_opt, an.base, target, depth + 1);
-            const add_s = evaluateGraphNode(graph, svc, player_opt, an.additive, target, depth + 1);
+            var base = evalGraphNodeImpl(graph, svc, player_opt, an.base, target, depth + 1, next_mask);
+            const add_s = evalGraphNodeImpl(graph, svc, player_opt, an.additive, target, depth + 1, next_mask);
             const w = an.weight;
             if (add_s.has_translation and base.has_translation) {
                 base.translation = .{
@@ -278,6 +303,8 @@ fn applyClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock) !voi
         const player = ctx.world.getConst(target.player, player_mod.AnimationPlayer) orelse continue;
         if (player.clock != clock) continue;
 
+        if (player.active_count == 0) continue;
+
         if (ctx.world.getConst(target.player, player_mod.AnimationGraph)) |graph| {
             if (graph.node_count > 0) {
                 const s = evaluateGraphNode(graph, svc, player, graph.node_count - 1, target.id, 0);
@@ -288,7 +315,6 @@ fn applyClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock) !voi
                 continue;
             }
         }
-        if (player.active_count == 0) continue;
 
         var sum_t = [3]f32{ 0, 0, 0 };
         var w_t: f32 = 0.0;

@@ -53,14 +53,14 @@ fn buildModule(raw_app: *anyopaque) !void {
         .before_sets = &.{systems.SetApply.name},
         .stage = .update,
         .reads = engine.access.resources(.{systems.AnimationService}),
-        .writes = engine.access.components(.{player.AnimationPlayer}),
+        .writes = engine.access.components(.{ player.AnimationPlayer, player.AnimationTransitions }),
         .run = systems.animationAdvanceFrameSystem,
     });
     try app.addSystem(.{
         .name = "animation.apply_frame",
         .sets = &.{systems.SetApply.name},
         .stage = .update,
-        .reads = accessPair(.{ player.AnimationTarget, player.AnimationPlayer }, .{systems.AnimationService}),
+        .reads = accessPair(.{ player.AnimationTarget, player.AnimationPlayer, player.AnimationGraph }, .{systems.AnimationService}),
         .writes = engine.access.components(.{LocalTransform3D}),
         .run = systems.animationApplyFrameSystem,
     });
@@ -68,14 +68,14 @@ fn buildModule(raw_app: *anyopaque) !void {
         .name = "animation.advance_fixed",
         .stage = .fixed_update,
         .reads = engine.access.resources(.{systems.AnimationService}),
-        .writes = engine.access.components(.{player.AnimationPlayer}),
+        .writes = engine.access.components(.{ player.AnimationPlayer, player.AnimationTransitions }),
         .run = systems.animationAdvanceFixedSystem,
     });
     try app.addSystem(.{
         .name = "animation.apply_fixed",
         .stage = .fixed_update,
         .after = &.{"animation.advance_fixed"},
-        .reads = accessPair(.{ player.AnimationTarget, player.AnimationPlayer }, .{systems.AnimationService}),
+        .reads = accessPair(.{ player.AnimationTarget, player.AnimationPlayer, player.AnimationGraph }, .{systems.AnimationService}),
         .writes = engine.access.components(.{LocalTransform3D}),
         .run = systems.animationApplyFixedSystem,
     });

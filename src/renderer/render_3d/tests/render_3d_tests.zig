@@ -2696,3 +2696,61 @@ test "P1 (audit 9): texture_versions tracks sRGB and linear variants independent
     try std.testing.expectEqual(@as(?u32, 2), bridge.texture_versions.get(.{ .asset = tex_sub, .color_space = .linear }));
     try std.testing.expect(bridge.getGpuTextureHandle(std_mat.normal_tex).? != gpu_lin_1);
 }
+
+test "debug UAL1_Standard Idle_Loop joint matrices" {
+    const glb_bytes = std.Io.Dir.cwd().readFileAlloc(std.testing.io, "examples/visual-animation/assets/UAL1_Standard.glb", std.testing.allocator, .limited(64 * 1024 * 1024)) catch return;
+    defer std.testing.allocator.free(glb_bytes);
+
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(@import("window").module());
+    try app.registerModule(@import("graphics").module());
+    try app.registerModule(assets.module());
+    try app.registerModule(scene.module());
+    try app.registerModule(camera.module());
+    try app.registerModule(render_3d.animation.module());
+    try app.registerModule(render_3d.module());
+    try app.initialize();
+
+    const asset_svc = app.resources.get(assets.AssetService).?;
+    const anim_svc = app.resources.get(render_3d.animation.AnimationService).?;
+    var mem_src = assets.MemoryAssetSource.init(std.testing.allocator);
+    defer mem_src.deinit();
+    try asset_svc.registerSource(mem_src.descriptor("dbg.mem", "memory", 1000, 0));
+    try mem_src.put("u.glb", glb_bytes);
+
+    const sc_h = try asset_svc.load(render_3d.gltf.GltfScene, "memory://u.glb");
+    var bridge = render_3d.GltfRuntimeBridge.init(std.testing.allocator);
+    defer bridge.deinit();
+    var inst = try render_3d.spawnGltfScene(std.testing.allocator, &app.world, asset_svc, &bridge, sc_h.raw, .{
+        .animations = true,
+        .animation_service = anim_svc,
+    });
+    defer inst.deinit(&app.world, null);
+
+    if (inst.player_entity) |pe| {
+        if (app.world.get(pe, render_3d.animation.AnimationPlayer)) |pl| {
+            pl.play(inst.clips[9], .looping);
+        }
+    }
+    try app.tick(0.016);
+
+    for (inst.entities) |ent| {
+        if (app.world.getConst(ent, scene.skin.SkinnedMesh)) |sm| {
+            const jm = app.world.getConst(ent, scene.skin.JointMatrices).?;
+            const j6 = sm.joints[6];
+            const j6_gt = app.world.getConst(j6, scene.incremental.GlobalTransform3D).?.m;
+            const j6_lt = app.world.getConst(j6, scene.incremental.LocalTransform3D).?;
+            const j6_p = app.world.getConst(j6, scene.Parent);
+            std.debug.print("Head j6_gt trans=({d:.3},{d:.3},{d:.3}) lt_trans=({d:.3},{d:.3},{d:.3}) has_parent={} jm6=({d:.3},{d:.3},{d:.3})\n", .{
+                j6_gt[12], j6_gt[13], j6_gt[14],
+                j6_lt.translation[0], j6_lt.translation[1], j6_lt.translation[2],
+                j6_p != null,
+                jm.matrices[6][12], jm.matrices[6][13], jm.matrices[6][14],
+            });
+            const j5 = sm.joints[5];
+            const j5_gt = app.world.getConst(j5, scene.incremental.GlobalTransform3D).?.m;
+            std.debug.print("Neck j5_gt trans=({d:.3},{d:.3},{d:.3})\n", .{ j5_gt[12], j5_gt[13], j5_gt[14] });
+        }
+    }
+}
