@@ -37,20 +37,33 @@ fn main(
     @location(4) in_weights: vec4<f32>,
 ) -> VertexOutput {
     let base = global.skin_info.x;
-    let w_sum = in_weights.x + in_weights.y + in_weights.z + in_weights.w;
+    let count = global.skin_info.y;
+    var w = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    if (count > 0u) {
+        if (in_joints.x < count) { w.x = in_weights.x; }
+        if (in_joints.y < count) { w.y = in_weights.y; }
+        if (in_joints.z < count) { w.z = in_weights.z; }
+        if (in_joints.w < count) { w.w = in_weights.w; }
+    }
+    let w_sum = w.x + w.y + w.z + w.w;
     var skin_mat = mat4x4<f32>(
         vec4<f32>(1.0, 0.0, 0.0, 0.0),
         vec4<f32>(0.0, 1.0, 0.0, 0.0),
         vec4<f32>(0.0, 0.0, 1.0, 0.0),
         vec4<f32>(0.0, 0.0, 0.0, 1.0),
     );
-    if (w_sum > 1e-5 && global.skin_info.y > 0u) {
+    if (w_sum > 1e-5 && count > 0u) {
         let inv_w = 1.0 / w_sum;
-        skin_mat =
-            joint_matrices[base + in_joints.x] * (in_weights.x * inv_w) +
-            joint_matrices[base + in_joints.y] * (in_weights.y * inv_w) +
-            joint_matrices[base + in_joints.z] * (in_weights.z * inv_w) +
-            joint_matrices[base + in_joints.w] * (in_weights.w * inv_w);
+        skin_mat = mat4x4<f32>(
+            vec4<f32>(0.0, 0.0, 0.0, 0.0),
+            vec4<f32>(0.0, 0.0, 0.0, 0.0),
+            vec4<f32>(0.0, 0.0, 0.0, 0.0),
+            vec4<f32>(0.0, 0.0, 0.0, 0.0),
+        );
+        if (w.x > 0.0) { skin_mat += joint_matrices[base + in_joints.x] * (w.x * inv_w); }
+        if (w.y > 0.0) { skin_mat += joint_matrices[base + in_joints.y] * (w.y * inv_w); }
+        if (w.z > 0.0) { skin_mat += joint_matrices[base + in_joints.z] * (w.z * inv_w); }
+        if (w.w > 0.0) { skin_mat += joint_matrices[base + in_joints.w] * (w.w * inv_w); }
     }
 
     let local_pos = skin_mat * vec4<f32>(in_pos, 1.0);

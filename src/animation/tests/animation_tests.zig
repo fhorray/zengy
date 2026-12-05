@@ -126,9 +126,9 @@ test "SkinnedMesh and JointMatrices compute palette from animated joint hierarch
     try app.world.set(mesh_ent, scene.incremental.GlobalTransform3D, .{});
     try app.world.set(mesh_ent, scene.Parent, .{ .entity = root });
     var sm = try scene.skin.SkinnedMesh.init(std.testing.allocator, &.{joint}, &.{scene.incremental.identity4});
-    defer sm.deinit();
+    errdefer sm.deinit();
     var jm = try scene.skin.JointMatrices.init(std.testing.allocator, 1);
-    defer jm.deinit();
+    errdefer jm.deinit();
     try app.world.set(mesh_ent, scene.skin.SkinnedMesh, sm);
     try app.world.set(mesh_ent, scene.skin.JointMatrices, jm);
 
@@ -136,4 +136,140 @@ test "SkinnedMesh and JointMatrices compute palette from animated joint hierarch
     const out_jm = app.world.getConst(mesh_ent, scene.skin.JointMatrices).?;
     // At t = 0.5, joint translation.y = 2.0 -> palette[0] translation.y = 2.0 (m[13]).
     try std.testing.expectApproxEqAbs(@as(f32, 2.0), out_jm.matrices[0][13], 1e-4);
+}
+
+test "SkinnedMesh and JointMatrices hooks free allocations on remove, replace, and despawn" {
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    try app.initialize();
+
+    const j = try app.world.spawn();
+    const e1 = try app.world.spawn();
+    const sm1 = try scene.skin.SkinnedMesh.init(std.testing.allocator, &.{j}, &.{scene.incremental.identity4});
+    const jm1 = try scene.skin.JointMatrices.init(std.testing.allocator, 1);
+    try app.world.set(e1, scene.skin.SkinnedMesh, sm1);
+    try app.world.set(e1, scene.skin.JointMatrices, jm1);
+
+    // Replace triggers on_replace hook
+    const sm2 = try scene.skin.SkinnedMesh.init(std.testing.allocator, &.{j}, &.{scene.incremental.identity4});
+    try app.world.set(e1, scene.skin.SkinnedMesh, sm2);
+
+    // Remove triggers on_remove hook
+    try std.testing.expect(try app.world.remove(e1, scene.skin.SkinnedMesh));
+    // Despawn triggers on_remove for remaining JointMatrices
+    try std.testing.expect(try app.world.despawn(e1));
+}
+
+test "AnimationClip appendTrack is transactional under FailingAllocator" {
+    var fail_alloc = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 2 });
+    var clip = try animation.AnimationClip.init(fail_alloc.allocator(), 1.0, "fail_test");
+    defer clip.deinit();
+    const tid = animation.targetIdFromPath(&.{ "Root", "Bone" });
+    const res = clip.addVec3Track(tid, .translation, &.{ 0.0, 1.0 }, &.{ .{ 0, 0, 0 }, .{ 1, 0, 0 } }, .linear);
+    try std.testing.expectError(error.OutOfMemory, res);
+}
+
+test "AnimationPlayer play is idempotent, start resets, and infinite/reverse multi-loop is safe" {
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    try app.registerModule(animation.module());
+    try app.initialize();
+
+    const svc = app.resources.get(animation.AnimationService).?;
+    var clip = try animation.AnimationClip.init(std.testing.allocator, 1.0, "loop_clip");
+    try clip.addEvent(.{ .time_s = 0.5, .name = "mid", .payload = "ok" });
+    const cid = try svc.registerClip(clip);
+
+    const Counter = struct {
+        var count: usize = 0;
+        var saw_payload: bool = false;
+        fn onEv(_: ?*anyopaque, env: engine.events.EventEnvelope) void {
+            count += 1;
+            if (std.mem.eql(u8, env.payload, "ok")) saw_payload = true;
+        }
+    };
+    Counter.count = 0;
+    Counter.saw_payload = false;
+    _ = try app.events.subscribe(9998, "mid", Counter.onEv, null);
+
+    const pe = try app.world.spawn();
+    var p = animation.AnimationPlayer{};
+    p.play(cid, .looping);
+    try app.world.set(pe, animation.AnimationPlayer, p);
+
+    try app.tick(0.3);
+    // Idempotent play must not reset seek_time
+    app.world.get(pe, animation.AnimationPlayer).?.play(cid, .looping);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.3), app.world.get(pe, animation.AnimationPlayer).?.get(cid).?.seek_time, 1e-4);
+
+    // Reverse playback across 2 loops (-2.0s)
+    app.world.get(pe, animation.AnimationPlayer).?.get(cid).?.speed = -1.0;
+    try app.tick(2.0);
+    try std.testing.expect(Counter.count >= 2);
+    try std.testing.expect(Counter.saw_payload);
+
+    // Infinite speed must not hang
+    app.world.get(pe, animation.AnimationPlayer).?.get(cid).?.speed = std.math.inf(f32);
+    try app.tick(0.1);
+
+    // Explicit start resets seek_time
+    app.world.get(pe, animation.AnimationPlayer).?.start(cid, .looping);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), app.world.get(pe, animation.AnimationPlayer).?.get(cid).?.seek_time, 1e-4);
+}
+
+test "AnimationTransitions preserves interrupted weights and AnimationGraph evaluates mask/blend/add" {
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    try app.registerModule(animation.module());
+    try app.initialize();
+
+    const svc = app.resources.get(animation.AnimationService).?;
+    const tid = animation.targetIdFromPath(&.{ "Root", "Arm" });
+    const other_tid = animation.targetIdFromPath(&.{ "Root", "Leg" });
+
+    var c1 = try animation.AnimationClip.init(std.testing.allocator, 1.0, "c1");
+    try c1.addVec3Track(tid, .translation, &.{ 0.0, 1.0 }, &.{ .{ 10, 0, 0 }, .{ 10, 0, 0 } }, .step);
+    const id1 = try svc.registerClip(c1);
+
+    var c2 = try animation.AnimationClip.init(std.testing.allocator, 1.0, "c2");
+    try c2.addVec3Track(tid, .translation, &.{ 0.0, 1.0 }, &.{ .{ 0, 10, 0 }, .{ 0, 10, 0 } }, .step);
+    const id2 = try svc.registerClip(c2);
+
+    var c3 = try animation.AnimationClip.init(std.testing.allocator, 1.0, "c3");
+    try c3.addVec3Track(tid, .translation, &.{ 0.0, 1.0 }, &.{ .{ 0, 0, 10 }, .{ 0, 0, 10 } }, .step);
+    const id3 = try svc.registerClip(c3);
+
+    const pe = try app.world.spawn();
+    var pl = animation.AnimationPlayer{};
+    var tr = animation.AnimationTransitions{};
+    tr.play(&pl, id1, .looping, 0.0);
+    tr.play(&pl, id2, .looping, 1.0);
+    tr.update(&pl, 0.2); // id1 = 0.8, id2 = 0.2
+    tr.play(&pl, id3, .looping, 1.0);
+    tr.update(&pl, 0.1); // id1 = 0.72, id2 = 0.18, id3 = 0.1
+    try std.testing.expectApproxEqAbs(@as(f32, 0.72), pl.get(id1).?.weight, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.18), pl.get(id2).?.weight, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.10), pl.get(id3).?.weight, 1e-4);
+
+    // Graph with mask + blend + add
+    var mask = animation.AnimationMask{};
+    mask.add(tid);
+    var graph = animation.AnimationGraph{};
+    const n1 = try graph.addNode(.{ .clip = .{ .clip_id = id1, .mask = mask } });
+    const n2 = try graph.addNode(.{ .clip = .{ .clip_id = id2, .mask = mask } });
+    const nb = try graph.addNode(.{ .blend = .{ .a = n1, .b = n2, .weight = 0.5 } });
+    const n3 = try graph.addNode(.{ .clip = .{ .clip_id = id3, .mask = mask } });
+    const na = try graph.addNode(.{ .add = .{ .base = nb, .additive = n3, .weight = 0.5 } });
+
+    const s = animation.evaluateGraphNode(&graph, svc, &pl, na, tid, 0);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), s.translation[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), s.translation[1], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), s.translation[2], 1e-4);
+
+    const s_masked = animation.evaluateGraphNode(&graph, svc, &pl, na, other_tid, 0);
+    try std.testing.expect(!s_masked.has_translation);
+    _ = pe;
 }

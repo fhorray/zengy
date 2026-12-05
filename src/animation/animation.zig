@@ -27,8 +27,13 @@ pub const AnimationClock = player.AnimationClock;
 pub const ActiveAnimation = player.ActiveAnimation;
 pub const AnimationPlayer = player.AnimationPlayer;
 pub const AnimationTarget = player.AnimationTarget;
+pub const AnimationTransitions = player.AnimationTransitions;
+pub const AnimationMask = player.AnimationMask;
+pub const AnimationGraphNode = player.AnimationGraphNode;
+pub const AnimationGraph = player.AnimationGraph;
 
 pub const AnimationService = systems.AnimationService;
 pub const AnimationEventPayload = systems.AnimationEventPayload;
+pub const evaluateGraphNode = systems.evaluateGraphNode;
 pub const SetAdvance = systems.SetAdvance;
 pub const SetApply = systems.SetApply;

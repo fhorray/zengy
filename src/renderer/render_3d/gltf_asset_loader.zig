@@ -498,6 +498,7 @@ pub const GltfRuntimeBridge = struct {
     asset_versions: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     texture_versions: std.AutoHashMapUnmanaged(TextureCacheKey, u32) = .empty,
     scene_by_asset: std.AutoHashMapUnmanaged(u64, assets.AssetHandle) = .empty,
+    skin_by_mesh: std.AutoHashMapUnmanaged(u64, assets.AssetHandle) = .empty,
     scene_clips: std.AutoHashMapUnmanaged(u64, []u64) = .empty,
     uploaded_scenes: std.AutoHashMapUnmanaged(u64, void) = .empty,
     next_mesh_id: u64 = 1,
@@ -546,6 +547,7 @@ pub const GltfRuntimeBridge = struct {
         var clip_it = self.scene_clips.valueIterator();
         while (clip_it.next()) |sl| self.allocator.free(sl.*);
         self.scene_clips.deinit(self.allocator);
+        self.skin_by_mesh.deinit(self.allocator);
         self.scene_by_asset.deinit(self.allocator);
         self.uploaded_scenes.deinit(self.allocator);
     }
@@ -788,6 +790,9 @@ pub const GltfRuntimeBridge = struct {
         skin_asset_handle: ?assets.AssetHandle,
     ) !u64 {
         const key: u64 = @bitCast(mesh_asset_handle);
+        if (skin_asset_handle) |sh| {
+            try self.skin_by_mesh.put(self.allocator, key, sh);
+        }
         const gmesh = asset_svc.getTyped(gltf.MeshData, mesh_asset_handle) orelse return error.InvalidAssetHandle;
         const cur_ver = asset_svc.getVersion(mesh_asset_handle) orelse 0;
         const bounds = MeshBounds{ .center = gmesh.bounds_center, .radius = gmesh.bounds_radius };
@@ -1223,7 +1228,7 @@ pub const GltfRuntimeBridge = struct {
                                     }
                                     if (!reserved) {
                                         _ = asset_svc.setGpuState(ev.handle, .gpu_failed);
-                                    } else if (hooks.upload_mesh(hooks.context, gmesh)) |new_gpu_h| {
+                                    } else if (uploadMeshOrSkinned(hooks, asset_svc, gmesh, self.skin_by_mesh.get(key))) |new_gpu_h| {
                                         self.gpu_mesh_handles.putAssumeCapacity(logical_mesh_id, new_gpu_h);
                                         self.mesh_bounds.putAssumeCapacity(logical_mesh_id, .{
                                             .center = gmesh.bounds_center,

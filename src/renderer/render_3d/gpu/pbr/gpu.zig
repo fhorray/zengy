@@ -257,6 +257,11 @@ pub const Gpu = struct {
         pbr_blend: gpu.RenderPipelineHandle,
         pbr_reuse: gpu.RenderPipelineHandle,
         pbr_reuse_double_sided: gpu.RenderPipelineHandle,
+        pbr_skinned_opaque: gpu.RenderPipelineHandle,
+        pbr_skinned_double_sided: gpu.RenderPipelineHandle,
+        pbr_skinned_blend: gpu.RenderPipelineHandle,
+        pbr_skinned_reuse: gpu.RenderPipelineHandle,
+        pbr_skinned_reuse_double_sided: gpu.RenderPipelineHandle,
         resolve: gpu.RenderPipelineHandle,
         composite: gpu.RenderPipelineHandle,
         reduce: gpu.ComputePipelineHandle,
@@ -700,10 +705,12 @@ pub const Gpu = struct {
         const f = frag;
         const c = comp;
         const pbr_vs = try self.newShader("pbr vs (transport)", sh.pbr_vs);
+        const pbr_skinned_vs = try self.newShader("pbr skinned vs (transport)", sh.pbr_skinned_vs);
         const pbr_fs_source = try shader_source.compose(self.allocator, shader_source.common_prefix, sh.pbr_screen_fs);
         defer self.allocator.free(pbr_fs_source);
         const pbr_fs = try self.newShader("pbr fs (transport)", pbr_fs_source);
         const pbr_pl = try self.newPipelineLayout(&.{ self.l_material, self.l_vs_pbr, self.l_frame, self.l_fs_pbr });
+        const pbr_skinned_pl = try self.newPipelineLayout(&.{ self.l_material, self.l_vs_pbr_skinned, self.l_frame, self.l_fs_pbr });
         const l_resolve = try self.newLayout(&.{
             tex(0, .float, f),        samp(32, .filtering, f),
             tex(1, .unfilterable, f), samp(33, .non_filtering, f),
@@ -733,6 +740,11 @@ pub const Gpu = struct {
             .pbr_blend = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, true, false, true, true),
             .pbr_reuse = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, false, false, true, true, true),
             .pbr_reuse_double_sided = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, false, true, true, true),
+            .pbr_skinned_opaque = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, false, false, false, true, true),
+            .pbr_skinned_double_sided = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, true, false, false, true, true),
+            .pbr_skinned_blend = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, true, true, false, true, true),
+            .pbr_skinned_reuse = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, false, false, true, true, true),
+            .pbr_skinned_reuse_double_sided = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, true, false, true, true, true),
             .resolve = try self.newRender(.{
                 .label = "screen transport",
                 .layout = try self.newPipelineLayout(&.{ l_resolve, l_u_resolve }),

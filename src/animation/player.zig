@@ -108,12 +108,14 @@ pub const AnimationTransitions = struct {
     main_clip: ?u64 = null,
     fade_duration_s: f32 = 0.0,
     fade_elapsed_s: f32 = 0.0,
+    start_weights: [AnimationPlayer.MAX_ACTIVE]f32 = @splat(0.0),
 
-    /// Starts playing `clip_id` with a linear crossfade over `fade_duration_s`.
+    /// Starts playing `clip_id` with a linear crossfade over `fade_duration_s`,
+    /// preserving the current weights of any already-fading clips.
     pub fn play(self: *AnimationTransitions, player: *AnimationPlayer, clip_id: u64, mode: PlaybackMode, fade_duration_s: f32) void {
         if (self.main_clip != null and self.main_clip.? == clip_id) return;
         self.main_clip = clip_id;
-        self.fade_duration_s = @max(fade_duration_s, 0.0);
+        self.fade_duration_s = if (std.math.isFinite(fade_duration_s)) @max(fade_duration_s, 0.0) else 0.0;
         self.fade_elapsed_s = 0.0;
         player.play(clip_id, mode);
         if (self.fade_duration_s <= 0.0) {
@@ -122,20 +124,29 @@ pub const AnimationTransitions = struct {
             }
             self.pruneZeroWeight(player);
         } else {
-            for (player.active[0..player.active_count]) |*a| {
-                if (a.clip_id == clip_id) a.weight = 0.001;
+            for (player.active[0..player.active_count], 0..) |*a, i| {
+                if (a.clip_id == clip_id) {
+                    a.weight = 0.001;
+                    self.start_weights[i] = 0.0;
+                } else {
+                    self.start_weights[i] = a.weight;
+                }
             }
         }
     }
 
     /// Advances active crossfade weights by `dt` and prunes faded-out clips.
     pub fn update(self: *AnimationTransitions, player: *AnimationPlayer, dt: f32) void {
-        if (self.fade_duration_s <= 0.0) return;
+        if (self.fade_duration_s <= 0.0 or !std.math.isFinite(dt) or dt < 0.0) return;
         const main_id = self.main_clip orelse return;
         self.fade_elapsed_s = @min(self.fade_elapsed_s + dt, self.fade_duration_s);
         const alpha = self.fade_elapsed_s / self.fade_duration_s;
-        for (player.active[0..player.active_count]) |*a| {
-            a.weight = if (a.clip_id == main_id) alpha else (1.0 - alpha);
+        for (player.active[0..player.active_count], 0..) |*a, i| {
+            if (a.clip_id == main_id) {
+                a.weight = alpha;
+            } else {
+                a.weight = self.start_weights[i] * (1.0 - alpha);
+            }
         }
         if (alpha >= 1.0) {
             self.fade_duration_s = 0.0;
@@ -144,12 +155,13 @@ pub const AnimationTransitions = struct {
     }
 
     fn pruneZeroWeight(self: *AnimationTransitions, player: *AnimationPlayer) void {
-        _ = self;
         var i: usize = 0;
         while (i < player.active_count) {
             if (player.active[i].weight <= 0.0) {
-                player.active[i] = player.active[player.active_count - 1];
-                player.active_count -= 1;
+                const last = player.active_count - 1;
+                player.active[i] = player.active[last];
+                self.start_weights[i] = self.start_weights[last];
+                player.active_count = last;
             } else {
                 i += 1;
             }

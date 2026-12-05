@@ -12,8 +12,9 @@ pub fn targetIdFromPath(names: []const []const u8) TargetId {
     var h: u64 = 0xcbf29ce484222325;
     const prime: u64 = 0x100000001b3;
     for (names) |name| {
-        const len_u32: u32 = @intCast(name.len);
-        for (std.mem.asBytes(&len_u32)) |b| {
+        var len_bytes: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len_bytes, @intCast(name.len), .little);
+        for (len_bytes) |b| {
             h ^= b;
             h *%= prime;
         }

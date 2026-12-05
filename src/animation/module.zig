@@ -28,6 +28,9 @@ fn buildModule(raw_app: *anyopaque) !void {
     _ = try app.registerComponent(LocalTransform3D);
     _ = try app.registerComponent(player.AnimationPlayer);
     _ = try app.registerComponent(player.AnimationTarget);
+    _ = try app.registerComponent(player.AnimationTransitions);
+    _ = try app.registerComponent(player.AnimationMask);
+    _ = try app.registerComponent(player.AnimationGraph);
 
     try app.resources.insert(systems.AnimationService, systems.AnimationService.init(app.allocator));
     errdefer _ = app.resources.remove(systems.AnimationService);

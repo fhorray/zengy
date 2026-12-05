@@ -1249,8 +1249,11 @@ pub const PbrRenderer = struct {
             // Casters fully outside this light's frustum cannot put a shadow inside it.
             if (kind == .light and shadow_cull.sphereOutsideLightFrustum(light_vp.m, shadow_cull.transformSphere(qm.model_matrix, mesh.bounds))) continue;
             const mat = qm.material;
+            const is_skinned = qm.joint_matrices != null and qm.joint_matrices.?.len > 0 and mesh.skin_buffer != null and mat.alpha_mode != .mask and self.joint_palette_buffer != null;
             const pipe = if (mat.alpha_mode == .mask)
                 (if (mat.double_sided) g.shadow_mask_double_sided else g.shadow_mask)
+            else if (is_skinned)
+                (if (mat.double_sided) g.shadow_skinned_double_sided else g.shadow_skinned_opaque)
             else
                 (if (mat.double_sided) g.shadow_double_sided else g.shadow_opaque);
             if (active == null or !active.?.eql(pipe)) {
@@ -1277,9 +1280,36 @@ pub const PbrRenderer = struct {
                 .light => math3d.Mat4.mul(light_vp, .{ .m = qm.model_matrix }).m,
                 .depth_prepass => math3d.Mat4.mul(.{ .m = self.frame_data.view_proj }, .{ .m = qm.model_matrix }).m,
             };
-            const offset = try pushSlot(&self.shadow_scratch, self.allocator, sl, std.mem.asBytes(&mvp));
-            try rec.setBindGroup(1, self.shadow_group(), &.{offset});
-            try rec.setVertexBuffer(0, mesh.vertex_buffer, 0, 0);
+            if (is_skinned) {
+                const jm = qm.joint_matrices.?;
+                const skin_off: u32 = @intCast(self.joint_palette_scratch.items.len);
+                const skin_cnt: u32 = @intCast(jm.len);
+                try self.joint_palette_scratch.appendSlice(self.allocator, jm);
+                const ShadowSkinnedUniforms = extern struct {
+                    light_mvp: [16]f32,
+                    skin_info: [4]u32,
+                };
+                const su = ShadowSkinnedUniforms{
+                    .light_mvp = mvp,
+                    .skin_info = .{ skin_off, skin_cnt, 0, 0 },
+                };
+                const offset = try pushSlot(&self.shadow_scratch, self.allocator, sl, std.mem.asBytes(&su));
+                const jbuf = self.joint_palette_buffer.?;
+                const shadow_skinned_group = try groups.get(frame_res.key(&.{ 0x6d62, frame_res.bits(self.shadow_vs.buffer.?), frame_res.bits(jbuf) }), .{
+                    .layout = g.l_vs_shadow_skinned,
+                    .entries = &.{
+                        .{ .binding = 0, .resource = .{ .buffer = .{ .buffer = self.shadow_vs.buffer.?, .offset = 0, .size = 80 } } },
+                        .{ .binding = 1, .resource = .{ .buffer = .{ .buffer = jbuf, .offset = 0, .size = self.joint_palette_capacity * @sizeOf([16]f32) } } },
+                    },
+                });
+                try rec.setBindGroup(1, shadow_skinned_group, &.{offset});
+                try rec.setVertexBuffer(0, mesh.vertex_buffer, 0, 0);
+                try rec.setVertexBuffer(1, mesh.skin_buffer.?, 0, 0);
+            } else {
+                const offset = try pushSlot(&self.shadow_scratch, self.allocator, sl, std.mem.asBytes(&mvp));
+                try rec.setBindGroup(1, self.shadow_group(), &.{offset});
+                try rec.setVertexBuffer(0, mesh.vertex_buffer, 0, 0);
+            }
             try rec.setIndexBuffer(mesh.index_buffer, .uint32, 0, 0);
             try rec.drawIndexed(mesh.index_count, 1, 0, 0, 0);
         }
@@ -3181,23 +3211,27 @@ pub const PbrRenderer = struct {
         try rec.setViewport(0, 0, @floatFromInt(tex_w), @floatFromInt(tex_h));
         try rec.setBindGroup(2, frame_group, &.{});
 
-        // Pre-size joint palette buffer before recording any skinned draws so
-        // bind groups created during the pass never reference a destroyed buffer.
+        // Pre-size joint palette buffer before recording any shadow/depth/lit draws so
+        // bind groups created during any pass never reference a destroyed buffer.
         var total_joints: usize = 0;
         for (self.draw_order.items) |entry| {
             const qm = self.queued_draws.items[entry.index];
             if (qm.joint_matrices) |jm| total_joints += jm.len;
         }
+        // Account for shadow/depth passes which may also append joint matrices.
+        total_joints *= 3;
         if (total_joints > 0 and (self.joint_palette_buffer == null or self.joint_palette_capacity < total_joints)) {
-            if (self.joint_palette_buffer) |old_buf| device.destroyBuffer(old_buf);
             const new_cap = @max(total_joints * 2, 64);
-            self.joint_palette_buffer = try device.createBuffer(.{
+            const new_buf = try device.createBuffer(.{
                 .label = "pbr joint palette",
                 .size = new_cap * @sizeOf([16]f32),
                 .usage = .{ .storage = true, .copy_dst = true },
             });
+            if (self.joint_palette_buffer) |old_buf| device.destroyBuffer(old_buf);
+            self.joint_palette_buffer = new_buf;
             self.joint_palette_capacity = new_cap;
         }
+        errdefer self.joint_palette_scratch.clearRetainingCapacity();
 
         var active_pipe: ?gpu.RenderPipelineHandle = null;
         for (self.draw_order.items) |entry| {
@@ -3206,12 +3240,20 @@ pub const PbrRenderer = struct {
             const mat = qm.material;
             const is_skinned = qm.joint_matrices != null and qm.joint_matrices.?.len > 0 and mesh.skin_buffer != null;
             const want: gpu.RenderPipelineHandle = if (transport) |t|
-                (if (mat.alpha_mode == .blend)
-                    t.pbr_blend
-                else if (mat.double_sided)
-                    (if (reuse_depth) t.pbr_reuse_double_sided else t.pbr_double_sided)
+                (if (is_skinned)
+                    (if (mat.alpha_mode == .blend)
+                        t.pbr_skinned_blend
+                    else if (mat.double_sided)
+                        (if (reuse_depth) t.pbr_skinned_reuse_double_sided else t.pbr_skinned_double_sided)
+                    else
+                        (if (reuse_depth) t.pbr_skinned_reuse else t.pbr_skinned_opaque))
                 else
-                    (if (reuse_depth) t.pbr_reuse else t.pbr_opaque))
+                    (if (mat.alpha_mode == .blend)
+                        t.pbr_blend
+                    else if (mat.double_sided)
+                        (if (reuse_depth) t.pbr_reuse_double_sided else t.pbr_double_sided)
+                    else
+                        (if (reuse_depth) t.pbr_reuse else t.pbr_opaque)))
             else if (is_skinned)
                 (if (self.motion_vectors != null)
                     (if (mat.alpha_mode == .blend)

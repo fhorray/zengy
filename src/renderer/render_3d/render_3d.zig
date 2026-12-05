@@ -769,8 +769,6 @@ pub const SceneInstance = struct {
     /// Destroys all spawned entities in `world`, frees instance metadata, and releases `scene_handle`.
     pub fn deinit(self: *SceneInstance, world: *engine.World, svc: ?*assets.AssetService) void {
         for (self.entities) |ent| {
-            if (world.get(ent, scene.skin.SkinnedMesh)) |sm| sm.deinit();
-            if (world.get(ent, scene.skin.JointMatrices)) |jm| jm.deinit();
             _ = world.despawn(ent) catch {};
         }
         if (self.entities.len > 0) self.allocator.free(self.entities);
@@ -1021,7 +1019,8 @@ pub fn spawnGltfScene(
             }
 
             if (opts.animation_service) |anim_svc| {
-                const scene_key: u64 = @bitCast(scene_handle);
+                const resolved_scene_idx: u64 = opts.scene_index orelse gscene.default_scene orelse 0;
+                const scene_key: u64 = @as(u64, @bitCast(scene_handle)) ^ (resolved_scene_idx *% 0x9e3779b97f4a7c15);
                 if (bridge.scene_clips.get(scene_key)) |cached_clips| {
                     try clips_list.appendSlice(allocator, cached_clips);
                 } else {
@@ -1033,7 +1032,8 @@ pub fn spawnGltfScene(
                         }
                     }
                     var clip = try animation.AnimationClip.init(allocator, max_t, ganim.name);
-                    errdefer clip.deinit();
+                    var clip_owned = true;
+                    errdefer if (clip_owned) clip.deinit();
 
                     for (ganim.channels) |ch| {
                         const tnode = ch.target_node orelse continue;
@@ -1085,10 +1085,12 @@ pub fn spawnGltfScene(
                     }
 
                     const cid = try anim_svc.registerClip(clip);
+                    clip_owned = false;
                     try clips_list.append(allocator, cid);
                 }
                 if (clips_list.items.len > 0) {
                     const cached = try bridge.allocator.dupe(u64, clips_list.items);
+                    errdefer bridge.allocator.free(cached);
                     try bridge.scene_clips.put(bridge.allocator, scene_key, cached);
                 }
                 }

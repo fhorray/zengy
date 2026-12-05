@@ -30,6 +30,16 @@ pub const SkinnedMesh = struct {
         if (self.joints.len > 0) self.allocator.free(self.joints);
         if (self.inverse_bind_matrices.len > 0) self.allocator.free(self.inverse_bind_matrices);
     }
+
+    pub fn onRemove(ctx: *engine.world.ComponentHookContext) void {
+        if (ctx.value.len == @sizeOf(SkinnedMesh)) {
+            var copy: SkinnedMesh = undefined;
+            @memcpy(std.mem.asBytes(&copy), ctx.value);
+            copy.deinit();
+        }
+    }
+
+    pub const onReplace = onRemove;
 };
 
 /// Computed current and previous-frame joint matrix palettes (`mesh_inv * joint_global * ibm`).
@@ -55,33 +65,21 @@ pub const JointMatrices = struct {
         if (self.matrices.len > 0) self.allocator.free(self.matrices);
         if (self.prev_matrices.len > 0) self.allocator.free(self.prev_matrices);
     }
+
+    pub fn onRemove(ctx: *engine.world.ComponentHookContext) void {
+        if (ctx.value.len == @sizeOf(JointMatrices)) {
+            var copy: JointMatrices = undefined;
+            @memcpy(std.mem.asBytes(&copy), ctx.value);
+            copy.deinit();
+        }
+    }
+
+    pub const onReplace = onRemove;
 };
 
 /// References the skeleton entity owning `JointMatrices` for multi-primitive skinned meshes.
 pub const SkinBinding = struct {
     skeleton: engine.EntityHandle,
-};
-
-fn onDropSkinnedMesh(world: *engine.World, entity: engine.EntityHandle) void {
-    if (world.get(entity, SkinnedMesh)) |sm| {
-        sm.deinit();
-    }
-}
-
-fn onDropJointMatrices(world: *engine.World, entity: engine.EntityHandle) void {
-    if (world.get(entity, JointMatrices)) |jm| {
-        jm.deinit();
-    }
-}
-
-pub const skinned_mesh_hooks: engine.world.ComponentHooks = .{
-    .on_remove = onDropSkinnedMesh,
-    .on_despawn = onDropSkinnedMesh,
-};
-
-pub const joint_matrices_hooks: engine.world.ComponentHooks = .{
-    .on_remove = onDropJointMatrices,
-    .on_despawn = onDropJointMatrices,
 };
 
 /// Computes the 4x4 inverse of a column-major affine/general 4x4 matrix.

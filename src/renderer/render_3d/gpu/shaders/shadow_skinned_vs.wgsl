@@ -18,15 +18,24 @@ var<storage, read> joint_matrices: array<mat4x4<f32>>;
 fn skinPosition(pos: vec3<f32>, joints: vec4<u32>, weights: vec4<f32>) -> vec3<f32> {
     let base = global.skin_info.x;
     let count = global.skin_info.y;
-    if (count == 0u) {
+    var w = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    if (count > 0u) {
+        if (joints.x < count) { w.x = weights.x; }
+        if (joints.y < count) { w.y = weights.y; }
+        if (joints.z < count) { w.z = weights.z; }
+        if (joints.w < count) { w.w = weights.w; }
+    }
+    let w_sum = w.x + w.y + w.z + w.w;
+    if (w_sum <= 1e-5 || count == 0u) {
         return pos;
     }
+    let inv_w = 1.0 / w_sum;
     let p = vec4<f32>(pos, 1.0);
     var out_pos = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    if (weights.x > 0.0 && joints.x < count) { out_pos += (joint_matrices[base + joints.x] * p) * weights.x; }
-    if (weights.y > 0.0 && joints.y < count) { out_pos += (joint_matrices[base + joints.y] * p) * weights.y; }
-    if (weights.z > 0.0 && joints.z < count) { out_pos += (joint_matrices[base + joints.z] * p) * weights.z; }
-    if (weights.w > 0.0 && joints.w < count) { out_pos += (joint_matrices[base + joints.w] * p) * weights.w; }
+    if (w.x > 0.0) { out_pos += (joint_matrices[base + joints.x] * p) * (w.x * inv_w); }
+    if (w.y > 0.0) { out_pos += (joint_matrices[base + joints.y] * p) * (w.y * inv_w); }
+    if (w.z > 0.0) { out_pos += (joint_matrices[base + joints.z] * p) * (w.z * inv_w); }
+    if (w.w > 0.0) { out_pos += (joint_matrices[base + joints.w] * p) * (w.w * inv_w); }
     return out_pos.xyz;
 }
 

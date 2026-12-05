@@ -60,22 +60,31 @@ fn advanceClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock, dt
     const svc = ctx.resources.get(AnimationService) orelse return;
     if (!std.math.isFinite(dt) or dt <= 0.0) return;
 
-    var q = try ctx.query(.{ .write = .{player_mod.AnimationPlayer} });
+    var q = try ctx.query(.{
+        .write = .{player_mod.AnimationPlayer},
+        .optional = .{player_mod.AnimationTransitions},
+    });
     defer q.deinit();
     while (q.next()) |row| {
         const player = row.write(player_mod.AnimationPlayer);
         if (player.clock != clock) continue;
+        if (ctx.world.get(row.entity, player_mod.AnimationTransitions)) |trans| {
+            trans.update(player, dt);
+        }
 
         for (player.active[0..player.active_count]) |*act| {
-            if (act.paused or act.completed or act.speed == 0.0) continue;
+            if (act.paused or act.completed or !std.math.isFinite(act.speed) or act.speed == 0.0) continue;
+            if (!std.math.isFinite(act.weight)) act.weight = 0.0;
+            if (!std.math.isFinite(act.seek_time)) act.seek_time = 0.0;
             const c = svc.getClip(act.clip_id) orelse continue;
-            if (c.duration_s <= 0.0) {
+            if (!std.math.isFinite(c.duration_s) or c.duration_s <= 0.0) {
                 if (act.mode == .once) act.completed = true;
                 continue;
             }
-            const prev_t = act.seek_time;
+            const prev_t = std.math.clamp(act.seek_time, 0.0, c.duration_s);
             act.last_seek_time = prev_t;
             var next_t = prev_t + dt * act.speed;
+            if (!std.math.isFinite(next_t)) continue;
 
             switch (act.mode) {
                 .once => {
@@ -91,19 +100,29 @@ fn advanceClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock, dt
                 .looping => {
                     if (act.speed > 0.0 and next_t >= c.duration_s) {
                         try emitCrossedEvents(ctx, row.entity, act.clip_id, c, prev_t, c.duration_s, act.weight);
-                        var rem = next_t - c.duration_s;
-                        while (rem >= c.duration_s) : (rem -= c.duration_s) {
-                            try emitCrossedEvents(ctx, row.entity, act.clip_id, c, 0.0, c.duration_s, act.weight);
+                        const total_loops_f = @floor(next_t / c.duration_s);
+                        const full_loops: usize = if (total_loops_f > 1.0)
+                            @min(@as(usize, @intFromFloat(total_loops_f - 1.0)), 16)
+                        else
+                            0;
+                        if (c.events.items.len > 0) {
+                            for (0..full_loops) |_| {
+                                try emitCrossedEvents(ctx, row.entity, act.clip_id, c, 0.0, c.duration_s, act.weight);
+                            }
                         }
-                        next_t = rem;
+                        next_t = @mod(next_t, c.duration_s);
                         try emitCrossedEvents(ctx, row.entity, act.clip_id, c, 0.0, next_t, act.weight);
                     } else if (act.speed < 0.0 and next_t < 0.0) {
                         try emitCrossedEvents(ctx, row.entity, act.clip_id, c, prev_t, 0.0, act.weight);
-                        var rem = -next_t;
-                        while (rem >= c.duration_s) : (rem -= c.duration_s) {
-                            try emitCrossedEvents(ctx, row.entity, act.clip_id, c, c.duration_s, 0.0, act.weight);
+                        const full_loops_f = @floor((-next_t) / c.duration_s);
+                        const full_loops: usize = @min(@as(usize, @intFromFloat(full_loops_f)), 16);
+                        if (c.events.items.len > 0) {
+                            for (0..full_loops) |_| {
+                                try emitCrossedEvents(ctx, row.entity, act.clip_id, c, c.duration_s, 0.0, act.weight);
+                            }
                         }
-                        next_t = c.duration_s - rem;
+                        next_t = @mod(next_t, c.duration_s);
+                        if (next_t < 0.0) next_t += c.duration_s;
                         try emitCrossedEvents(ctx, row.entity, act.clip_id, c, c.duration_s, next_t, act.weight);
                     } else {
                         try emitCrossedEvents(ctx, row.entity, act.clip_id, c, prev_t, next_t, act.weight);
@@ -150,6 +169,102 @@ fn emitCrossedEvents(
     }
 }
 
+fn quatMul(a: [4]f32, b: [4]f32) [4]f32 {
+    return .{
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    };
+}
+
+/// Evaluates an `AnimationGraph` node for `target` (respecting `AnimationMask`, `.blend`, and `.add`).
+pub fn evaluateGraphNode(
+    graph: *const player_mod.AnimationGraph,
+    svc: *const AnimationService,
+    player_opt: ?*const player_mod.AnimationPlayer,
+    node_idx: usize,
+    target: clip_mod.TargetId,
+    depth: usize,
+) clip_mod.TargetSample {
+    if (node_idx >= graph.node_count or depth >= player_mod.AnimationGraph.MAX_NODES) return .{};
+    switch (graph.nodes[node_idx]) {
+        .clip => |cn| {
+            if (cn.mask) |*m| {
+                if (!m.allows(target)) return .{};
+            }
+            const c = svc.getClip(cn.clip_id) orelse return .{};
+            var t: f32 = 0.0;
+            if (player_opt) |pl| {
+                for (pl.active[0..pl.active_count]) |act| {
+                    if (act.clip_id == cn.clip_id) {
+                        t = act.seek_time;
+                        break;
+                    }
+                }
+            }
+            return c.sampleTarget(target, t);
+        },
+        .blend => |bn| {
+            const sa = evaluateGraphNode(graph, svc, player_opt, bn.a, target, depth + 1);
+            const sb = evaluateGraphNode(graph, svc, player_opt, bn.b, target, depth + 1);
+            const w = std.math.clamp(bn.weight, 0.0, 1.0);
+            var out = sa;
+            if (sa.has_translation and sb.has_translation) {
+                out.translation = .{
+                    sa.translation[0] + (sb.translation[0] - sa.translation[0]) * w,
+                    sa.translation[1] + (sb.translation[1] - sa.translation[1]) * w,
+                    sa.translation[2] + (sb.translation[2] - sa.translation[2]) * w,
+                };
+            } else if (sb.has_translation) {
+                out.translation = sb.translation;
+                out.has_translation = true;
+            }
+            if (sa.has_rotation and sb.has_rotation) {
+                out.rotation = clip_mod.slerp(sa.rotation, sb.rotation, w);
+            } else if (sb.has_rotation) {
+                out.rotation = sb.rotation;
+                out.has_rotation = true;
+            }
+            if (sa.has_scale and sb.has_scale) {
+                out.scale = .{
+                    sa.scale[0] + (sb.scale[0] - sa.scale[0]) * w,
+                    sa.scale[1] + (sb.scale[1] - sa.scale[1]) * w,
+                    sa.scale[2] + (sb.scale[2] - sa.scale[2]) * w,
+                };
+            } else if (sb.has_scale) {
+                out.scale = sb.scale;
+                out.has_scale = true;
+            }
+            return out;
+        },
+        .add => |an| {
+            var base = evaluateGraphNode(graph, svc, player_opt, an.base, target, depth + 1);
+            const add_s = evaluateGraphNode(graph, svc, player_opt, an.additive, target, depth + 1);
+            const w = an.weight;
+            if (add_s.has_translation and base.has_translation) {
+                base.translation = .{
+                    base.translation[0] + add_s.translation[0] * w,
+                    base.translation[1] + add_s.translation[1] * w,
+                    base.translation[2] + add_s.translation[2] * w,
+                };
+            }
+            if (add_s.has_rotation and base.has_rotation) {
+                const scaled_rot = clip_mod.slerp(.{ 0, 0, 0, 1 }, add_s.rotation, std.math.clamp(w, 0.0, 1.0));
+                base.rotation = quatMul(base.rotation, scaled_rot);
+            }
+            if (add_s.has_scale and base.has_scale) {
+                base.scale = .{
+                    base.scale[0] + (add_s.scale[0] - 1.0) * w,
+                    base.scale[1] + (add_s.scale[1] - 1.0) * w,
+                    base.scale[2] + (add_s.scale[2] - 1.0) * w,
+                };
+            }
+            return base;
+        },
+    }
+}
+
 fn applyClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock) !void {
     const svc = ctx.resources.get(AnimationService) orelse return;
 
@@ -161,7 +276,19 @@ fn applyClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock) !voi
     while (q.next()) |row| {
         const target = row.read(player_mod.AnimationTarget);
         const player = ctx.world.getConst(target.player, player_mod.AnimationPlayer) orelse continue;
-        if (player.clock != clock or player.active_count == 0) continue;
+        if (player.clock != clock) continue;
+
+        if (ctx.world.getConst(target.player, player_mod.AnimationGraph)) |graph| {
+            if (graph.node_count > 0) {
+                const s = evaluateGraphNode(graph, svc, player, graph.node_count - 1, target.id, 0);
+                const lxf = row.write(LocalTransform3D);
+                if (s.has_translation) lxf.translation = s.translation;
+                if (s.has_rotation) lxf.rotation = s.rotation;
+                if (s.has_scale) lxf.scale = s.scale;
+                continue;
+            }
+        }
+        if (player.active_count == 0) continue;
 
         var sum_t = [3]f32{ 0, 0, 0 };
         var w_t: f32 = 0.0;
