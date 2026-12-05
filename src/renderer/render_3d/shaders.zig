@@ -563,16 +563,19 @@ pub const ShaderAssetLoader = struct {
     pub const wesl_vtable: assets.AssetLoaderVTable = .{ .load = loadWesl };
     pub const wgsl_vtable: assets.AssetLoaderVTable = .{ .load = loadWgsl };
 
-    /// Registers both `.wesl` and `.wgsl` loaders on `service`.
-    pub fn register(service: *assets.AssetService) !void {
+    /// Registers both `.wesl` and `.wgsl` loaders on `service` under `owner_id`.
+    pub fn register(service: *assets.AssetService, owner_id: u64) !void {
+        errdefer _ = service.unregisterLoadersByOwner(owner_id);
         try service.registerLoader(.{
             .id = "zengy.shader.wesl",
             .extension = "wesl",
+            .owner_id = owner_id,
             .vtable = &wesl_vtable,
         });
         try service.registerLoader(.{
             .id = "zengy.shader.wgsl",
             .extension = "wgsl",
+            .owner_id = owner_id,
             .vtable = &wgsl_vtable,
         });
     }

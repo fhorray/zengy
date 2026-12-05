@@ -249,6 +249,8 @@ pub const PbrRenderer = struct {
     custom_pipelines: std.AutoHashMapUnmanaged(u64, gpu.RenderPipelineHandle) = .empty,
     custom_ubo: ?gpu.BufferHandle = null,
     custom_ubo_cap: usize = 0,
+    custom_scratch: std.ArrayList(u8) = .empty,
+    custom_offsets: std.ArrayList(u32) = .empty,
     frame_active: bool = false,
     frame_data: pbr.ExtractedPbrFrame = .{},
     dir_lights_copy: std.ArrayList(pbr.ExtractedDirectionalLight) = .empty,
@@ -309,6 +311,8 @@ pub const PbrRenderer = struct {
         self.model_history.deinit(a);
         self.model_history_pending.deinit(a);
         self.custom_pipelines.deinit(a);
+        self.custom_scratch.deinit(a);
+        self.custom_offsets.deinit(a);
         self.cluster_scratch.deinit(a);
         self.draw_order.deinit(a);
         self.vs_scratch.deinit(a);
@@ -3241,19 +3245,27 @@ pub const PbrRenderer = struct {
         try self.ensureDrawBuffer(g, &self.draw_vs, g.l_vs_pbr, @sizeOf(layout.PbrVertUniforms), @max(draws, 1) * vs_stride, "pbr vs uniforms");
         try self.ensureDrawBuffer(g, &self.draw_fs, g.l_fs_pbr, @sizeOf(layout.PbrFragUniforms), @max(draws, 1) * fs_stride, "pbr fs uniforms");
 
-        var has_custom_draws = false;
+        self.custom_scratch.clearRetainingCapacity();
+        self.custom_offsets.clearRetainingCapacity();
         var max_custom_u_size: usize = 64;
-        for (self.queued_draws.items) |qm| {
-            if (qm.custom_vs_wgsl != null or qm.custom_fs_wgsl != null) {
-                has_custom_draws = true;
-                if (qm.custom_uniforms) |u_bytes| {
-                    max_custom_u_size = @max(max_custom_u_size, u_bytes.len);
+        if (draws > 0) {
+            try self.custom_offsets.resize(self.allocator, draws);
+            @memset(self.custom_offsets.items, 0);
+            for (self.queued_draws.items, 0..) |qm, idx| {
+                if (qm.custom_vs_wgsl == null and qm.custom_fs_wgsl == null) continue;
+                const u_len = if (qm.custom_uniforms) |u_bytes| u_bytes.len else 0;
+                max_custom_u_size = @max(max_custom_u_size, u_len);
+                const slot_stride = std.mem.alignForward(usize, @max(u_len, 64), 256);
+                const off: u32 = @intCast(self.custom_scratch.items.len);
+                self.custom_offsets.items[idx] = off;
+                try self.custom_scratch.appendNTimes(self.allocator, 0, slot_stride);
+                if (u_len > 0) {
+                    @memcpy(self.custom_scratch.items[off .. off + u_len], qm.custom_uniforms.?);
                 }
             }
         }
-        const custom_slot_stride = std.mem.alignForward(usize, max_custom_u_size, 256);
-        if (has_custom_draws) {
-            const needed = @max(draws, 1) * custom_slot_stride;
+        if (self.custom_scratch.items.len > 0) {
+            const needed = self.custom_scratch.items.len;
             if (self.custom_ubo == null or self.custom_ubo_cap < needed) {
                 const new_buf = try self.device.?.createBuffer(.{
                     .label = "custom material uniforms",
@@ -3264,24 +3276,7 @@ pub const PbrRenderer = struct {
                 self.custom_ubo = new_buf;
                 self.custom_ubo_cap = needed;
             }
-            for (self.queued_draws.items, 0..) |qm, idx| {
-                if (qm.custom_vs_wgsl == null and qm.custom_fs_wgsl == null) continue;
-                const slot_off = idx * custom_slot_stride;
-                var zero_pad: [256]u8 = @splat(0);
-                var rem = custom_slot_stride;
-                var off = slot_off;
-                while (rem > 0) {
-                    const chunk = @min(rem, zero_pad.len);
-                    try self.device.?.writeBuffer(self.custom_ubo.?, off, zero_pad[0..chunk]);
-                    off += chunk;
-                    rem -= chunk;
-                }
-                if (qm.custom_uniforms) |u_bytes| {
-                    if (u_bytes.len > 0) {
-                        try self.device.?.writeBuffer(self.custom_ubo.?, slot_off, u_bytes);
-                    }
-                }
-            }
+            try self.device.?.writeBuffer(self.custom_ubo.?, 0, self.custom_scratch.items);
         }
 
         const frame_group = try groups.get(frame_res.key(&.{ 0xf4a3, frame_res.bits(lp.ssao_view), frame_res.bits(probe_view) }), .{ .layout = g.l_frame, .entries = &.{
@@ -3500,7 +3495,7 @@ pub const PbrRenderer = struct {
             const vs_off = try pushSlot(&self.vs_scratch, self.allocator, vs_stride, std.mem.asBytes(&vu));
             const fs_off = try pushSlot(&self.fs_scratch, self.allocator, fs_stride, std.mem.asBytes(&fu));
             if (is_custom) {
-                try rec.setBindGroup(0, mat_group, &.{@as(u32, @intCast(entry.index * custom_slot_stride))});
+                try rec.setBindGroup(0, mat_group, &.{self.custom_offsets.items[entry.index]});
             } else {
                 try rec.setBindGroup(0, mat_group, &.{});
             }

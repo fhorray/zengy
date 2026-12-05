@@ -476,7 +476,7 @@ pub const Gpu = struct {
             tex(2, .float, f), samp(34, .filtering, f),
             tex(8, .float, f), samp(40, .filtering, f),
             tex(9, .float, f), samp(41, .filtering, f),
-            ubo(3, 16, .{ .vertex = true, .fragment = true }),
+            ubo(3, 0, .{ .vertex = true, .fragment = true }),
         });
         self.l_vs_pbr = try self.newLayout(&.{ubo(0, @sizeOf(layout.PbrVertUniforms), vert)});
         self.l_vs_pbr_skinned = try self.newLayout(&.{

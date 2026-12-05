@@ -730,7 +730,7 @@ fn buildModule(raw_app: *anyopaque) !void {
 
     if (app.resources.get(assets.AssetService)) |asset_svc| {
         try gltf_asset_loader.registerGltfLoaders(asset_svc, MODULE_OWNER_ID);
-        try shaders.ShaderAssetLoader.register(asset_svc);
+        try shaders.ShaderAssetLoader.register(asset_svc, MODULE_OWNER_ID);
     }
 
     try app.services.register(.{
