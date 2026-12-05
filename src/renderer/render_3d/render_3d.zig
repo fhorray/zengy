@@ -12,6 +12,7 @@ const engine = @import("engine");
 const camera = @import("camera");
 const scene = @import("scene");
 const assets = @import("assets");
+const animation = @import("animation");
 pub const math3d = @import("math3d.zig");
 pub const brdf_math = @import("brdf_math.zig");
 pub const gltf = @import("gltf.zig");
@@ -79,6 +80,7 @@ pub const ExtractedMeshDraw = struct {
     resolved_material: ?pbr.StandardMaterial = null,
     bounds_radius: f32 = 0.0,
     layers: u32 = pbr.DEFAULT_LAYER,
+    joint_matrices: ?[]const [16]f32 = null,
 };
 
 /// Lightweight shadow-caster draw item for meshes outside the main camera frustum.
@@ -369,6 +371,7 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                     continue;
                 }
             }
+            const joint_matrices: ?[]const [16]f32 = if (ctx.world.get(row.entity, scene.skin.JointMatrices)) |jm| jm.matrices else null;
             const mvp = math3d.Mat4.mul(vp, model);
             try svc.extracted_draws.append(svc.allocator, .{
                 .entity = row.entity,
@@ -382,6 +385,7 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 .resolved_material = resolved_material,
                 .bounds_radius = bounds_radius,
                 .layers = layers,
+                .joint_matrices = joint_matrices,
             });
         }
 
@@ -575,6 +579,9 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 else
                     .{};
                 if (be.setDrawLayers) |set_layers| set_layers(be.ctx, draw.layers);
+                if (draw.joint_matrices) |jm| {
+                    if (be.setJointMatrices) |set_joints| set_joints(be.ctx, jm);
+                }
                 try be.submitLitMesh(be.ctx, @bitCast(draw.entity), draw.mesh_asset, draw.model_matrix.m, draw.mvp_matrix.m, mat, draw.color);
             }
             if (be.submitShadowCaster) |submit_sc| {
@@ -722,6 +729,8 @@ fn decomposeMatrixToTrs(m: [16]f32) scene.incremental.LocalTransform3D {
 /// Options controlling which glTF scene root is instantiated by `spawnGltfScene`.
 pub const SpawnSceneOptions = struct {
     scene_index: ?u32 = null,
+    animations: bool = true,
+    animation_service: ?*animation.AnimationService = null,
 };
 
 /// Live ECS instance of a spawned glTF scene, retaining `scene_handle` and tracking
@@ -732,6 +741,8 @@ pub const SceneInstance = struct {
     entities: []engine.EntityHandle = &.{},
     node_entities: []?engine.EntityHandle = &.{},
     root_entity: ?engine.EntityHandle = null,
+    player_entity: ?engine.EntityHandle = null,
+    clips: []u64 = &.{},
     named_nodes: std.StringHashMapUnmanaged(engine.EntityHandle) = .empty,
 
     /// Returns the first root node entity of the spawned scene, if any.
@@ -753,10 +764,13 @@ pub const SceneInstance = struct {
     /// Destroys all spawned entities in `world`, frees instance metadata, and releases `scene_handle`.
     pub fn deinit(self: *SceneInstance, world: *engine.World, svc: ?*assets.AssetService) void {
         for (self.entities) |ent| {
+            if (world.get(ent, scene.skin.SkinnedMesh)) |sm| sm.deinit();
+            if (world.get(ent, scene.skin.JointMatrices)) |jm| jm.deinit();
             _ = world.despawn(ent) catch {};
         }
         if (self.entities.len > 0) self.allocator.free(self.entities);
         if (self.node_entities.len > 0) self.allocator.free(self.node_entities);
+        if (self.clips.len > 0) self.allocator.free(self.clips);
         var it = self.named_nodes.keyIterator();
         while (it.next()) |k| self.allocator.free(k.*);
         self.named_nodes.deinit(self.allocator);
@@ -861,6 +875,9 @@ pub fn spawnGltfScene(
                 const name_copy = try allocator.dupe(u8, n);
                 errdefer allocator.free(name_copy);
                 try named_nodes.put(allocator, name_copy, ent);
+                try world.set(ent, scene.Name, .{ .value = name_copy });
+            } else {
+                try world.set(ent, scene.Name, .{ .value = named_nodes.getKey(n).? });
             }
         }
     }
@@ -873,6 +890,34 @@ pub fn spawnGltfScene(
                 if (node_entities[child_idx]) |child_ent| {
                     try world.set(child_ent, scene.Parent, .{ .entity = parent_ent });
                 }
+            }
+        }
+
+        if (node.skin) |sk_idx| {
+            if (sk_idx < gscene.skins.len) {
+                const gskin = gscene.skins[sk_idx];
+                const joint_ents = try allocator.alloc(engine.EntityHandle, gskin.joints.len);
+                defer allocator.free(joint_ents);
+                for (gskin.joints, 0..) |j_node_idx, ji| {
+                    joint_ents[ji] = if (j_node_idx < node_entities.len and node_entities[j_node_idx] != null)
+                        node_entities[j_node_idx].?
+                    else
+                        parent_ent;
+                }
+                const ibms = try allocator.alloc([16]f32, gskin.joints.len);
+                defer allocator.free(ibms);
+                for (0..gskin.joints.len) |ji| {
+                    ibms[ji] = if (ji < gskin.inverse_bind_matrices.len)
+                        gskin.inverse_bind_matrices[ji]
+                    else
+                        scene.incremental.identity4;
+                }
+                var sm = try scene.skin.SkinnedMesh.init(allocator, joint_ents, ibms);
+                errdefer sm.deinit();
+                var jm = try scene.skin.JointMatrices.init(allocator, gskin.joints.len);
+                errdefer jm.deinit();
+                try world.set(parent_ent, scene.skin.SkinnedMesh, sm);
+                try world.set(parent_ent, scene.skin.JointMatrices, jm);
             }
         }
 
@@ -926,13 +971,108 @@ pub fn spawnGltfScene(
         }
     }
 
+    var player_entity: ?engine.EntityHandle = null;
+    var clips_list: std.ArrayList(u64) = .empty;
+    errdefer clips_list.deinit(allocator);
+
+    if (opts.animations and gscene.animations.len > 0) {
+        if (root_entity) |re| {
+            player_entity = re;
+            try world.set(re, animation.AnimationPlayer, .{});
+
+            for (gscene.nodes, 0..) |node, ni| {
+                const ent = node_entities[ni] orelse continue;
+                const tid = if (node.name) |n|
+                    animation.targetIdFromName(n)
+                else blk: {
+                    const fallback = std.fmt.bufPrint(&label_buf, "node{d}", .{ni}) catch "node";
+                    break :blk animation.targetIdFromName(fallback);
+                };
+                try world.set(ent, animation.AnimationTarget, .{ .id = tid, .player = re });
+            }
+
+            if (opts.animation_service) |anim_svc| {
+                for (gscene.animations) |ganim| {
+                    var max_t: f32 = 0.0;
+                    for (ganim.samplers) |s| {
+                        if (s.input_times.len > 0) {
+                            max_t = @max(max_t, s.input_times[s.input_times.len - 1]);
+                        }
+                    }
+                    var clip = try animation.AnimationClip.init(allocator, max_t, ganim.name);
+                    errdefer clip.deinit();
+
+                    for (ganim.channels) |ch| {
+                        const tnode = ch.target_node orelse continue;
+                        if (tnode >= gscene.nodes.len) continue;
+                        if (ch.sampler_index >= ganim.samplers.len) continue;
+                        const sampler = ganim.samplers[ch.sampler_index];
+                        if (sampler.input_times.len == 0) continue;
+
+                        const tid = if (gscene.nodes[tnode].name) |n|
+                            animation.targetIdFromName(n)
+                        else blk: {
+                            const fallback = std.fmt.bufPrint(&label_buf, "node{d}", .{tnode}) catch "node";
+                            break :blk animation.targetIdFromName(fallback);
+                        };
+                        const interp: animation.Interpolation = switch (sampler.interpolation) {
+                            .linear => .linear,
+                            .step => .step,
+                            .cubicspline => .cubic_spline,
+                        };
+                        switch (ch.path) {
+                            .translation, .scale => {
+                                const count = sampler.output_values.len / 3;
+                                if (count > 0) {
+                                    const vecs = try allocator.alloc([3]f32, count);
+                                    defer allocator.free(vecs);
+                                    for (0..count) |vi| {
+                                        vecs[vi] = .{
+                                            sampler.output_values[vi * 3 + 0],
+                                            sampler.output_values[vi * 3 + 1],
+                                            sampler.output_values[vi * 3 + 2],
+                                        };
+                                    }
+                                    try clip.addVec3Track(tid, if (ch.path == .translation) .translation else .scale, sampler.input_times, vecs, interp);
+                                }
+                            },
+                            .rotation => {
+                                const count = sampler.output_values.len / 4;
+                                if (count > 0) {
+                                    const quats = try allocator.alloc([4]f32, count);
+                                    defer allocator.free(quats);
+                                    for (0..count) |qi| {
+                                        quats[qi] = .{
+                                            sampler.output_values[qi * 4 + 0],
+                                            sampler.output_values[qi * 4 + 1],
+                                            sampler.output_values[qi * 4 + 2],
+                                            sampler.output_values[qi * 4 + 3],
+                                        };
+                                    }
+                                    try clip.addQuatTrack(tid, sampler.input_times, quats, interp);
+                                }
+                            },
+                            .weights => {},
+                        }
+                    }
+
+                    const cid = try anim_svc.registerClip(clip);
+                    try clips_list.append(allocator, cid);
+                }
+            }
+        }
+    }
+
     const entities_slice = try spawned_entities.toOwnedSlice(allocator);
+    const clips_slice = try clips_list.toOwnedSlice(allocator);
     return .{
         .allocator = allocator,
         .scene_handle = scene_handle,
         .entities = entities_slice,
         .node_entities = node_entities,
         .root_entity = root_entity,
+        .player_entity = player_entity,
+        .clips = clips_slice,
         .named_nodes = named_nodes,
     };
 }

@@ -444,6 +444,12 @@ pub const ColorSpace = enum {
 pub const GpuResourceHooks = struct {
     context: *anyopaque,
     upload_mesh: *const fn (ctx: *anyopaque, mesh: *const gltf.MeshData) anyerror!u64,
+    upload_skinned_mesh: ?*const fn (
+        ctx: *anyopaque,
+        mesh: *const gltf.MeshData,
+        joint_indices: []const [4]u16,
+        joint_weights: []const [4]f32,
+    ) anyerror!u64 = null,
     destroy_mesh: *const fn (ctx: *anyopaque, mesh_id: u64) void,
     upload_texture: *const fn (ctx: *anyopaque, texture: *const gltf.GltfTexture, image: ?*const gltf.GltfImage, color_space: ColorSpace) anyerror!u64,
     destroy_texture: *const fn (ctx: *anyopaque, tex_id: u64) void,
@@ -750,6 +756,33 @@ pub const GltfRuntimeBridge = struct {
         asset_svc: *const assets.AssetService,
         mesh_asset_handle: assets.AssetHandle,
     ) !u64 {
+        return self.registerMeshWithSkin(asset_svc, mesh_asset_handle, null);
+    }
+
+    fn uploadMeshOrSkinned(
+        hooks: GpuResourceHooks,
+        asset_svc: *const assets.AssetService,
+        gmesh: *const gltf.MeshData,
+        skin_asset_handle: ?assets.AssetHandle,
+    ) !u64 {
+        if (skin_asset_handle) |sh| {
+            if (hooks.upload_skinned_mesh) |usk| {
+                if (asset_svc.getTyped(GltfMeshAsset, sh)) |sma| {
+                    if (sma.joint_indices != null and sma.joint_weights != null) {
+                        return try usk(hooks.context, gmesh, sma.joint_indices.?, sma.joint_weights.?);
+                    }
+                }
+            }
+        }
+        return try hooks.upload_mesh(hooks.context, gmesh);
+    }
+
+    pub fn registerMeshWithSkin(
+        self: *GltfRuntimeBridge,
+        asset_svc: *const assets.AssetService,
+        mesh_asset_handle: assets.AssetHandle,
+        skin_asset_handle: ?assets.AssetHandle,
+    ) !u64 {
         const key: u64 = @bitCast(mesh_asset_handle);
         const gmesh = asset_svc.getTyped(gltf.MeshData, mesh_asset_handle) orelse return error.InvalidAssetHandle;
         const cur_ver = asset_svc.getVersion(mesh_asset_handle) orelse 0;
@@ -767,7 +800,7 @@ pub const GltfRuntimeBridge = struct {
                     }
                     try self.mesh_bounds.ensureUnusedCapacity(self.allocator, 1);
                     try self.asset_versions.ensureUnusedCapacity(self.allocator, 1);
-                    const gpu_h = try hooks.upload_mesh(hooks.context, gmesh);
+                    const gpu_h = try uploadMeshOrSkinned(hooks, asset_svc, gmesh, skin_asset_handle);
                     self.gpu_mesh_handles.putAssumeCapacity(logical_id, gpu_h);
                     self.mesh_bounds.putAssumeCapacity(logical_id, bounds);
                     self.asset_versions.putAssumeCapacity(key, cur_ver);
@@ -795,7 +828,7 @@ pub const GltfRuntimeBridge = struct {
         try self.asset_versions.ensureUnusedCapacity(self.allocator, 1);
 
         if (self.gpu_hooks) |hooks| {
-            const gpu_h = try hooks.upload_mesh(hooks.context, gmesh);
+            const gpu_h = try uploadMeshOrSkinned(hooks, asset_svc, gmesh, skin_asset_handle);
             self.gpu_mesh_handles.putAssumeCapacity(logical_id, gpu_h);
         }
 
@@ -966,7 +999,12 @@ pub const GltfRuntimeBridge = struct {
                     if (!already_tracked) try uploaded_meshes.ensureUnusedCapacity(self.allocator, 1);
                     try self.scene_by_asset.ensureUnusedCapacity(self.allocator, 1);
                     try ready_assets.ensureUnusedCapacity(self.allocator, 1);
-                    _ = try self.registerMesh(asset_svc, mesh_sub);
+                    var skin_buf: [64]u8 = undefined;
+                    const skin_sub = if (std.fmt.bufPrint(&skin_buf, "Mesh{d}/Primitive{d}/Skin", .{ mi, pi })) |sl|
+                        asset_svc.getSubAsset(scene_handle, sl)
+                    else |_|
+                        null;
+                    _ = try self.registerMeshWithSkin(asset_svc, mesh_sub, skin_sub);
                     if (!already_tracked) uploaded_meshes.appendAssumeCapacity(mesh_sub);
                     self.scene_by_asset.putAssumeCapacity(mesh_key, scene_handle);
                     ready_assets.appendAssumeCapacity(mesh_sub);

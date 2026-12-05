@@ -23,6 +23,7 @@ the other rows are exposed for legitimate provider, native dependency, or focuse
 
 | Module | Class | Catalog name |
 |---|---|---|
+| `animation` | sdk | |
 | `engine` | sdk | |
 | `physics` | sdk | |
 | `zengy` | sdk | |

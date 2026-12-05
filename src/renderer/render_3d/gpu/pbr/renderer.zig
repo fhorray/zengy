@@ -113,6 +113,10 @@ pub const PbrRenderer = struct {
 
     // Per-draw uniform storage (dynamic offsets).
     draw_vs: DrawBuffer = .{},
+    draw_vs_skinned_group: ?gpu.BindGroupHandle = null,
+    joint_palette_buffer: ?gpu.BufferHandle = null,
+    joint_palette_capacity: usize = 0,
+    joint_palette_scratch: std.ArrayList([16]f32) = .empty,
     draw_fs: DrawBuffer = .{},
     shadow_vs: DrawBuffer = .{},
     mask_params: DrawBuffer = .{},
@@ -234,6 +238,7 @@ pub const PbrRenderer = struct {
     queued_draws: std.ArrayList(layout.QueuedPbrDraw) = .empty,
     shadow_casters: std.ArrayList(layout.QueuedShadowCaster) = .empty,
     pending_layers: u32 = pbr.DEFAULT_LAYER,
+    pending_joint_matrices: ?[]const [16]f32 = null,
     frame_active: bool = false,
     frame_data: pbr.ExtractedPbrFrame = .{},
     dir_lights_copy: std.ArrayList(pbr.ExtractedDirectionalLight) = .empty,
@@ -296,6 +301,7 @@ pub const PbrRenderer = struct {
         self.cluster_scratch.deinit(a);
         self.draw_order.deinit(a);
         self.vs_scratch.deinit(a);
+        self.joint_palette_scratch.deinit(a);
         self.fs_scratch.deinit(a);
         self.shadow_scratch.deinit(a);
         self.mask_scratch.deinit(a);
@@ -555,6 +561,7 @@ pub const PbrRenderer = struct {
             .submitLitMesh = submitLitMesh,
             .submitShadowCaster = submitShadowCaster,
             .setDrawLayers = setDrawLayers,
+            .setJointMatrices = setJointMatrices,
             .endPbrFrame = endPbrFrame,
         };
     }
@@ -642,8 +649,10 @@ pub const PbrRenderer = struct {
             .material = material,
             .tint = tint,
             .layers = self.pending_layers,
+            .joint_matrices = self.pending_joint_matrices,
         });
         self.pending_layers = pbr.DEFAULT_LAYER;
+        self.pending_joint_matrices = null;
     }
 
     fn commitMotionHistory(self: *PbrRenderer) void {
@@ -666,6 +675,12 @@ pub const PbrRenderer = struct {
         const owner: *PbrRenderer = @ptrCast(@alignCast(raw));
         const self = owner.active_view_renderer orelse return;
         self.pending_layers = layers;
+    }
+
+    fn setJointMatrices(raw: *anyopaque, joint_matrices: []const [16]f32) void {
+        const owner: *PbrRenderer = @ptrCast(@alignCast(raw));
+        const self = owner.active_view_renderer orelse return;
+        self.pending_joint_matrices = joint_matrices;
     }
 
     fn submitShadowCaster(raw: *anyopaque, mesh_asset: u64, model_matrix: [16]f32) anyerror!void {
@@ -3166,6 +3181,7 @@ pub const PbrRenderer = struct {
             const qm = self.queued_draws.items[entry.index];
             const mesh = self.base.meshes.get(@bitCast(qm.mesh_asset)) orelse continue;
             const mat = qm.material;
+            const is_skinned = qm.joint_matrices != null and qm.joint_matrices.?.len > 0 and mesh.skin_buffer != null and transport == null and self.motion_vectors != null and mat.alpha_mode != .blend;
             const want: gpu.RenderPipelineHandle = if (transport) |t|
                 (if (mat.alpha_mode == .blend)
                     t.pbr_blend
@@ -3173,6 +3189,8 @@ pub const PbrRenderer = struct {
                     (if (reuse_depth) t.pbr_reuse_double_sided else t.pbr_double_sided)
                 else
                     (if (reuse_depth) t.pbr_reuse else t.pbr_opaque))
+            else if (is_skinned)
+                (if (mat.double_sided) g.pbr_skinned_double_sided else g.pbr_skinned_opaque)
             else if (self.motion_vectors != null) blk: {
                 if (mat.alpha_mode == .blend) break :blk g.pbr_blend;
                 if (mat.double_sided) break :blk if (reuse_depth) g.pbr_reuse_double_sided else g.pbr_double_sided;
@@ -3205,6 +3223,14 @@ pub const PbrRenderer = struct {
                 .{ .binding = 41, .resource = .{ .sampler = g.material } },
             } });
 
+            var skin_offset: u32 = 0;
+            var skin_count: u32 = 0;
+            if (is_skinned) {
+                const jm = qm.joint_matrices.?;
+                skin_offset = @intCast(self.joint_palette_scratch.items.len);
+                skin_count = @intCast(jm.len);
+                try self.joint_palette_scratch.appendSlice(self.allocator, jm);
+            }
             const vu = layout.PbrVertUniforms{
                 .model = qm.model_matrix,
                 .normal_matrix = util.normalMatrixFromModel(qm.model_matrix),
@@ -3217,6 +3243,7 @@ pub const PbrRenderer = struct {
                 .shadow_offset = .{ lp.normal_offset_texels, 0, 0, if (qm.motion_history_valid) 1.0 else 0.0 },
                 .cascade_texel = lp.cascade_texel_world,
                 .to_sun = .{ dl_dir[0], dl_dir[1], dl_dir[2], 0 },
+                .skin_info = .{ skin_offset, skin_count, 0, 0 },
             };
             sh_arr[5][3] = if (mat.alpha_mode == .blend) 1.0 else 0.0;
             const fu = layout.PbrFragUniforms{
@@ -3248,13 +3275,45 @@ pub const PbrRenderer = struct {
             const vs_off = try pushSlot(&self.vs_scratch, self.allocator, vs_stride, std.mem.asBytes(&vu));
             const fs_off = try pushSlot(&self.fs_scratch, self.allocator, fs_stride, std.mem.asBytes(&fu));
             try rec.setBindGroup(0, mat_group, &.{});
-            try rec.setBindGroup(1, self.draw_vs.group.?, &.{vs_off});
+            if (is_skinned) {
+                const need_mats = @max(self.joint_palette_scratch.items.len, 1);
+                if (self.joint_palette_buffer == null or self.joint_palette_capacity < need_mats) {
+                    if (self.joint_palette_buffer) |old_buf| device.destroyBuffer(old_buf);
+                    const new_cap = @max(need_mats * 2, 64);
+                    self.joint_palette_buffer = try device.createBuffer(.{
+                        .label = "pbr joint palette",
+                        .size = new_cap * @sizeOf([16]f32),
+                        .usage = .{ .storage = true, .copy_dst = true },
+                    });
+                    self.joint_palette_capacity = new_cap;
+                }
+                const jbuf = self.joint_palette_buffer.?;
+                const skinned_group = try groups.get(frame_res.key(&.{ 0x6d02, frame_res.bits(self.draw_vs.buffer.?), frame_res.bits(jbuf) }), .{
+                    .layout = g.l_vs_pbr_skinned,
+                    .entries = &.{
+                        .{ .binding = 0, .resource = .{ .buffer = .{ .buffer = self.draw_vs.buffer.?, .offset = 0, .size = @sizeOf(layout.PbrVertUniforms) } } },
+                        .{ .binding = 1, .resource = .{ .buffer = .{ .buffer = jbuf, .offset = 0, .size = self.joint_palette_capacity * @sizeOf([16]f32) } } },
+                    },
+                });
+                try rec.setBindGroup(1, skinned_group, &.{vs_off});
+            } else {
+                try rec.setBindGroup(1, self.draw_vs.group.?, &.{vs_off});
+            }
             try rec.setBindGroup(3, self.draw_fs.group.?, &.{fs_off});
             try rec.setVertexBuffer(0, mesh.vertex_buffer, 0, 0);
+            if (is_skinned) {
+                try rec.setVertexBuffer(1, mesh.skin_buffer.?, 0, 0);
+            }
             try rec.setIndexBuffer(mesh.index_buffer, .uint32, 0, 0);
             try rec.drawIndexed(mesh.index_count, 1, 0, 0, 0);
         }
         try rec.endRenderPass();
+        if (self.joint_palette_scratch.items.len > 0) {
+            if (self.joint_palette_buffer) |jbuf| {
+                try device.writeBuffer(jbuf, 0, std.mem.sliceAsBytes(self.joint_palette_scratch.items));
+            }
+            self.joint_palette_scratch.clearRetainingCapacity();
+        }
         try self.flushScratch(g, &self.draw_vs, &self.vs_scratch, g.l_vs_pbr, @sizeOf(layout.PbrVertUniforms), "pbr vs uniforms");
         try self.flushScratch(g, &self.draw_fs, &self.fs_scratch, g.l_fs_pbr, @sizeOf(layout.PbrFragUniforms), "pbr fs uniforms");
     }

@@ -36,6 +36,7 @@ const sh = struct {
     const fullscreen_vs = @embedFile("../shaders/sky_vs.wgsl");
     const sky_fs = @embedFile("../shaders/sky_fs.wgsl");
     const pbr_vs = @embedFile("../shaders/pbr_vs.wgsl");
+    const pbr_skinned_vs = @embedFile("../shaders/pbr_skinned_vs.wgsl");
     const pbr_fs = @embedFile("../shaders/pbr_fs.wgsl");
     const shadow_vs = @embedFile("../shaders/shadow_vs.wgsl");
     const shadow_fs = @embedFile("../shaders/shadow_fs.wgsl");
@@ -100,6 +101,14 @@ const mesh_vertex_buffers = [_]gpu.VertexBufferLayout{.{ .stride = 32, .attribut
     .{ .format = .float32x2, .offset = 24, .shader_location = 2 },
 } }};
 
+const skinned_mesh_vertex_buffers = [_]gpu.VertexBufferLayout{
+    mesh_vertex_buffers[0],
+    .{ .stride = 32, .attributes = &.{
+        .{ .format = .uint32x4, .offset = 0, .shader_location = 3 },
+        .{ .format = .float32x4, .offset = 16, .shader_location = 4 },
+    } },
+};
+
 /// One persistent uniform slot size: aligned to the device's dynamic offset requirement.
 pub fn slotSize(device: gpu.GpuDevice, bytes: usize) u32 {
     const alignment = @max(device.capabilities().limits.min_uniform_buffer_offset_alignment, 16);
@@ -153,6 +162,7 @@ pub const Gpu = struct {
     // Layouts.
     l_material: gpu.BindGroupLayoutHandle = undefined,
     l_vs_pbr: gpu.BindGroupLayoutHandle = undefined,
+    l_vs_pbr_skinned: gpu.BindGroupLayoutHandle = undefined,
     l_frame: gpu.BindGroupLayoutHandle = undefined,
     l_fs_pbr: gpu.BindGroupLayoutHandle = undefined,
     l_vs_shadow: gpu.BindGroupLayoutHandle = undefined,
@@ -177,6 +187,8 @@ pub const Gpu = struct {
     pbr_blend_no_motion: gpu.RenderPipelineHandle = undefined,
     pbr_reuse_no_motion: gpu.RenderPipelineHandle = undefined,
     pbr_reuse_double_sided_no_motion: gpu.RenderPipelineHandle = undefined,
+    pbr_skinned_opaque: gpu.RenderPipelineHandle = undefined,
+    pbr_skinned_double_sided: gpu.RenderPipelineHandle = undefined,
 
     // Pipelines: depth-only.
     shadow_opaque: gpu.RenderPipelineHandle = undefined,
@@ -435,6 +447,10 @@ pub const Gpu = struct {
             tex(9, .float, f), samp(41, .filtering, f),
         });
         self.l_vs_pbr = try self.newLayout(&.{ubo(0, @sizeOf(layout.PbrVertUniforms), vert)});
+        self.l_vs_pbr_skinned = try self.newLayout(&.{
+            ubo(0, @sizeOf(layout.PbrVertUniforms), vert),
+            sbo(1, true, vert),
+        });
         self.l_frame = try self.newLayout(&.{
             tex(3, .depth, f),         samp(35, .comparison, f),
             tex(4, .float, f),         samp(36, .filtering, f),
@@ -456,6 +472,7 @@ pub const Gpu = struct {
         // --- shader modules
         self.m_fullscreen_vs = try self.newShader("fullscreen", sh.fullscreen_vs);
         const pbr_vs = try self.newShader("pbr vs", sh.pbr_vs);
+        const pbr_skinned_vs = try self.newShader("pbr skinned vs", sh.pbr_skinned_vs);
         const pbr_fs_source = try shader_source.compose(self.allocator, shader_source.common_prefix, sh.pbr_fs);
         defer self.allocator.free(pbr_fs_source);
         const pbr_fs = try self.newShader("pbr fs", pbr_fs_source);
@@ -475,6 +492,9 @@ pub const Gpu = struct {
         self.pbr_blend_no_motion = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, true, false, false, false);
         self.pbr_reuse_no_motion = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, false, false, true, false, false);
         self.pbr_reuse_double_sided_no_motion = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, false, true, false, false);
+        const pbr_skinned_pl = try self.newPipelineLayout(&.{ self.l_material, self.l_vs_pbr_skinned, self.l_frame, self.l_fs_pbr });
+        self.pbr_skinned_opaque = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, false, false, false, false, true);
+        self.pbr_skinned_double_sided = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, true, false, false, false, true);
 
         // --- depth-only pipelines
         const shadow_pl = try self.newPipelineLayout(&.{ self.l_empty, self.l_vs_shadow });
@@ -552,6 +572,10 @@ pub const Gpu = struct {
 
     /// `transport` adds the three screen-transport metadata targets (never blended: a blended draw rewrites them as "no data").
     fn pbrPipeline(self: *Gpu, pl: gpu.PipelineLayoutHandle, vs: gpu.ShaderModuleHandle, fs: gpu.ShaderModuleHandle, double_sided: bool, alpha_blend: bool, depth_equal_ok: bool, transport: bool, motion: bool) !gpu.RenderPipelineHandle {
+        return self.pbrPipelineWithBuffers(pl, vs, fs, &mesh_vertex_buffers, double_sided, alpha_blend, depth_equal_ok, transport, motion);
+    }
+
+    fn pbrPipelineWithBuffers(self: *Gpu, pl: gpu.PipelineLayoutHandle, vs: gpu.ShaderModuleHandle, fs: gpu.ShaderModuleHandle, vertex_buffers: []const gpu.VertexBufferLayout, double_sided: bool, alpha_blend: bool, depth_equal_ok: bool, transport: bool, motion: bool) !gpu.RenderPipelineHandle {
         const hdr_target: gpu.ColorTargetState = .{ .format = hdr_format, .blend = if (alpha_blend) gpu.BlendState.alpha_blend else null };
         const targets = [_]gpu.ColorTargetState{ hdr_target, .{ .format = .rgba16_float }, .{ .format = .rgba32_float }, .{ .format = hdr_format }, .{ .format = hdr_format } };
         const transport_targets = [_]gpu.ColorTargetState{ hdr_target, .{ .format = .rgba32_float }, .{ .format = hdr_format }, .{ .format = hdr_format }, .{ .format = .rgba16_float } };
@@ -562,7 +586,7 @@ pub const Gpu = struct {
             .fragment_shader = fs,
             .vertex_entry = "main",
             .fragment_entry = "main",
-            .vertex_buffers = &mesh_vertex_buffers,
+            .vertex_buffers = vertex_buffers,
             .color_targets = if (transport) &transport_targets else targets[0..if (motion) 2 else 1],
             // Blended surfaces test depth but do not write it.
             .depth_stencil = .{ .format = depth_format, .depth_write = !alpha_blend, .depth_compare = if (depth_equal_ok) .less_equal else .less },

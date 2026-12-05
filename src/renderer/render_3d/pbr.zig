@@ -713,5 +713,7 @@ pub const PbrBackendVTable = struct {
     /// Optional: sets the layer mask of the next `submitLitMesh` / `submitShadowCaster` call; the backend resets it to
     /// `DEFAULT_LAYER` afterwards. Backends without layer support leave it null and treat every mesh as layer 0.
     setDrawLayers: ?*const fn (ctx: *anyopaque, layers: u32) void = null,
+    /// Optional: sets the joint palette for the next `submitLitMesh` call; the backend resets it to null afterwards.
+    setJointMatrices: ?*const fn (ctx: *anyopaque, joint_matrices: []const [16]f32) void = null,
     endPbrFrame: *const fn (ctx: *anyopaque) anyerror!void,
 };

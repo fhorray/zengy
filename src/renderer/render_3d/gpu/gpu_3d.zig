@@ -48,6 +48,7 @@ pub const GltfGpuAdapter = struct {
         return .{
             .context = self,
             .upload_mesh = uploadMesh,
+            .upload_skinned_mesh = uploadSkinnedMesh,
             .destroy_mesh = destroyMesh,
             .upload_texture = uploadTexture,
             .destroy_texture = destroyTexture,
@@ -59,6 +60,34 @@ pub const GltfGpuAdapter = struct {
         const device = self.graphics_svc.gpu_device orelse return error.MissingGraphicsDevice;
         const vertex_bytes = std.mem.sliceAsBytes(mesh.vertices);
         const handle = try self.r3d.createMesh(device, vertex_bytes, mesh.indices);
+        return @as(u64, @bitCast(handle));
+    }
+
+    const SkinVertex = extern struct {
+        joints: [4]u32,
+        weights: [4]f32,
+    };
+
+    fn uploadSkinnedMesh(
+        ctx: *anyopaque,
+        mesh: *const render_3d.gltf.MeshData,
+        joint_indices: []const [4]u16,
+        joint_weights: []const [4]f32,
+    ) anyerror!u64 {
+        const self: *GltfGpuAdapter = @ptrCast(@alignCast(ctx));
+        const device = self.graphics_svc.gpu_device orelse return error.MissingGraphicsDevice;
+        const vertex_bytes = std.mem.sliceAsBytes(mesh.vertices);
+        const count = @min(mesh.vertices.len, @min(joint_indices.len, joint_weights.len));
+        const skin_verts = try self.graphics_svc.textures.allocator.alloc(SkinVertex, count);
+        defer self.graphics_svc.textures.allocator.free(skin_verts);
+        for (0..count) |i| {
+            const ji = joint_indices[i];
+            skin_verts[i] = .{
+                .joints = .{ ji[0], ji[1], ji[2], ji[3] },
+                .weights = joint_weights[i],
+            };
+        }
+        const handle = try self.r3d.createSkinnedMesh(device, vertex_bytes, std.mem.sliceAsBytes(skin_verts), mesh.indices);
         return @as(u64, @bitCast(handle));
     }
 
