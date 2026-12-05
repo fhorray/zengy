@@ -26,6 +26,10 @@ pub const GpuResourceHooks = gltf_asset_loader.GpuResourceHooks;
 pub const RendererResourceBackend = gltf_asset_loader.RendererResourceBackend;
 pub const registerGltfLoaders = gltf_asset_loader.registerGltfLoaders;
 pub const pbr = @import("pbr.zig");
+/// Public custom shader and material contracts for 3D rendering.
+pub const materials = @import("materials.zig");
+pub const shaders = @import("shaders.zig");
+pub const shader_buffer = @import("shader_buffer.zig");
 pub const ibl = @import("ibl.zig");
 pub const cluster = @import("cluster.zig");
 
@@ -77,6 +81,12 @@ pub const ExtractedMeshDraw = struct {
     mesh_asset: u64,
     material_id: u32,
     material_handle: ?pbr.MaterialHandle,
+    material_type_id: u64 = 0,
+    spec_key_hash: u64 = 0,
+    pipeline_state: materials.MaterialPipelineState = .{},
+    custom_uniforms: ?[]const u8 = null,
+    custom_vs_wgsl: ?[]const u8 = null,
+    custom_fs_wgsl: ?[]const u8 = null,
     resolved_material: ?pbr.StandardMaterial = null,
     bounds_radius: f32 = 0.0,
     layers: u32 = pbr.DEFAULT_LAYER,
@@ -87,6 +97,9 @@ pub const ExtractedMeshDraw = struct {
 pub const ShadowCasterDraw = struct {
     mesh_asset: u64,
     model_matrix: math3d.Mat4,
+    material_handle: ?pbr.MaterialHandle = null,
+    material_type_id: u64 = 0,
+    material_revision: u32 = 0,
     resolved_material: ?pbr.StandardMaterial = null,
     layers: u32 = pbr.DEFAULT_LAYER,
 };
@@ -350,8 +363,30 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
             else
                 null;
 
+            const mat_type_id: u64 = if (mat_reg_opt) |mr|
+                (if (m.material_handle) |mh| mr.*.getSlotTypeId(mh) else 0)
+            else
+                0;
+            const custom_uniforms: ?[]const u8 = if (mat_reg_opt) |mr|
+                (if (m.material_handle) |mh| mr.*.getSlotPackedUniforms(mh) else null)
+            else
+                null;
+            const slot_desc_opt = if (mat_reg_opt) |mr|
+                (if (m.material_handle) |mh| mr.*.getSlotDescriptor(mh) else null)
+            else
+                null;
+            // Full structural specialization key (shader IDs/revisions, entries, features, bindings, PipelineState).
+            const spec_key_hash: u64 = if (slot_desc_opt) |d|
+                materials.MaterialSpecializationKey.fromDescriptor(d, &.{}, 0, 1).hash()
+            else
+                0;
+            const pipeline_state: materials.MaterialPipelineState = if (slot_desc_opt) |d| d.pipeline else .{};
+            const bounds_expansion: f32 = pipeline_state.bounds_expansion;
+            const custom_vs_wgsl: ?[]const u8 = if (slot_desc_opt) |d| d.compiled_vs_wgsl else null;
+            const custom_fs_wgsl: ?[]const u8 = if (slot_desc_opt) |d| d.compiled_fs_wgsl else null;
+
             if (bounds_radius > 0.0) {
-                const world_radius = bounds_radius * max_scale;
+                const world_radius = bounds_radius * max_scale + @max(bounds_expansion, 0.0);
                 const ox = bounds_offset[0];
                 const oy = bounds_offset[1];
                 const oz = bounds_offset[2];
@@ -362,12 +397,17 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 };
                 if (!frustum.containsSphere(center, world_radius)) {
                     svc.culled_count += 1;
-                    try svc.shadow_casters.append(svc.allocator, .{
-                        .mesh_asset = resolved_mesh_asset,
-                        .model_matrix = model,
-                        .resolved_material = resolved_material,
-                        .layers = layers,
-                    });
+                    if (pipeline_state.casts_shadows) {
+                        try svc.shadow_casters.append(svc.allocator, .{
+                            .mesh_asset = resolved_mesh_asset,
+                            .model_matrix = model,
+                            .material_handle = m.material_handle,
+                            .material_type_id = mat_type_id,
+                            .material_revision = @truncate(spec_key_hash),
+                            .resolved_material = resolved_material,
+                            .layers = layers,
+                        });
+                    }
                     continue;
                 }
             }
@@ -387,6 +427,12 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 .mesh_asset = resolved_mesh_asset,
                 .material_id = m.material_id,
                 .material_handle = m.material_handle,
+                .material_type_id = mat_type_id,
+                .spec_key_hash = spec_key_hash,
+                .pipeline_state = pipeline_state,
+                .custom_uniforms = custom_uniforms,
+                .custom_vs_wgsl = custom_vs_wgsl,
+                .custom_fs_wgsl = custom_fs_wgsl,
                 .resolved_material = resolved_material,
                 .bounds_radius = bounds_radius,
                 .layers = layers,
@@ -587,6 +633,9 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 if (draw.joint_matrices) |jm| {
                     if (be.setJointMatrices) |set_joints| set_joints(be.ctx, jm);
                 }
+                if (be.setCustomMaterial) |set_custom| {
+                    set_custom(be.ctx, draw.material_handle, draw.material_type_id, draw.spec_key_hash, draw.pipeline_state, draw.custom_uniforms, draw.custom_vs_wgsl, draw.custom_fs_wgsl);
+                }
                 try be.submitLitMesh(be.ctx, @bitCast(draw.entity), draw.mesh_asset, draw.model_matrix.m, draw.mvp_matrix.m, mat, draw.color);
             }
             if (be.submitShadowCaster) |submit_sc| {
@@ -631,10 +680,10 @@ fn buildModule(raw_app: *anyopaque) !void {
     }
 
     if (owns_material_registry) {
-        var materials = try pbr.MaterialRegistry.init(app.allocator);
+        var mat_reg = try pbr.MaterialRegistry.init(app.allocator);
         var transferred = false;
-        errdefer if (!transferred) materials.deinit();
-        try app.resources.insert(pbr.MaterialRegistry, materials);
+        errdefer if (!transferred) mat_reg.deinit();
+        try app.resources.insert(pbr.MaterialRegistry, mat_reg);
         transferred = true;
     }
     if (owns_gltf_bridge) {
@@ -681,6 +730,7 @@ fn buildModule(raw_app: *anyopaque) !void {
 
     if (app.resources.get(assets.AssetService)) |asset_svc| {
         try gltf_asset_loader.registerGltfLoaders(asset_svc, MODULE_OWNER_ID);
+        try shaders.ShaderAssetLoader.register(asset_svc, MODULE_OWNER_ID);
     }
 
     try app.services.register(.{

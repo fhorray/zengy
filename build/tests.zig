@@ -252,6 +252,14 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "gizmos", .mod = gizmos_mod },
     }, null);
 
+    addModuleTest(b, test_step, "src/renderer/render_3d/shaders.zig", target, optimize, false, &.{
+        .{ .name = "assets", .mod = assets_mod },
+    }, null);
+
+    addModuleTest(b, test_step, "src/renderer/render_3d/wesl_library.zig", target, optimize, false, &.{}, null);
+
+    addModuleTest(b, test_step, "src/renderer/render_3d/materials.zig", target, optimize, false, &.{}, null);
+
     addModuleTest(b, test_step, "src/renderer/geometry/tests/shapes_tests.zig", target, optimize, false, &.{
         .{ .name = "shapes", .mod = shapes_mod },
     }, null);

@@ -7,6 +7,7 @@ const std = @import("std");
 const render_3d = @import("render_3d");
 
 const pbr = render_3d.pbr;
+const materials = render_3d.materials;
 const math3d = render_3d.math3d;
 
 pub const SHADOW_W: u32 = 2048;
@@ -248,6 +249,13 @@ pub const QueuedPbrDraw = struct {
     /// True only when a matching object transform exists in the last successfully submitted frame.
     motion_history_valid: bool,
     material: pbr.StandardMaterial,
+    material_handle: ?pbr.MaterialHandle = null,
+    material_type_id: u64 = 0,
+    spec_key_hash: u64 = 0,
+    pipeline_state: materials.MaterialPipelineState = .{},
+    custom_uniforms: ?[]const u8 = null,
+    custom_vs_wgsl: ?[]const u8 = null,
+    custom_fs_wgsl: ?[]const u8 = null,
     tint: [4]f32,
     layers: u32 = pbr.DEFAULT_LAYER,
     joint_matrices: ?[]const [16]f32 = null,

@@ -36,6 +36,9 @@ pub const renderer = struct {
     pub const render_2d = @import("render_2d");
     /// 3D scene rendering and GPU renderer.
     pub const render_3d = @import("render_3d");
+    /// Custom shader and material contracts.
+    pub const materials = render_3d.materials;
+    pub const shaders = render_3d.shaders;
     /// Prism render orchestration.
     pub const prism = @import("prism");
     /// Helios indirect lighting.

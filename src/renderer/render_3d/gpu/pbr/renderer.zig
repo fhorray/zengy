@@ -148,6 +148,8 @@ pub const PbrRenderer = struct {
     taa_was_enabled: bool = false,
     ssao: ?Target = null,
     ssao_blur: ?Target = null,
+    scene_color_copy: ?Target = null,
+    scene_depth_copy: ?Target = null,
     bloom: [layout.BLOOM_MIPS]?Target = @splat(null),
     postfx_scratch: [2]?Target = @splat(null),
     postfx_idle_frames: u32 = 0,
@@ -240,6 +242,20 @@ pub const PbrRenderer = struct {
     shadow_casters: std.ArrayList(layout.QueuedShadowCaster) = .empty,
     pending_layers: u32 = pbr.DEFAULT_LAYER,
     pending_joint_matrices: ?[]const [16]f32 = null,
+    pending_material_handle: ?pbr.MaterialHandle = null,
+    pending_material_type_id: u64 = 0,
+    pending_spec_key_hash: u64 = 0,
+    pending_pipeline_state: render_3d.materials.MaterialPipelineState = .{},
+    pending_custom_uniforms: ?[]const u8 = null,
+    pending_custom_vs_wgsl: ?[]const u8 = null,
+    pending_custom_fs_wgsl: ?[]const u8 = null,
+    custom_pipelines: std.AutoHashMapUnmanaged(u64, gpu.RenderPipelineHandle) = .empty,
+    custom_last_valid: std.AutoHashMapUnmanaged(u64, gpu.RenderPipelineHandle) = .empty,
+    retired_custom_pipelines: std.ArrayList(gpu.RenderPipelineHandle) = .empty,
+    custom_ubo: ?gpu.BufferHandle = null,
+    custom_ubo_cap: usize = 0,
+    custom_scratch: std.ArrayList(u8) = .empty,
+    custom_slots: std.ArrayList(CustomUniformSlot) = .empty,
     frame_active: bool = false,
     frame_data: pbr.ExtractedPbrFrame = .{},
     dir_lights_copy: std.ArrayList(pbr.ExtractedDirectionalLight) = .empty,
@@ -262,6 +278,11 @@ pub const PbrRenderer = struct {
     motion_history_valid: bool = false,
     previous_camera_key: u64 = 0,
     previous_view_proj: [16]f32 = @splat(0),
+
+    const CustomUniformSlot = struct {
+        offset: u32 = 0,
+        binding_size: u64 = 64,
+    };
 
     const DrawBuffer = struct {
         buffer: ?gpu.BufferHandle = null,
@@ -299,6 +320,11 @@ pub const PbrRenderer = struct {
         self.reflection_probes_copy.deinit(a);
         self.model_history.deinit(a);
         self.model_history_pending.deinit(a);
+        self.custom_pipelines.deinit(a);
+        self.custom_last_valid.deinit(a);
+        self.retired_custom_pipelines.deinit(a);
+        self.custom_scratch.deinit(a);
+        self.custom_slots.deinit(a);
         self.cluster_scratch.deinit(a);
         self.draw_order.deinit(a);
         self.vs_scratch.deinit(a);
@@ -564,6 +590,7 @@ pub const PbrRenderer = struct {
             .submitShadowCaster = submitShadowCaster,
             .setDrawLayers = setDrawLayers,
             .setJointMatrices = setJointMatrices,
+            .setCustomMaterial = setCustomMaterial,
             .endPbrFrame = endPbrFrame,
         };
     }
@@ -649,12 +676,26 @@ pub const PbrRenderer = struct {
             .motion_history_valid = previous != null and material.alpha_mode != .blend,
             .mvp_matrix = mvp_matrix,
             .material = material,
+            .material_handle = self.pending_material_handle,
+            .material_type_id = self.pending_material_type_id,
+            .spec_key_hash = self.pending_spec_key_hash,
+            .pipeline_state = self.pending_pipeline_state,
+            .custom_uniforms = self.pending_custom_uniforms,
+            .custom_vs_wgsl = self.pending_custom_vs_wgsl,
+            .custom_fs_wgsl = self.pending_custom_fs_wgsl,
             .tint = tint,
             .layers = self.pending_layers,
             .joint_matrices = self.pending_joint_matrices,
         });
         self.pending_layers = pbr.DEFAULT_LAYER;
         self.pending_joint_matrices = null;
+        self.pending_material_handle = null;
+        self.pending_material_type_id = 0;
+        self.pending_spec_key_hash = 0;
+        self.pending_pipeline_state = .{};
+        self.pending_custom_uniforms = null;
+        self.pending_custom_vs_wgsl = null;
+        self.pending_custom_fs_wgsl = null;
     }
 
     fn commitMotionHistory(self: *PbrRenderer) void {
@@ -683,6 +724,27 @@ pub const PbrRenderer = struct {
         const owner: *PbrRenderer = @ptrCast(@alignCast(raw));
         const self = owner.active_view_renderer orelse return;
         self.pending_joint_matrices = joint_matrices;
+    }
+
+    fn setCustomMaterial(
+        raw: *anyopaque,
+        handle: ?pbr.MaterialHandle,
+        type_id: u64,
+        spec_key_hash: u64,
+        pipeline_state: render_3d.materials.MaterialPipelineState,
+        uniforms: ?[]const u8,
+        vs_wgsl: ?[]const u8,
+        fs_wgsl: ?[]const u8,
+    ) void {
+        const owner: *PbrRenderer = @ptrCast(@alignCast(raw));
+        const self = owner.active_view_renderer orelse return;
+        self.pending_material_handle = handle;
+        self.pending_material_type_id = type_id;
+        self.pending_spec_key_hash = spec_key_hash;
+        self.pending_pipeline_state = pipeline_state;
+        self.pending_custom_uniforms = uniforms;
+        self.pending_custom_vs_wgsl = vs_wgsl;
+        self.pending_custom_fs_wgsl = fs_wgsl;
     }
 
     fn submitShadowCaster(raw: *anyopaque, mesh_asset: u64, model_matrix: [16]f32) anyerror!void {
@@ -744,6 +806,14 @@ pub const PbrRenderer = struct {
             self.joint_palette_buffer = null;
             self.joint_palette_capacity = 0;
         }
+        if (self.custom_ubo) |cbuf| {
+            device.destroyBuffer(cbuf);
+            self.custom_ubo = null;
+            self.custom_ubo_cap = 0;
+        }
+        self.custom_pipelines.clearRetainingCapacity();
+        self.custom_last_valid.clearRetainingCapacity();
+        self.retired_custom_pipelines.clearRetainingCapacity();
         if (self.timing) |*t| t.deinit();
         self.timing = null;
         self.timing_probed = false;
@@ -772,6 +842,10 @@ pub const PbrRenderer = struct {
         if (self.motion_vectors) |t| self.destroyTarget(device, t);
         if (self.ssao) |t| self.destroyTarget(device, t);
         if (self.ssao_blur) |t| self.destroyTarget(device, t);
+        if (self.scene_color_copy) |t| self.destroyTarget(device, t);
+        if (self.scene_depth_copy) |t| self.destroyTarget(device, t);
+        self.scene_color_copy = null;
+        self.scene_depth_copy = null;
         for (self.bloom) |b| if (b) |t| self.destroyTarget(device, t);
         self.hdr = null;
         self.motion_vectors = null;
@@ -815,12 +889,54 @@ pub const PbrRenderer = struct {
             .width = width,
             .height = height,
             .format = gpu_objects.depth_format,
-            .usage = .{ .render_attachment = true, .texture_binding = true },
+            .usage = .{ .render_attachment = true, .texture_binding = true, .copy_src = true },
         });
         errdefer device.destroyTexture(texture);
         const view = try device.createTextureView(.{ .texture = texture });
         self.depth = .{ .texture = texture, .view = view, .width = width, .height = height };
         return view;
+    }
+
+    fn ensurePrepassCopies(self: *PbrRenderer, device: gpu.GpuDevice, width: u32, height: u32) !struct { color: Target, depth: Target } {
+        if (self.scene_color_copy) |c| {
+            if (c.width != width or c.height != height) {
+                if (self.groups) |*groups| groups.clear();
+                self.destroyTarget(device, c);
+                self.scene_color_copy = null;
+            }
+        }
+        if (self.scene_depth_copy) |d| {
+            if (d.width != width or d.height != height) {
+                if (self.groups) |*groups| groups.clear();
+                self.destroyTarget(device, d);
+                self.scene_depth_copy = null;
+            }
+        }
+        if (self.scene_color_copy == null) {
+            const ct = try device.createTexture(.{
+                .label = "pbr scene color copy",
+                .width = width,
+                .height = height,
+                .format = gpu_objects.hdr_format,
+                .usage = .{ .texture_binding = true, .copy_dst = true },
+            });
+            errdefer device.destroyTexture(ct);
+            const cv = try device.createTextureView(.{ .texture = ct });
+            self.scene_color_copy = .{ .texture = ct, .view = cv, .width = width, .height = height };
+        }
+        if (self.scene_depth_copy == null) {
+            const dt = try device.createTexture(.{
+                .label = "pbr scene depth copy",
+                .width = width,
+                .height = height,
+                .format = gpu_objects.depth_format,
+                .usage = .{ .texture_binding = true, .copy_dst = true },
+            });
+            errdefer device.destroyTexture(dt);
+            const dv = try device.createTextureView(.{ .texture = dt });
+            self.scene_depth_copy = .{ .texture = dt, .view = dv, .width = width, .height = height };
+        }
+        return .{ .color = self.scene_color_copy.?, .depth = self.scene_depth_copy.? };
     }
 
     /// Recreates the HDR, SSAO and bloom targets when the frame size changes.
@@ -1244,7 +1360,9 @@ pub const PbrRenderer = struct {
         const groups = &self.groups.?;
         for (self.queued_draws.items, 0..) |qm, qi| {
             // Transparent surfaces must not write depth in the prepass, or SSAO and contact shadows treat them as solid.
-            if (kind == .depth_prepass and qm.material.alpha_mode == .blend) continue;
+            if (kind == .depth_prepass and (qm.material.alpha_mode == .blend or qm.pipeline_state.phase == .transparent or !qm.pipeline_state.depth_write)) continue;
+            // Respect MaterialPipelineState.casts_shadows in light shadow maps.
+            if (kind == .light and !qm.pipeline_state.casts_shadows) continue;
             // Only meshes that share a layer with the light cast into its map (the prepass draws everything).
             if (kind == .light and !pbr.layersOverlap(light_layers, qm.layers)) continue;
             const mesh = self.base.meshes.get(@bitCast(qm.mesh_asset)) orelse continue;
@@ -3180,8 +3298,8 @@ pub const PbrRenderer = struct {
             self.draw_order.appendAssumeCapacity(.{
                 .index = @intCast(i),
                 .depth = dx * dx + dy * dy + dz * dz,
-                .blend = qm.material.alpha_mode == .blend,
-                .double_sided = qm.material.double_sided,
+                .blend = qm.material.alpha_mode == .blend or qm.pipeline_state.phase == .transparent or qm.pipeline_state.blend != .none,
+                .double_sided = qm.material.double_sided or qm.pipeline_state.cull == .none,
             });
         }
         std.mem.sort(layout.DrawOrderEntry, self.draw_order.items, {}, layout.drawOrderLess);
@@ -3192,6 +3310,56 @@ pub const PbrRenderer = struct {
         const draws = self.queued_draws.items.len;
         try self.ensureDrawBuffer(g, &self.draw_vs, g.l_vs_pbr, @sizeOf(layout.PbrVertUniforms), @max(draws, 1) * vs_stride, "pbr vs uniforms");
         try self.ensureDrawBuffer(g, &self.draw_fs, g.l_fs_pbr, @sizeOf(layout.PbrFragUniforms), @max(draws, 1) * fs_stride, "pbr fs uniforms");
+
+        // Collect retired custom pipelines from previous frames before recording new draws.
+        if (self.retired_custom_pipelines.items.len > 0) {
+            for (self.retired_custom_pipelines.items) |old_pipe| g.destroyCustomPipeline(old_pipe);
+            self.retired_custom_pipelines.clearRetainingCapacity();
+        }
+        self.custom_scratch.clearRetainingCapacity();
+        self.custom_slots.clearRetainingCapacity();
+        if (draws > 0) {
+            try self.custom_slots.resize(self.allocator, draws);
+            @memset(self.custom_slots.items, .{});
+            for (self.queued_draws.items, 0..) |qm, idx| {
+                if (qm.custom_vs_wgsl == null and qm.custom_fs_wgsl == null) continue;
+                const u_len = if (qm.custom_uniforms) |u_bytes| u_bytes.len else 0;
+                const bind_size = std.mem.alignForward(usize, @max(u_len, 16), 16);
+                const slot_stride = std.mem.alignForward(usize, @max(bind_size, 64), 256);
+                const off: u32 = @intCast(self.custom_scratch.items.len);
+                self.custom_slots.items[idx] = .{ .offset = off, .binding_size = @intCast(slot_stride) };
+                try self.custom_scratch.appendNTimes(self.allocator, 0, slot_stride);
+                if (u_len > 0) {
+                    @memcpy(self.custom_scratch.items[off .. off + u_len], qm.custom_uniforms.?);
+                }
+            }
+        }
+        if (self.custom_scratch.items.len > 0) {
+            const needed = self.custom_scratch.items.len;
+            if (self.custom_ubo == null or self.custom_ubo_cap < needed) {
+                const new_buf = try self.device.?.createBuffer(.{
+                    .label = "custom material uniforms",
+                    .size = needed,
+                    .usage = .{ .uniform = true, .copy_dst = true },
+                });
+                if (self.custom_ubo) |old| self.device.?.destroyBuffer(old);
+                self.custom_ubo = new_buf;
+                self.custom_ubo_cap = needed;
+            }
+            try self.device.?.writeBuffer(self.custom_ubo.?, 0, self.custom_scratch.items);
+        }
+
+        var needs_prepass_copy = false;
+        for (self.queued_draws.items) |qm| {
+            if (qm.pipeline_state.needs_scene_color or qm.pipeline_state.needs_scene_depth) {
+                needs_prepass_copy = true;
+                break;
+            }
+        }
+        if (self.depth == null) needs_prepass_copy = false;
+        // Prepare prepass copy textures BEFORE acquiring bind groups or beginning any render pass,
+        // so resize invalidation never destroys bind groups referenced by recorded commands.
+        const prepass_copies = if (needs_prepass_copy) try self.ensurePrepassCopies(self.device.?, tex_w, tex_h) else null;
 
         const frame_group = try groups.get(frame_res.key(&.{ 0xf4a3, frame_res.bits(lp.ssao_view), frame_res.bits(probe_view) }), .{ .layout = g.l_frame, .entries = &.{
             .{ .binding = 3, .resource = .{ .texture_view = g.shadow_atlas.view } },
@@ -3216,6 +3384,9 @@ pub const PbrRenderer = struct {
             .{ .binding = 15, .resource = .{ .buffer = .{ .buffer = g.cluster_grid } } },
             .{ .binding = 16, .resource = .{ .buffer = .{ .buffer = g.cluster_indices } } },
             .{ .binding = 17, .resource = .{ .buffer = .{ .buffer = g.local_shadow_buf } } },
+            .{ .binding = 18, .resource = .{ .texture_view = g.black.view } },
+            .{ .binding = 46, .resource = .{ .sampler = g.linear } },
+            .{ .binding = 19, .resource = .{ .texture_view = g.shadow_atlas.view } },
         } });
 
         // With screen transport the lit pass also writes surface/diffuse/specular metadata; they start as "no data".
@@ -3244,13 +3415,115 @@ pub const PbrRenderer = struct {
         try rec.setViewport(0, 0, @floatFromInt(tex_w), @floatFromInt(tex_h));
         try rec.setBindGroup(2, frame_group, &.{});
 
-        var active_pipe: ?gpu.RenderPipelineHandle = null;
-        for (self.draw_order.items) |entry| {
-            const qm = self.queued_draws.items[entry.index];
-            const mesh = self.base.meshes.get(@bitCast(qm.mesh_asset)) orelse continue;
-            const mat = qm.material;
+        for ([2]bool{ false, true }) |pass_is_transparent| {
+            if (pass_is_transparent) {
+                if (!needs_prepass_copy) break;
+                try rec.endRenderPass();
+                const copies = prepass_copies.?;
+                try rec.copyTextureToTexture(.{ .texture = hdr.texture }, .{ .texture = copies.color.texture }, .{ .width = tex_w, .height = tex_h });
+                try rec.copyTextureToTexture(.{ .texture = self.depth.?.texture }, .{ .texture = copies.depth.texture }, .{ .width = tex_w, .height = tex_h });
+                const trans_frame_group = try groups.get(frame_res.key(&.{
+                    0xf4a4,
+                    frame_res.bits(lp.ssao_view),
+                    frame_res.bits(probe_view),
+                    frame_res.bits(copies.color.view),
+                    frame_res.bits(copies.depth.view),
+                }), .{ .layout = g.l_frame, .entries = &.{
+                    .{ .binding = 3, .resource = .{ .texture_view = g.shadow_atlas.view } },
+                    .{ .binding = 35, .resource = .{ .sampler = g.shadow_cmp } },
+                    .{ .binding = 4, .resource = .{ .texture_view = g.env_prefilter.view } },
+                    .{ .binding = 36, .resource = .{ .sampler = g.ibl } },
+                    .{ .binding = 5, .resource = .{ .texture_view = g.brdf_lut.view } },
+                    .{ .binding = 37, .resource = .{ .sampler = g.linear } },
+                    .{ .binding = 6, .resource = .{ .texture_view = lp.ssao_view } },
+                    .{ .binding = 38, .resource = .{ .sampler = g.linear } },
+                    .{ .binding = 7, .resource = .{ .texture_view = g.local_shadow.view } },
+                    .{ .binding = 39, .resource = .{ .sampler = g.shadow_cmp } },
+                    .{ .binding = 10, .resource = .{ .texture_view = g.shadow_atlas.view } },
+                    .{ .binding = 42, .resource = .{ .sampler = g.nearest } },
+                    .{ .binding = 11, .resource = .{ .texture_view = g.local_shadow.view } },
+                    .{ .binding = 43, .resource = .{ .sampler = g.nearest } },
+                    .{ .binding = 12, .resource = .{ .texture_view = probe_view } },
+                    .{ .binding = 44, .resource = .{ .sampler = g.ibl } },
+                    .{ .binding = 13, .resource = .{ .texture_view = if (g.ltc) |l| l.view else g.black.view } },
+                    .{ .binding = 45, .resource = .{ .sampler = g.nearest } },
+                    .{ .binding = 14, .resource = .{ .buffer = .{ .buffer = g.cluster_lights } } },
+                    .{ .binding = 15, .resource = .{ .buffer = .{ .buffer = g.cluster_grid } } },
+                    .{ .binding = 16, .resource = .{ .buffer = .{ .buffer = g.cluster_indices } } },
+                    .{ .binding = 17, .resource = .{ .buffer = .{ .buffer = g.local_shadow_buf } } },
+                    .{ .binding = 18, .resource = .{ .texture_view = copies.color.view } },
+                    .{ .binding = 46, .resource = .{ .sampler = g.linear } },
+                    .{ .binding = 19, .resource = .{ .texture_view = copies.depth.view } },
+                } });
+                var trans_attachments: [5]gpu.ColorAttachment = undefined;
+                for (0..lit_attachment_count) |ai| {
+                    trans_attachments[ai] = .{ .target = lit_attachments[ai].target, .load = .load };
+                }
+                try rec.beginRenderPass(.{
+                    .label = "pbr lit transparent",
+                    .color_attachments = trans_attachments[0..lit_attachment_count],
+                    .depth = .{ .view = depth_view, .depth_load = .load },
+                });
+                try rec.setViewport(0, 0, @floatFromInt(tex_w), @floatFromInt(tex_h));
+                try rec.setBindGroup(2, trans_frame_group, &.{});
+            }
+
+            var active_pipe: ?gpu.RenderPipelineHandle = null;
+            for (self.draw_order.items) |entry| {
+                const qm = self.queued_draws.items[entry.index];
+                const mat = qm.material;
+                const draw_is_trans = mat.alpha_mode == .blend or qm.pipeline_state.phase == .transparent or qm.pipeline_state.blend != .none;
+                if (needs_prepass_copy and draw_is_trans != pass_is_transparent) continue;
+                const mesh = self.base.meshes.get(@bitCast(qm.mesh_asset)) orelse continue;
             const is_skinned = qm.joint_matrices != null and qm.joint_matrices.?.len > 0 and mesh.skin_buffer != null;
-            const want: gpu.RenderPipelineHandle = if (transport) |t|
+            const is_custom = (qm.custom_vs_wgsl != null or qm.custom_fs_wgsl != null);
+            const want: gpu.RenderPipelineHandle = if (is_custom) blk: {
+                const flags_byte: u8 = (@as(u8, @intFromBool(mat.double_sided)) << 0) |
+                    (@as(u8, @intFromBool(mat.alpha_mode == .blend)) << 1) |
+                    (@as(u8, @intFromBool(reuse_depth)) << 2) |
+                    (@as(u8, @intFromBool(self.motion_vectors != null)) << 3) |
+                    (@as(u8, @intFromBool(is_skinned)) << 4) |
+                    (@as(u8, @intFromBool(transport != null)) << 5);
+                var slot_hasher = std.hash.Wyhash.init(0x5107CAFE);
+                slot_hasher.update(std.mem.asBytes(&qm.material_type_id));
+                slot_hasher.update(&.{flags_byte});
+                const slot_key = slot_hasher.final();
+
+                var hasher = std.hash.Wyhash.init(0xC0570110);
+                hasher.update(std.mem.asBytes(&qm.material_type_id));
+                hasher.update(std.mem.asBytes(&qm.spec_key_hash));
+                hasher.update(&.{flags_byte});
+                const pipe_key = hasher.final();
+                if (self.custom_pipelines.get(pipe_key)) |cached| break :blk cached;
+
+                if (g.tryCompileCustomPipeline(
+                    qm.custom_vs_wgsl,
+                    qm.custom_fs_wgsl,
+                    qm.pipeline_state,
+                    mat.double_sided,
+                    mat.alpha_mode == .blend,
+                    reuse_depth,
+                    is_skinned,
+                    transport != null,
+                    self.motion_vectors != null,
+                )) |compiled| {
+                    if (self.custom_last_valid.get(slot_key)) |old_valid| {
+                        try self.retired_custom_pipelines.append(self.allocator, old_valid);
+                    }
+                    try self.custom_last_valid.put(self.allocator, slot_key, compiled);
+                    try self.custom_pipelines.put(self.allocator, pipe_key, compiled);
+                    break :blk compiled;
+                } else |err| {
+                    std.log.warn("[pbr] custom pipeline compile failed: {s}", .{@errorName(err)});
+                    if (self.custom_last_valid.get(slot_key)) |last_valid| {
+                        try self.custom_pipelines.put(self.allocator, pipe_key, last_valid);
+                        break :blk last_valid;
+                    }
+                    const fallback = try g.compileCustomErrorPipeline(reuse_depth, is_skinned, transport != null, self.motion_vectors != null);
+                    try self.custom_pipelines.put(self.allocator, pipe_key, fallback);
+                    break :blk fallback;
+                }
+            } else if (transport) |t|
                 (if (is_skinned)
                     (if (mat.alpha_mode == .blend)
                         t.pbr_skinned_blend
@@ -3299,18 +3572,43 @@ pub const PbrRenderer = struct {
             const mr_v = if (store.get(mat.metallic_roughness_tex)) |e| e.view else g.white.view;
             const ao_v = if (store.get(mat.ao_tex)) |e| e.view else g.white.view;
             const em_v = if (store.get(mat.emissive_tex)) |e| e.view else g.white.view;
-            const mat_group = try groups.get(frame_res.key(&.{ 0x6d01, frame_res.bits(base_v), frame_res.bits(norm_v), frame_res.bits(mr_v), frame_res.bits(ao_v), frame_res.bits(em_v) }), .{ .layout = g.l_material, .entries = &.{
-                .{ .binding = 0, .resource = .{ .texture_view = base_v } },
-                .{ .binding = 32, .resource = .{ .sampler = g.material } },
-                .{ .binding = 1, .resource = .{ .texture_view = norm_v } },
-                .{ .binding = 33, .resource = .{ .sampler = g.material } },
-                .{ .binding = 2, .resource = .{ .texture_view = mr_v } },
-                .{ .binding = 34, .resource = .{ .sampler = g.material } },
-                .{ .binding = 8, .resource = .{ .texture_view = ao_v } },
-                .{ .binding = 40, .resource = .{ .sampler = g.material } },
-                .{ .binding = 9, .resource = .{ .texture_view = em_v } },
-                .{ .binding = 41, .resource = .{ .sampler = g.material } },
-            } });
+            const custom_slot = if (is_custom) self.custom_slots.items[entry.index] else CustomUniformSlot{};
+            const mat_group = if (is_custom)
+                try groups.get(frame_res.key(&.{
+                    0x6d03,
+                    frame_res.bits(base_v),
+                    frame_res.bits(norm_v),
+                    frame_res.bits(mr_v),
+                    frame_res.bits(ao_v),
+                    frame_res.bits(em_v),
+                    frame_res.bits(self.custom_ubo.?),
+                    custom_slot.binding_size,
+                }), .{ .layout = g.l_material_custom, .entries = &.{
+                    .{ .binding = 0, .resource = .{ .texture_view = base_v } },
+                    .{ .binding = 32, .resource = .{ .sampler = g.material } },
+                    .{ .binding = 1, .resource = .{ .texture_view = norm_v } },
+                    .{ .binding = 33, .resource = .{ .sampler = g.material } },
+                    .{ .binding = 2, .resource = .{ .texture_view = mr_v } },
+                    .{ .binding = 34, .resource = .{ .sampler = g.material } },
+                    .{ .binding = 8, .resource = .{ .texture_view = ao_v } },
+                    .{ .binding = 40, .resource = .{ .sampler = g.material } },
+                    .{ .binding = 9, .resource = .{ .texture_view = em_v } },
+                    .{ .binding = 41, .resource = .{ .sampler = g.material } },
+                    .{ .binding = 3, .resource = .{ .buffer = .{ .buffer = self.custom_ubo.?, .offset = 0, .size = custom_slot.binding_size } } },
+                } })
+            else
+                try groups.get(frame_res.key(&.{ 0x6d01, frame_res.bits(base_v), frame_res.bits(norm_v), frame_res.bits(mr_v), frame_res.bits(ao_v), frame_res.bits(em_v) }), .{ .layout = g.l_material, .entries = &.{
+                    .{ .binding = 0, .resource = .{ .texture_view = base_v } },
+                    .{ .binding = 32, .resource = .{ .sampler = g.material } },
+                    .{ .binding = 1, .resource = .{ .texture_view = norm_v } },
+                    .{ .binding = 33, .resource = .{ .sampler = g.material } },
+                    .{ .binding = 2, .resource = .{ .texture_view = mr_v } },
+                    .{ .binding = 34, .resource = .{ .sampler = g.material } },
+                    .{ .binding = 8, .resource = .{ .texture_view = ao_v } },
+                    .{ .binding = 40, .resource = .{ .sampler = g.material } },
+                    .{ .binding = 9, .resource = .{ .texture_view = em_v } },
+                    .{ .binding = 41, .resource = .{ .sampler = g.material } },
+                } });
 
             var skin_offset: u32 = 0;
             var skin_count: u32 = 0;
@@ -3362,7 +3660,11 @@ pub const PbrRenderer = struct {
             };
             const vs_off = try pushSlot(&self.vs_scratch, self.allocator, vs_stride, std.mem.asBytes(&vu));
             const fs_off = try pushSlot(&self.fs_scratch, self.allocator, fs_stride, std.mem.asBytes(&fu));
-            try rec.setBindGroup(0, mat_group, &.{});
+            if (is_custom) {
+                try rec.setBindGroup(0, mat_group, &.{custom_slot.offset});
+            } else {
+                try rec.setBindGroup(0, mat_group, &.{});
+            }
             if (is_skinned and self.joint_palette_buffer != null) {
                 const jbuf = self.joint_palette_buffer.?;
                 const skinned_group = try groups.get(frame_res.key(&.{ 0x6d02, frame_res.bits(self.draw_vs.buffer.?), frame_res.bits(jbuf) }), .{
@@ -3383,6 +3685,7 @@ pub const PbrRenderer = struct {
             }
             try rec.setIndexBuffer(mesh.index_buffer, .uint32, 0, 0);
             try rec.drawIndexed(mesh.index_count, 1, 0, 0, 0);
+            }
         }
         try rec.endRenderPass();
         self.joint_palette_scratch.clearRetainingCapacity();
