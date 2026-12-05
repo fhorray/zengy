@@ -208,6 +208,8 @@ pub const Gpu = struct {
     shadow_skinned_double_sided: gpu.RenderPipelineHandle = undefined,
     shadow_mask: gpu.RenderPipelineHandle = undefined,
     shadow_mask_double_sided: gpu.RenderPipelineHandle = undefined,
+    shadow_mask_skinned: gpu.RenderPipelineHandle = undefined,
+    shadow_mask_skinned_double_sided: gpu.RenderPipelineHandle = undefined,
     depth_clear: gpu.RenderPipelineHandle = undefined,
 
     // Pipelines: fullscreen chain (format-independent).
@@ -556,6 +558,31 @@ pub const Gpu = struct {
         });
         self.shadow_mask = try self.shadowPipeline(mask_pl, shadow_mask_fs, false);
         self.shadow_mask_double_sided = try self.shadowPipeline(mask_pl, shadow_mask_fs, true);
+        const mask_skinned_pl = try self.newPipelineLayout(&.{ self.l_empty, self.l_vs_shadow_skinned, self.l_mask_tex, self.l_mask_params });
+        self.shadow_mask_skinned = try self.newRender(.{
+            .label = "shadow mask skinned",
+            .layout = mask_skinned_pl,
+            .shader = self.m_shadow_skinned_vs,
+            .fragment_shader = shadow_mask_fs,
+            .vertex_entry = "main",
+            .fragment_entry = "main",
+            .vertex_buffers = &skinned_mesh_vertex_buffers,
+            .color_targets = &.{},
+            .depth_stencil = .{ .format = depth_format, .depth_write = true, .depth_compare = .less },
+            .cull_mode = .back,
+        });
+        self.shadow_mask_skinned_double_sided = try self.newRender(.{
+            .label = "shadow mask skinned 2s",
+            .layout = mask_skinned_pl,
+            .shader = self.m_shadow_skinned_vs,
+            .fragment_shader = shadow_mask_fs,
+            .vertex_entry = "main",
+            .fragment_entry = "main",
+            .vertex_buffers = &skinned_mesh_vertex_buffers,
+            .color_targets = &.{},
+            .depth_stencil = .{ .format = depth_format, .depth_write = true, .depth_compare = .less },
+            .cull_mode = .none,
+        });
         // Fullscreen triangle that always passes and writes far depth: with a scissor it clears one atlas region.
         self.depth_clear = try self.newRender(.{
             .label = "depth clear",

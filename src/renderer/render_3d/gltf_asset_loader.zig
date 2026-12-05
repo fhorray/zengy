@@ -1337,6 +1337,7 @@ pub const GltfRuntimeBridge = struct {
                     } else if (self.mesh_by_asset.fetchRemove(key)) |kv| {
                         _ = self.asset_by_mesh.remove(kv.value);
                         _ = self.mesh_bounds.remove(kv.value);
+                        _ = self.skin_by_mesh.remove(key);
                         if (self.gpu_mesh_handles.fetchRemove(kv.value)) |gpu_kv| {
                             if (self.gpu_hooks) |hooks| hooks.destroy_mesh(hooks.context, gpu_kv.value);
                         }

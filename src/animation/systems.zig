@@ -267,18 +267,30 @@ fn evalGraphNodeImpl(
             var base = evalGraphNodeImpl(graph, svc, player_opt, an.base, target, depth + 1, next_mask);
             const add_s = evalGraphNodeImpl(graph, svc, player_opt, an.additive, target, depth + 1, next_mask);
             const w = an.weight;
-            if (add_s.has_translation and base.has_translation) {
+            if (add_s.has_translation) {
+                if (!base.has_translation) {
+                    base.translation = .{ 0, 0, 0 };
+                    base.has_translation = true;
+                }
                 base.translation = .{
                     base.translation[0] + add_s.translation[0] * w,
                     base.translation[1] + add_s.translation[1] * w,
                     base.translation[2] + add_s.translation[2] * w,
                 };
             }
-            if (add_s.has_rotation and base.has_rotation) {
+            if (add_s.has_rotation) {
+                if (!base.has_rotation) {
+                    base.rotation = .{ 0, 0, 0, 1 };
+                    base.has_rotation = true;
+                }
                 const scaled_rot = clip_mod.slerp(.{ 0, 0, 0, 1 }, add_s.rotation, std.math.clamp(w, 0.0, 1.0));
                 base.rotation = quatMul(base.rotation, scaled_rot);
             }
-            if (add_s.has_scale and base.has_scale) {
+            if (add_s.has_scale) {
+                if (!base.has_scale) {
+                    base.scale = .{ 1, 1, 1 };
+                    base.has_scale = true;
+                }
                 base.scale = .{
                     base.scale[0] + (add_s.scale[0] - 1.0) * w,
                     base.scale[1] + (add_s.scale[1] - 1.0) * w,
@@ -307,7 +319,8 @@ fn applyClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock) !voi
 
         if (ctx.world.getConst(target.player, player_mod.AnimationGraph)) |graph| {
             if (graph.node_count > 0) {
-                const s = evaluateGraphNode(graph, svc, player, graph.node_count - 1, target.id, 0);
+                const root_node = graph.output_node orelse (graph.node_count - 1);
+                const s = evaluateGraphNode(graph, svc, player, root_node, target.id, 0);
                 const lxf = row.write(LocalTransform3D);
                 if (s.has_translation) lxf.translation = s.translation;
                 if (s.has_rotation) lxf.rotation = s.rotation;

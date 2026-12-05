@@ -309,3 +309,16 @@ test "AnimationGraph cycle protection terminates cleanly" {
     try std.testing.expect(!s.has_rotation);
     try std.testing.expect(!s.has_scale);
 }
+
+fn buildClipForOomTest(allocator: std.mem.Allocator) !void {
+    var clip = try animation.AnimationClip.init(allocator, 1.0, "oom_clip");
+    defer clip.deinit();
+    const tid: animation.TargetId = 1;
+    try clip.addVec3Track(tid, .translation, &.{ 0.0, 1.0 }, &.{ .{ 0, 0, 0 }, .{ 1, 2, 3 } }, .linear);
+    try clip.addQuatTrack(tid, &.{ 0.0, 1.0 }, &.{ .{ 0, 0, 0, 1 }, .{ 0, 0, 0, 1 } }, .linear);
+    try clip.addEvent(.{ .time_s = 0.5, .name = "step", .payload = "left" });
+}
+
+test "AnimationClip exhaustive allocation failure safety" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, buildClipForOomTest, .{});
+}

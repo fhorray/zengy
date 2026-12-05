@@ -239,6 +239,7 @@ pub const AnimationGraph = struct {
     pub const MAX_NODES: usize = 32;
     nodes: [MAX_NODES]AnimationGraphNode = undefined,
     node_count: usize = 0,
+    output_node: ?usize = null,
 
     /// Appends a node and returns its index.
     pub fn addNode(self: *AnimationGraph, node: AnimationGraphNode) !usize {

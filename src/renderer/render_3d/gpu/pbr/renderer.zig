@@ -1251,9 +1251,12 @@ pub const PbrRenderer = struct {
             // Casters fully outside this light's frustum cannot put a shadow inside it.
             if (kind == .light and shadow_cull.sphereOutsideLightFrustum(light_vp.m, shadow_cull.transformSphere(qm.model_matrix, mesh.bounds))) continue;
             const mat = qm.material;
-            const is_skinned = qm.joint_matrices != null and qm.joint_matrices.?.len > 0 and mesh.skin_buffer != null and mat.alpha_mode != .mask and self.joint_palette_buffer != null;
+            const is_skinned = qm.joint_matrices != null and qm.joint_matrices.?.len > 0 and mesh.skin_buffer != null and self.joint_palette_buffer != null;
             const pipe = if (mat.alpha_mode == .mask)
-                (if (mat.double_sided) g.shadow_mask_double_sided else g.shadow_mask)
+                (if (is_skinned)
+                    (if (mat.double_sided) g.shadow_mask_skinned_double_sided else g.shadow_mask_skinned)
+                else
+                    (if (mat.double_sided) g.shadow_mask_double_sided else g.shadow_mask))
             else if (is_skinned)
                 (if (mat.double_sided) g.shadow_skinned_double_sided else g.shadow_skinned_opaque)
             else
