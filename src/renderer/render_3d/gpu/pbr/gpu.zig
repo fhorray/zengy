@@ -17,6 +17,7 @@ const shader_source = @import("shader_source.zig");
 
 const gpu = graphics.gpu;
 const cluster = render_3d.cluster;
+const materials = render_3d.materials;
 const ibl = render_3d.ibl;
 
 test "shared PBR WGSL source is composed before both shader variants" {
@@ -178,10 +179,12 @@ pub const Gpu = struct {
     // Shader modules shared by several pipelines.
     m_fullscreen_vs: gpu.ShaderModuleHandle = undefined,
     m_pbr_vs: gpu.ShaderModuleHandle = undefined,
+    m_pbr_skinned_vs: gpu.ShaderModuleHandle = undefined,
     m_pbr_fs: gpu.ShaderModuleHandle = undefined,
     m_shadow_vs: gpu.ShaderModuleHandle = undefined,
     m_shadow_skinned_vs: gpu.ShaderModuleHandle = undefined,
     pbr_custom_pl: gpu.PipelineLayoutHandle = undefined,
+    pbr_custom_skinned_pl: gpu.PipelineLayoutHandle = undefined,
 
     // Pipelines: lit pass variants.
     pbr_opaque: gpu.RenderPipelineHandle = undefined,
@@ -495,6 +498,8 @@ pub const Gpu = struct {
             tex(13, .unfilterable, f), samp(45, .non_filtering, f),
             sbo(14, true, f),          sbo(15, true, f),
             sbo(16, true, f),          sbo(17, true, f),
+            tex(18, .float, f),        samp(46, .filtering, f),
+            tex(19, .depth, f),
         });
         self.l_fs_pbr = try self.newLayout(&.{ubo(0, @sizeOf(layout.PbrFragUniforms), f)});
         self.l_vs_shadow = try self.newLayout(&.{ubo(0, 64, vert)});
@@ -507,6 +512,7 @@ pub const Gpu = struct {
         const pbr_vs = try self.newShader("pbr vs", sh.pbr_vs);
         self.m_pbr_vs = pbr_vs;
         const pbr_skinned_vs = try self.newShader("pbr skinned vs", sh.pbr_skinned_vs);
+        self.m_pbr_skinned_vs = pbr_skinned_vs;
         const pbr_fs_source = try shader_source.compose(self.allocator, shader_source.common_prefix, sh.pbr_fs);
         defer self.allocator.free(pbr_fs_source);
         const pbr_fs = try self.newShader("pbr fs", pbr_fs_source);
@@ -530,6 +536,7 @@ pub const Gpu = struct {
         self.pbr_reuse_no_motion = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, false, false, true, false, false);
         self.pbr_reuse_double_sided_no_motion = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, false, true, false, false);
         const pbr_skinned_pl = try self.newPipelineLayout(&.{ self.l_material, self.l_vs_pbr_skinned, self.l_frame, self.l_fs_pbr });
+        self.pbr_custom_skinned_pl = try self.newPipelineLayout(&.{ self.l_material_custom, self.l_vs_pbr_skinned, self.l_frame, self.l_fs_pbr });
         self.pbr_skinned_opaque = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, false, false, false, false, true);
         self.pbr_skinned_double_sided = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, true, false, false, false, true);
         self.pbr_skinned_blend = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, true, true, false, false, true);
@@ -761,6 +768,7 @@ pub const Gpu = struct {
         const pbr_fs = try self.newShader("pbr fs (transport)", pbr_fs_source);
         const pbr_pl = try self.newPipelineLayout(&.{ self.l_material, self.l_vs_pbr, self.l_frame, self.l_fs_pbr });
         const pbr_skinned_pl = try self.newPipelineLayout(&.{ self.l_material, self.l_vs_pbr_skinned, self.l_frame, self.l_fs_pbr });
+        self.pbr_custom_skinned_pl = try self.newPipelineLayout(&.{ self.l_material_custom, self.l_vs_pbr_skinned, self.l_frame, self.l_fs_pbr });
         const l_resolve = try self.newLayout(&.{
             tex(0, .float, f),        samp(32, .filtering, f),
             tex(1, .unfilterable, f), samp(33, .non_filtering, f),
@@ -997,30 +1005,77 @@ pub const Gpu = struct {
 
     /// Compiles a custom material render pipeline using the PBR vertex/frame/fragment-lighting layouts
     /// plus the custom material uniform binding at `@group(0) @binding(3)`.
-    /// Falls back to a visible magenta/black checkerboard pipeline if compilation fails.
+    /// Supports skinned meshes (`is_skinned`), screen transport (`transport`), and `MaterialPipelineState`
+    /// (`blend`, `cull`, `depth_write`), falling back to a visible magenta/black checkerboard on error.
     pub fn compileCustomPipeline(
         self: *Gpu,
         vs_wgsl: ?[]const u8,
         fs_wgsl: ?[]const u8,
-        double_sided: bool,
-        blend: bool,
+        pipeline_state: materials.MaterialPipelineState,
+        double_sided_fallback: bool,
+        blend_fallback: bool,
         reuse_depth: bool,
+        is_skinned: bool,
+        transport: bool,
         motion_vectors: bool,
     ) !gpu.RenderPipelineHandle {
+        const effective_blend: materials.BlendMode = if (pipeline_state.blend != .none)
+            pipeline_state.blend
+        else if (blend_fallback)
+            .alpha
+        else
+            .none;
+        const blend_state: ?gpu.BlendState = switch (effective_blend) {
+            .none => null,
+            .alpha => gpu.BlendState.alpha_blend,
+            .additive => .{
+                .color = .{ .src_factor = .src_alpha, .dst_factor = .one, .operation = .add },
+                .alpha = .{ .src_factor = .one, .dst_factor = .one, .operation = .add },
+            },
+            .multiply => .{
+                .color = .{ .src_factor = .dst, .dst_factor = .zero, .operation = .add },
+                .alpha = .{ .src_factor = .dst_alpha, .dst_factor = .zero, .operation = .add },
+            },
+        };
+        const cull_mode: gpu.CullMode = if (double_sided_fallback) .none else switch (pipeline_state.cull) {
+            .none => .none,
+            .front => .front,
+            .back => .back,
+        };
+        const depth_write = pipeline_state.depth_write and (effective_blend == .none);
+        const pl = if (is_skinned) self.pbr_custom_skinned_pl else self.pbr_custom_pl;
+        const vbufs = if (is_skinned) &skinned_mesh_vertex_buffers else &mesh_vertex_buffers;
+        const default_vs = if (is_skinned) self.m_pbr_skinned_vs else self.m_pbr_vs;
+
         const vs_mod = if (vs_wgsl) |src| self.newShader("custom vs", src) catch |err| {
             std.log.err("[pbr] custom vertex shader compile failed: {s}; using error fallback", .{@errorName(err)});
             const err_fs = try self.newShader("custom error fs", error_fallback_fs);
-            return self.pbrPipeline(self.pbr_custom_pl, self.m_pbr_vs, err_fs, double_sided, blend, reuse_depth, false, motion_vectors);
-        } else self.m_pbr_vs;
+            return self.pbrPipelineWithBuffers(pl, default_vs, err_fs, vbufs, true, false, reuse_depth, transport, motion_vectors);
+        } else default_vs;
         const fs_mod = if (fs_wgsl) |src| self.newShader("custom fs", src) catch |err| {
             std.log.err("[pbr] custom fragment shader compile failed: {s}; using error fallback", .{@errorName(err)});
             const err_fs = try self.newShader("custom error fs", error_fallback_fs);
-            return self.pbrPipeline(self.pbr_custom_pl, self.m_pbr_vs, err_fs, double_sided, blend, reuse_depth, false, motion_vectors);
+            return self.pbrPipelineWithBuffers(pl, default_vs, err_fs, vbufs, true, false, reuse_depth, transport, motion_vectors);
         } else self.m_pbr_fs;
-        return self.pbrPipeline(self.pbr_custom_pl, vs_mod, fs_mod, double_sided, blend, reuse_depth, false, motion_vectors) catch |err| {
+
+        const hdr_target: gpu.ColorTargetState = .{ .format = hdr_format, .blend = blend_state };
+        const targets = [_]gpu.ColorTargetState{ hdr_target, .{ .format = .rgba16_float } };
+        const transport_targets = [_]gpu.ColorTargetState{ hdr_target, .{ .format = .rgba32_float }, .{ .format = hdr_format }, .{ .format = hdr_format }, .{ .format = .rgba16_float } };
+        return self.newRender(.{
+            .label = "custom material",
+            .layout = pl,
+            .shader = vs_mod,
+            .fragment_shader = fs_mod,
+            .vertex_entry = "main",
+            .fragment_entry = "main",
+            .vertex_buffers = vbufs,
+            .color_targets = if (transport) &transport_targets else targets[0..if (motion_vectors) 2 else 1],
+            .depth_stencil = .{ .format = depth_format, .depth_write = depth_write, .depth_compare = if (reuse_depth) .less_equal else .less },
+            .cull_mode = cull_mode,
+        }) catch |err| {
             std.log.err("[pbr] custom pipeline creation failed: {s}; using error fallback", .{@errorName(err)});
             const err_fs = try self.newShader("custom error fs", error_fallback_fs);
-            return self.pbrPipeline(self.pbr_custom_pl, self.m_pbr_vs, err_fs, double_sided, blend, reuse_depth, false, motion_vectors);
+            return self.pbrPipelineWithBuffers(pl, default_vs, err_fs, vbufs, true, false, reuse_depth, transport, motion_vectors);
         };
     }
 

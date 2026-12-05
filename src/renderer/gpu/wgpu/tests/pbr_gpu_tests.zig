@@ -1025,3 +1025,68 @@ test "bind group cache reaches a steady state: no groups are created after the f
     try std.testing.expect(s.hits_last_frame > 0);
     try std.testing.expectEqual(@as(u64, 0), s.over_budget_frames);
 }
+
+test "custom material: 128-byte uniform buffer renders expected color and caches pipeline across updates" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 2.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const backend = f.renderer.vtable();
+    var data = sceneFrame(.{ 0, 0.5, 3.2 }, 1.0);
+    data.directional_lights = &sun;
+    const model = math3d.Mat4.identity();
+
+    const fs_128 =
+        \\struct BigUniforms {
+        \\    pad0: vec4<f32>,
+        \\    pad1: vec4<f32>,
+        \\    pad2: vec4<f32>,
+        \\    pad3: vec4<f32>,
+        \\    pad4: vec4<f32>,
+        \\    pad5: vec4<f32>,
+        \\    pad6: vec4<f32>,
+        \\    tail_color: vec4<f32>,
+        \\}
+        \\struct FragOut {
+        \\    @location(0) color: vec4<f32>,
+        \\    @location(1) motion: vec4<f32>,
+        \\}
+        \\@group(0) @binding(3) var<uniform> custom: BigUniforms;
+        \\@fragment
+        \\fn main(@location(0) v_world_pos: vec3<f32>) -> FragOut {
+        \\    return FragOut(custom.tail_color, vec4<f32>(0.0));
+        \\}
+    ;
+
+    var u_green: [32]f32 = @splat(0.0);
+    u_green[28] = 0.05;
+    u_green[29] = 0.95;
+    u_green[30] = 0.05;
+    u_green[31] = 1.0;
+
+    try backend.beginPbrFrame(backend.ctx, &data);
+    backend.setCustomMaterial.?(backend.ctx, .{ .index = 1, .generation = 1 }, 0x1234, 0xABCD, .{}, std.mem.sliceAsBytes(&u_green), null, fs_128);
+    try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), model.m, data.view_proj, .{}, .{ 1, 1, 1, 1 });
+    const p1 = try f.renderFrame(64, 64, .rgba8_unorm);
+    defer std.testing.allocator.free(p1);
+    const c1 = px(p1, 64, 32, 32);
+    try std.testing.expect(c1[1] > c1[0] + 40 and c1[1] > c1[2] + 40);
+    try std.testing.expectEqual(@as(usize, 1), f.renderer.custom_pipelines.count());
+
+    var u_red: [32]f32 = @splat(0.0);
+    u_red[28] = 0.95;
+    u_red[29] = 0.05;
+    u_red[30] = 0.05;
+    u_red[31] = 1.0;
+    for (0..5) |_| {
+        try backend.beginPbrFrame(backend.ctx, &data);
+        backend.setCustomMaterial.?(backend.ctx, .{ .index = 1, .generation = 1 }, 0x1234, 0xABCD, .{}, std.mem.sliceAsBytes(&u_red), null, fs_128);
+        try backend.submitLitMesh(backend.ctx, @bitCast(mesh), @bitCast(mesh), model.m, data.view_proj, .{}, .{ 1, 1, 1, 1 });
+        const p2 = try f.renderFrame(64, 64, .rgba8_unorm);
+        defer std.testing.allocator.free(p2);
+        const c2 = px(p2, 64, 32, 32);
+        try std.testing.expect(c2[0] > c2[1] + 40 and c2[0] > c2[2] + 40);
+    }
+    try std.testing.expectEqual(@as(usize, 1), f.renderer.custom_pipelines.count());
+}

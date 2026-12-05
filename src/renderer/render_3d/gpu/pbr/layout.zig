@@ -7,6 +7,7 @@ const std = @import("std");
 const render_3d = @import("render_3d");
 
 const pbr = render_3d.pbr;
+const materials = render_3d.materials;
 const math3d = render_3d.math3d;
 
 pub const SHADOW_W: u32 = 2048;
@@ -250,7 +251,8 @@ pub const QueuedPbrDraw = struct {
     material: pbr.StandardMaterial,
     material_handle: ?pbr.MaterialHandle = null,
     material_type_id: u64 = 0,
-    material_revision: u32 = 0,
+    spec_key_hash: u64 = 0,
+    pipeline_state: materials.MaterialPipelineState = .{},
     custom_uniforms: ?[]const u8 = null,
     custom_vs_wgsl: ?[]const u8 = null,
     custom_fs_wgsl: ?[]const u8 = null,

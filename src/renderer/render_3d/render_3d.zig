@@ -81,7 +81,8 @@ pub const ExtractedMeshDraw = struct {
     material_id: u32,
     material_handle: ?pbr.MaterialHandle,
     material_type_id: u64 = 0,
-    material_revision: u32 = 0,
+    spec_key_hash: u64 = 0,
+    pipeline_state: materials.MaterialPipelineState = .{},
     custom_uniforms: ?[]const u8 = null,
     custom_vs_wgsl: ?[]const u8 = null,
     custom_fs_wgsl: ?[]const u8 = null,
@@ -373,18 +374,13 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 (if (m.material_handle) |mh| mr.*.getSlotDescriptor(mh) else null)
             else
                 null;
-            // Use structural shader/entry-point hash (not instance uniform revision) for pipeline specialization key.
-            const mat_rev: u32 = if (slot_desc_opt) |d| blk: {
-                var h = std.hash.Wyhash.init(0x53484144);
-                h.update(std.mem.asBytes(&d.shaders.vertex.id));
-                h.update(std.mem.asBytes(&d.shaders.vertex.revision));
-                h.update(std.mem.asBytes(&d.shaders.fragment.id));
-                h.update(std.mem.asBytes(&d.shaders.fragment.revision));
-                h.update(d.shaders.vertex_entry);
-                h.update(d.shaders.fragment_entry);
-                break :blk @truncate(h.final());
-            } else 0;
-            const bounds_expansion: f32 = if (slot_desc_opt) |d| d.pipeline.bounds_expansion else 0.0;
+            // Full structural specialization key (shader IDs/revisions, entries, features, bindings, PipelineState).
+            const spec_key_hash: u64 = if (slot_desc_opt) |d|
+                materials.MaterialSpecializationKey.fromDescriptor(d, &.{}, 0, 1).hash()
+            else
+                0;
+            const pipeline_state: materials.MaterialPipelineState = if (slot_desc_opt) |d| d.pipeline else .{};
+            const bounds_expansion: f32 = pipeline_state.bounds_expansion;
             const custom_vs_wgsl: ?[]const u8 = if (slot_desc_opt) |d| d.compiled_vs_wgsl else null;
             const custom_fs_wgsl: ?[]const u8 = if (slot_desc_opt) |d| d.compiled_fs_wgsl else null;
 
@@ -400,15 +396,17 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 };
                 if (!frustum.containsSphere(center, world_radius)) {
                     svc.culled_count += 1;
-                    try svc.shadow_casters.append(svc.allocator, .{
-                        .mesh_asset = resolved_mesh_asset,
-                        .model_matrix = model,
-                        .material_handle = m.material_handle,
-                        .material_type_id = mat_type_id,
-                        .material_revision = mat_rev,
-                        .resolved_material = resolved_material,
-                        .layers = layers,
-                    });
+                    if (pipeline_state.casts_shadows) {
+                        try svc.shadow_casters.append(svc.allocator, .{
+                            .mesh_asset = resolved_mesh_asset,
+                            .model_matrix = model,
+                            .material_handle = m.material_handle,
+                            .material_type_id = mat_type_id,
+                            .material_revision = @truncate(spec_key_hash),
+                            .resolved_material = resolved_material,
+                            .layers = layers,
+                        });
+                    }
                     continue;
                 }
             }
@@ -429,7 +427,8 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 .material_id = m.material_id,
                 .material_handle = m.material_handle,
                 .material_type_id = mat_type_id,
-                .material_revision = mat_rev,
+                .spec_key_hash = spec_key_hash,
+                .pipeline_state = pipeline_state,
                 .custom_uniforms = custom_uniforms,
                 .custom_vs_wgsl = custom_vs_wgsl,
                 .custom_fs_wgsl = custom_fs_wgsl,
@@ -634,7 +633,7 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                     if (be.setJointMatrices) |set_joints| set_joints(be.ctx, jm);
                 }
                 if (be.setCustomMaterial) |set_custom| {
-                    set_custom(be.ctx, draw.material_handle, draw.material_type_id, draw.material_revision, draw.custom_uniforms, draw.custom_vs_wgsl, draw.custom_fs_wgsl);
+                    set_custom(be.ctx, draw.material_handle, draw.material_type_id, draw.spec_key_hash, draw.pipeline_state, draw.custom_uniforms, draw.custom_vs_wgsl, draw.custom_fs_wgsl);
                 }
                 try be.submitLitMesh(be.ctx, @bitCast(draw.entity), draw.mesh_asset, draw.model_matrix.m, draw.mvp_matrix.m, mat, draw.color);
             }

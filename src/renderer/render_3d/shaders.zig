@@ -295,30 +295,62 @@ pub fn parseImportLine(allocator: std.mem.Allocator, importer_uri: []const u8, l
 }
 
 /// Evaluates a WESL `@if(EXPR)` boolean expression against `features`.
-/// Supports `!FLAG`, `A && B`, and `A || B`.
+/// Supports `!FLAG`, nested parentheses `(A || B) && C`, `&&`, and `||`.
 pub fn evalFeatureExpr(expr: []const u8, features: ShaderFeatureSet) bool {
-    const trimmed = std.mem.trim(u8, expr, " \t");
+    var trimmed = std.mem.trim(u8, expr, " \t");
     if (trimmed.len == 0) return false;
-    var or_it = std.mem.splitSequence(u8, trimmed, "||");
-    while (or_it.next()) |or_part| {
-        var and_ok = true;
-        var and_it = std.mem.splitSequence(u8, or_part, "&&");
-        while (and_it.next()) |term_raw| {
-            var term = std.mem.trim(u8, term_raw, " \t()");
-            var negate = false;
-            while (std.mem.startsWith(u8, term, "!")) {
-                negate = !negate;
-                term = std.mem.trimStart(u8, term[1..], " \t");
-            }
-            const val = features.has(term);
-            if ((if (negate) !val else val) == false) {
-                and_ok = false;
+    // Strip outer balanced parentheses if they wrap the entire expression.
+    while (trimmed.len >= 2 and trimmed[0] == '(' and trimmed[trimmed.len - 1] == ')') {
+        var depth: i32 = 0;
+        var wraps_all = true;
+        for (trimmed, 0..) |ch, i| {
+            if (ch == '(') depth += 1 else if (ch == ')') depth -= 1;
+            if (depth == 0 and i + 1 < trimmed.len) {
+                wraps_all = false;
                 break;
             }
         }
-        if (and_ok) return true;
+        if (!wraps_all) break;
+        trimmed = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t");
     }
-    return false;
+    if (trimmed.len == 0) return false;
+
+    // Split on top-level `||` first (lowest precedence).
+    var depth: i32 = 0;
+    var i: usize = 0;
+    var start: usize = 0;
+    var has_or = false;
+    while (i < trimmed.len) : (i += 1) {
+        if (trimmed[i] == '(') depth += 1 else if (trimmed[i] == ')') depth -= 1;
+        if (depth == 0 and i + 1 < trimmed.len and trimmed[i] == '|' and trimmed[i + 1] == '|') {
+            has_or = true;
+            if (evalFeatureExpr(trimmed[start..i], features)) return true;
+            start = i + 2;
+            i += 1;
+        }
+    }
+    if (has_or) return evalFeatureExpr(trimmed[start..], features);
+
+    // Split on top-level `&&`.
+    depth = 0;
+    i = 0;
+    start = 0;
+    var has_and = false;
+    while (i < trimmed.len) : (i += 1) {
+        if (trimmed[i] == '(') depth += 1 else if (trimmed[i] == ')') depth -= 1;
+        if (depth == 0 and i + 1 < trimmed.len and trimmed[i] == '&' and trimmed[i + 1] == '&') {
+            has_and = true;
+            if (!evalFeatureExpr(trimmed[start..i], features)) return false;
+            start = i + 2;
+            i += 1;
+        }
+    }
+    if (has_and) return evalFeatureExpr(trimmed[start..], features);
+
+    if (trimmed[0] == '!') {
+        return !evalFeatureExpr(trimmed[1..], features);
+    }
+    return features.has(trimmed);
 }
 
 fn parseAtIfDirective(line: []const u8) ?struct { expr: []const u8, rest: []const u8 } {
@@ -326,10 +358,21 @@ fn parseAtIfDirective(line: []const u8) ?struct { expr: []const u8, rest: []cons
     if (!std.mem.startsWith(u8, trimmed, "@if")) return null;
     const after_kw = std.mem.trimStart(u8, trimmed["@if".len..], " \t");
     if (after_kw.len == 0 or after_kw[0] != '(') return null;
-    const close_paren = std.mem.indexOfScalarPos(u8, after_kw, 1, ')') orelse return null;
+    var depth: i32 = 0;
+    var close_paren: ?usize = null;
+    for (after_kw, 0..) |ch, idx| {
+        if (ch == '(') depth += 1 else if (ch == ')') {
+            depth -= 1;
+            if (depth == 0) {
+                close_paren = idx;
+                break;
+            }
+        }
+    }
+    const end_idx = close_paren orelse return null;
     return .{
-        .expr = after_kw[1..close_paren],
-        .rest = std.mem.trimStart(u8, after_kw[close_paren + 1 ..], " \t"),
+        .expr = after_kw[1..end_idx],
+        .rest = std.mem.trimStart(u8, after_kw[end_idx + 1 ..], " \t"),
     };
 }
 
@@ -386,11 +429,20 @@ pub fn composeWithFeatures(
         true,
     );
 
+    const src_slice = try out_src.toOwnedSlice(allocator);
+    errdefer allocator.free(src_slice);
+    const lm_slice = try line_map.toOwnedSlice(allocator);
+    errdefer {
+        for (lm_slice) |m| allocator.free(m.source_uri);
+        allocator.free(lm_slice);
+    }
+    const deps_slice = try deps.toOwnedSlice(allocator);
+
     return .{
         .allocator = allocator,
-        .source = try out_src.toOwnedSlice(allocator),
-        .line_map = try line_map.toOwnedSlice(allocator),
-        .dependencies = try deps.toOwnedSlice(allocator),
+        .source = src_slice,
+        .line_map = lm_slice,
+        .dependencies = deps_slice,
     };
 }
 
@@ -428,9 +480,11 @@ fn composeRecursive(
 
     if (!is_root) {
         const dep_copy = try allocator.dupe(u8, uri);
-        errdefer allocator.free(dep_copy);
-        try deps.append(allocator, dep_copy);
+        var in_deps = false;
+        errdefer if (!in_deps) allocator.free(dep_copy);
         try visited.put(dep_copy, {});
+        try deps.append(allocator, dep_copy);
+        in_deps = true;
     }
 
     var src_line: u32 = 1;
@@ -472,10 +526,12 @@ fn composeRecursive(
 
         if (parseAtIfDirective(line)) |at_if| {
             if (chunk_lines > 0) {
+                const map_uri = try allocator.dupe(u8, uri);
+                errdefer allocator.free(map_uri);
                 try line_map.append(allocator, .{
                     .composed_start_line = chunk_start_composed,
                     .line_count = chunk_lines,
-                    .source_uri = try allocator.dupe(u8, uri),
+                    .source_uri = map_uri,
                     .source_start_line = chunk_start_src,
                 });
                 chunk_lines = 0;
@@ -516,10 +572,12 @@ fn composeRecursive(
         if (try parseImportLine(allocator, uri, line)) |resolved| {
             defer allocator.free(resolved);
             if (chunk_lines > 0) {
+                const map_uri = try allocator.dupe(u8, uri);
+                errdefer allocator.free(map_uri);
                 try line_map.append(allocator, .{
                     .composed_start_line = chunk_start_composed,
                     .line_count = chunk_lines,
-                    .source_uri = try allocator.dupe(u8, uri),
+                    .source_uri = map_uri,
                     .source_start_line = chunk_start_src,
                 });
                 chunk_lines = 0;
@@ -549,10 +607,12 @@ fn composeRecursive(
     }
 
     if (chunk_lines > 0) {
+        const map_uri = try allocator.dupe(u8, uri);
+        errdefer allocator.free(map_uri);
         try line_map.append(allocator, .{
             .composed_start_line = chunk_start_composed,
             .line_count = chunk_lines,
-            .source_uri = try allocator.dupe(u8, uri),
+            .source_uri = map_uri,
             .source_start_line = chunk_start_src,
         });
     }
@@ -732,4 +792,23 @@ test "WESL compose handles zengy:: and super:: imports, @if conditionals, diamon
     try std.testing.expectEqual(@as(usize, 1), Counter.destroyed);
     rq.collect(8, Counter.destroy);
     try std.testing.expectEqual(@as(usize, 2), Counter.destroyed);
+
+    // 4. Nested parentheses in @if(...) expressions:
+    try std.testing.expect(evalFeatureExpr("A && (B || C)", .{ .flags = &.{ "A", "C" } }));
+    try std.testing.expect(!evalFeatureExpr("A && (B || C)", .{ .flags = &.{"A"} }));
+    try std.testing.expect(evalFeatureExpr("!(A && B) || C", .{ .flags = &.{"A"} }));
+}
+
+test "WESL linker handles allocation failures without leaking" {
+    const OomTest = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var lib = ShaderLibrary.init(allocator);
+            defer lib.deinit();
+            try lib.register("zengy://core/time.wesl", "struct Time { t: f32, }\n");
+            try lib.register("game://root.wesl", "import zengy::core::time;\n@if(A && (B || C))\nfn f() -> f32 { return 1.0; }\n");
+            var comp = try composeWithFeatures(allocator, "game://root.wesl", lib.asResolver(), .{ .flags = &.{ "A", "C" } });
+            comp.deinit();
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, OomTest.run, .{});
 }

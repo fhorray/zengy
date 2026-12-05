@@ -103,6 +103,34 @@ pub const PBR_HOOKS_WESL =
     \\
 ;
 
+pub const PREPASS_WESL: []const u8 =
+    \\@group(2) @binding(18) var zengy_scene_color_tex: texture_2d<f32>;
+    \\@group(2) @binding(46) var zengy_scene_color_samp: sampler;
+    \\@group(2) @binding(19) var zengy_scene_depth_tex: texture_depth_2d;
+    \\
+    \\fn zengy_scene_color(uv: vec2<f32>) -> vec3<f32> {
+    \\    return textureSampleLevel(zengy_scene_color_tex, zengy_scene_color_samp, clamp(uv, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb;
+    \\}
+    \\
+    \\fn zengy_scene_depth(frag_coord: vec4<f32>) -> f32 {
+    \\    let dims = vec2<i32>(textureDimensions(zengy_scene_depth_tex, 0));
+    \\    let px = clamp(vec2<i32>(frag_coord.xy), vec2<i32>(0), max(dims - vec2<i32>(1), vec2<i32>(0)));
+    \\    return textureLoad(zengy_scene_depth_tex, px, 0);
+    \\}
+    \\
+    \\fn zengy_linear_depth(raw_depth: f32, near: f32, far: f32) -> f32 {
+    \\    return (near * far) / max(far - raw_depth * (far - near), 0.0001);
+    \\}
+    \\
+    \\fn zengy_water_shore_foam(frag_coord: vec4<f32>, near: f32, far: f32, foam_dist: f32) -> f32 {
+    \\    let bg_d = zengy_linear_depth(zengy_scene_depth(frag_coord), near, far);
+    \\    let surf_d = zengy_linear_depth(frag_coord.z, near, far);
+    \\    let diff = max(bg_d - surf_d, 0.0);
+    \\    return 1.0 - smoothstep(0.0, max(foam_dist, 0.001), diff);
+    \\}
+    \\
+;
+
 /// Registers all canonical `zengy::...` WESL modules in `lib`.
 pub fn registerBuiltinModules(lib: *shaders.ShaderLibrary) !void {
     try lib.register("zengy://core/camera.wesl", CORE_CAMERA_WESL);
@@ -113,6 +141,7 @@ pub fn registerBuiltinModules(lib: *shaders.ShaderLibrary) !void {
     try lib.register("zengy://pbr/shadows.wesl", PBR_SHADOWS_WESL);
     try lib.register("zengy://pbr/lighting.wesl", PBR_LIGHTING_WESL);
     try lib.register("zengy://pbr/hooks.wesl", PBR_HOOKS_WESL);
+    try lib.register("zengy://prepass.wesl", PREPASS_WESL);
 }
 
 test "builtin WESL library composes lighting and hooks with custom overrides" {

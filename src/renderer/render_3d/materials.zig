@@ -39,6 +39,8 @@ pub const PipelineState = struct {
     depth_write: bool = true,
     casts_shadows: bool = true,
     bounds_expansion: f32 = 0.0,
+    needs_scene_color: bool = false,
+    needs_scene_depth: bool = false,
 };
 
 /// Canonical alias for `PipelineState`.
@@ -253,6 +255,9 @@ pub fn validateBindGroupReservation(bindings: []const BindingDesc) !void {
     }
 }
 
+/// Render pass variant for pipeline specialization.
+pub const PassKind = enum { forward, depth_prepass, shadow_pass, screen_transport };
+
 /// Pipeline specialization key separating compiled pipeline identity from instance uniform updates.
 pub const MaterialSpecializationKey = struct {
     vertex_shader_id: u64,
@@ -260,8 +265,12 @@ pub const MaterialSpecializationKey = struct {
     fragment_shader_id: u64,
     fragment_revision: u32,
     feature_hash: u64,
+    bindings_hash: u64 = 0,
     vertex_layout_hash: u64,
     sample_count: u32 = 1,
+    pass_kind: PassKind = .forward,
+    is_skinned: bool = false,
+    motion_vectors: bool = false,
     pipeline: MaterialPipelineState,
 
     pub fn fromDescriptor(
@@ -282,12 +291,21 @@ pub const MaterialSpecializationKey = struct {
         h.update(mat_desc.shaders.vertex_entry);
         h.update(&.{2});
         h.update(mat_desc.shaders.fragment_entry);
+
+        var bh = std.hash.Wyhash.init(0x42494E44);
+        for (mat_desc.bindings) |b| {
+            bh.update(std.mem.asBytes(&b.group));
+            bh.update(std.mem.asBytes(&b.binding));
+            bh.update(std.mem.asBytes(&@intFromEnum(b.kind)));
+            bh.update(std.mem.asBytes(&b.min_size));
+        }
         return .{
             .vertex_shader_id = mat_desc.shaders.vertex.id,
             .vertex_revision = mat_desc.shaders.vertex.revision,
             .fragment_shader_id = mat_desc.shaders.fragment.id,
             .fragment_revision = mat_desc.shaders.fragment.revision,
             .feature_hash = h.final(),
+            .bindings_hash = bh.final(),
             .vertex_layout_hash = vertex_layout_hash,
             .sample_count = sample_count,
             .pipeline = mat_desc.pipeline,
@@ -301,13 +319,19 @@ pub const MaterialSpecializationKey = struct {
         h.update(std.mem.asBytes(&self.fragment_shader_id));
         h.update(std.mem.asBytes(&self.fragment_revision));
         h.update(std.mem.asBytes(&self.feature_hash));
+        h.update(std.mem.asBytes(&self.bindings_hash));
         h.update(std.mem.asBytes(&self.vertex_layout_hash));
         h.update(std.mem.asBytes(&self.sample_count));
+        h.update(std.mem.asBytes(&@intFromEnum(self.pass_kind)));
+        h.update(std.mem.asBytes(&self.is_skinned));
+        h.update(std.mem.asBytes(&self.motion_vectors));
         h.update(std.mem.asBytes(&@intFromEnum(self.pipeline.phase)));
         h.update(std.mem.asBytes(&@intFromEnum(self.pipeline.blend)));
         h.update(std.mem.asBytes(&@intFromEnum(self.pipeline.cull)));
         h.update(std.mem.asBytes(&self.pipeline.depth_write));
         h.update(std.mem.asBytes(&self.pipeline.casts_shadows));
+        h.update(std.mem.asBytes(&self.pipeline.needs_scene_color));
+        h.update(std.mem.asBytes(&self.pipeline.needs_scene_depth));
         return h.final();
     }
 };
@@ -325,6 +349,7 @@ const TypeVTable = struct {
     name: []const u8,
     descriptor: MaterialDescriptor,
     type_id: u64,
+    owner_id: u64 = 0,
 };
 
 const Slot = struct {
@@ -347,23 +372,98 @@ pub const MaterialRegistry = struct {
     pub fn deinit(self: *MaterialRegistry) void {
         for (self.slots.items) |slot| if (slot.value) |value| slot.destroy.?(self.allocator, value);
         self.slots.deinit(self.allocator);
+        for (self.types.items) |known| self.freeOwnedDescriptor(known.descriptor);
         self.types.deinit(self.allocator);
     }
 
     /// Registers a material type and its explicit GPU contract.
     pub fn registerType(self: *MaterialRegistry, comptime T: type, mat_desc: MaterialDescriptor) !void {
-        return self.register(T, mat_desc);
+        return self.registerWithOwner(T, mat_desc, 0);
     }
 
     /// Registers a material type and its explicit GPU contract.
     pub fn register(self: *MaterialRegistry, comptime T: type, mat_desc: MaterialDescriptor) !void {
+        return self.registerWithOwner(T, mat_desc, 0);
+    }
+
+    /// Registers a material type owned by `owner_id`, cloning descriptor slices for lifetime safety.
+    pub fn registerWithOwner(self: *MaterialRegistry, comptime T: type, mat_desc: MaterialDescriptor, owner_id: u64) !void {
         try validateDescriptor(mat_desc, .{});
         const id = typeId(T);
         for (self.types.items) |known| {
             if (known.type_id == id) return error.MaterialTypeAlreadyRegistered;
             if (std.mem.eql(u8, known.name, mat_desc.name)) return error.DuplicateMaterialTypeName;
         }
-        try self.types.append(self.allocator, .{ .name = mat_desc.name, .descriptor = mat_desc, .type_id = id });
+        const owned_desc = try self.cloneDescriptor(mat_desc);
+        errdefer self.freeOwnedDescriptor(owned_desc);
+        try self.types.append(self.allocator, .{
+            .name = owned_desc.name,
+            .descriptor = owned_desc,
+            .type_id = id,
+            .owner_id = owner_id,
+        });
+    }
+
+    fn cloneDescriptor(self: *MaterialRegistry, src: MaterialDescriptor) !MaterialDescriptor {
+        var out = src;
+        out.name = try self.allocator.dupe(u8, src.name);
+        errdefer self.allocator.free(out.name);
+        out.shaders.vertex_entry = try self.allocator.dupe(u8, src.shaders.vertex_entry);
+        errdefer self.allocator.free(out.shaders.vertex_entry);
+        out.shaders.fragment_entry = try self.allocator.dupe(u8, src.shaders.fragment_entry);
+        errdefer self.allocator.free(out.shaders.fragment_entry);
+        out.compiled_vs_wgsl = if (src.compiled_vs_wgsl) |s| try self.allocator.dupe(u8, s) else null;
+        errdefer if (out.compiled_vs_wgsl) |s| self.allocator.free(s);
+        out.compiled_fs_wgsl = if (src.compiled_fs_wgsl) |s| try self.allocator.dupe(u8, s) else null;
+        errdefer if (out.compiled_fs_wgsl) |s| self.allocator.free(s);
+        out.bindings = if (src.bindings.len > 0) try self.allocator.dupe(BindingDesc, src.bindings) else &.{};
+        errdefer if (out.bindings.len > 0) self.allocator.free(out.bindings);
+
+        var cloned_flags = try self.allocator.alloc([]const u8, src.feature_flags.len);
+        var flag_count: usize = 0;
+        errdefer {
+            for (cloned_flags[0..flag_count]) |f| self.allocator.free(f);
+            if (cloned_flags.len > 0) self.allocator.free(cloned_flags);
+        }
+        for (src.feature_flags) |f| {
+            cloned_flags[flag_count] = try self.allocator.dupe(u8, f);
+            flag_count += 1;
+        }
+        out.feature_flags = cloned_flags;
+
+        if (src.uniform_layout) |ul| {
+            var cloned_fields = try self.allocator.alloc(UniformFieldDesc, ul.fields.len);
+            var field_count: usize = 0;
+            errdefer {
+                for (cloned_fields[0..field_count]) |fld| self.allocator.free(fld.field_name);
+                if (cloned_fields.len > 0) self.allocator.free(cloned_fields);
+            }
+            for (ul.fields) |fld| {
+                cloned_fields[field_count] = .{
+                    .field_name = try self.allocator.dupe(u8, fld.field_name),
+                    .offset = fld.offset,
+                    .kind = fld.kind,
+                };
+                field_count += 1;
+            }
+            out.uniform_layout = .{ .total_size = ul.total_size, .fields = cloned_fields };
+        }
+        return out;
+    }
+
+    fn freeOwnedDescriptor(self: *MaterialRegistry, desc: MaterialDescriptor) void {
+        self.allocator.free(desc.name);
+        self.allocator.free(desc.shaders.vertex_entry);
+        self.allocator.free(desc.shaders.fragment_entry);
+        if (desc.compiled_vs_wgsl) |s| self.allocator.free(s);
+        if (desc.compiled_fs_wgsl) |s| self.allocator.free(s);
+        if (desc.bindings.len > 0) self.allocator.free(desc.bindings);
+        for (desc.feature_flags) |f| self.allocator.free(f);
+        if (desc.feature_flags.len > 0) self.allocator.free(desc.feature_flags);
+        if (desc.uniform_layout) |ul| {
+            for (ul.fields) |fld| self.allocator.free(fld.field_name);
+            if (ul.fields.len > 0) self.allocator.free(ul.fields);
+        }
     }
 
     /// Adds a value of a previously registered material type.
@@ -437,6 +537,34 @@ pub const MaterialRegistry = struct {
         return null;
     }
 
+    /// Updates compiled shader WGSL sources for a registered material type and bumps its shader revision.
+    pub fn updateShaderSources(
+        self: *MaterialRegistry,
+        comptime T: type,
+        vs_wgsl: ?[]const u8,
+        fs_wgsl: ?[]const u8,
+    ) !bool {
+        const id = typeId(T);
+        for (self.types.items) |*known| {
+            if (known.type_id != id) continue;
+            const new_vs = if (vs_wgsl) |s| try self.allocator.dupe(u8, s) else null;
+            errdefer if (new_vs) |s| self.allocator.free(s);
+            const new_fs = if (fs_wgsl) |s| try self.allocator.dupe(u8, s) else null;
+            if (vs_wgsl != null) {
+                if (known.descriptor.compiled_vs_wgsl) |old| self.allocator.free(old);
+                known.descriptor.compiled_vs_wgsl = new_vs;
+                known.descriptor.shaders.vertex.revision +%= 1;
+            }
+            if (fs_wgsl != null) {
+                if (known.descriptor.compiled_fs_wgsl) |old| self.allocator.free(old);
+                known.descriptor.compiled_fs_wgsl = new_fs;
+                known.descriptor.shaders.fragment.revision +%= 1;
+            }
+            return true;
+        }
+        return false;
+    }
+
     /// Unregisters a previously registered material type.
     /// Rejects removal (`false`) while any live instances of `T` still exist.
     pub fn unregisterType(self: *MaterialRegistry, comptime T: type) bool {
@@ -446,11 +574,40 @@ pub const MaterialRegistry = struct {
         }
         for (self.types.items, 0..) |known, i| {
             if (known.type_id == id) {
-                _ = self.types.swapRemove(i);
+                const removed = self.types.swapRemove(i);
+                self.freeOwnedDescriptor(removed.descriptor);
                 return true;
             }
         }
         return false;
+    }
+
+    /// Unregisters all material types owned by `owner_id` that have no live instances.
+    pub fn unregisterByOwner(self: *MaterialRegistry, owner_id: u64) usize {
+        var removed_count: usize = 0;
+        var i: usize = 0;
+        while (i < self.types.items.len) {
+            const known = self.types.items[i];
+            if (known.owner_id != owner_id) {
+                i += 1;
+                continue;
+            }
+            var has_live = false;
+            for (self.slots.items) |slot| {
+                if (slot.type_id == known.type_id and slot.value != null) {
+                    has_live = true;
+                    break;
+                }
+            }
+            if (has_live) {
+                i += 1;
+                continue;
+            }
+            const removed = self.types.swapRemove(i);
+            self.freeOwnedDescriptor(removed.descriptor);
+            removed_count += 1;
+        }
+        return removed_count;
     }
 
     fn isRegistered(self: *const MaterialRegistry, id: u64) bool {

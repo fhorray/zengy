@@ -169,9 +169,24 @@ pub const MaterialRegistry = struct {
         return self.typed.registerType(T, mat_desc);
     }
 
+    /// Registers a custom or `ExtendedMaterial` type owned by `owner_id`.
+    pub fn registerTypeWithOwner(self: *MaterialRegistry, comptime T: type, mat_desc: materials.MaterialDescriptor, owner_id: u64) !void {
+        return self.typed.registerWithOwner(T, mat_desc, owner_id);
+    }
+
+    /// Updates compiled shader WGSL sources for `T` and bumps its shader revision.
+    pub fn updateShaderSources(self: *MaterialRegistry, comptime T: type, vs_wgsl: ?[]const u8, fs_wgsl: ?[]const u8) !bool {
+        return self.typed.updateShaderSources(T, vs_wgsl, fs_wgsl);
+    }
+
     /// Unregisters a previously registered custom or `ExtendedMaterial` type.
     pub fn unregisterType(self: *MaterialRegistry, comptime T: type) bool {
         return self.typed.unregisterType(T);
+    }
+
+    /// Unregisters all material types owned by `owner_id` that have no live instances.
+    pub fn unregisterByOwner(self: *MaterialRegistry, owner_id: u64) usize {
+        return self.typed.unregisterByOwner(owner_id);
     }
 
     /// Adds a typed custom or `ExtendedMaterial` instance and returns a unified `MaterialHandle`.
@@ -882,7 +897,8 @@ pub const PbrBackendVTable = struct {
         ctx: *anyopaque,
         handle: ?MaterialHandle,
         type_id: u64,
-        revision: u32,
+        spec_key_hash: u64,
+        pipeline_state: materials.MaterialPipelineState,
         uniforms: ?[]const u8,
         vs_wgsl: ?[]const u8,
         fs_wgsl: ?[]const u8,
