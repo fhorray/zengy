@@ -997,7 +997,13 @@ pub fn spawnGltfScene(
 
     var player_entity: ?engine.EntityHandle = null;
     var clips_list: std.ArrayList(u64) = .empty;
-    errdefer clips_list.deinit(allocator);
+    var clips_list_owned = true;
+    errdefer if (clips_list_owned) {
+        if (opts.animation_service) |asvc| {
+            for (clips_list.items) |cid| _ = asvc.releaseClip(cid);
+        }
+        clips_list.deinit(allocator);
+    };
 
     if (opts.animations and gscene.animations.len > 0) {
         if (root_entity) |re| {
@@ -1046,19 +1052,14 @@ pub fn spawnGltfScene(
                 const scene_key = gltf_asset_loader.SceneClipCacheKey{ .asset = scene_handle, .scene_index = resolved_scene_idx };
                 if (bridge.scene_clips.get(scene_key)) |cached_clips| {
                     try clips_list.ensureUnusedCapacity(allocator, cached_clips.len);
-                    for (cached_clips, 0..) |cid, ci| {
+                    for (cached_clips) |cid| {
                         if (!anim_svc.retainClip(cid)) {
-                            for (cached_clips[0..ci]) |prev_cid| _ = anim_svc.releaseClip(prev_cid);
                             bridge.invalidateSceneClips(scene_handle);
                             return error.InvalidAnimationClip;
                         }
+                        clips_list.appendAssumeCapacity(cid);
                     }
-                    clips_list.appendSliceAssumeCapacity(cached_clips);
                 } else {
-                    var clips_committed = false;
-                    errdefer if (!clips_committed) for (clips_list.items) |cid| {
-                        _ = anim_svc.removeClip(cid);
-                    };
                     for (gscene.animations) |ganim| {
                     var max_t: f32 = 0.0;
                     for (ganim.samplers) |s| {
@@ -1127,12 +1128,15 @@ pub fn spawnGltfScene(
                 if (clips_list.items.len > 0) {
                     const cached = try bridge.allocator.dupe(u64, clips_list.items);
                     errdefer bridge.allocator.free(cached);
-                    try bridge.scene_clips.put(bridge.allocator, scene_key, cached);
-                    for (cached) |cid| {
-                        if (!anim_svc.retainClip(cid)) return error.InvalidAnimationClip;
+                    try bridge.scene_clips.ensureUnusedCapacity(bridge.allocator, 1);
+                    for (cached, 0..) |cid, ci| {
+                        if (!anim_svc.retainClip(cid)) {
+                            for (cached[0..ci]) |prev_cid| _ = anim_svc.releaseClip(prev_cid);
+                            return error.InvalidAnimationClip;
+                        }
                     }
+                    bridge.scene_clips.putAssumeCapacity(scene_key, cached);
                 }
-                clips_committed = true;
                 }
             }
         }
@@ -1144,6 +1148,7 @@ pub fn spawnGltfScene(
         allocator.free(entities_slice);
     }
     const clips_slice = try clips_list.toOwnedSlice(allocator);
+    clips_list_owned = false;
     return .{
         .allocator = allocator,
         .scene_handle = scene_handle,
