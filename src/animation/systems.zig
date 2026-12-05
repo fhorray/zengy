@@ -183,6 +183,11 @@ fn quatMul(a: [4]f32, b: [4]f32) [4]f32 {
     };
 }
 
+const EvalResult = struct {
+    sample: clip_mod.TargetSample = .{},
+    weight: f32 = 0.0,
+};
+
 /// Evaluates an `AnimationGraph` node for `target` (respecting `AnimationMask`, `.blend`, and `.add`).
 pub fn evaluateGraphNode(
     graph: *const player_mod.AnimationGraph,
@@ -192,7 +197,8 @@ pub fn evaluateGraphNode(
     target: clip_mod.TargetId,
     depth: usize,
 ) clip_mod.TargetSample {
-    return evalGraphNodeImpl(graph, svc, player_opt, node_idx, target, depth, 0);
+    var memo: [player_mod.AnimationGraph.MAX_NODES]?EvalResult = @splat(null);
+    return evalGraphNodeImpl(graph, svc, player_opt, node_idx, target, depth, 0, &memo).sample;
 }
 
 fn evalGraphNodeImpl(
@@ -203,37 +209,48 @@ fn evalGraphNodeImpl(
     target: clip_mod.TargetId,
     depth: usize,
     visited_mask: u32,
-) clip_mod.TargetSample {
+    memo: *[player_mod.AnimationGraph.MAX_NODES]?EvalResult,
+) EvalResult {
     if (node_idx >= graph.node_count or depth >= player_mod.AnimationGraph.MAX_NODES) return .{};
+    if (memo[node_idx]) |cached| return cached;
     const bit: u32 = @as(u32, 1) << @intCast(node_idx);
     if ((visited_mask & bit) != 0) return .{};
     const next_mask = visited_mask | bit;
-    switch (graph.nodes[node_idx]) {
-        .clip => |cn| {
-            if (!std.math.isFinite(cn.weight) or cn.weight <= 0.0) return .{};
+    const res: EvalResult = switch (graph.nodes[node_idx]) {
+        .clip => |cn| blk: {
+            if (!std.math.isFinite(cn.weight) or cn.weight <= 0.0) break :blk .{};
             if (cn.mask) |*m| {
-                if (!m.allows(target)) return .{};
+                if (!m.allows(target)) break :blk .{};
             }
-            const c = svc.getClip(cn.clip_id) orelse return .{};
+            const c = svc.getClip(cn.clip_id) orelse break :blk .{};
             var t: f32 = 0.0;
+            var act_w: f32 = 1.0;
             if (player_opt) |pl| {
                 var found = false;
                 for (pl.active[0..pl.active_count]) |act| {
                     if (act.clip_id == cn.clip_id) {
-                        if (!std.math.isFinite(act.weight) or act.weight <= 0.0) return .{};
+                        if (!std.math.isFinite(act.weight) or act.weight <= 0.0) break :blk .{};
                         t = act.seek_time;
+                        act_w = act.weight;
                         found = true;
                         break;
                     }
                 }
-                if (!found) return .{};
+                if (!found) break :blk .{};
             }
-            return c.sampleTarget(target, t);
+            break :blk .{ .sample = c.sampleTarget(target, t), .weight = cn.weight * act_w };
         },
-        .blend => |bn| {
-            const sa = evalGraphNodeImpl(graph, svc, player_opt, bn.a, target, depth + 1, next_mask);
-            const sb = evalGraphNodeImpl(graph, svc, player_opt, bn.b, target, depth + 1, next_mask);
-            const w = std.math.clamp(bn.weight, 0.0, 1.0);
+        .blend => |bn| blk: {
+            const ra = evalGraphNodeImpl(graph, svc, player_opt, bn.a, target, depth + 1, next_mask, memo);
+            const rb = evalGraphNodeImpl(graph, svc, player_opt, bn.b, target, depth + 1, next_mask, memo);
+            const bw = std.math.clamp(bn.weight, 0.0, 1.0);
+            const wa = ra.weight * (1.0 - bw);
+            const wb = rb.weight * bw;
+            const total_w = wa + wb;
+            if (total_w <= 0.0) break :blk .{};
+            const w = wb / total_w;
+            const sa = ra.sample;
+            const sb = rb.sample;
             var out = sa;
             if (sa.has_translation and sb.has_translation) {
                 out.translation = .{
@@ -261,12 +278,16 @@ fn evalGraphNodeImpl(
                 out.scale = sb.scale;
                 out.has_scale = true;
             }
-            return out;
+            break :blk .{ .sample = out, .weight = total_w };
         },
-        .add => |an| {
-            var base = evalGraphNodeImpl(graph, svc, player_opt, an.base, target, depth + 1, next_mask);
-            const add_s = evalGraphNodeImpl(graph, svc, player_opt, an.additive, target, depth + 1, next_mask);
+        .add => |an| blk: {
+            const r_base = evalGraphNodeImpl(graph, svc, player_opt, an.base, target, depth + 1, next_mask, memo);
             const w = an.weight;
+            if (!std.math.isFinite(w) or w == 0.0) break :blk r_base;
+            const r_add = evalGraphNodeImpl(graph, svc, player_opt, an.additive, target, depth + 1, next_mask, memo);
+            if (r_add.weight <= 0.0) break :blk r_base;
+            var base = r_base.sample;
+            const add_s = r_add.sample;
             if (add_s.has_translation) {
                 if (!base.has_translation) {
                     base.translation = .{ 0, 0, 0 };
@@ -297,9 +318,11 @@ fn evalGraphNodeImpl(
                     base.scale[2] + (add_s.scale[2] - 1.0) * w,
                 };
             }
-            return base;
+            break :blk .{ .sample = base, .weight = r_base.weight };
         },
-    }
+    };
+    memo[node_idx] = res;
+    return res;
 }
 
 fn applyClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock) !void {

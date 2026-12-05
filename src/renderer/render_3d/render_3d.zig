@@ -876,8 +876,10 @@ pub fn spawnGltfScene(
         if (node.name) |n| {
             if (!named_nodes.contains(n)) {
                 const name_copy = try allocator.dupe(u8, n);
-                errdefer allocator.free(name_copy);
+                var name_owned = true;
+                errdefer if (name_owned) allocator.free(name_copy);
                 try named_nodes.put(allocator, name_copy, ent);
+                name_owned = false;
                 try world.set(ent, scene.Name, .{ .value = name_copy });
             } else {
                 try world.set(ent, scene.Name, .{ .value = named_nodes.getKey(n).? });
@@ -1113,6 +1115,10 @@ pub fn spawnGltfScene(
     }
 
     const entities_slice = try spawned_entities.toOwnedSlice(allocator);
+    errdefer {
+        for (entities_slice) |e| _ = world.despawn(e) catch {};
+        allocator.free(entities_slice);
+    }
     const clips_slice = try clips_list.toOwnedSlice(allocator);
     return .{
         .allocator = allocator,

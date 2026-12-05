@@ -1330,6 +1330,9 @@ pub const GltfRuntimeBridge = struct {
                 .removed => {
                     _ = self.scene_by_asset.remove(key);
                     _ = self.asset_versions.remove(key);
+                    if (self.scene_clips.fetchRemove(key)) |sc_kv| {
+                        self.allocator.free(sc_kv.value);
+                    }
                     if (self.material_by_asset.fetchRemove(key)) |kv| {
                         _ = self.asset_by_material.remove(@bitCast(kv.value));
                         _ = mat_reg.remove(kv.value);

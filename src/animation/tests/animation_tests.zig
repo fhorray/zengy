@@ -265,8 +265,8 @@ test "AnimationTransitions preserves interrupted weights and AnimationGraph eval
     const na = try graph.addNode(.{ .add = .{ .base = nb, .additive = n3, .weight = 0.5 } });
 
     const s = animation.evaluateGraphNode(&graph, svc, &pl, na, tid, 0);
-    try std.testing.expectApproxEqAbs(@as(f32, 5.0), s.translation[0], 1e-4);
-    try std.testing.expectApproxEqAbs(@as(f32, 5.0), s.translation[1], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 8.0), s.translation[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), s.translation[1], 1e-4);
     try std.testing.expectApproxEqAbs(@as(f32, 5.0), s.translation[2], 1e-4);
 
     const s_masked = animation.evaluateGraphNode(&graph, svc, &pl, na, other_tid, 0);

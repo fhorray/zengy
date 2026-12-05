@@ -122,7 +122,7 @@ pub const AnimationTransitions = struct {
     /// Starts playing `clip_id` with a linear crossfade over `fade_duration_s`,
     /// preserving the current weights of any already-active clips (including `clip_id` itself).
     pub fn play(self: *AnimationTransitions, player: *AnimationPlayer, clip_id: u64, mode: PlaybackMode, fade_duration_s: f32) void {
-        if (self.main_clip != null and self.main_clip.? == clip_id) return;
+        if (self.main_clip != null and self.main_clip.? == clip_id and player.get(clip_id) != null) return;
         const was_active = player.get(clip_id) != null;
         self.main_clip = clip_id;
         self.fade_duration_s = if (std.math.isFinite(fade_duration_s)) @max(fade_duration_s, 0.0) else 0.0;
