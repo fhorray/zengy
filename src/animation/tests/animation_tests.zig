@@ -401,3 +401,25 @@ test "AnimationGraph 32-node diamond DAG evaluates in linear time via memoizatio
     const s = animation.evaluateGraphNode(&graph, svc, null, prev, tid, 0);
     try std.testing.expectApproxEqAbs(@as(f32, 3.0), s.translation[0], 1e-4);
 }
+
+test "AnimationService retainClip and releaseClip manage clip lifetime" {
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    try app.registerModule(animation.module());
+    try app.initialize();
+
+    const svc = app.resources.get(animation.AnimationService).?;
+    const c = try animation.AnimationClip.init(std.testing.allocator, 1.0, "refcounted");
+    const cid = try svc.registerClip(c);
+    try std.testing.expect(svc.getClip(cid) != null);
+
+    // Retain once (now ref_count == 2)
+    try std.testing.expect(svc.retainClip(cid));
+    try std.testing.expect(!svc.releaseClip(cid));
+    try std.testing.expect(svc.getClip(cid) != null);
+
+    // Final release destroys the clip
+    try std.testing.expect(svc.releaseClip(cid));
+    try std.testing.expect(svc.getClip(cid) == null);
+}

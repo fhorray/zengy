@@ -12,6 +12,7 @@
 const std = @import("std");
 const assets = @import("assets");
 const gltf = @import("gltf.zig");
+const animation = @import("animation");
 const pbr = @import("pbr.zig");
 
 const gltf_loader_vtable = assets.AssetLoaderVTable{
@@ -505,6 +506,7 @@ pub const GltfRuntimeBridge = struct {
     scene_by_asset: std.AutoHashMapUnmanaged(u64, assets.AssetHandle) = .empty,
     skin_by_mesh: std.AutoHashMapUnmanaged(u64, assets.AssetHandle) = .empty,
     scene_clips: std.AutoHashMapUnmanaged(SceneClipCacheKey, []u64) = .empty,
+    animation_service: ?*animation.AnimationService = null,
     uploaded_scenes: std.AutoHashMapUnmanaged(u64, void) = .empty,
     next_mesh_id: u64 = 1,
     next_texture_id: u64 = 1,
@@ -527,6 +529,9 @@ pub const GltfRuntimeBridge = struct {
             if (count == 0) break;
             for (to_remove[0..count]) |k| {
                 if (self.scene_clips.fetchRemove(k)) |kv| {
+                    if (self.animation_service) |asvc| {
+                        for (kv.value) |cid| _ = asvc.releaseClip(cid);
+                    }
                     self.allocator.free(kv.value);
                 }
             }
@@ -572,7 +577,12 @@ pub const GltfRuntimeBridge = struct {
         self.asset_versions.deinit(self.allocator);
         self.texture_versions.deinit(self.allocator);
         var clip_it = self.scene_clips.valueIterator();
-        while (clip_it.next()) |sl| self.allocator.free(sl.*);
+        while (clip_it.next()) |sl| {
+            if (self.animation_service) |asvc| {
+                for (sl.*) |cid| _ = asvc.releaseClip(cid);
+            }
+            self.allocator.free(sl.*);
+        }
         self.scene_clips.deinit(self.allocator);
         self.skin_by_mesh.deinit(self.allocator);
         self.scene_by_asset.deinit(self.allocator);

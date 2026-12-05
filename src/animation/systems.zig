@@ -20,8 +20,13 @@ pub const AnimationEventPayload = struct {
 
 /// Host-facing animation registry (`engine.animation/1`) owning registered `AnimationClip`s.
 pub const AnimationService = struct {
+    const ClipEntry = struct {
+        clip: clip_mod.AnimationClip,
+        ref_count: u32 = 1,
+    };
+
     allocator: std.mem.Allocator,
-    clips: std.AutoHashMapUnmanaged(u64, clip_mod.AnimationClip) = .empty,
+    clips: std.AutoHashMapUnmanaged(u64, ClipEntry) = .empty,
     next_clip_id: u64 = 1,
 
     pub fn init(allocator: std.mem.Allocator) AnimationService {
@@ -30,25 +35,48 @@ pub const AnimationService = struct {
 
     pub fn deinit(self: *AnimationService) void {
         var it = self.clips.valueIterator();
-        while (it.next()) |c| c.deinit();
+        while (it.next()) |e| e.clip.deinit();
         self.clips.deinit(self.allocator);
     }
 
-    /// Transfers ownership of `clip` into the registry and returns its `clip_id`.
+    /// Transfers ownership of `clip` into the registry with ref_count = 1 and returns its `clip_id`.
     pub fn registerClip(self: *AnimationService, clip: clip_mod.AnimationClip) !u64 {
         const id = self.next_clip_id;
         self.next_clip_id += 1;
-        try self.clips.put(self.allocator, id, clip);
+        try self.clips.put(self.allocator, id, .{ .clip = clip, .ref_count = 1 });
         return id;
     }
 
     pub fn getClip(self: *const AnimationService, clip_id: u64) ?*const clip_mod.AnimationClip {
-        return self.clips.getPtr(clip_id);
+        if (self.clips.getPtr(clip_id)) |e| return &e.clip;
+        return null;
+    }
+
+    /// Increments the reference count for `clip_id`. Returns false if not found.
+    pub fn retainClip(self: *AnimationService, clip_id: u64) bool {
+        if (self.clips.getPtr(clip_id)) |e| {
+            e.ref_count += 1;
+            return true;
+        }
+        return false;
+    }
+
+    /// Decrements the reference count for `clip_id`, destroying the clip when it reaches 0.
+    pub fn releaseClip(self: *AnimationService, clip_id: u64) bool {
+        if (self.clips.getPtr(clip_id)) |e| {
+            if (e.ref_count > 1) {
+                e.ref_count -= 1;
+                return false;
+            }
+        } else {
+            return false;
+        }
+        return self.removeClip(clip_id);
     }
 
     pub fn removeClip(self: *AnimationService, clip_id: u64) bool {
         if (self.clips.fetchRemove(clip_id)) |kv| {
-            var c = kv.value;
+            var c = kv.value.clip;
             c.deinit();
             return true;
         }

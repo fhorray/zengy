@@ -748,6 +748,7 @@ pub const SceneInstance = struct {
     root_entity: ?engine.EntityHandle = null,
     player_entity: ?engine.EntityHandle = null,
     clips: []u64 = &.{},
+    animation_service: ?*animation.AnimationService = null,
     named_nodes: std.StringHashMapUnmanaged(engine.EntityHandle) = .empty,
 
     /// Returns the first root node entity of the spawned scene, if any.
@@ -773,7 +774,12 @@ pub const SceneInstance = struct {
         }
         if (self.entities.len > 0) self.allocator.free(self.entities);
         if (self.node_entities.len > 0) self.allocator.free(self.node_entities);
-        if (self.clips.len > 0) self.allocator.free(self.clips);
+        if (self.clips.len > 0) {
+            if (self.animation_service) |asvc| {
+                for (self.clips) |cid| _ = asvc.releaseClip(cid);
+            }
+            self.allocator.free(self.clips);
+        }
         var it = self.named_nodes.keyIterator();
         while (it.next()) |k| self.allocator.free(k.*);
         self.named_nodes.deinit(self.allocator);
@@ -1031,9 +1037,14 @@ pub fn spawnGltfScene(
             }
 
             if (opts.animation_service) |anim_svc| {
+                if (bridge.animation_service != null and bridge.animation_service.? != anim_svc) {
+                    bridge.invalidateSceneClips(scene_handle);
+                }
+                bridge.animation_service = anim_svc;
                 const resolved_scene_idx: usize = opts.scene_index orelse gscene.default_scene orelse 0;
                 const scene_key = gltf_asset_loader.SceneClipCacheKey{ .asset = scene_handle, .scene_index = resolved_scene_idx };
                 if (bridge.scene_clips.get(scene_key)) |cached_clips| {
+                    for (cached_clips) |cid| _ = anim_svc.retainClip(cid);
                     try clips_list.appendSlice(allocator, cached_clips);
                 } else {
                     var clips_committed = false;
@@ -1109,6 +1120,7 @@ pub fn spawnGltfScene(
                     const cached = try bridge.allocator.dupe(u64, clips_list.items);
                     errdefer bridge.allocator.free(cached);
                     try bridge.scene_clips.put(bridge.allocator, scene_key, cached);
+                    for (cached) |cid| _ = anim_svc.retainClip(cid);
                 }
                 clips_committed = true;
                 }
@@ -1130,6 +1142,7 @@ pub fn spawnGltfScene(
         .root_entity = root_entity,
         .player_entity = player_entity,
         .clips = clips_slice,
+        .animation_service = opts.animation_service,
         .named_nodes = named_nodes,
     };
 }
