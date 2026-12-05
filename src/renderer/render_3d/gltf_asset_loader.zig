@@ -933,6 +933,22 @@ pub const GltfRuntimeBridge = struct {
                 if (!already_tracked) try uploaded_materials.ensureUnusedCapacity(self.allocator, 1);
                 try uploaded_textures.ensureUnusedCapacity(self.allocator, 5);
                 try ready_assets.ensureUnusedCapacity(self.allocator, 1);
+                errdefer for (slot_keys, pre_exists) |ck_opt, existed| {
+                    if (!existed) {
+                        if (ck_opt) |ck| {
+                            if (self.texture_by_asset.contains(ck)) {
+                                var dup = false;
+                                for (uploaded_textures.items) |existing_ck| {
+                                    if (std.meta.eql(existing_ck, ck)) {
+                                        dup = true;
+                                        break;
+                                    }
+                                }
+                                if (!dup) uploaded_textures.appendAssumeCapacity(ck);
+                            }
+                        }
+                    }
+                };
                 _ = try self.registerMaterialForScene(asset_svc, mat_reg, scene_handle, mat_sub);
                 for (slot_keys, pre_exists) |ck_opt, existed| {
                     if (!existed) {

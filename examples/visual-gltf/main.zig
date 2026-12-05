@@ -245,9 +245,7 @@ pub fn main(init: std.process.Init) !void {
     const asset_svc: *assets.AssetService = @ptrCast(@alignCast(@constCast(a_entry.api_ptr)));
 
     const mat_reg = app.resources.get(render_3d.pbr.MaterialRegistry) orelse return error.MissingMaterialRegistry;
-
-    var bridge = render_3d.GltfRuntimeBridge.init(allocator);
-    defer bridge.deinit();
+    const bridge = app.resources.get(render_3d.GltfRuntimeBridge) orelse return error.MissingGltfRuntimeBridge;
 
     if (app.resources.get(gpu_3d.GltfGpuAdapter)) |gpu_adapter| {
         try bridge.setGpuHooks(gpu_adapter.hooks());
@@ -256,7 +254,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (app.resources.get(render_3d.Render3DService)) |r3d_svc| {
-        r3d_svc.setGltfBridge(&bridge);
+        r3d_svc.setGltfBridge(bridge);
     }
 
     var mem_src = assets.MemoryAssetSource.init(allocator);
@@ -283,7 +281,7 @@ pub fn main(init: std.process.Init) !void {
 
     const scene_handle = try asset_svc.load(render_3d.gltf.GltfScene, uri);
     try bridge.uploadScene(asset_svc, mat_reg, scene_handle.raw);
-    var scene_instance = try render_3d.spawnGltfScene(allocator, &app.world, asset_svc, &bridge, scene_handle.raw, .{});
+    var scene_instance = try render_3d.spawnGltfScene(allocator, &app.world, asset_svc, bridge, scene_handle.raw, .{});
     defer {
         const live_svc: ?*assets.AssetService = if (app.services.getService("engine.assets", 1)) |entry|
             @ptrCast(@alignCast(@constCast(entry.api_ptr)))
@@ -313,7 +311,7 @@ pub fn main(init: std.process.Init) !void {
         .gfx = gfx,
         .input = input,
         .rt = rt,
-        .bridge = &bridge,
+        .bridge = bridge,
         .cam_entity = cam_entity,
         .hud_label = hud_label,
     });
