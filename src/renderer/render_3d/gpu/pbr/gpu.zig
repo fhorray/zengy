@@ -178,6 +178,7 @@ pub const Gpu = struct {
     // Shader modules shared by several pipelines.
     m_fullscreen_vs: gpu.ShaderModuleHandle = undefined,
     m_pbr_vs: gpu.ShaderModuleHandle = undefined,
+    m_pbr_fs: gpu.ShaderModuleHandle = undefined,
     m_shadow_vs: gpu.ShaderModuleHandle = undefined,
     m_shadow_skinned_vs: gpu.ShaderModuleHandle = undefined,
     pbr_custom_pl: gpu.PipelineLayoutHandle = undefined,
@@ -475,7 +476,7 @@ pub const Gpu = struct {
             tex(2, .float, f), samp(34, .filtering, f),
             tex(8, .float, f), samp(40, .filtering, f),
             tex(9, .float, f), samp(41, .filtering, f),
-            ubo(3, 64, .{ .vertex = true, .fragment = true }),
+            ubo(3, 16, .{ .vertex = true, .fragment = true }),
         });
         self.l_vs_pbr = try self.newLayout(&.{ubo(0, @sizeOf(layout.PbrVertUniforms), vert)});
         self.l_vs_pbr_skinned = try self.newLayout(&.{
@@ -509,6 +510,7 @@ pub const Gpu = struct {
         const pbr_fs_source = try shader_source.compose(self.allocator, shader_source.common_prefix, sh.pbr_fs);
         defer self.allocator.free(pbr_fs_source);
         const pbr_fs = try self.newShader("pbr fs", pbr_fs_source);
+        self.m_pbr_fs = pbr_fs;
         self.m_shadow_vs = try self.newShader("shadow vs", sh.shadow_vs);
         self.m_shadow_skinned_vs = try self.newShader("shadow skinned vs", sh.shadow_skinned_vs);
         const shadow_fs = try self.newShader("shadow fs", sh.shadow_fs);
@@ -999,7 +1001,7 @@ pub const Gpu = struct {
     pub fn compileCustomPipeline(
         self: *Gpu,
         vs_wgsl: ?[]const u8,
-        fs_wgsl: []const u8,
+        fs_wgsl: ?[]const u8,
         double_sided: bool,
         blend: bool,
         reuse_depth: bool,
@@ -1010,11 +1012,11 @@ pub const Gpu = struct {
             const err_fs = try self.newShader("custom error fs", error_fallback_fs);
             return self.pbrPipeline(self.pbr_custom_pl, self.m_pbr_vs, err_fs, double_sided, blend, reuse_depth, false, motion_vectors);
         } else self.m_pbr_vs;
-        const fs_mod = self.newShader("custom fs", fs_wgsl) catch |err| {
+        const fs_mod = if (fs_wgsl) |src| self.newShader("custom fs", src) catch |err| {
             std.log.err("[pbr] custom fragment shader compile failed: {s}; using error fallback", .{@errorName(err)});
             const err_fs = try self.newShader("custom error fs", error_fallback_fs);
             return self.pbrPipeline(self.pbr_custom_pl, self.m_pbr_vs, err_fs, double_sided, blend, reuse_depth, false, motion_vectors);
-        };
+        } else self.m_pbr_fs;
         return self.pbrPipeline(self.pbr_custom_pl, vs_mod, fs_mod, double_sided, blend, reuse_depth, false, motion_vectors) catch |err| {
             std.log.err("[pbr] custom pipeline creation failed: {s}; using error fallback", .{@errorName(err)});
             const err_fs = try self.newShader("custom error fs", error_fallback_fs);

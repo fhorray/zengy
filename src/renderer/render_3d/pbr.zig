@@ -248,10 +248,7 @@ pub const MaterialRegistry = struct {
         if (!self.typed.update(T, .{ .index = slot.typed_index, .generation = slot.typed_generation }, value)) return false;
         if (self.typed.descriptor(T)) |desc| {
             if (desc.uniform_layout) |ul| {
-                if (slot.type_id != 0) {
-            _ = self.typed.removeById(slot.type_id, slot.typed_index, slot.typed_generation);
-        }
-        if (slot.packed_uniforms) |buf| {
+                if (slot.packed_uniforms) |buf| {
                     if (@hasDecl(T, "is_extended_material") and T.is_extended_material) {
                         try materials.packUniformBytes(@TypeOf(value.extension), value.extension, ul, buf);
                     } else {
@@ -916,6 +913,7 @@ test "MaterialRegistry: 10k updateTyped calls keep shader revision constant and 
     for (0..10_000) |i| {
         const ok = try reg.updateTyped(TestMat, h, .{ .time = @floatFromInt(i) });
         try std.testing.expect(ok);
+        try std.testing.expectEqual(@as(f32, @floatFromInt(i)), reg.getTyped(TestMat, h).?.time);
         try std.testing.expectEqual(initial_shader_rev, reg.getSlotDescriptor(h).?.shaders.fragment.revision);
     }
     try std.testing.expect(reg.getSlotRevision(h) > 1);

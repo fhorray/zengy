@@ -438,8 +438,12 @@ pub const MaterialRegistry = struct {
     }
 
     /// Unregisters a previously registered material type.
+    /// Rejects removal (`false`) while any live instances of `T` still exist.
     pub fn unregisterType(self: *MaterialRegistry, comptime T: type) bool {
         const id = typeId(T);
+        for (self.slots.items) |slot| {
+            if (slot.type_id == id and slot.value != null) return false;
+        }
         for (self.types.items, 0..) |known, i| {
             if (known.type_id == id) {
                 _ = self.types.swapRemove(i);

@@ -586,12 +586,12 @@ pub const ShaderAssetLoader = struct {
     }
 
     fn loadWithFormat(ctx: *assets.AssetLoadContext, source: []const u8, format: ShaderFormat) !void {
-        const a = ctx.persistent_allocator;
+        const a = ctx.allocator;
         const src_copy = try a.dupe(u8, source);
         errdefer a.free(src_copy);
         const uri_copy = try a.dupe(u8, ctx.uri);
         errdefer a.free(uri_copy);
-        try ctx.setPrimaryAsset(ShaderAsset, .{
+        try ctx.setPrimaryTyped(ShaderAsset, "shader/source", .{
             .source = src_copy,
             .uri = uri_copy,
             .format = format,

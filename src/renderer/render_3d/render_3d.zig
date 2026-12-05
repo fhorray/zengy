@@ -373,11 +373,17 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 (if (m.material_handle) |mh| mr.*.getSlotDescriptor(mh) else null)
             else
                 null;
-            // Use shader revision (not instance uniform revision) for pipeline specialization key.
-            const mat_rev: u32 = if (slot_desc_opt) |d|
-                (d.shaders.fragment.revision ^ (d.shaders.vertex.revision *% 31))
-            else
-                0;
+            // Use structural shader/entry-point hash (not instance uniform revision) for pipeline specialization key.
+            const mat_rev: u32 = if (slot_desc_opt) |d| blk: {
+                var h = std.hash.Wyhash.init(0x53484144);
+                h.update(std.mem.asBytes(&d.shaders.vertex.id));
+                h.update(std.mem.asBytes(&d.shaders.vertex.revision));
+                h.update(std.mem.asBytes(&d.shaders.fragment.id));
+                h.update(std.mem.asBytes(&d.shaders.fragment.revision));
+                h.update(d.shaders.vertex_entry);
+                h.update(d.shaders.fragment_entry);
+                break :blk @truncate(h.final());
+            } else 0;
             const bounds_expansion: f32 = if (slot_desc_opt) |d| d.pipeline.bounds_expansion else 0.0;
             const custom_vs_wgsl: ?[]const u8 = if (slot_desc_opt) |d| d.compiled_vs_wgsl else null;
             const custom_fs_wgsl: ?[]const u8 = if (slot_desc_opt) |d| d.compiled_fs_wgsl else null;
@@ -724,6 +730,7 @@ fn buildModule(raw_app: *anyopaque) !void {
 
     if (app.resources.get(assets.AssetService)) |asset_svc| {
         try gltf_asset_loader.registerGltfLoaders(asset_svc, MODULE_OWNER_ID);
+        try shaders.ShaderAssetLoader.register(asset_svc);
     }
 
     try app.services.register(.{

@@ -3244,7 +3244,7 @@ pub const PbrRenderer = struct {
         var has_custom_draws = false;
         var max_custom_u_size: usize = 64;
         for (self.queued_draws.items) |qm| {
-            if (qm.custom_fs_wgsl != null) {
+            if (qm.custom_vs_wgsl != null or qm.custom_fs_wgsl != null) {
                 has_custom_draws = true;
                 if (qm.custom_uniforms) |u_bytes| {
                     max_custom_u_size = @max(max_custom_u_size, u_bytes.len);
@@ -3265,10 +3265,20 @@ pub const PbrRenderer = struct {
                 self.custom_ubo_cap = needed;
             }
             for (self.queued_draws.items, 0..) |qm, idx| {
-                if (qm.custom_fs_wgsl == null) continue;
+                if (qm.custom_vs_wgsl == null and qm.custom_fs_wgsl == null) continue;
+                const slot_off = idx * custom_slot_stride;
+                var zero_pad: [256]u8 = @splat(0);
+                var rem = custom_slot_stride;
+                var off = slot_off;
+                while (rem > 0) {
+                    const chunk = @min(rem, zero_pad.len);
+                    try self.device.?.writeBuffer(self.custom_ubo.?, off, zero_pad[0..chunk]);
+                    off += chunk;
+                    rem -= chunk;
+                }
                 if (qm.custom_uniforms) |u_bytes| {
                     if (u_bytes.len > 0) {
-                        try self.device.?.writeBuffer(self.custom_ubo.?, idx * custom_slot_stride, u_bytes);
+                        try self.device.?.writeBuffer(self.custom_ubo.?, slot_off, u_bytes);
                     }
                 }
             }
@@ -3331,7 +3341,7 @@ pub const PbrRenderer = struct {
             const mesh = self.base.meshes.get(@bitCast(qm.mesh_asset)) orelse continue;
             const mat = qm.material;
             const is_skinned = qm.joint_matrices != null and qm.joint_matrices.?.len > 0 and mesh.skin_buffer != null;
-            const is_custom = transport == null and !is_skinned and qm.custom_fs_wgsl != null;
+            const is_custom = transport == null and !is_skinned and (qm.custom_vs_wgsl != null or qm.custom_fs_wgsl != null);
             const want: gpu.RenderPipelineHandle = if (is_custom) blk: {
                 var hasher = std.hash.Wyhash.init(0xC0570110);
                 hasher.update(std.mem.asBytes(&qm.material_type_id));
@@ -3345,7 +3355,7 @@ pub const PbrRenderer = struct {
                 if (self.custom_pipelines.get(pipe_key)) |cached| break :blk cached;
                 const compiled = try g.compileCustomPipeline(
                     qm.custom_vs_wgsl,
-                    qm.custom_fs_wgsl.?,
+                    qm.custom_fs_wgsl,
                     mat.double_sided,
                     mat.alpha_mode == .blend,
                     reuse_depth,
@@ -3411,6 +3421,7 @@ pub const PbrRenderer = struct {
                     frame_res.bits(ao_v),
                     frame_res.bits(em_v),
                     frame_res.bits(self.custom_ubo.?),
+                    @as(u64, max_custom_u_size),
                 }), .{ .layout = g.l_material_custom, .entries = &.{
                     .{ .binding = 0, .resource = .{ .texture_view = base_v } },
                     .{ .binding = 32, .resource = .{ .sampler = g.material } },
@@ -3422,7 +3433,7 @@ pub const PbrRenderer = struct {
                     .{ .binding = 40, .resource = .{ .sampler = g.material } },
                     .{ .binding = 9, .resource = .{ .texture_view = em_v } },
                     .{ .binding = 41, .resource = .{ .sampler = g.material } },
-                    .{ .binding = 3, .resource = .{ .buffer = .{ .buffer = self.custom_ubo.?, .offset = 0, .size = 64 } } },
+                    .{ .binding = 3, .resource = .{ .buffer = .{ .buffer = self.custom_ubo.?, .offset = 0, .size = max_custom_u_size } } },
                 } })
             else
                 try groups.get(frame_res.key(&.{ 0x6d01, frame_res.bits(base_v), frame_res.bits(norm_v), frame_res.bits(mr_v), frame_res.bits(ao_v), frame_res.bits(em_v) }), .{ .layout = g.l_material, .entries = &.{
