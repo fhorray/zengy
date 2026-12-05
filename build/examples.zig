@@ -761,6 +761,27 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const run_visual_animation_step = b.step("run-visual-animation", "Open the Visual Animation & Character Controller demo");
     run_visual_animation_step.dependOn(&run_visual_animation.step);
 
+    // Visual Custom & Extended Material demo. Run with `zig build run-visual-custom-material -Dzengy-profile=desktop`.
+    const visual_custom_mat_mod = b.createModule(.{
+        .root_source_file = b.path("examples/visual-custom-material/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    visual_custom_mat_mod.addImport("zengy", mods.zengy_mod);
+    visual_custom_mat_mod.addImport("gpu_3d", gpu_3d_mod);
+    const visual_custom_mat_exe = b.addExecutable(.{
+        .name = "visual-custom-material",
+        .root_module = visual_custom_mat_mod,
+    });
+    if (wgpu_missing) |fail| visual_custom_mat_exe.step.dependOn(&fail.step) else b.installArtifact(visual_custom_mat_exe);
+    const run_visual_custom_mat = b.addSystemCommand(&.{b.fmt("zig-out/bin/visual-custom-material{s}", .{target.result.exeFileExt()})});
+    run_visual_custom_mat.setCwd(b.path("."));
+    run_visual_custom_mat.step.dependOn(b.getInstallStep());
+    if (wgpu_missing) |fail| run_visual_custom_mat.step.dependOn(&fail.step);
+    const run_visual_custom_mat_step = b.step("run-visual-custom-material", "Open the Visual Custom & Extended WESL Material demo");
+    run_visual_custom_mat_step.dependOn(&run_visual_custom_mat.step);
+
     // Visual 3D Physics Showcase. Run with `zig build run-visual-physics -Dzengy-profile=desktop`.
     const visual_physics_mod = b.createModule(.{
         .root_source_file = b.path("examples/physics/visual.zig"),

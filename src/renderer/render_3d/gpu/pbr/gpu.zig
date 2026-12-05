@@ -162,6 +162,7 @@ pub const Gpu = struct {
 
     // Layouts.
     l_material: gpu.BindGroupLayoutHandle = undefined,
+    l_material_custom: gpu.BindGroupLayoutHandle = undefined,
     l_vs_pbr: gpu.BindGroupLayoutHandle = undefined,
     l_vs_pbr_skinned: gpu.BindGroupLayoutHandle = undefined,
     l_frame: gpu.BindGroupLayoutHandle = undefined,
@@ -176,8 +177,10 @@ pub const Gpu = struct {
 
     // Shader modules shared by several pipelines.
     m_fullscreen_vs: gpu.ShaderModuleHandle = undefined,
+    m_pbr_vs: gpu.ShaderModuleHandle = undefined,
     m_shadow_vs: gpu.ShaderModuleHandle = undefined,
     m_shadow_skinned_vs: gpu.ShaderModuleHandle = undefined,
+    pbr_custom_pl: gpu.PipelineLayoutHandle = undefined,
 
     // Pipelines: lit pass variants.
     pbr_opaque: gpu.RenderPipelineHandle = undefined,
@@ -466,6 +469,14 @@ pub const Gpu = struct {
             tex(8, .float, f), samp(40, .filtering, f),
             tex(9, .float, f), samp(41, .filtering, f),
         });
+        self.l_material_custom = try self.newLayout(&.{
+            tex(0, .float, f), samp(32, .filtering, f),
+            tex(1, .float, f), samp(33, .filtering, f),
+            tex(2, .float, f), samp(34, .filtering, f),
+            tex(8, .float, f), samp(40, .filtering, f),
+            tex(9, .float, f), samp(41, .filtering, f),
+            ubo(3, 64, .{ .vertex = true, .fragment = true }),
+        });
         self.l_vs_pbr = try self.newLayout(&.{ubo(0, @sizeOf(layout.PbrVertUniforms), vert)});
         self.l_vs_pbr_skinned = try self.newLayout(&.{
             ubo(0, @sizeOf(layout.PbrVertUniforms), vert),
@@ -493,6 +504,7 @@ pub const Gpu = struct {
         // --- shader modules
         self.m_fullscreen_vs = try self.newShader("fullscreen", sh.fullscreen_vs);
         const pbr_vs = try self.newShader("pbr vs", sh.pbr_vs);
+        self.m_pbr_vs = pbr_vs;
         const pbr_skinned_vs = try self.newShader("pbr skinned vs", sh.pbr_skinned_vs);
         const pbr_fs_source = try shader_source.compose(self.allocator, shader_source.common_prefix, sh.pbr_fs);
         defer self.allocator.free(pbr_fs_source);
@@ -504,6 +516,7 @@ pub const Gpu = struct {
 
         // --- lit pass pipelines
         const pbr_pl = try self.newPipelineLayout(&.{ self.l_material, self.l_vs_pbr, self.l_frame, self.l_fs_pbr });
+        self.pbr_custom_pl = try self.newPipelineLayout(&.{ self.l_material_custom, self.l_vs_pbr, self.l_frame, self.l_fs_pbr });
         self.pbr_opaque = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, false, false, false, false, true);
         self.pbr_double_sided = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, false, false, false, true);
         self.pbr_blend = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, true, false, false, true);
@@ -964,6 +977,49 @@ pub const Gpu = struct {
         self.postfx = pipeline;
         self.postfx_format = format;
         return pipeline;
+    }
+
+    const error_fallback_fs =
+        \\struct FragOut {
+        \\    @location(0) color: vec4<f32>,
+        \\    @location(1) motion: vec4<f32>,
+        \\}
+        \\@fragment
+        \\fn main(@location(0) v_world_pos: vec3<f32>) -> FragOut {
+        \\    let cell = floor(v_world_pos * 4.0);
+        \\    let chk = ((i32(cell.x) + i32(cell.y) + i32(cell.z)) & 1) == 0;
+        \\    let col = select(vec3<f32>(0.08, 0.02, 0.08), vec3<f32>(1.0, 0.0, 0.85), chk);
+        \\    return FragOut(vec4<f32>(col, 1.0), vec4<f32>(0.0));
+        \\}
+    ;
+
+    /// Compiles a custom material render pipeline using the PBR vertex/frame/fragment-lighting layouts
+    /// plus the custom material uniform binding at `@group(0) @binding(3)`.
+    /// Falls back to a visible magenta/black checkerboard pipeline if compilation fails.
+    pub fn compileCustomPipeline(
+        self: *Gpu,
+        vs_wgsl: ?[]const u8,
+        fs_wgsl: []const u8,
+        double_sided: bool,
+        blend: bool,
+        reuse_depth: bool,
+        motion_vectors: bool,
+    ) !gpu.RenderPipelineHandle {
+        const vs_mod = if (vs_wgsl) |src| self.newShader("custom vs", src) catch |err| {
+            std.log.err("[pbr] custom vertex shader compile failed: {s}; using error fallback", .{@errorName(err)});
+            const err_fs = try self.newShader("custom error fs", error_fallback_fs);
+            return self.pbrPipeline(self.pbr_custom_pl, self.m_pbr_vs, err_fs, double_sided, blend, reuse_depth, false, motion_vectors);
+        } else self.m_pbr_vs;
+        const fs_mod = self.newShader("custom fs", fs_wgsl) catch |err| {
+            std.log.err("[pbr] custom fragment shader compile failed: {s}; using error fallback", .{@errorName(err)});
+            const err_fs = try self.newShader("custom error fs", error_fallback_fs);
+            return self.pbrPipeline(self.pbr_custom_pl, self.m_pbr_vs, err_fs, double_sided, blend, reuse_depth, false, motion_vectors);
+        };
+        return self.pbrPipeline(self.pbr_custom_pl, vs_mod, fs_mod, double_sided, blend, reuse_depth, false, motion_vectors) catch |err| {
+            std.log.err("[pbr] custom pipeline creation failed: {s}; using error fallback", .{@errorName(err)});
+            const err_fs = try self.newShader("custom error fs", error_fallback_fs);
+            return self.pbrPipeline(self.pbr_custom_pl, self.m_pbr_vs, err_fs, double_sided, blend, reuse_depth, false, motion_vectors);
+        };
     }
 
     /// Removes a pipeline from the tracker after it was destroyed explicitly (format rebuilds).

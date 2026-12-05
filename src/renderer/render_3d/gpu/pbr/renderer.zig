@@ -240,6 +240,15 @@ pub const PbrRenderer = struct {
     shadow_casters: std.ArrayList(layout.QueuedShadowCaster) = .empty,
     pending_layers: u32 = pbr.DEFAULT_LAYER,
     pending_joint_matrices: ?[]const [16]f32 = null,
+    pending_material_handle: ?pbr.MaterialHandle = null,
+    pending_material_type_id: u64 = 0,
+    pending_material_revision: u32 = 0,
+    pending_custom_uniforms: ?[]const u8 = null,
+    pending_custom_vs_wgsl: ?[]const u8 = null,
+    pending_custom_fs_wgsl: ?[]const u8 = null,
+    custom_pipelines: std.AutoHashMapUnmanaged(u64, gpu.RenderPipelineHandle) = .empty,
+    custom_ubo: ?gpu.BufferHandle = null,
+    custom_ubo_cap: usize = 0,
     frame_active: bool = false,
     frame_data: pbr.ExtractedPbrFrame = .{},
     dir_lights_copy: std.ArrayList(pbr.ExtractedDirectionalLight) = .empty,
@@ -299,6 +308,7 @@ pub const PbrRenderer = struct {
         self.reflection_probes_copy.deinit(a);
         self.model_history.deinit(a);
         self.model_history_pending.deinit(a);
+        self.custom_pipelines.deinit(a);
         self.cluster_scratch.deinit(a);
         self.draw_order.deinit(a);
         self.vs_scratch.deinit(a);
@@ -564,6 +574,7 @@ pub const PbrRenderer = struct {
             .submitShadowCaster = submitShadowCaster,
             .setDrawLayers = setDrawLayers,
             .setJointMatrices = setJointMatrices,
+            .setCustomMaterial = setCustomMaterial,
             .endPbrFrame = endPbrFrame,
         };
     }
@@ -649,12 +660,24 @@ pub const PbrRenderer = struct {
             .motion_history_valid = previous != null and material.alpha_mode != .blend,
             .mvp_matrix = mvp_matrix,
             .material = material,
+            .material_handle = self.pending_material_handle,
+            .material_type_id = self.pending_material_type_id,
+            .material_revision = self.pending_material_revision,
+            .custom_uniforms = self.pending_custom_uniforms,
+            .custom_vs_wgsl = self.pending_custom_vs_wgsl,
+            .custom_fs_wgsl = self.pending_custom_fs_wgsl,
             .tint = tint,
             .layers = self.pending_layers,
             .joint_matrices = self.pending_joint_matrices,
         });
         self.pending_layers = pbr.DEFAULT_LAYER;
         self.pending_joint_matrices = null;
+        self.pending_material_handle = null;
+        self.pending_material_type_id = 0;
+        self.pending_material_revision = 0;
+        self.pending_custom_uniforms = null;
+        self.pending_custom_vs_wgsl = null;
+        self.pending_custom_fs_wgsl = null;
     }
 
     fn commitMotionHistory(self: *PbrRenderer) void {
@@ -683,6 +706,25 @@ pub const PbrRenderer = struct {
         const owner: *PbrRenderer = @ptrCast(@alignCast(raw));
         const self = owner.active_view_renderer orelse return;
         self.pending_joint_matrices = joint_matrices;
+    }
+
+    fn setCustomMaterial(
+        raw: *anyopaque,
+        handle: ?pbr.MaterialHandle,
+        type_id: u64,
+        revision: u32,
+        uniforms: ?[]const u8,
+        vs_wgsl: ?[]const u8,
+        fs_wgsl: ?[]const u8,
+    ) void {
+        const owner: *PbrRenderer = @ptrCast(@alignCast(raw));
+        const self = owner.active_view_renderer orelse return;
+        self.pending_material_handle = handle;
+        self.pending_material_type_id = type_id;
+        self.pending_material_revision = revision;
+        self.pending_custom_uniforms = uniforms;
+        self.pending_custom_vs_wgsl = vs_wgsl;
+        self.pending_custom_fs_wgsl = fs_wgsl;
     }
 
     fn submitShadowCaster(raw: *anyopaque, mesh_asset: u64, model_matrix: [16]f32) anyerror!void {
@@ -744,6 +786,12 @@ pub const PbrRenderer = struct {
             self.joint_palette_buffer = null;
             self.joint_palette_capacity = 0;
         }
+        if (self.custom_ubo) |cbuf| {
+            device.destroyBuffer(cbuf);
+            self.custom_ubo = null;
+            self.custom_ubo_cap = 0;
+        }
+        self.custom_pipelines.clearRetainingCapacity();
         if (self.timing) |*t| t.deinit();
         self.timing = null;
         self.timing_probed = false;
@@ -3193,6 +3241,35 @@ pub const PbrRenderer = struct {
         try self.ensureDrawBuffer(g, &self.draw_vs, g.l_vs_pbr, @sizeOf(layout.PbrVertUniforms), @max(draws, 1) * vs_stride, "pbr vs uniforms");
         try self.ensureDrawBuffer(g, &self.draw_fs, g.l_fs_pbr, @sizeOf(layout.PbrFragUniforms), @max(draws, 1) * fs_stride, "pbr fs uniforms");
 
+        var has_custom_draws = false;
+        for (self.queued_draws.items) |qm| {
+            if (qm.custom_fs_wgsl != null) {
+                has_custom_draws = true;
+                break;
+            }
+        }
+        if (has_custom_draws) {
+            const needed = @max(draws, 1) * 256;
+            if (self.custom_ubo == null or self.custom_ubo_cap < needed) {
+                if (self.custom_ubo) |old| self.device.?.destroyBuffer(old);
+                self.custom_ubo = try self.device.?.createBuffer(.{
+                    .label = "custom material uniforms",
+                    .size = needed,
+                    .usage = .{ .uniform = true, .copy_dst = true },
+                });
+                self.custom_ubo_cap = needed;
+            }
+            for (self.queued_draws.items, 0..) |qm, idx| {
+                if (qm.custom_fs_wgsl == null) continue;
+                var slot_bytes: [64]u8 = @splat(0);
+                if (qm.custom_uniforms) |u_bytes| {
+                    const copy_len = @min(u_bytes.len, 64);
+                    @memcpy(slot_bytes[0..copy_len], u_bytes[0..copy_len]);
+                }
+                try self.device.?.writeBuffer(self.custom_ubo.?, idx * 256, &slot_bytes);
+            }
+        }
+
         const frame_group = try groups.get(frame_res.key(&.{ 0xf4a3, frame_res.bits(lp.ssao_view), frame_res.bits(probe_view) }), .{ .layout = g.l_frame, .entries = &.{
             .{ .binding = 3, .resource = .{ .texture_view = g.shadow_atlas.view } },
             .{ .binding = 35, .resource = .{ .sampler = g.shadow_cmp } },
@@ -3250,7 +3327,29 @@ pub const PbrRenderer = struct {
             const mesh = self.base.meshes.get(@bitCast(qm.mesh_asset)) orelse continue;
             const mat = qm.material;
             const is_skinned = qm.joint_matrices != null and qm.joint_matrices.?.len > 0 and mesh.skin_buffer != null;
-            const want: gpu.RenderPipelineHandle = if (transport) |t|
+            const is_custom = transport == null and !is_skinned and qm.custom_fs_wgsl != null;
+            const want: gpu.RenderPipelineHandle = if (is_custom) blk: {
+                var hasher = std.hash.Wyhash.init(0xC0570110);
+                hasher.update(std.mem.asBytes(&qm.material_type_id));
+                hasher.update(std.mem.asBytes(&qm.material_revision));
+                const flags_byte: u8 = (@as(u8, @intFromBool(mat.double_sided)) << 0) |
+                    (@as(u8, @intFromBool(mat.alpha_mode == .blend)) << 1) |
+                    (@as(u8, @intFromBool(reuse_depth)) << 2) |
+                    (@as(u8, @intFromBool(self.motion_vectors != null)) << 3);
+                hasher.update(&.{flags_byte});
+                const pipe_key = hasher.final();
+                if (self.custom_pipelines.get(pipe_key)) |cached| break :blk cached;
+                const compiled = try g.compileCustomPipeline(
+                    qm.custom_vs_wgsl,
+                    qm.custom_fs_wgsl.?,
+                    mat.double_sided,
+                    mat.alpha_mode == .blend,
+                    reuse_depth,
+                    self.motion_vectors != null,
+                );
+                try self.custom_pipelines.put(self.allocator, pipe_key, compiled);
+                break :blk compiled;
+            } else if (transport) |t|
                 (if (is_skinned)
                     (if (mat.alpha_mode == .blend)
                         t.pbr_skinned_blend
@@ -3299,18 +3398,41 @@ pub const PbrRenderer = struct {
             const mr_v = if (store.get(mat.metallic_roughness_tex)) |e| e.view else g.white.view;
             const ao_v = if (store.get(mat.ao_tex)) |e| e.view else g.white.view;
             const em_v = if (store.get(mat.emissive_tex)) |e| e.view else g.white.view;
-            const mat_group = try groups.get(frame_res.key(&.{ 0x6d01, frame_res.bits(base_v), frame_res.bits(norm_v), frame_res.bits(mr_v), frame_res.bits(ao_v), frame_res.bits(em_v) }), .{ .layout = g.l_material, .entries = &.{
-                .{ .binding = 0, .resource = .{ .texture_view = base_v } },
-                .{ .binding = 32, .resource = .{ .sampler = g.material } },
-                .{ .binding = 1, .resource = .{ .texture_view = norm_v } },
-                .{ .binding = 33, .resource = .{ .sampler = g.material } },
-                .{ .binding = 2, .resource = .{ .texture_view = mr_v } },
-                .{ .binding = 34, .resource = .{ .sampler = g.material } },
-                .{ .binding = 8, .resource = .{ .texture_view = ao_v } },
-                .{ .binding = 40, .resource = .{ .sampler = g.material } },
-                .{ .binding = 9, .resource = .{ .texture_view = em_v } },
-                .{ .binding = 41, .resource = .{ .sampler = g.material } },
-            } });
+            const mat_group = if (is_custom)
+                try groups.get(frame_res.key(&.{
+                    0x6d03,
+                    frame_res.bits(base_v),
+                    frame_res.bits(norm_v),
+                    frame_res.bits(mr_v),
+                    frame_res.bits(ao_v),
+                    frame_res.bits(em_v),
+                    frame_res.bits(self.custom_ubo.?),
+                }), .{ .layout = g.l_material_custom, .entries = &.{
+                    .{ .binding = 0, .resource = .{ .texture_view = base_v } },
+                    .{ .binding = 32, .resource = .{ .sampler = g.material } },
+                    .{ .binding = 1, .resource = .{ .texture_view = norm_v } },
+                    .{ .binding = 33, .resource = .{ .sampler = g.material } },
+                    .{ .binding = 2, .resource = .{ .texture_view = mr_v } },
+                    .{ .binding = 34, .resource = .{ .sampler = g.material } },
+                    .{ .binding = 8, .resource = .{ .texture_view = ao_v } },
+                    .{ .binding = 40, .resource = .{ .sampler = g.material } },
+                    .{ .binding = 9, .resource = .{ .texture_view = em_v } },
+                    .{ .binding = 41, .resource = .{ .sampler = g.material } },
+                    .{ .binding = 3, .resource = .{ .buffer = .{ .buffer = self.custom_ubo.?, .offset = 0, .size = 64 } } },
+                } })
+            else
+                try groups.get(frame_res.key(&.{ 0x6d01, frame_res.bits(base_v), frame_res.bits(norm_v), frame_res.bits(mr_v), frame_res.bits(ao_v), frame_res.bits(em_v) }), .{ .layout = g.l_material, .entries = &.{
+                    .{ .binding = 0, .resource = .{ .texture_view = base_v } },
+                    .{ .binding = 32, .resource = .{ .sampler = g.material } },
+                    .{ .binding = 1, .resource = .{ .texture_view = norm_v } },
+                    .{ .binding = 33, .resource = .{ .sampler = g.material } },
+                    .{ .binding = 2, .resource = .{ .texture_view = mr_v } },
+                    .{ .binding = 34, .resource = .{ .sampler = g.material } },
+                    .{ .binding = 8, .resource = .{ .texture_view = ao_v } },
+                    .{ .binding = 40, .resource = .{ .sampler = g.material } },
+                    .{ .binding = 9, .resource = .{ .texture_view = em_v } },
+                    .{ .binding = 41, .resource = .{ .sampler = g.material } },
+                } });
 
             var skin_offset: u32 = 0;
             var skin_count: u32 = 0;
@@ -3362,7 +3484,11 @@ pub const PbrRenderer = struct {
             };
             const vs_off = try pushSlot(&self.vs_scratch, self.allocator, vs_stride, std.mem.asBytes(&vu));
             const fs_off = try pushSlot(&self.fs_scratch, self.allocator, fs_stride, std.mem.asBytes(&fu));
-            try rec.setBindGroup(0, mat_group, &.{});
+            if (is_custom) {
+                try rec.setBindGroup(0, mat_group, &.{@as(u32, @intCast(entry.index * 256))});
+            } else {
+                try rec.setBindGroup(0, mat_group, &.{});
+            }
             if (is_skinned and self.joint_palette_buffer != null) {
                 const jbuf = self.joint_palette_buffer.?;
                 const skinned_group = try groups.get(frame_res.key(&.{ 0x6d02, frame_res.bits(self.draw_vs.buffer.?), frame_res.bits(jbuf) }), .{

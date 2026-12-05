@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const engine = @import("engine");
+const materials = @import("materials.zig");
 
 /// Generational handle to a `StandardMaterial` in `MaterialRegistry`.
 pub const MaterialHandle = packed struct(u64) {
@@ -44,6 +45,7 @@ pub fn layersOverlap(light: u32, mesh: u32) bool {
 }
 
 pub const StandardMaterial = struct {
+    pub const is_standard_material = true;
     base_color: [4]f32 = .{ 1.0, 1.0, 1.0, 1.0 },
     emissive: [4]f32 = .{ 0.0, 0.0, 0.0, 1.0 },
     emissive_exposure_weight: f32 = 0.0,
@@ -68,24 +70,39 @@ const MaterialSlot = struct {
     generation: u32 = 1,
     alive: bool = false,
     dirty: bool = true,
+    revision: u32 = 1,
+    type_id: u64 = 0,
+    typed_index: u32 = 0,
+    typed_generation: u32 = 0,
+    packed_uniforms: ?[]u8 = null,
     mat: StandardMaterial = .{},
 };
 
-/// Resource storing registered `StandardMaterial`s with generational handles and dirty tracking.
+/// Resource storing `StandardMaterial`, `ExtendedMaterial`, and custom typed materials
+/// behind unified generational `MaterialHandle`s.
 pub const MaterialRegistry = struct {
     allocator: std.mem.Allocator,
     slots: std.ArrayList(MaterialSlot) = .empty,
+    typed: materials.MaterialRegistry,
 
     /// Initializes `MaterialRegistry` with a default material at `MaterialHandle.default` (index 0).
     pub fn init(allocator: std.mem.Allocator) !MaterialRegistry {
-        var reg = MaterialRegistry{ .allocator = allocator };
+        var reg = MaterialRegistry{
+            .allocator = allocator,
+            .typed = materials.MaterialRegistry.init(allocator),
+        };
+        errdefer reg.typed.deinit();
         try reg.slots.append(allocator, .{ .generation = 1, .alive = true, .dirty = true, .mat = .{} });
         return reg;
     }
 
     pub fn deinit(self: *MaterialRegistry) void {
+        for (self.slots.items) |*slot| {
+            if (slot.packed_uniforms) |buf| self.allocator.free(buf);
+        }
         self.slots.deinit(self.allocator);
         self.slots = .empty;
+        self.typed.deinit();
     }
 
     /// Registers a new `StandardMaterial` and returns its generational handle.
@@ -132,9 +149,146 @@ pub const MaterialRegistry = struct {
         if (handle.index == 0 or handle.index >= self.slots.items.len) return false;
         const slot = &self.slots.items[handle.index];
         if (!slot.alive or slot.generation != handle.generation) return false;
+        if (slot.packed_uniforms) |buf| {
+            self.allocator.free(buf);
+            slot.packed_uniforms = null;
+        }
+        slot.type_id = 0;
+        slot.typed_index = 0;
+        slot.typed_generation = 0;
         slot.alive = false;
         slot.generation +%= 1;
         return true;
+    }
+
+    /// Registers a custom or `ExtendedMaterial` type and its explicit GPU contract.
+    pub fn registerType(self: *MaterialRegistry, comptime T: type, mat_desc: materials.MaterialDescriptor) !void {
+        return self.typed.registerType(T, mat_desc);
+    }
+
+    /// Adds a typed custom or `ExtendedMaterial` instance and returns a unified `MaterialHandle`.
+    pub fn addTyped(self: *MaterialRegistry, comptime T: type, value: T) !MaterialHandle {
+        if (T == StandardMaterial) return self.add(value);
+        const th = try self.typed.add(T, value);
+        errdefer _ = self.typed.remove(T, th);
+
+        const desc = self.typed.descriptor(T).?;
+        var packed_buf: ?[]u8 = null;
+        errdefer if (packed_buf) |b| self.allocator.free(b);
+        if (desc.uniform_layout) |ul| {
+            const buf = try self.allocator.alloc(u8, ul.total_size);
+            packed_buf = buf;
+            if (@hasDecl(T, "is_extended_material") and T.is_extended_material) {
+                try materials.packUniformBytes(@TypeOf(value.extension), value.extension, ul, buf);
+            } else {
+                try materials.packUniformBytes(T, value, ul, buf);
+            }
+        }
+
+        const base_mat: StandardMaterial = if (@hasDecl(T, "is_extended_material") and T.is_extended_material)
+            value.base
+        else
+            .{};
+
+        const tid = std.hash.Wyhash.hash(0x4D4154455249414C, @typeName(T));
+        for (self.slots.items[1..], 1..) |*slot, i| {
+            if (!slot.alive) {
+                if (slot.generation == 0) slot.generation = 1;
+                slot.alive = true;
+                slot.dirty = true;
+                slot.revision +%= 1;
+                slot.type_id = tid;
+                slot.typed_index = th.index;
+                slot.typed_generation = th.generation;
+                slot.packed_uniforms = packed_buf;
+                slot.mat = base_mat;
+                return .{ .index = @intCast(i), .generation = slot.generation };
+            }
+        }
+        const idx: u32 = @intCast(self.slots.items.len);
+        try self.slots.append(self.allocator, .{
+            .generation = 1,
+            .alive = true,
+            .dirty = true,
+            .revision = 1,
+            .type_id = tid,
+            .typed_index = th.index,
+            .typed_generation = th.generation,
+            .packed_uniforms = packed_buf,
+            .mat = base_mat,
+        });
+        return .{ .index = idx, .generation = 1 };
+    }
+
+    /// Returns a const pointer to a typed custom or `ExtendedMaterial` instance.
+    pub fn getTyped(self: *const MaterialRegistry, comptime T: type, handle: MaterialHandle) ?*const T {
+        if (T == StandardMaterial) return self.getConst(handle);
+        if (handle.index >= self.slots.items.len) return null;
+        const slot = &self.slots.items[handle.index];
+        const tid = std.hash.Wyhash.hash(0x4D4154455249414C, @typeName(T));
+        if (!slot.alive or slot.generation != handle.generation or slot.type_id != tid) return null;
+        return self.typed.get(T, .{ .index = slot.typed_index, .generation = slot.typed_generation });
+    }
+
+    /// Updates a typed custom or `ExtendedMaterial` instance, repacking its uniform buffer.
+    pub fn updateTyped(self: *MaterialRegistry, comptime T: type, handle: MaterialHandle, value: T) !bool {
+        if (T == StandardMaterial) return self.update(handle, value);
+        if (handle.index >= self.slots.items.len) return false;
+        const slot = &self.slots.items[handle.index];
+        const tid = std.hash.Wyhash.hash(0x4D4154455249414C, @typeName(T));
+        if (!slot.alive or slot.generation != handle.generation or slot.type_id != tid) return false;
+        if (!self.typed.update(T, .{ .index = slot.typed_index, .generation = slot.typed_generation }, value)) return false;
+        if (self.typed.descriptor(T)) |desc| {
+            if (desc.uniform_layout) |ul| {
+                if (slot.packed_uniforms) |buf| {
+                    if (@hasDecl(T, "is_extended_material") and T.is_extended_material) {
+                        try materials.packUniformBytes(@TypeOf(value.extension), value.extension, ul, buf);
+                    } else {
+                        try materials.packUniformBytes(T, value, ul, buf);
+                    }
+                }
+            }
+        }
+        if (@hasDecl(T, "is_extended_material") and T.is_extended_material) {
+            slot.mat = value.base;
+        }
+        slot.dirty = true;
+        slot.revision +%= 1;
+        return true;
+    }
+
+    /// Returns the registered `type_id` for `handle` (`0` for `StandardMaterial`).
+    pub fn getSlotTypeId(self: *const MaterialRegistry, handle: MaterialHandle) u64 {
+        if (handle.index >= self.slots.items.len) return 0;
+        const slot = &self.slots.items[handle.index];
+        if (!slot.alive or slot.generation != handle.generation) return 0;
+        return slot.type_id;
+    }
+
+    /// Returns the current prepared revision number for `handle`.
+    pub fn getSlotRevision(self: *const MaterialRegistry, handle: MaterialHandle) u32 {
+        if (handle.index >= self.slots.items.len) return 0;
+        const slot = &self.slots.items[handle.index];
+        if (!slot.alive or slot.generation != handle.generation) return 0;
+        return slot.revision;
+    }
+
+    /// Returns the packed GPU uniform bytes for a custom/extended material slot, if any.
+    pub fn getSlotPackedUniforms(self: *const MaterialRegistry, handle: MaterialHandle) ?[]const u8 {
+        if (handle.index >= self.slots.items.len) return null;
+        const slot = &self.slots.items[handle.index];
+        if (!slot.alive or slot.generation != handle.generation) return null;
+        return slot.packed_uniforms;
+    }
+
+    /// Returns the `MaterialDescriptor` for a custom/extended material slot, if any.
+    pub fn getSlotDescriptor(self: *const MaterialRegistry, handle: MaterialHandle) ?materials.MaterialDescriptor {
+        const tid = self.getSlotTypeId(handle);
+        if (tid == 0) return null;
+        for (self.typed.types.items) |known| {
+            if (known.type_id == tid) return known.descriptor;
+        }
+        return null;
     }
 };
 
@@ -715,5 +869,15 @@ pub const PbrBackendVTable = struct {
     setDrawLayers: ?*const fn (ctx: *anyopaque, layers: u32) void = null,
     /// Optional: sets the joint palette for the next `submitLitMesh` call; the backend resets it to null afterwards.
     setJointMatrices: ?*const fn (ctx: *anyopaque, joint_matrices: []const [16]f32) void = null,
+    /// Optional: sets custom/extended material identity and packed instance uniforms for the next `submitLitMesh` call.
+    setCustomMaterial: ?*const fn (
+        ctx: *anyopaque,
+        handle: ?MaterialHandle,
+        type_id: u64,
+        revision: u32,
+        uniforms: ?[]const u8,
+        vs_wgsl: ?[]const u8,
+        fs_wgsl: ?[]const u8,
+    ) void = null,
     endPbrFrame: *const fn (ctx: *anyopaque) anyerror!void,
 };

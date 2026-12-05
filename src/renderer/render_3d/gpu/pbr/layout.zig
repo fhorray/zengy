@@ -248,6 +248,12 @@ pub const QueuedPbrDraw = struct {
     /// True only when a matching object transform exists in the last successfully submitted frame.
     motion_history_valid: bool,
     material: pbr.StandardMaterial,
+    material_handle: ?pbr.MaterialHandle = null,
+    material_type_id: u64 = 0,
+    material_revision: u32 = 0,
+    custom_uniforms: ?[]const u8 = null,
+    custom_vs_wgsl: ?[]const u8 = null,
+    custom_fs_wgsl: ?[]const u8 = null,
     tint: [4]f32,
     layers: u32 = pbr.DEFAULT_LAYER,
     joint_matrices: ?[]const [16]f32 = null,

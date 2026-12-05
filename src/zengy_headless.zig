@@ -23,6 +23,10 @@ pub const renderer = struct {
     pub const render_2d = @import("render_2d");
     /// 3D scene rendering.
     pub const render_3d = @import("render_3d");
+    /// WESL/WGSL shader assets and modular linker.
+    pub const shaders = render_3d.shaders;
+    /// Extensible 3D material descriptors and contracts.
+    pub const materials = render_3d.materials;
     /// Prism render orchestration.
     pub const prism = @import("prism");
     /// Helios indirect lighting.
