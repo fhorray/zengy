@@ -21,6 +21,7 @@ pub const Modules = struct {
     scene_mod: *std.Build.Module,
     prefab_mod: *std.Build.Module,
     physics_mod: *std.Build.Module,
+    animation_mod: *std.Build.Module,
     toml_format_mod: *std.Build.Module,
     json_format_mod: *std.Build.Module,
     file_watcher_mod: *std.Build.Module,
@@ -178,6 +179,14 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     physics_mod.addImport("engine", engine_mod);
     physics_mod.addImport("scene", scene_mod);
 
+    const animation_mod = b.addModule("animation", .{
+        .root_source_file = b.path("src/animation/animation.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    animation_mod.addImport("engine", engine_mod);
+    animation_mod.addImport("scene", scene_mod);
+
     // External dependencies (validated for Zig 0.17.1)
     const z_toml_dep = b.dependency("z_toml", .{
         .target = target,
@@ -312,6 +321,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     default_plugins_mod.addImport("scene", scene_mod);
     default_plugins_mod.addImport("prefab", prefab_mod);
     default_plugins_mod.addImport("physics", physics_mod);
+    default_plugins_mod.addImport("animation", animation_mod);
     default_plugins_mod.addImport("scripting_host", scripting_host_mod);
     default_plugins_mod.addImport("toml_format", toml_format_mod);
     default_plugins_mod.addImport("json_format", json_format_mod);
@@ -370,6 +380,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     render_3d_mod.addImport("camera", camera_mod);
     render_3d_mod.addImport("scene", scene_mod);
     render_3d_mod.addImport("assets", assets_mod);
+    render_3d_mod.addImport("animation", animation_mod);
 
     const gizmos_mod = b.createModule(.{
         .root_source_file = b.path("src/renderer/gizmos/gizmos.zig"),
@@ -651,6 +662,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     zengy_mod.addImport("scene", scene_mod);
     zengy_mod.addImport("prefab", prefab_mod);
     zengy_mod.addImport("physics", physics_mod);
+    zengy_mod.addImport("animation", animation_mod);
     zengy_mod.addImport("ui_core", ui_core_mod);
     zengy_mod.addImport("ui_markup", ui_markup_mod);
     zengy_mod.addImport("ui_widgets", ui_widgets_mod);
@@ -706,6 +718,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .scene_mod = scene_mod,
         .prefab_mod = prefab_mod,
         .physics_mod = physics_mod,
+        .animation_mod = animation_mod,
         .toml_format_mod = toml_format_mod,
         .json_format_mod = json_format_mod,
         .file_watcher_mod = file_watcher_mod,

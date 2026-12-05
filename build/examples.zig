@@ -726,6 +726,41 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const run_visual_gltf_step = b.step("run-visual-gltf", "Open the Visual glTF 2.0 / GLB Runtime Bridge demo");
     run_visual_gltf_step.dependOn(&run_visual_gltf.step);
 
+    // Visual Animation & Character Controller demo. Run with `zig build run-visual-animation -Dzengy-profile=desktop`.
+    const visual_animation_mod = b.createModule(.{
+        .root_source_file = b.path("examples/visual-animation/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    visual_animation_mod.addImport("zengy", mods.zengy_mod);
+    visual_animation_mod.addImport("engine", engine_mod);
+    visual_animation_mod.addImport("assets", assets_mod);
+    visual_animation_mod.addImport("window", window_mod);
+    visual_animation_mod.addImport("window_sdl3", window_sdl3_mod);
+    visual_animation_mod.addImport("graphics", graphics_mod);
+    visual_animation_mod.addImport("gpu_3d", gpu_3d_mod);
+    visual_animation_mod.addImport("camera", camera_mod);
+    visual_animation_mod.addImport("render_3d", render_3d_mod);
+    visual_animation_mod.addImport("scene", mods.scene_mod);
+    visual_animation_mod.addImport("animation", mods.animation_mod);
+
+    const visual_animation_exe = b.addExecutable(.{
+        .name = "visual-animation",
+        .root_module = visual_animation_mod,
+    });
+    if (wgpu_missing) |fail| visual_animation_exe.step.dependOn(&fail.step) else b.installArtifact(visual_animation_exe);
+
+    const run_visual_animation = b.addSystemCommand(&.{b.fmt("zig-out/bin/visual-animation{s}", .{target.result.exeFileExt()})});
+    run_visual_animation.setCwd(b.path("."));
+    if (b.option([]const u8, "visual-animation-path", "Optional GLB path for run-visual-animation")) |glb_path| {
+        run_visual_animation.addArgs(&.{ "--glb", glb_path });
+    }
+    run_visual_animation.step.dependOn(b.getInstallStep());
+    if (wgpu_missing) |fail| run_visual_animation.step.dependOn(&fail.step);
+    const run_visual_animation_step = b.step("run-visual-animation", "Open the Visual Animation & Character Controller demo");
+    run_visual_animation_step.dependOn(&run_visual_animation.step);
+
     // Visual 3D Physics Showcase. Run with `zig build run-visual-physics -Dzengy-profile=desktop`.
     const visual_physics_mod = b.createModule(.{
         .root_source_file = b.path("examples/physics/visual.zig"),

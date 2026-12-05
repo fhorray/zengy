@@ -15,6 +15,9 @@ pub const graph = @import("graph.zig");
 /// `LocalTransform2D/3D` + `GlobalTransform2D/3D` with incremental propagation (see `incremental.zig`).
 pub const incremental = @import("incremental.zig");
 
+/// Skeletal skinning components and joint matrix palette computation (see `skin.zig`).
+pub const skin = @import("skin.zig");
+
 /// Local and computed world-space 2D transform component.
 pub const Transform2D = struct {
     x: f32 = 0,
@@ -32,6 +35,11 @@ pub const Transform2D = struct {
 /// Parent link component forming a 2D scene hierarchy.
 pub const Parent = struct {
     entity: engine.EntityHandle,
+};
+
+/// Optional human-readable entity name used by scene/glTF hierarchies and animation target binding.
+pub const Name = struct {
+    value: []const u8,
 };
 
 /// Serializable snapshot of a single entity's 2D transform and optional parent GUID.
@@ -312,6 +320,16 @@ fn buildModule(raw_app: *anyopaque) !void {
     _ = try app.registerComponent(Transform2D);
     _ = try app.registerComponent(Parent);
     try incremental.install(app);
+    _ = try app.registerComponent(skin.SkinnedMesh);
+    _ = try app.registerComponent(skin.JointMatrices);
+    try app.addSystem(.{
+        .name = "scene.update_joint_matrices",
+        .stage = .post_update,
+        .after = &.{"scene.propagate_local_3d"},
+        .reads = engine.access.components(.{ skin.SkinnedMesh, incremental.GlobalTransform3D }),
+        .writes = engine.access.components(.{skin.JointMatrices}),
+        .run = skin.updateJointMatricesSystem,
+    });
     try app.addSystem(.{
         .name = "scene.propagate_transforms_2d",
         .stage = .post_update,

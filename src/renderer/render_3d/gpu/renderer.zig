@@ -23,6 +23,7 @@ pub const MeshHandle = packed struct(u64) { index: u32, generation: u32 };
 
 pub const Mesh = struct {
     vertex_buffer: gpu.BufferHandle,
+    skin_buffer: ?gpu.BufferHandle = null,
     index_buffer: gpu.BufferHandle,
     index_count: u32,
     /// Bounding sphere in model space, used by shadow caster culling.
@@ -158,17 +159,48 @@ pub const Renderer3D = struct {
 
     /// Uploads a mesh (32-byte vertices: position, normal, uv; u32 indices).
     pub fn createMesh(self: *Renderer3D, device: gpu.GpuDevice, vertex_bytes: []const u8, indices: []const u32) !MeshHandle {
+        return self.createMeshInternal(device, vertex_bytes, null, indices);
+    }
+
+    pub fn createSkinnedMesh(
+        self: *Renderer3D,
+        device: gpu.GpuDevice,
+        vertex_bytes: []const u8,
+        skin_bytes: []const u8,
+        indices: []const u32,
+    ) !MeshHandle {
+        return self.createMeshInternal(device, vertex_bytes, skin_bytes, indices);
+    }
+
+    fn createMeshInternal(
+        self: *Renderer3D,
+        device: gpu.GpuDevice,
+        vertex_bytes: []const u8,
+        skin_bytes: ?[]const u8,
+        indices: []const u32,
+    ) !MeshHandle {
         self.device = device;
         if (vertex_bytes.len == 0 or indices.len == 0) return error.EmptyMesh;
         if (vertex_bytes.len % 32 != 0) return error.InvalidVertexData;
         const vb = try device.createBuffer(.{ .label = "mesh vertices", .size = vertex_bytes.len, .usage = .{ .vertex = true, .copy_dst = true } });
         errdefer device.destroyBuffer(vb);
         try device.writeBuffer(vb, 0, vertex_bytes);
+        var sb: ?gpu.BufferHandle = null;
+        if (skin_bytes) |s_bytes| {
+            if (s_bytes.len > 0) {
+                const buf = try device.createBuffer(.{ .label = "mesh skin", .size = s_bytes.len, .usage = .{ .vertex = true, .copy_dst = true } });
+                errdefer device.destroyBuffer(buf);
+                try device.writeBuffer(buf, 0, s_bytes);
+                sb = buf;
+            }
+        }
+        errdefer if (sb) |buf| device.destroyBuffer(buf);
         const ib = try device.createBuffer(.{ .label = "mesh indices", .size = indices.len * 4, .usage = .{ .index = true, .copy_dst = true } });
         errdefer device.destroyBuffer(ib);
         try device.writeBuffer(ib, 0, std.mem.sliceAsBytes(indices));
         return self.meshes.acquire(self.allocator, .{
             .vertex_buffer = vb,
+            .skin_buffer = sb,
             .index_buffer = ib,
             .index_count = @intCast(indices.len),
             // 3D vertices are 32 bytes: position, normal, uv.
@@ -179,6 +211,7 @@ pub const Renderer3D = struct {
     pub fn destroyMesh(self: *Renderer3D, device: gpu.GpuDevice, handle: MeshHandle) void {
         const mesh = self.meshes.release(handle) orelse return;
         device.destroyBuffer(mesh.index_buffer);
+        if (mesh.skin_buffer) |sb| device.destroyBuffer(sb);
         device.destroyBuffer(mesh.vertex_buffer);
     }
 

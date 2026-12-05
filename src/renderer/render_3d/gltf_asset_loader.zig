@@ -12,6 +12,7 @@
 const std = @import("std");
 const assets = @import("assets");
 const gltf = @import("gltf.zig");
+const animation = @import("animation");
 const pbr = @import("pbr.zig");
 
 const gltf_loader_vtable = assets.AssetLoaderVTable{
@@ -444,6 +445,12 @@ pub const ColorSpace = enum {
 pub const GpuResourceHooks = struct {
     context: *anyopaque,
     upload_mesh: *const fn (ctx: *anyopaque, mesh: *const gltf.MeshData) anyerror!u64,
+    upload_skinned_mesh: ?*const fn (
+        ctx: *anyopaque,
+        mesh: *const gltf.MeshData,
+        joint_indices: []const [4]u16,
+        joint_weights: []const [4]f32,
+    ) anyerror!u64 = null,
     destroy_mesh: *const fn (ctx: *anyopaque, mesh_id: u64) void,
     upload_texture: *const fn (ctx: *anyopaque, texture: *const gltf.GltfTexture, image: ?*const gltf.GltfImage, color_space: ColorSpace) anyerror!u64,
     destroy_texture: *const fn (ctx: *anyopaque, tex_id: u64) void,
@@ -476,6 +483,11 @@ pub const TextureCacheKey = struct {
     color_space: ColorSpace,
 };
 
+pub const SceneClipCacheKey = struct {
+    asset: assets.AssetHandle,
+    scene_index: usize,
+};
+
 pub const GltfRuntimeBridge = struct {
     allocator: std.mem.Allocator,
     gpu_hooks: ?GpuResourceHooks = null,
@@ -492,11 +504,39 @@ pub const GltfRuntimeBridge = struct {
     asset_versions: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     texture_versions: std.AutoHashMapUnmanaged(TextureCacheKey, u32) = .empty,
     scene_by_asset: std.AutoHashMapUnmanaged(u64, assets.AssetHandle) = .empty,
+    skin_by_mesh: std.AutoHashMapUnmanaged(u64, assets.AssetHandle) = .empty,
+    scene_clips: std.AutoHashMapUnmanaged(SceneClipCacheKey, []u64) = .empty,
+    animation_service: ?*animation.AnimationService = null,
     uploaded_scenes: std.AutoHashMapUnmanaged(u64, void) = .empty,
     next_mesh_id: u64 = 1,
     next_texture_id: u64 = 1,
     reloaded_count: usize = 0,
     removed_count: usize = 0,
+
+    /// Removes and frees all cached clip lists associated with `asset`.
+    pub fn invalidateSceneClips(self: *GltfRuntimeBridge, asset: assets.AssetHandle) void {
+        var to_remove: [16]SceneClipCacheKey = undefined;
+        while (true) {
+            var count: usize = 0;
+            var it = self.scene_clips.keyIterator();
+            while (it.next()) |kp| {
+                if (std.meta.eql(kp.asset, asset)) {
+                    to_remove[count] = kp.*;
+                    count += 1;
+                    if (count == to_remove.len) break;
+                }
+            }
+            if (count == 0) break;
+            for (to_remove[0..count]) |k| {
+                if (self.scene_clips.fetchRemove(k)) |kv| {
+                    if (self.animation_service) |asvc| {
+                        for (kv.value) |cid| _ = asvc.releaseClip(cid);
+                    }
+                    self.allocator.free(kv.value);
+                }
+            }
+        }
+    }
 
     pub fn init(allocator: std.mem.Allocator) GltfRuntimeBridge {
         return .{ .allocator = allocator };
@@ -536,6 +576,15 @@ pub const GltfRuntimeBridge = struct {
         self.gpu_texture_handles.deinit(self.allocator);
         self.asset_versions.deinit(self.allocator);
         self.texture_versions.deinit(self.allocator);
+        var clip_it = self.scene_clips.valueIterator();
+        while (clip_it.next()) |sl| {
+            if (self.animation_service) |asvc| {
+                for (sl.*) |cid| _ = asvc.releaseClip(cid);
+            }
+            self.allocator.free(sl.*);
+        }
+        self.scene_clips.deinit(self.allocator);
+        self.skin_by_mesh.deinit(self.allocator);
         self.scene_by_asset.deinit(self.allocator);
         self.uploaded_scenes.deinit(self.allocator);
     }
@@ -750,7 +799,37 @@ pub const GltfRuntimeBridge = struct {
         asset_svc: *const assets.AssetService,
         mesh_asset_handle: assets.AssetHandle,
     ) !u64 {
+        return self.registerMeshWithSkin(asset_svc, mesh_asset_handle, null);
+    }
+
+    fn uploadMeshOrSkinned(
+        hooks: GpuResourceHooks,
+        asset_svc: *const assets.AssetService,
+        gmesh: *const gltf.MeshData,
+        skin_asset_handle: ?assets.AssetHandle,
+    ) !u64 {
+        if (skin_asset_handle) |sh| {
+            if (hooks.upload_skinned_mesh) |usk| {
+                if (asset_svc.getTyped(GltfMeshAsset, sh)) |sma| {
+                    if (sma.joint_indices != null and sma.joint_weights != null) {
+                        return try usk(hooks.context, gmesh, sma.joint_indices.?, sma.joint_weights.?);
+                    }
+                }
+            }
+        }
+        return try hooks.upload_mesh(hooks.context, gmesh);
+    }
+
+    pub fn registerMeshWithSkin(
+        self: *GltfRuntimeBridge,
+        asset_svc: *const assets.AssetService,
+        mesh_asset_handle: assets.AssetHandle,
+        skin_asset_handle: ?assets.AssetHandle,
+    ) !u64 {
         const key: u64 = @bitCast(mesh_asset_handle);
+        if (skin_asset_handle) |sh| {
+            try self.skin_by_mesh.put(self.allocator, key, sh);
+        }
         const gmesh = asset_svc.getTyped(gltf.MeshData, mesh_asset_handle) orelse return error.InvalidAssetHandle;
         const cur_ver = asset_svc.getVersion(mesh_asset_handle) orelse 0;
         const bounds = MeshBounds{ .center = gmesh.bounds_center, .radius = gmesh.bounds_radius };
@@ -767,7 +846,7 @@ pub const GltfRuntimeBridge = struct {
                     }
                     try self.mesh_bounds.ensureUnusedCapacity(self.allocator, 1);
                     try self.asset_versions.ensureUnusedCapacity(self.allocator, 1);
-                    const gpu_h = try hooks.upload_mesh(hooks.context, gmesh);
+                    const gpu_h = try uploadMeshOrSkinned(hooks, asset_svc, gmesh, skin_asset_handle);
                     self.gpu_mesh_handles.putAssumeCapacity(logical_id, gpu_h);
                     self.mesh_bounds.putAssumeCapacity(logical_id, bounds);
                     self.asset_versions.putAssumeCapacity(key, cur_ver);
@@ -795,7 +874,7 @@ pub const GltfRuntimeBridge = struct {
         try self.asset_versions.ensureUnusedCapacity(self.allocator, 1);
 
         if (self.gpu_hooks) |hooks| {
-            const gpu_h = try hooks.upload_mesh(hooks.context, gmesh);
+            const gpu_h = try uploadMeshOrSkinned(hooks, asset_svc, gmesh, skin_asset_handle);
             self.gpu_mesh_handles.putAssumeCapacity(logical_id, gpu_h);
         }
 
@@ -982,7 +1061,12 @@ pub const GltfRuntimeBridge = struct {
                     if (!already_tracked) try uploaded_meshes.ensureUnusedCapacity(self.allocator, 1);
                     try self.scene_by_asset.ensureUnusedCapacity(self.allocator, 1);
                     try ready_assets.ensureUnusedCapacity(self.allocator, 1);
-                    _ = try self.registerMesh(asset_svc, mesh_sub);
+                    var skin_buf: [64]u8 = undefined;
+                    const skin_sub = if (std.fmt.bufPrint(&skin_buf, "Mesh{d}/Primitive{d}/Skin", .{ mi, pi })) |sl|
+                        asset_svc.getSubAsset(scene_handle, sl)
+                    else |_|
+                        null;
+                    _ = try self.registerMeshWithSkin(asset_svc, mesh_sub, skin_sub);
                     if (!already_tracked) uploaded_meshes.appendAssumeCapacity(mesh_sub);
                     self.scene_by_asset.putAssumeCapacity(mesh_key, scene_handle);
                     ready_assets.appendAssumeCapacity(mesh_sub);
@@ -1146,6 +1230,7 @@ pub const GltfRuntimeBridge = struct {
             const key: u64 = @bitCast(ev.handle);
             switch (ev.kind) {
                 .modified, .invalidated => {
+                    self.invalidateSceneClips(ev.handle);
                     if (self.material_by_asset.get(key)) |mat_h| {
                         if (asset_svc.getTyped(gltf.GltfMaterial, ev.handle)) |gmat| {
                             const sc_h = self.scene_by_asset.get(key);
@@ -1197,7 +1282,7 @@ pub const GltfRuntimeBridge = struct {
                                     }
                                     if (!reserved) {
                                         _ = asset_svc.setGpuState(ev.handle, .gpu_failed);
-                                    } else if (hooks.upload_mesh(hooks.context, gmesh)) |new_gpu_h| {
+                                    } else if (uploadMeshOrSkinned(hooks, asset_svc, gmesh, self.skin_by_mesh.get(key))) |new_gpu_h| {
                                         self.gpu_mesh_handles.putAssumeCapacity(logical_mesh_id, new_gpu_h);
                                         self.mesh_bounds.putAssumeCapacity(logical_mesh_id, .{
                                             .center = gmesh.bounds_center,
@@ -1299,6 +1384,7 @@ pub const GltfRuntimeBridge = struct {
                 .removed => {
                     _ = self.scene_by_asset.remove(key);
                     _ = self.asset_versions.remove(key);
+                    self.invalidateSceneClips(ev.handle);
                     if (self.material_by_asset.fetchRemove(key)) |kv| {
                         _ = self.asset_by_material.remove(@bitCast(kv.value));
                         _ = mat_reg.remove(kv.value);
@@ -1306,6 +1392,7 @@ pub const GltfRuntimeBridge = struct {
                     } else if (self.mesh_by_asset.fetchRemove(key)) |kv| {
                         _ = self.asset_by_mesh.remove(kv.value);
                         _ = self.mesh_bounds.remove(kv.value);
+                        _ = self.skin_by_mesh.remove(key);
                         if (self.gpu_mesh_handles.fetchRemove(kv.value)) |gpu_kv| {
                             if (self.gpu_hooks) |hooks| hooks.destroy_mesh(hooks.context, gpu_kv.value);
                         }

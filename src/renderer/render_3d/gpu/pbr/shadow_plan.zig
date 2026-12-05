@@ -201,6 +201,16 @@ pub const CasterHasher = struct {
         self.h.update(std.mem.asBytes(&qm.material.double_sided));
         self.h.update(std.mem.asBytes(&qm.material.alpha_cutoff));
         self.h.update(std.mem.asBytes(&qm.material.base_color_tex));
+        if (@hasField(@TypeOf(qm), "joint_matrices")) {
+            if (qm.joint_matrices) |jm| {
+                const len: u32 = @intCast(jm.len);
+                self.h.update(std.mem.asBytes(&len));
+                self.h.update(std.mem.sliceAsBytes(jm));
+            } else {
+                const zero: u32 = 0;
+                self.h.update(std.mem.asBytes(&zero));
+            }
+        }
     }
 
     /// Adds a caster that carries no material (`mesh_asset`, `model_matrix`).

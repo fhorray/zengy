@@ -31,6 +31,8 @@ pub const PbrVertUniforms = extern struct {
     cascade_texel: [4]f32 = .{ 0, 0, 0, 0 },
     /// xyz = direction to the sun.
     to_sun: [4]f32 = .{ 0, 1, 0, 0 },
+    /// x = joint_offset into joint_matrices storage buffer, y = joint_count (0 = unskinned).
+    skin_info: [4]u32 = .{ 0, 0, 0, 0 },
 };
 
 /// Uniforms for `volumetric_resolve.frag`; field order must match its std140 block.
@@ -248,6 +250,7 @@ pub const QueuedPbrDraw = struct {
     material: pbr.StandardMaterial,
     tint: [4]f32,
     layers: u32 = pbr.DEFAULT_LAYER,
+    joint_matrices: ?[]const [16]f32 = null,
 };
 
 pub const QueuedShadowCaster = struct {
