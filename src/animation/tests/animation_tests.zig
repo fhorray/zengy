@@ -82,7 +82,7 @@ test "AnimationPlayer ECS integration: frame clock, multi-clip blend, and EventB
         }
     };
     EventCounter.count = 0;
-    _ = try app.events.subscribe(9999, "animation.event", EventCounter.onEvent, null);
+    _ = try app.events.subscribe(9999, "step_sound", EventCounter.onEvent, null);
 
     try app.tick(0.5);
     const xf = app.world.getConst(bone_ent, LocalTransform3D).?;

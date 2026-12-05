@@ -498,6 +498,7 @@ pub const GltfRuntimeBridge = struct {
     asset_versions: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     texture_versions: std.AutoHashMapUnmanaged(TextureCacheKey, u32) = .empty,
     scene_by_asset: std.AutoHashMapUnmanaged(u64, assets.AssetHandle) = .empty,
+    scene_clips: std.AutoHashMapUnmanaged(u64, []u64) = .empty,
     uploaded_scenes: std.AutoHashMapUnmanaged(u64, void) = .empty,
     next_mesh_id: u64 = 1,
     next_texture_id: u64 = 1,
@@ -542,6 +543,9 @@ pub const GltfRuntimeBridge = struct {
         self.gpu_texture_handles.deinit(self.allocator);
         self.asset_versions.deinit(self.allocator);
         self.texture_versions.deinit(self.allocator);
+        var clip_it = self.scene_clips.valueIterator();
+        while (clip_it.next()) |sl| self.allocator.free(sl.*);
+        self.scene_clips.deinit(self.allocator);
         self.scene_by_asset.deinit(self.allocator);
         self.uploaded_scenes.deinit(self.allocator);
     }

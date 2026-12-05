@@ -6,13 +6,15 @@ const std = @import("std");
 /// Stable 64-bit identifier derived from a bone/node name path from the player root.
 pub const TargetId = u64;
 
-/// Computes a deterministic 64-bit FNV-1a `TargetId` from a slice of node names.
+/// Computes a deterministic 64-bit FNV-1a `TargetId` from a slice of node names,
+/// length-prefixing each segment so `"Arm/Hand"` never collides with `&.{ "Arm", "Hand" }`.
 pub fn targetIdFromPath(names: []const []const u8) TargetId {
     var h: u64 = 0xcbf29ce484222325;
     const prime: u64 = 0x100000001b3;
-    for (names, 0..) |name, i| {
-        if (i > 0) {
-            h ^= '/';
+    for (names) |name| {
+        const len_u32: u32 = @intCast(name.len);
+        for (std.mem.asBytes(&len_u32)) |b| {
+            h ^= b;
             h *%= prime;
         }
         for (name) |b| {
@@ -216,11 +218,14 @@ pub const AnimationClip = struct {
     }
 
     fn appendTrack(self: *AnimationClip, track: Track) !void {
-        const track_idx = self.tracks.items.len;
-        try self.tracks.append(self.allocator, track);
+        try self.tracks.ensureUnusedCapacity(self.allocator, 1);
         const gop = try self.target_index.getOrPut(self.allocator, track.target);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
-        try gop.value_ptr.append(self.allocator, track_idx);
+        try gop.value_ptr.ensureUnusedCapacity(self.allocator, 1);
+
+        const track_idx = self.tracks.items.len;
+        self.tracks.appendAssumeCapacity(track);
+        gop.value_ptr.appendAssumeCapacity(track_idx);
     }
 
     /// Samples all tracks targeting `target` at `time_s`.

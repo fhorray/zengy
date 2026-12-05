@@ -38,8 +38,21 @@ pub const AnimationPlayer = struct {
     active: [MAX_ACTIVE]ActiveAnimation = @splat(.{}),
     active_count: usize = 0,
 
-    /// Starts or replaces playback of `clip_id` with weight `1.0`.
+    /// Starts playback of `clip_id` if not already active (idempotent).
+    /// Use `start` to explicitly restart an active clip from `0.0`.
     pub fn play(self: *AnimationPlayer, clip_id: u64, mode: PlaybackMode) void {
+        for (self.active[0..self.active_count]) |*a| {
+            if (a.clip_id == clip_id) {
+                a.mode = mode;
+                a.paused = false;
+                return;
+            }
+        }
+        self.start(clip_id, mode);
+    }
+
+    /// Starts or restarts playback of `clip_id` from `0.0` with weight `1.0`.
+    pub fn start(self: *AnimationPlayer, clip_id: u64, mode: PlaybackMode) void {
         for (self.active[0..self.active_count]) |*a| {
             if (a.clip_id == clip_id) {
                 a.weight = 1.0;
@@ -87,6 +100,126 @@ pub const AnimationPlayer = struct {
             if (a.clip_id == clip_id) return a;
         }
         return null;
+    }
+};
+
+/// Crossfade transition helper for `AnimationPlayer`.
+pub const AnimationTransitions = struct {
+    main_clip: ?u64 = null,
+    fade_duration_s: f32 = 0.0,
+    fade_elapsed_s: f32 = 0.0,
+
+    /// Starts playing `clip_id` with a linear crossfade over `fade_duration_s`.
+    pub fn play(self: *AnimationTransitions, player: *AnimationPlayer, clip_id: u64, mode: PlaybackMode, fade_duration_s: f32) void {
+        if (self.main_clip != null and self.main_clip.? == clip_id) return;
+        self.main_clip = clip_id;
+        self.fade_duration_s = @max(fade_duration_s, 0.0);
+        self.fade_elapsed_s = 0.0;
+        player.play(clip_id, mode);
+        if (self.fade_duration_s <= 0.0) {
+            for (player.active[0..player.active_count]) |*a| {
+                a.weight = if (a.clip_id == clip_id) 1.0 else 0.0;
+            }
+            self.pruneZeroWeight(player);
+        } else {
+            for (player.active[0..player.active_count]) |*a| {
+                if (a.clip_id == clip_id) a.weight = 0.001;
+            }
+        }
+    }
+
+    /// Advances active crossfade weights by `dt` and prunes faded-out clips.
+    pub fn update(self: *AnimationTransitions, player: *AnimationPlayer, dt: f32) void {
+        if (self.fade_duration_s <= 0.0) return;
+        const main_id = self.main_clip orelse return;
+        self.fade_elapsed_s = @min(self.fade_elapsed_s + dt, self.fade_duration_s);
+        const alpha = self.fade_elapsed_s / self.fade_duration_s;
+        for (player.active[0..player.active_count]) |*a| {
+            a.weight = if (a.clip_id == main_id) alpha else (1.0 - alpha);
+        }
+        if (alpha >= 1.0) {
+            self.fade_duration_s = 0.0;
+            self.pruneZeroWeight(player);
+        }
+    }
+
+    fn pruneZeroWeight(self: *AnimationTransitions, player: *AnimationPlayer) void {
+        _ = self;
+        var i: usize = 0;
+        while (i < player.active_count) {
+            if (player.active[i].weight <= 0.0) {
+                player.active[i] = player.active[player.active_count - 1];
+                player.active_count -= 1;
+            } else {
+                i += 1;
+            }
+        }
+    }
+};
+
+/// Bone/target mask restricting an animation node to a subset of `TargetId`s.
+pub const AnimationMask = struct {
+    pub const MAX_TARGETS: usize = 64;
+    targets: [MAX_TARGETS]clip.TargetId = @splat(0),
+    count: usize = 0,
+    invert: bool = false,
+
+    /// Adds `target` to the mask.
+    pub fn add(self: *AnimationMask, target: clip.TargetId) void {
+        if (self.count >= MAX_TARGETS) return;
+        for (self.targets[0..self.count]) |t| {
+            if (t == target) return;
+        }
+        self.targets[self.count] = target;
+        self.count += 1;
+    }
+
+    /// Returns true if `target` is permitted by this mask.
+    pub fn allows(self: *const AnimationMask, target: clip.TargetId) bool {
+        if (self.count == 0) return !self.invert;
+        var found = false;
+        for (self.targets[0..self.count]) |t| {
+            if (t == target) {
+                found = true;
+                break;
+            }
+        }
+        return if (self.invert) !found else found;
+    }
+};
+
+/// Node kind in an `AnimationGraph`.
+pub const AnimationGraphNode = union(enum) {
+    clip: struct {
+        clip_id: u64,
+        weight: f32 = 1.0,
+        mask: ?AnimationMask = null,
+    },
+    blend: struct {
+        a: usize,
+        b: usize,
+        weight: f32 = 0.5,
+    },
+    add: struct {
+        base: usize,
+        additive: usize,
+        weight: f32 = 1.0,
+    },
+};
+
+/// Programmatic blend/additive animation graph.
+pub const AnimationGraph = struct {
+    pub const MAX_NODES: usize = 32;
+    nodes: [MAX_NODES]AnimationGraphNode = undefined,
+    node_count: usize = 0,
+
+    /// Appends a node and returns its index.
+    pub fn addNode(self: *AnimationGraph, node: AnimationGraphNode) !usize {
+        if (self.node_count >= MAX_NODES) return error.GraphCapacityExceeded;
+        const idx = self.node_count;
+        self.nodes[idx] = node;
+        self.node_count += 1;
+        return idx;
     }
 };
 

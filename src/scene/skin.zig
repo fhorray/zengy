@@ -57,6 +57,33 @@ pub const JointMatrices = struct {
     }
 };
 
+/// References the skeleton entity owning `JointMatrices` for multi-primitive skinned meshes.
+pub const SkinBinding = struct {
+    skeleton: engine.EntityHandle,
+};
+
+fn onDropSkinnedMesh(world: *engine.World, entity: engine.EntityHandle) void {
+    if (world.get(entity, SkinnedMesh)) |sm| {
+        sm.deinit();
+    }
+}
+
+fn onDropJointMatrices(world: *engine.World, entity: engine.EntityHandle) void {
+    if (world.get(entity, JointMatrices)) |jm| {
+        jm.deinit();
+    }
+}
+
+pub const skinned_mesh_hooks: engine.world.ComponentHooks = .{
+    .on_remove = onDropSkinnedMesh,
+    .on_despawn = onDropSkinnedMesh,
+};
+
+pub const joint_matrices_hooks: engine.world.ComponentHooks = .{
+    .on_remove = onDropJointMatrices,
+    .on_despawn = onDropJointMatrices,
+};
+
 /// Computes the 4x4 inverse of a column-major affine/general 4x4 matrix.
 pub fn invertMat4(m: [16]f32) [16]f32 {
     const a00 = m[0];

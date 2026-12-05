@@ -39,6 +39,7 @@ const sh = struct {
     const pbr_skinned_vs = @embedFile("../shaders/pbr_skinned_vs.wgsl");
     const pbr_fs = @embedFile("../shaders/pbr_fs.wgsl");
     const shadow_vs = @embedFile("../shaders/shadow_vs.wgsl");
+    const shadow_skinned_vs = @embedFile("../shaders/shadow_skinned_vs.wgsl");
     const shadow_fs = @embedFile("../shaders/shadow_fs.wgsl");
     const shadow_mask_fs = @embedFile("../shaders/shadow_mask_fs.wgsl");
     const ssao_fs = @embedFile("../shaders/ssao_fs.wgsl");
@@ -166,6 +167,7 @@ pub const Gpu = struct {
     l_frame: gpu.BindGroupLayoutHandle = undefined,
     l_fs_pbr: gpu.BindGroupLayoutHandle = undefined,
     l_vs_shadow: gpu.BindGroupLayoutHandle = undefined,
+    l_vs_shadow_skinned: gpu.BindGroupLayoutHandle = undefined,
     l_mask_tex: gpu.BindGroupLayoutHandle = undefined,
     l_mask_params: gpu.BindGroupLayoutHandle = undefined,
     l_empty: gpu.BindGroupLayoutHandle = undefined,
@@ -175,6 +177,7 @@ pub const Gpu = struct {
     // Shader modules shared by several pipelines.
     m_fullscreen_vs: gpu.ShaderModuleHandle = undefined,
     m_shadow_vs: gpu.ShaderModuleHandle = undefined,
+    m_shadow_skinned_vs: gpu.ShaderModuleHandle = undefined,
 
     // Pipelines: lit pass variants.
     pbr_opaque: gpu.RenderPipelineHandle = undefined,
@@ -189,10 +192,16 @@ pub const Gpu = struct {
     pbr_reuse_double_sided_no_motion: gpu.RenderPipelineHandle = undefined,
     pbr_skinned_opaque: gpu.RenderPipelineHandle = undefined,
     pbr_skinned_double_sided: gpu.RenderPipelineHandle = undefined,
+    pbr_skinned_blend: gpu.RenderPipelineHandle = undefined,
+    pbr_skinned_opaque_no_motion: gpu.RenderPipelineHandle = undefined,
+    pbr_skinned_double_sided_no_motion: gpu.RenderPipelineHandle = undefined,
+    pbr_skinned_blend_no_motion: gpu.RenderPipelineHandle = undefined,
 
     // Pipelines: depth-only.
     shadow_opaque: gpu.RenderPipelineHandle = undefined,
     shadow_double_sided: gpu.RenderPipelineHandle = undefined,
+    shadow_skinned_opaque: gpu.RenderPipelineHandle = undefined,
+    shadow_skinned_double_sided: gpu.RenderPipelineHandle = undefined,
     shadow_mask: gpu.RenderPipelineHandle = undefined,
     shadow_mask_double_sided: gpu.RenderPipelineHandle = undefined,
     depth_clear: gpu.RenderPipelineHandle = undefined,
@@ -466,6 +475,7 @@ pub const Gpu = struct {
         });
         self.l_fs_pbr = try self.newLayout(&.{ubo(0, @sizeOf(layout.PbrFragUniforms), f)});
         self.l_vs_shadow = try self.newLayout(&.{ubo(0, 64, vert)});
+        self.l_vs_shadow_skinned = try self.newLayout(&.{ ubo(0, 80, vert), sbo(1, true, vert) });
         self.l_mask_tex = try self.newLayout(&.{ tex(0, .float, f), samp(32, .filtering, f) });
         self.l_mask_params = try self.newLayout(&.{ubo(0, @sizeOf(layout.ShadowMaskParams), f)});
 
@@ -477,6 +487,7 @@ pub const Gpu = struct {
         defer self.allocator.free(pbr_fs_source);
         const pbr_fs = try self.newShader("pbr fs", pbr_fs_source);
         self.m_shadow_vs = try self.newShader("shadow vs", sh.shadow_vs);
+        self.m_shadow_skinned_vs = try self.newShader("shadow skinned vs", sh.shadow_skinned_vs);
         const shadow_fs = try self.newShader("shadow fs", sh.shadow_fs);
         const shadow_mask_fs = try self.newShader("shadow mask fs", sh.shadow_mask_fs);
 
@@ -495,12 +506,41 @@ pub const Gpu = struct {
         const pbr_skinned_pl = try self.newPipelineLayout(&.{ self.l_material, self.l_vs_pbr_skinned, self.l_frame, self.l_fs_pbr });
         self.pbr_skinned_opaque = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, false, false, false, false, true);
         self.pbr_skinned_double_sided = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, true, false, false, false, true);
+        self.pbr_skinned_blend = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, true, true, false, false, true);
+        self.pbr_skinned_opaque_no_motion = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, false, false, false, false, false);
+        self.pbr_skinned_double_sided_no_motion = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, true, false, false, false, false);
+        self.pbr_skinned_blend_no_motion = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, true, true, false, false, false);
 
         // --- depth-only pipelines
         const shadow_pl = try self.newPipelineLayout(&.{ self.l_empty, self.l_vs_shadow });
         const mask_pl = try self.newPipelineLayout(&.{ self.l_empty, self.l_vs_shadow, self.l_mask_tex, self.l_mask_params });
         self.shadow_opaque = try self.shadowPipeline(shadow_pl, shadow_fs, false);
         self.shadow_double_sided = try self.shadowPipeline(shadow_pl, shadow_fs, true);
+        const shadow_skinned_pl = try self.newPipelineLayout(&.{ self.l_empty, self.l_vs_shadow_skinned });
+        self.shadow_skinned_opaque = try self.newRender(.{
+            .label = "shadow skinned",
+            .layout = shadow_skinned_pl,
+            .shader = self.m_shadow_skinned_vs,
+            .fragment_shader = shadow_fs,
+            .vertex_entry = "main",
+            .fragment_entry = "main",
+            .vertex_buffers = &skinned_mesh_vertex_buffers,
+            .color_targets = &.{},
+            .depth_stencil = .{ .format = depth_format, .depth_write = true, .depth_compare = .less },
+            .cull_mode = .back,
+        });
+        self.shadow_skinned_double_sided = try self.newRender(.{
+            .label = "shadow skinned double sided",
+            .layout = shadow_skinned_pl,
+            .shader = self.m_shadow_skinned_vs,
+            .fragment_shader = shadow_fs,
+            .vertex_entry = "main",
+            .fragment_entry = "main",
+            .vertex_buffers = &skinned_mesh_vertex_buffers,
+            .color_targets = &.{},
+            .depth_stencil = .{ .format = depth_format, .depth_write = true, .depth_compare = .less },
+            .cull_mode = .none,
+        });
         self.shadow_mask = try self.shadowPipeline(mask_pl, shadow_mask_fs, false);
         self.shadow_mask_double_sided = try self.shadowPipeline(mask_pl, shadow_mask_fs, true);
         // Fullscreen triangle that always passes and writes far depth: with a scissor it clears one atlas region.

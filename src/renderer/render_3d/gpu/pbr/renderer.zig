@@ -737,6 +737,11 @@ pub const PbrRenderer = struct {
             if (db.buffer) |b| device.destroyBuffer(b);
             db.* = .{};
         }
+        if (self.joint_palette_buffer) |jbuf| {
+            device.destroyBuffer(jbuf);
+            self.joint_palette_buffer = null;
+            self.joint_palette_capacity = 0;
+        }
         if (self.timing) |*t| t.deinit();
         self.timing = null;
         self.timing_probed = false;
@@ -3176,12 +3181,30 @@ pub const PbrRenderer = struct {
         try rec.setViewport(0, 0, @floatFromInt(tex_w), @floatFromInt(tex_h));
         try rec.setBindGroup(2, frame_group, &.{});
 
+        // Pre-size joint palette buffer before recording any skinned draws so
+        // bind groups created during the pass never reference a destroyed buffer.
+        var total_joints: usize = 0;
+        for (self.draw_order.items) |entry| {
+            const qm = self.queued_draws.items[entry.index];
+            if (qm.joint_matrices) |jm| total_joints += jm.len;
+        }
+        if (total_joints > 0 and (self.joint_palette_buffer == null or self.joint_palette_capacity < total_joints)) {
+            if (self.joint_palette_buffer) |old_buf| device.destroyBuffer(old_buf);
+            const new_cap = @max(total_joints * 2, 64);
+            self.joint_palette_buffer = try device.createBuffer(.{
+                .label = "pbr joint palette",
+                .size = new_cap * @sizeOf([16]f32),
+                .usage = .{ .storage = true, .copy_dst = true },
+            });
+            self.joint_palette_capacity = new_cap;
+        }
+
         var active_pipe: ?gpu.RenderPipelineHandle = null;
         for (self.draw_order.items) |entry| {
             const qm = self.queued_draws.items[entry.index];
             const mesh = self.base.meshes.get(@bitCast(qm.mesh_asset)) orelse continue;
             const mat = qm.material;
-            const is_skinned = qm.joint_matrices != null and qm.joint_matrices.?.len > 0 and mesh.skin_buffer != null and transport == null and self.motion_vectors != null and mat.alpha_mode != .blend;
+            const is_skinned = qm.joint_matrices != null and qm.joint_matrices.?.len > 0 and mesh.skin_buffer != null;
             const want: gpu.RenderPipelineHandle = if (transport) |t|
                 (if (mat.alpha_mode == .blend)
                     t.pbr_blend
@@ -3190,7 +3213,20 @@ pub const PbrRenderer = struct {
                 else
                     (if (reuse_depth) t.pbr_reuse else t.pbr_opaque))
             else if (is_skinned)
-                (if (mat.double_sided) g.pbr_skinned_double_sided else g.pbr_skinned_opaque)
+                (if (self.motion_vectors != null)
+                    (if (mat.alpha_mode == .blend)
+                        g.pbr_skinned_blend
+                    else if (mat.double_sided)
+                        g.pbr_skinned_double_sided
+                    else
+                        g.pbr_skinned_opaque)
+                else
+                    (if (mat.alpha_mode == .blend)
+                        g.pbr_skinned_blend_no_motion
+                    else if (mat.double_sided)
+                        g.pbr_skinned_double_sided_no_motion
+                    else
+                        g.pbr_skinned_opaque_no_motion))
             else if (self.motion_vectors != null) blk: {
                 if (mat.alpha_mode == .blend) break :blk g.pbr_blend;
                 if (mat.double_sided) break :blk if (reuse_depth) g.pbr_reuse_double_sided else g.pbr_double_sided;
@@ -3275,18 +3311,7 @@ pub const PbrRenderer = struct {
             const vs_off = try pushSlot(&self.vs_scratch, self.allocator, vs_stride, std.mem.asBytes(&vu));
             const fs_off = try pushSlot(&self.fs_scratch, self.allocator, fs_stride, std.mem.asBytes(&fu));
             try rec.setBindGroup(0, mat_group, &.{});
-            if (is_skinned) {
-                const need_mats = @max(self.joint_palette_scratch.items.len, 1);
-                if (self.joint_palette_buffer == null or self.joint_palette_capacity < need_mats) {
-                    if (self.joint_palette_buffer) |old_buf| device.destroyBuffer(old_buf);
-                    const new_cap = @max(need_mats * 2, 64);
-                    self.joint_palette_buffer = try device.createBuffer(.{
-                        .label = "pbr joint palette",
-                        .size = new_cap * @sizeOf([16]f32),
-                        .usage = .{ .storage = true, .copy_dst = true },
-                    });
-                    self.joint_palette_capacity = new_cap;
-                }
+            if (is_skinned and self.joint_palette_buffer != null) {
                 const jbuf = self.joint_palette_buffer.?;
                 const skinned_group = try groups.get(frame_res.key(&.{ 0x6d02, frame_res.bits(self.draw_vs.buffer.?), frame_res.bits(jbuf) }), .{
                     .layout = g.l_vs_pbr_skinned,

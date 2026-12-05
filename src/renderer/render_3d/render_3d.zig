@@ -371,7 +371,12 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                     continue;
                 }
             }
-            const joint_matrices: ?[]const [16]f32 = if (ctx.world.get(row.entity, scene.skin.JointMatrices)) |jm| jm.matrices else null;
+            const joint_matrices: ?[]const [16]f32 = if (ctx.world.get(row.entity, scene.skin.JointMatrices)) |jm|
+                jm.matrices
+            else if (ctx.world.get(row.entity, scene.skin.SkinBinding)) |sb|
+                (if (ctx.world.get(sb.skeleton, scene.skin.JointMatrices)) |jm| jm.matrices else null)
+            else
+                null;
             const mvp = math3d.Mat4.mul(vp, model);
             try svc.extracted_draws.append(svc.allocator, .{
                 .entity = row.entity,
@@ -954,6 +959,9 @@ pub fn spawnGltfScene(
                         try world.set(prim_ent, scene.incremental.LocalTransform3D, .{});
                         try world.set(prim_ent, scene.incremental.GlobalTransform3D, .{});
                         try world.set(prim_ent, scene.Parent, .{ .entity = parent_ent });
+                        if (node.skin != null) {
+                            try world.set(prim_ent, scene.skin.SkinBinding, .{ .skeleton = parent_ent });
+                        }
                         try world.set(prim_ent, MeshRef, mesh_ref);
                     }
                 }
@@ -980,19 +988,44 @@ pub fn spawnGltfScene(
             player_entity = re;
             try world.set(re, animation.AnimationPlayer, .{});
 
-            for (gscene.nodes, 0..) |node, ni| {
-                const ent = node_entities[ni] orelse continue;
-                const tid = if (node.name) |n|
-                    animation.targetIdFromName(n)
-                else blk: {
-                    const fallback = std.fmt.bufPrint(&label_buf, "node{d}", .{ni}) catch "node";
-                    break :blk animation.targetIdFromName(fallback);
-                };
-                try world.set(ent, animation.AnimationTarget, .{ .id = tid, .player = re });
+            const node_target_ids = try allocator.alloc(animation.TargetId, gscene.nodes.len);
+            defer allocator.free(node_target_ids);
+            @memset(node_target_ids, 0);
+
+            const parent_idx = try allocator.alloc(?usize, gscene.nodes.len);
+            defer allocator.free(parent_idx);
+            @memset(parent_idx, null);
+            for (gscene.nodes, 0..) |nd, p_i| {
+                for (nd.children) |c_i| {
+                    if (c_i < gscene.nodes.len) parent_idx[c_i] = p_i;
+                }
+            }
+
+            var path_buf = std.ArrayList([]const u8).empty;
+            defer path_buf.deinit(allocator);
+            var fallback_bufs = try allocator.alloc([24]u8, gscene.nodes.len);
+            defer allocator.free(fallback_bufs);
+
+            for (gscene.nodes, 0..) |_, ni| {
+                if (node_entities[ni] == null) continue;
+                path_buf.clearRetainingCapacity();
+                var cur: ?usize = ni;
+                while (cur) |idx| {
+                    const seg = gscene.nodes[idx].name orelse (std.fmt.bufPrint(&fallback_bufs[idx], "node{d}", .{idx}) catch "node");
+                    try path_buf.append(allocator, seg);
+                    cur = parent_idx[idx];
+                }
+                std.mem.reverse([]const u8, path_buf.items);
+                node_target_ids[ni] = animation.targetIdFromPath(path_buf.items);
+                try world.set(node_entities[ni].?, animation.AnimationTarget, .{ .id = node_target_ids[ni], .player = re });
             }
 
             if (opts.animation_service) |anim_svc| {
-                for (gscene.animations) |ganim| {
+                const scene_key: u64 = @bitCast(scene_handle);
+                if (bridge.scene_clips.get(scene_key)) |cached_clips| {
+                    try clips_list.appendSlice(allocator, cached_clips);
+                } else {
+                    for (gscene.animations) |ganim| {
                     var max_t: f32 = 0.0;
                     for (ganim.samplers) |s| {
                         if (s.input_times.len > 0) {
@@ -1009,12 +1042,7 @@ pub fn spawnGltfScene(
                         const sampler = ganim.samplers[ch.sampler_index];
                         if (sampler.input_times.len == 0) continue;
 
-                        const tid = if (gscene.nodes[tnode].name) |n|
-                            animation.targetIdFromName(n)
-                        else blk: {
-                            const fallback = std.fmt.bufPrint(&label_buf, "node{d}", .{tnode}) catch "node";
-                            break :blk animation.targetIdFromName(fallback);
-                        };
+                        const tid = node_target_ids[tnode];
                         const interp: animation.Interpolation = switch (sampler.interpolation) {
                             .linear => .linear,
                             .step => .step,
@@ -1058,6 +1086,11 @@ pub fn spawnGltfScene(
 
                     const cid = try anim_svc.registerClip(clip);
                     try clips_list.append(allocator, cid);
+                }
+                if (clips_list.items.len > 0) {
+                    const cached = try bridge.allocator.dupe(u64, clips_list.items);
+                    try bridge.scene_clips.put(bridge.allocator, scene_key, cached);
+                }
                 }
             }
         }

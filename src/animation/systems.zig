@@ -91,11 +91,20 @@ fn advanceClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock, dt
                 .looping => {
                     if (act.speed > 0.0 and next_t >= c.duration_s) {
                         try emitCrossedEvents(ctx, row.entity, act.clip_id, c, prev_t, c.duration_s, act.weight);
-                        next_t = @mod(next_t, c.duration_s);
+                        var rem = next_t - c.duration_s;
+                        while (rem >= c.duration_s) : (rem -= c.duration_s) {
+                            try emitCrossedEvents(ctx, row.entity, act.clip_id, c, 0.0, c.duration_s, act.weight);
+                        }
+                        next_t = rem;
                         try emitCrossedEvents(ctx, row.entity, act.clip_id, c, 0.0, next_t, act.weight);
                     } else if (act.speed < 0.0 and next_t < 0.0) {
-                        next_t = @mod(next_t, c.duration_s);
-                        if (next_t < 0.0) next_t += c.duration_s;
+                        try emitCrossedEvents(ctx, row.entity, act.clip_id, c, prev_t, 0.0, act.weight);
+                        var rem = -next_t;
+                        while (rem >= c.duration_s) : (rem -= c.duration_s) {
+                            try emitCrossedEvents(ctx, row.entity, act.clip_id, c, c.duration_s, 0.0, act.weight);
+                        }
+                        next_t = c.duration_s - rem;
+                        try emitCrossedEvents(ctx, row.entity, act.clip_id, c, c.duration_s, next_t, act.weight);
                     } else {
                         try emitCrossedEvents(ctx, row.entity, act.clip_id, c, prev_t, next_t, act.weight);
                     }
@@ -117,17 +126,24 @@ fn emitCrossedEvents(
 ) !void {
     const lo = @min(t0, t1);
     const hi = @max(t0, t1);
-    for (c.events.items) |ev| {
-        if (ev.time_s >= lo and ev.time_s <= hi and (ev.time_s > lo or t0 == 0.0)) {
-            const payload = AnimationEventPayload{
+    const forward = t1 >= t0;
+    const len = c.events.items.len;
+    for (0..len) |idx| {
+        const ev = c.events.items[if (forward) idx else (len - 1 - idx)];
+        const hit = if (forward)
+            (ev.time_s >= lo and ev.time_s <= hi and (ev.time_s > lo or t0 == 0.0))
+        else
+            (ev.time_s >= lo and ev.time_s <= hi and (ev.time_s < hi or t0 == c.duration_s));
+        if (hit) {
+            const fallback_payload = AnimationEventPayload{
                 .player = player_entity,
                 .clip_id = clip_id,
                 .time_s = ev.time_s,
                 .weight = weight,
             };
             try ctx.events.post(.{
-                .name = "animation.event",
-                .payload = std.mem.asBytes(&payload),
+                .name = if (ev.name.len > 0) ev.name else "animation.event",
+                .payload = if (ev.payload.len > 0) ev.payload else std.mem.asBytes(&fallback_payload),
                 .entity_handle = @bitCast(player_entity),
             });
         }
