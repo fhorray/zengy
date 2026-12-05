@@ -3,8 +3,11 @@
 const engine = @import("engine");
 const scene = @import("scene");
 const LocalTransform3D = scene.incremental.LocalTransform3D;
+const GlobalTransform3D = scene.incremental.GlobalTransform3D;
 const player = @import("player.zig");
 const systems = @import("systems.zig");
+const assets = @import("assets.zig");
+const attachments = @import("attachments.zig");
 
 /// Owner ID used when registering animation services, components, and systems.
 pub const MODULE_OWNER_ID: u64 = 2018;
@@ -26,11 +29,14 @@ fn buildModule(raw_app: *anyopaque) !void {
 
     _ = try app.registerComponent(scene.Name);
     _ = try app.registerComponent(LocalTransform3D);
+    _ = try app.registerComponent(GlobalTransform3D);
     _ = try app.registerComponent(player.AnimationPlayer);
     _ = try app.registerComponent(player.AnimationTarget);
     _ = try app.registerComponent(player.AnimationTransitions);
     _ = try app.registerComponent(player.AnimationMask);
     _ = try app.registerComponent(player.AnimationGraph);
+    _ = try app.registerComponent(assets.Animator);
+    _ = try app.registerComponent(attachments.BoneAttachment);
 
     try app.resources.insert(systems.AnimationService, systems.AnimationService.init(app.allocator));
     errdefer _ = app.resources.remove(systems.AnimationService);

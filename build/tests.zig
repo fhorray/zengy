@@ -20,6 +20,8 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const scene_mod = mods.scene_mod;
     const prefab_mod = mods.prefab_mod;
     const physics_mod = mods.physics_mod;
+    const animation_mod = mods.animation_mod;
+    const character_mod = mods.character_mod;
     const toml_format_mod = mods.toml_format_mod;
     const json_format_mod = mods.json_format_mod;
     const file_watcher_mod = mods.file_watcher_mod;
@@ -149,6 +151,16 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "scene", .mod = mods.scene_mod },
         .{ .name = "animation", .mod = mods.animation_mod },
+    }, null);
+    addModuleTest(b, test_step, "src/animation/tests/animation_state_machine_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "scene", .mod = mods.scene_mod },
+        .{ .name = "animation", .mod = animation_mod },
+    }, null);
+    addModuleTest(b, test_step, "packages/character/tests/character_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "scene", .mod = scene_mod },
+        .{ .name = "character", .mod = character_mod },
     }, null);
     addModuleTest(b, test_step, "src/core/tests/observers_tests.zig", target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },

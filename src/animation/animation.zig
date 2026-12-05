@@ -7,6 +7,15 @@ pub const clip = @import("clip.zig");
 pub const player = @import("player.zig");
 pub const systems = @import("systems.zig");
 pub const mod = @import("module.zig");
+pub const parameters = @import("parameters.zig");
+pub const pose = @import("pose.zig");
+pub const blend_space = @import("blend_space.zig");
+pub const state_machine = @import("state_machine.zig");
+pub const layers = @import("layers.zig");
+pub const root_motion = @import("root_motion.zig");
+pub const attachments = @import("attachments.zig");
+pub const ik = @import("ik.zig");
+pub const assets = @import("assets.zig");
 
 pub const MODULE_OWNER_ID = mod.MODULE_OWNER_ID;
 pub const module = mod.module;
@@ -37,3 +46,48 @@ pub const AnimationEventPayload = systems.AnimationEventPayload;
 pub const evaluateGraphNode = systems.evaluateGraphNode;
 pub const SetAdvance = systems.SetAdvance;
 pub const SetApply = systems.SetApply;
+
+pub const ParamType = parameters.ParamType;
+pub const ParamValue = parameters.ParamValue;
+pub const ParameterDef = parameters.ParameterDef;
+pub const ParameterSet = parameters.ParameterSet;
+
+pub const BonePose = pose.BonePose;
+pub const slerpShortestPath = pose.slerpShortestPath;
+pub const blendPose = pose.blendPose;
+pub const addPose = pose.addPose;
+pub const PoseBuffer = pose.PoseBuffer;
+
+pub const Sample1D = blend_space.Sample1D;
+pub const BlendResult1D = blend_space.BlendResult1D;
+pub const BlendSpace1D = blend_space.BlendSpace1D;
+pub const Sample2D = blend_space.Sample2D;
+pub const WeightedClip = blend_space.WeightedClip;
+pub const BlendResult2D = blend_space.BlendResult2D;
+pub const BlendSpace2D = blend_space.BlendSpace2D;
+
+pub const ConditionOp = state_machine.ConditionOp;
+pub const TransitionCondition = state_machine.TransitionCondition;
+pub const StateTransition = state_machine.StateTransition;
+pub const StateKind = state_machine.StateKind;
+pub const AnimationState = state_machine.AnimationState;
+pub const AnimationStateMachine = state_machine.AnimationStateMachine;
+pub const StateMachineRuntime = state_machine.StateMachineRuntime;
+
+pub const LayerBlendMode = layers.LayerBlendMode;
+pub const AnimationLayer = layers.AnimationLayer;
+
+pub const RootMotionDelta = root_motion.RootMotionDelta;
+pub const RootMotionExtractor = root_motion.RootMotionExtractor;
+
+pub const BoneAttachment = attachments.BoneAttachment;
+pub const syncBoneAttachmentsSystem = attachments.syncBoneAttachmentsSystem;
+
+pub const LookAtConstraint = ik.LookAtConstraint;
+pub const solveLookAt = ik.solveLookAt;
+pub const TwoBoneIKResult = ik.TwoBoneIKResult;
+pub const TwoBoneIK = ik.TwoBoneIK;
+pub const solveTwoBone = ik.solveTwoBone;
+
+pub const AnimationControllerAsset = assets.AnimationControllerAsset;
+pub const Animator = assets.Animator;
