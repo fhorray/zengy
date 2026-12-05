@@ -365,10 +365,6 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 (if (m.material_handle) |mh| mr.*.getSlotTypeId(mh) else 0)
             else
                 0;
-            const mat_rev: u32 = if (mat_reg_opt) |mr|
-                (if (m.material_handle) |mh| mr.*.getSlotRevision(mh) else 0)
-            else
-                0;
             const custom_uniforms: ?[]const u8 = if (mat_reg_opt) |mr|
                 (if (m.material_handle) |mh| mr.*.getSlotPackedUniforms(mh) else null)
             else
@@ -377,6 +373,11 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 (if (m.material_handle) |mh| mr.*.getSlotDescriptor(mh) else null)
             else
                 null;
+            // Use shader revision (not instance uniform revision) for pipeline specialization key.
+            const mat_rev: u32 = if (slot_desc_opt) |d|
+                (d.shaders.fragment.revision ^ (d.shaders.vertex.revision *% 31))
+            else
+                0;
             const bounds_expansion: f32 = if (slot_desc_opt) |d| d.pipeline.bounds_expansion else 0.0;
             const custom_vs_wgsl: ?[]const u8 = if (slot_desc_opt) |d| d.compiled_vs_wgsl else null;
             const custom_fs_wgsl: ?[]const u8 = if (slot_desc_opt) |d| d.compiled_fs_wgsl else null;

@@ -149,6 +149,9 @@ pub const MaterialRegistry = struct {
         if (handle.index == 0 or handle.index >= self.slots.items.len) return false;
         const slot = &self.slots.items[handle.index];
         if (!slot.alive or slot.generation != handle.generation) return false;
+        if (slot.type_id != 0) {
+            _ = self.typed.removeById(slot.type_id, slot.typed_index, slot.typed_generation);
+        }
         if (slot.packed_uniforms) |buf| {
             self.allocator.free(buf);
             slot.packed_uniforms = null;
@@ -164,6 +167,11 @@ pub const MaterialRegistry = struct {
     /// Registers a custom or `ExtendedMaterial` type and its explicit GPU contract.
     pub fn registerType(self: *MaterialRegistry, comptime T: type, mat_desc: materials.MaterialDescriptor) !void {
         return self.typed.registerType(T, mat_desc);
+    }
+
+    /// Unregisters a previously registered custom or `ExtendedMaterial` type.
+    pub fn unregisterType(self: *MaterialRegistry, comptime T: type) bool {
+        return self.typed.unregisterType(T);
     }
 
     /// Adds a typed custom or `ExtendedMaterial` instance and returns a unified `MaterialHandle`.
@@ -240,7 +248,10 @@ pub const MaterialRegistry = struct {
         if (!self.typed.update(T, .{ .index = slot.typed_index, .generation = slot.typed_generation }, value)) return false;
         if (self.typed.descriptor(T)) |desc| {
             if (desc.uniform_layout) |ul| {
-                if (slot.packed_uniforms) |buf| {
+                if (slot.type_id != 0) {
+            _ = self.typed.removeById(slot.type_id, slot.typed_index, slot.typed_generation);
+        }
+        if (slot.packed_uniforms) |buf| {
                     if (@hasDecl(T, "is_extended_material") and T.is_extended_material) {
                         try materials.packUniformBytes(@TypeOf(value.extension), value.extension, ul, buf);
                     } else {
@@ -881,3 +892,38 @@ pub const PbrBackendVTable = struct {
     ) void = null,
     endPbrFrame: *const fn (ctx: *anyopaque) anyerror!void,
 };
+
+test "MaterialRegistry: 10k updateTyped calls keep shader revision constant and remove frees typed slots" {
+    const TestMat = struct {
+        color: [4]f32 = .{ 1, 0, 0, 1 },
+        time: f32 = 0,
+    };
+    var reg = try MaterialRegistry.init(std.testing.allocator);
+    defer reg.deinit();
+    try reg.registerType(TestMat, .{
+        .name = "stress_test_mat",
+        .shaders = .{ .vertex = .{ .id = 1, .revision = 1 }, .fragment = .{ .id = 2, .revision = 7 } },
+        .uniform_layout = .{
+            .total_size = 32,
+            .fields = &.{
+                .{ .field_name = "color", .offset = 0, .kind = .vec4f },
+                .{ .field_name = "time", .offset = 16, .kind = .f32 },
+            },
+        },
+    });
+    const h = try reg.addTyped(TestMat, .{});
+    const initial_shader_rev = reg.getSlotDescriptor(h).?.shaders.fragment.revision;
+    for (0..10_000) |i| {
+        const ok = try reg.updateTyped(TestMat, h, .{ .time = @floatFromInt(i) });
+        try std.testing.expect(ok);
+        try std.testing.expectEqual(initial_shader_rev, reg.getSlotDescriptor(h).?.shaders.fragment.revision);
+    }
+    try std.testing.expect(reg.getSlotRevision(h) > 1);
+    try std.testing.expect(reg.remove(h));
+
+    for (0..10_000) |_| {
+        const tmp = try reg.addTyped(TestMat, .{});
+        try std.testing.expect(reg.remove(tmp));
+    }
+    try std.testing.expectEqual(@as(usize, 1), reg.typed.slots.items.len);
+}

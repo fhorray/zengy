@@ -3242,31 +3242,35 @@ pub const PbrRenderer = struct {
         try self.ensureDrawBuffer(g, &self.draw_fs, g.l_fs_pbr, @sizeOf(layout.PbrFragUniforms), @max(draws, 1) * fs_stride, "pbr fs uniforms");
 
         var has_custom_draws = false;
+        var max_custom_u_size: usize = 64;
         for (self.queued_draws.items) |qm| {
             if (qm.custom_fs_wgsl != null) {
                 has_custom_draws = true;
-                break;
+                if (qm.custom_uniforms) |u_bytes| {
+                    max_custom_u_size = @max(max_custom_u_size, u_bytes.len);
+                }
             }
         }
+        const custom_slot_stride = std.mem.alignForward(usize, max_custom_u_size, 256);
         if (has_custom_draws) {
-            const needed = @max(draws, 1) * 256;
+            const needed = @max(draws, 1) * custom_slot_stride;
             if (self.custom_ubo == null or self.custom_ubo_cap < needed) {
-                if (self.custom_ubo) |old| self.device.?.destroyBuffer(old);
-                self.custom_ubo = try self.device.?.createBuffer(.{
+                const new_buf = try self.device.?.createBuffer(.{
                     .label = "custom material uniforms",
                     .size = needed,
                     .usage = .{ .uniform = true, .copy_dst = true },
                 });
+                if (self.custom_ubo) |old| self.device.?.destroyBuffer(old);
+                self.custom_ubo = new_buf;
                 self.custom_ubo_cap = needed;
             }
             for (self.queued_draws.items, 0..) |qm, idx| {
                 if (qm.custom_fs_wgsl == null) continue;
-                var slot_bytes: [64]u8 = @splat(0);
                 if (qm.custom_uniforms) |u_bytes| {
-                    const copy_len = @min(u_bytes.len, 64);
-                    @memcpy(slot_bytes[0..copy_len], u_bytes[0..copy_len]);
+                    if (u_bytes.len > 0) {
+                        try self.device.?.writeBuffer(self.custom_ubo.?, idx * custom_slot_stride, u_bytes);
+                    }
                 }
-                try self.device.?.writeBuffer(self.custom_ubo.?, idx * 256, &slot_bytes);
             }
         }
 
@@ -3485,7 +3489,7 @@ pub const PbrRenderer = struct {
             const vs_off = try pushSlot(&self.vs_scratch, self.allocator, vs_stride, std.mem.asBytes(&vu));
             const fs_off = try pushSlot(&self.fs_scratch, self.allocator, fs_stride, std.mem.asBytes(&fu));
             if (is_custom) {
-                try rec.setBindGroup(0, mat_group, &.{@as(u32, @intCast(entry.index * 256))});
+                try rec.setBindGroup(0, mat_group, &.{@as(u32, @intCast(entry.index * custom_slot_stride))});
             } else {
                 try rec.setBindGroup(0, mat_group, &.{});
             }

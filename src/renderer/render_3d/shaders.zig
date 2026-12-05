@@ -560,47 +560,43 @@ fn composeRecursive(
 
 /// AssetLoader for `.wesl` and `.wgsl` files registered with `AssetService`.
 pub const ShaderAssetLoader = struct {
-    allocator: std.mem.Allocator,
-    format: ShaderFormat,
+    pub const wesl_vtable: assets.AssetLoaderVTable = .{ .load = loadWesl };
+    pub const wgsl_vtable: assets.AssetLoaderVTable = .{ .load = loadWgsl };
 
-    pub fn init(allocator: std.mem.Allocator, format: ShaderFormat) ShaderAssetLoader {
-        return .{ .allocator = allocator, .format = format };
+    /// Registers both `.wesl` and `.wgsl` loaders on `service`.
+    pub fn register(service: *assets.AssetService) !void {
+        try service.registerLoader(.{
+            .id = "zengy.shader.wesl",
+            .extension = "wesl",
+            .vtable = &wesl_vtable,
+        });
+        try service.registerLoader(.{
+            .id = "zengy.shader.wgsl",
+            .extension = "wgsl",
+            .vtable = &wgsl_vtable,
+        });
     }
 
-    pub fn loader(self: *ShaderAssetLoader) assets.AssetLoader {
-        return .{
-            .ctx = self,
-            .extensions = if (self.format == .wesl) &.{"wesl"} else &.{"wgsl"},
-            .load_fn = loadFn,
-        };
+    fn loadWesl(ctx: *assets.AssetLoadContext, source: []const u8) anyerror!void {
+        return loadWithFormat(ctx, source, .wesl);
     }
 
-    fn loadFn(raw: *anyopaque, ctx: *assets.LoadContext) anyerror!assets.LoadedAsset {
-        const self: *ShaderAssetLoader = @ptrCast(@alignCast(raw));
-        const src_copy = try self.allocator.dupe(u8, ctx.bytes);
-        errdefer self.allocator.free(src_copy);
-        const uri_copy = try self.allocator.dupe(u8, ctx.uri);
-        errdefer self.allocator.free(uri_copy);
-        const ptr = try self.allocator.create(ShaderAsset);
-        ptr.* = .{
+    fn loadWgsl(ctx: *assets.AssetLoadContext, source: []const u8) anyerror!void {
+        return loadWithFormat(ctx, source, .wgsl);
+    }
+
+    fn loadWithFormat(ctx: *assets.AssetLoadContext, source: []const u8, format: ShaderFormat) !void {
+        const a = ctx.persistent_allocator;
+        const src_copy = try a.dupe(u8, source);
+        errdefer a.free(src_copy);
+        const uri_copy = try a.dupe(u8, ctx.uri);
+        errdefer a.free(uri_copy);
+        try ctx.setPrimaryAsset(ShaderAsset, .{
             .source = src_copy,
             .uri = uri_copy,
-            .format = self.format,
-            .allocator = self.allocator,
-        };
-        return .{
-            .type_id = assets.assetTypeId(ShaderAsset),
-            .ptr = ptr,
-            .deinit_fn = destroyShaderAsset,
-        };
-    }
-
-    fn destroyShaderAsset(raw: *anyopaque, allocator: std.mem.Allocator) void {
-        _ = allocator;
-        const asset: *ShaderAsset = @ptrCast(@alignCast(raw));
-        const a = asset.allocator;
-        asset.deinit();
-        a.destroy(asset);
+            .format = format,
+            .allocator = a,
+        });
     }
 };
 

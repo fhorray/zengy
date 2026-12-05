@@ -417,10 +417,36 @@ pub const MaterialRegistry = struct {
         return true;
     }
 
+    /// Type-erased removal by `(type_id, index, generation)`.
+    pub fn removeById(self: *MaterialRegistry, type_id: u64, index: u32, generation: u32) bool {
+        if (index >= self.slots.items.len) return false;
+        const slot = &self.slots.items[index];
+        if (slot.generation != generation or slot.type_id != type_id or slot.value == null) return false;
+        slot.destroy.?(self.allocator, slot.value.?);
+        slot.value = null;
+        slot.destroy = null;
+        slot.type_id = 0;
+        slot.generation +%= 1;
+        if (slot.generation == 0) slot.generation = 1;
+        return true;
+    }
+
     /// Looks up a registered material descriptor by Zig type.
     pub fn descriptor(self: *const MaterialRegistry, comptime T: type) ?MaterialDescriptor {
         for (self.types.items) |known| if (known.type_id == typeId(T)) return known.descriptor;
         return null;
+    }
+
+    /// Unregisters a previously registered material type.
+    pub fn unregisterType(self: *MaterialRegistry, comptime T: type) bool {
+        const id = typeId(T);
+        for (self.types.items, 0..) |known, i| {
+            if (known.type_id == id) {
+                _ = self.types.swapRemove(i);
+                return true;
+            }
+        }
+        return false;
     }
 
     fn isRegistered(self: *const MaterialRegistry, id: u64) bool {
