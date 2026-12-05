@@ -181,6 +181,7 @@ pub const Gpu = struct {
     m_pbr_vs: gpu.ShaderModuleHandle = undefined,
     m_pbr_skinned_vs: gpu.ShaderModuleHandle = undefined,
     m_pbr_fs: gpu.ShaderModuleHandle = undefined,
+    m_pbr_screen_fs: ?gpu.ShaderModuleHandle = null,
     m_shadow_vs: gpu.ShaderModuleHandle = undefined,
     m_shadow_skinned_vs: gpu.ShaderModuleHandle = undefined,
     pbr_custom_pl: gpu.PipelineLayoutHandle = undefined,
@@ -766,6 +767,7 @@ pub const Gpu = struct {
         const pbr_fs_source = try shader_source.compose(self.allocator, shader_source.common_prefix, sh.pbr_screen_fs);
         defer self.allocator.free(pbr_fs_source);
         const pbr_fs = try self.newShader("pbr fs (transport)", pbr_fs_source);
+        self.m_pbr_screen_fs = pbr_fs;
         const pbr_pl = try self.newPipelineLayout(&.{ self.l_material, self.l_vs_pbr, self.l_frame, self.l_fs_pbr });
         const pbr_skinned_pl = try self.newPipelineLayout(&.{ self.l_material, self.l_vs_pbr_skinned, self.l_frame, self.l_fs_pbr });
         self.pbr_custom_skinned_pl = try self.newPipelineLayout(&.{ self.l_material_custom, self.l_vs_pbr_skinned, self.l_frame, self.l_fs_pbr });
@@ -1003,11 +1005,9 @@ pub const Gpu = struct {
         \\}
     ;
 
-    /// Compiles a custom material render pipeline using the PBR vertex/frame/fragment-lighting layouts
-    /// plus the custom material uniform binding at `@group(0) @binding(3)`.
-    /// Supports skinned meshes (`is_skinned`), screen transport (`transport`), and `MaterialPipelineState`
-    /// (`blend`, `cull`, `depth_write`), falling back to a visible magenta/black checkerboard on error.
-    pub fn compileCustomPipeline(
+    /// Attempts to compile a custom material render pipeline without falling back on error,
+    /// allowing callers to preserve the last valid revision on hot-reload failure.
+    pub fn tryCompileCustomPipeline(
         self: *Gpu,
         vs_wgsl: ?[]const u8,
         fs_wgsl: ?[]const u8,
@@ -1046,17 +1046,10 @@ pub const Gpu = struct {
         const pl = if (is_skinned) self.pbr_custom_skinned_pl else self.pbr_custom_pl;
         const vbufs = if (is_skinned) &skinned_mesh_vertex_buffers else &mesh_vertex_buffers;
         const default_vs = if (is_skinned) self.m_pbr_skinned_vs else self.m_pbr_vs;
+        const default_fs = if (transport) (self.m_pbr_screen_fs orelse self.m_pbr_fs) else self.m_pbr_fs;
 
-        const vs_mod = if (vs_wgsl) |src| self.newShader("custom vs", src) catch |err| {
-            std.log.err("[pbr] custom vertex shader compile failed: {s}; using error fallback", .{@errorName(err)});
-            const err_fs = try self.newShader("custom error fs", error_fallback_fs);
-            return self.pbrPipelineWithBuffers(pl, default_vs, err_fs, vbufs, true, false, reuse_depth, transport, motion_vectors);
-        } else default_vs;
-        const fs_mod = if (fs_wgsl) |src| self.newShader("custom fs", src) catch |err| {
-            std.log.err("[pbr] custom fragment shader compile failed: {s}; using error fallback", .{@errorName(err)});
-            const err_fs = try self.newShader("custom error fs", error_fallback_fs);
-            return self.pbrPipelineWithBuffers(pl, default_vs, err_fs, vbufs, true, false, reuse_depth, transport, motion_vectors);
-        } else self.m_pbr_fs;
+        const vs_mod = if (vs_wgsl) |src| try self.newShader("custom vs", src) else default_vs;
+        const fs_mod = if (fs_wgsl) |src| try self.newShader("custom fs", src) else default_fs;
 
         const hdr_target: gpu.ColorTargetState = .{ .format = hdr_format, .blend = blend_state };
         const targets = [_]gpu.ColorTargetState{ hdr_target, .{ .format = .rgba16_float } };
@@ -1072,11 +1065,28 @@ pub const Gpu = struct {
             .color_targets = if (transport) &transport_targets else targets[0..if (motion_vectors) 2 else 1],
             .depth_stencil = .{ .format = depth_format, .depth_write = depth_write, .depth_compare = if (reuse_depth) .less_equal else .less },
             .cull_mode = cull_mode,
-        }) catch |err| {
-            std.log.err("[pbr] custom pipeline creation failed: {s}; using error fallback", .{@errorName(err)});
-            const err_fs = try self.newShader("custom error fs", error_fallback_fs);
-            return self.pbrPipelineWithBuffers(pl, default_vs, err_fs, vbufs, true, false, reuse_depth, transport, motion_vectors);
-        };
+        });
+    }
+
+    /// Compiles the visible magenta/black checkerboard fallback pipeline when no valid revision exists.
+    pub fn compileCustomErrorPipeline(
+        self: *Gpu,
+        reuse_depth: bool,
+        is_skinned: bool,
+        transport: bool,
+        motion_vectors: bool,
+    ) !gpu.RenderPipelineHandle {
+        const pl = if (is_skinned) self.pbr_custom_skinned_pl else self.pbr_custom_pl;
+        const vbufs = if (is_skinned) &skinned_mesh_vertex_buffers else &mesh_vertex_buffers;
+        const default_vs = if (is_skinned) self.m_pbr_skinned_vs else self.m_pbr_vs;
+        const err_fs = try self.newShader("custom error fs", error_fallback_fs);
+        return self.pbrPipelineWithBuffers(pl, default_vs, err_fs, vbufs, true, false, reuse_depth, transport, motion_vectors);
+    }
+
+    /// Destroys a retired custom pipeline and removes it from the GPU tracker.
+    pub fn destroyCustomPipeline(self: *Gpu, handle: gpu.RenderPipelineHandle) void {
+        self.device.destroyRenderPipeline(handle);
+        self.untrackRender(handle);
     }
 
     /// Removes a pipeline from the tracker after it was destroyed explicitly (format rebuilds).

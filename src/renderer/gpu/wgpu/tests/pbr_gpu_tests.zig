@@ -1090,3 +1090,122 @@ test "custom material: 128-byte uniform buffer renders expected color and caches
     }
     try std.testing.expectEqual(@as(usize, 1), f.renderer.custom_pipelines.count());
 }
+
+test "custom material: mixed 512-byte and 32-byte uniforms and resize with prepass copies succeed" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 1.5);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const backend = f.renderer.vtable();
+    var data = sceneFrame(.{ 0, 0.5, 4.5 }, 1.0);
+    data.directional_lights = &sun;
+
+    const fs_32 =
+        \\struct SmallU { color: vec4<f32>, pad: vec4<f32>, }
+        \\struct FragOut { @location(0) color: vec4<f32>, @location(1) motion: vec4<f32>, }
+        \\@group(0) @binding(3) var<uniform> custom: SmallU;
+        \\@fragment
+        \\fn main(@location(0) v_world_pos: vec3<f32>) -> FragOut {
+        \\    return FragOut(custom.color, vec4<f32>(0.0));
+        \\}
+    ;
+    const fs_512 =
+        \\struct LargeU { pad: array<vec4<f32>, 31>, tail_color: vec4<f32>, }
+        \\struct FragOut { @location(0) color: vec4<f32>, @location(1) motion: vec4<f32>, }
+        \\@group(0) @binding(3) var<uniform> custom: LargeU;
+        \\@fragment
+        \\fn main(@location(0) v_world_pos: vec3<f32>) -> FragOut {
+        \\    return FragOut(custom.tail_color, vec4<f32>(0.0));
+        \\}
+    ;
+
+    var u_512: [128]f32 = @splat(0.0);
+    u_512[124] = 0.05;
+    u_512[125] = 0.05;
+    u_512[126] = 0.95;
+    u_512[127] = 1.0;
+    const u_32 = [8]f32{ 0.95, 0.95, 0.05, 1.0, 0, 0, 0, 0 };
+
+    const m_left = math3d.Mat4.translation(-1.2, 0.0, 0.0);
+    const m_right = math3d.Mat4.translation(1.2, 0.0, 0.0);
+    const refr_state: render_3d.materials.MaterialPipelineState = .{
+        .phase = .transparent,
+        .blend = .alpha,
+        .needs_scene_color = true,
+        .needs_scene_depth = true,
+    };
+
+    // Frame 1 at 64x64, Frame 2 resized to 96x96 (tests P0-01 mixed sizes + P0-03 resize safety).
+    for ([2]u32{ 64, 96 }) |sz| {
+        try backend.beginPbrFrame(backend.ctx, &data);
+        backend.setCustomMaterial.?(backend.ctx, .{ .index = 1, .generation = 1 }, 0x512, 1, .{}, std.mem.sliceAsBytes(&u_512), null, fs_512);
+        try backend.submitLitMesh(backend.ctx, 1, @bitCast(mesh), m_left.m, data.view_proj, .{}, .{ 1, 1, 1, 1 });
+        backend.setCustomMaterial.?(backend.ctx, .{ .index = 2, .generation = 1 }, 0x032, 1, refr_state, std.mem.sliceAsBytes(&u_32), null, fs_32);
+        try backend.submitLitMesh(backend.ctx, 2, @bitCast(mesh), m_right.m, data.view_proj, .{}, .{ 1, 1, 1, 1 });
+        const pixels = try f.renderFrame(sz, sz, .rgba8_unorm);
+        std.testing.allocator.free(pixels);
+    }
+}
+
+test "custom material: hot-reload invalid shader rolls back to last valid pipeline and retires replaced pipelines" {
+    var f = try Fixture.init(std.testing.allocator);
+    defer f.deinit();
+    var cube = try render_3d.gltf.createCubeMesh(std.testing.allocator, 2.0);
+    defer cube.deinit();
+    const mesh = try f.r3d.createMesh(f.g, std.mem.sliceAsBytes(cube.vertices), cube.indices);
+    const backend = f.renderer.vtable();
+    var data = sceneFrame(.{ 0, 0.5, 3.2 }, 1.0);
+    data.directional_lights = &sun;
+    const model = math3d.Mat4.identity();
+
+    const fs_green =
+        \\struct FragOut { @location(0) color: vec4<f32>, @location(1) motion: vec4<f32>, }
+        \\@fragment
+        \\fn main(@location(0) v_world_pos: vec3<f32>) -> FragOut {
+        \\    return FragOut(vec4<f32>(0.05, 0.95, 0.05, 1.0), vec4<f32>(0.0));
+        \\}
+    ;
+    const fs_blue =
+        \\struct FragOut { @location(0) color: vec4<f32>, @location(1) motion: vec4<f32>, }
+        \\@fragment
+        \\fn main(@location(0) v_world_pos: vec3<f32>) -> FragOut {
+        \\    return FragOut(vec4<f32>(0.05, 0.05, 0.95, 1.0), vec4<f32>(0.0));
+        \\}
+    ;
+
+    // 1. Valid green shader -> renders green.
+    try backend.beginPbrFrame(backend.ctx, &data);
+    backend.setCustomMaterial.?(backend.ctx, .{ .index = 1, .generation = 1 }, 0x9999, 1, .{}, null, null, fs_green);
+    try backend.submitLitMesh(backend.ctx, 1, @bitCast(mesh), model.m, data.view_proj, .{}, .{ 1, 1, 1, 1 });
+    const p1 = try f.renderFrame(64, 64, .rgba8_unorm);
+    defer std.testing.allocator.free(p1);
+    const c1 = px(p1, 64, 32, 32);
+    try std.testing.expect(c1[1] > c1[0] + 40 and c1[1] > c1[2] + 40);
+
+    // 2. Hot-reload to invalid WGSL -> MUST roll back to last valid green pipeline (NOT magenta!).
+    try backend.beginPbrFrame(backend.ctx, &data);
+    backend.setCustomMaterial.?(backend.ctx, .{ .index = 1, .generation = 1 }, 0x9999, 2, .{}, null, null, "this is invalid wgsl syntax");
+    try backend.submitLitMesh(backend.ctx, 1, @bitCast(mesh), model.m, data.view_proj, .{}, .{ 1, 1, 1, 1 });
+    const p2 = try f.renderFrame(64, 64, .rgba8_unorm);
+    defer std.testing.allocator.free(p2);
+    const c2 = px(p2, 64, 32, 32);
+    try std.testing.expect(c2[1] > c2[0] + 40 and c2[1] > c2[2] + 40);
+
+    // 3. Hot-reload to valid blue shader -> renders blue and retires old green pipeline.
+    try backend.beginPbrFrame(backend.ctx, &data);
+    backend.setCustomMaterial.?(backend.ctx, .{ .index = 1, .generation = 1 }, 0x9999, 3, .{}, null, null, fs_blue);
+    try backend.submitLitMesh(backend.ctx, 1, @bitCast(mesh), model.m, data.view_proj, .{}, .{ 1, 1, 1, 1 });
+    const p3 = try f.renderFrame(64, 64, .rgba8_unorm);
+    defer std.testing.allocator.free(p3);
+    const c3 = px(p3, 64, 32, 32);
+    try std.testing.expect(c3[2] > c3[0] + 40 and c3[2] > c3[1] + 40);
+    try std.testing.expectEqual(@as(usize, 1), f.renderer.retired_custom_pipelines.items.len);
+
+    // 4. Next frame collects retired pipeline cleanly.
+    try backend.beginPbrFrame(backend.ctx, &data);
+    backend.setCustomMaterial.?(backend.ctx, .{ .index = 1, .generation = 1 }, 0x9999, 3, .{}, null, null, fs_blue);
+    try backend.submitLitMesh(backend.ctx, 1, @bitCast(mesh), model.m, data.view_proj, .{}, .{ 1, 1, 1, 1 });
+    std.testing.allocator.free(try f.renderFrame(64, 64, .rgba8_unorm));
+    try std.testing.expectEqual(@as(usize, 0), f.renderer.retired_custom_pipelines.items.len);
+}

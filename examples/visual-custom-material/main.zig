@@ -190,7 +190,7 @@ fn demoUpdateSystem(ctx: *engine.SystemContext) !void {
                 \\fn main(@location(0) v_world_pos: vec3<f32>, @location(1) v_world_normal: vec3<f32>, @location(2) v_uv: vec2<f32>) -> FragOut {
                 \\    let N = normalize(v_world_normal);
                 \\    let V = normalize(frame_u.camera_pos_fog.xyz - v_world_pos);
-                \\    let fresnel = pow(1.0 - max(dot(N, V), 0.0), 1.8);
+                \\    let fresnel = pow(max(1.0 - max(dot(N, V), 0.0), 0.0001), 1.8);
                 \\    let bands = 0.5 + 0.5 * sin(v_world_pos.x * 28.0 + v_world_pos.y * 28.0 - custom.time * 6.0);
                 \\    let col = mix(vec3<f32>(1.0, 0.2, 0.8), custom.tint.rgb, bands) * (0.4 + 2.6 * fresnel);
                 \\    return FragOut(vec4<f32>(col, clamp(0.35 + fresnel * 0.65, 0.3, 0.96)), vec4<f32>(0.0));
@@ -275,7 +275,7 @@ fn demoUpdateSystem(ctx: *engine.SystemContext) !void {
 fn demoRenderSystem(ctx: *engine.SystemContext) !void {
     const st = ctx.resources.get(DemoState) orelse return;
     var hud_buf: [256]u8 = undefined;
-    const hud = std.fmt.bufPrint(&hud_buf, "WESL Showcase ({d} lines) | Q/E/A/D Orbit | W/S Zoom | P Pause | R Reload ({d}): {s}", .{
+    const hud = std.fmt.bufPrint(&hud_buf, "WESL Showcase ({d} lines) | WASD Move | Q/E Up/Down | Arrows Look | P Pause | R Reload ({d}): {s}", .{
         st.wesl_line_count,
         st.reload_count,
         st.last_diag_msg,
@@ -316,7 +316,7 @@ pub fn main(init: std.process.Init) !void {
         \\fn main(@location(0) v_world_pos: vec3<f32>, @location(1) v_world_normal: vec3<f32>, @location(2) v_uv: vec2<f32>) -> FragOut {
         \\    let N = normalize(v_world_normal);
         \\    let V = normalize(frame_u.camera_pos_fog.xyz - v_world_pos);
-        \\    let fresnel = pow(1.0 - max(dot(N, V), 0.0), 2.2);
+        \\    let fresnel = pow(max(1.0 - max(dot(N, V), 0.0), 0.0001), 2.2);
         \\    let scan = 0.45 + 0.55 * sin(v_world_pos.y * 42.0 - custom.time * custom.speed * 4.0);
         \\    let grid = 0.85 + 0.15 * sin(v_world_pos.x * 24.0 + custom.time * 2.0);
         \\    let col = custom.tint.rgb * (0.25 + 2.4 * fresnel) * scan * grid;
@@ -484,10 +484,10 @@ pub fn main(init: std.process.Init) !void {
         \\    let N = normalize(v_world_normal);
         \\    let V = normalize(frame_u.camera_pos_fog.xyz - v_world_pos);
         \\    let L = normalize(vec3<f32>(0.55, 0.85, 0.45));
-        \\    let fresnel = pow(1.0 - max(dot(N, V), 0.0), 1.6);
+        \\    let fresnel = pow(max(1.0 - max(dot(N, V), 0.0), 0.0001), 1.6);
         \\    let phase = fresnel * 10.0 + custom.shift;
         \\    let rainbow = 0.5 + 0.5 * cos(phase + vec3<f32>(0.0, 2.094, 4.188));
-        \\    let spec = pow(max(dot(N, normalize(L + V)), 0.0), 48.0) * 1.2;
+        \\    let spec = pow(max(dot(N, normalize(L + V)), 0.0001), 48.0) * 1.2;
         \\    let col = rainbow * (0.35 + fresnel * custom.intensity) + vec3<f32>(spec);
         \\    return FragOut(vec4<f32>(col, 1.0), vec4<f32>(0.0));
         \\}
@@ -511,7 +511,7 @@ pub fn main(init: std.process.Init) !void {
         \\    let t = custom.time * 2.2;
         \\    let v = sin(p.x + t) + sin(p.y * 1.3 - t * 0.8) + sin(p.z * 1.1 + p.x * 0.7 + t * 1.2);
         \\    let n = 0.5 + 0.5 * sin(v * 2.0);
-        \\    let col = mix(vec3<f32>(0.15, 0.04, 0.35), vec3<f32>(1.8, 0.35, 1.2), n) + vec3<f32>(0.1, 0.7, 1.5) * pow(n, 4.0);
+        \\    let col = mix(vec3<f32>(0.15, 0.04, 0.35), vec3<f32>(1.8, 0.35, 1.2), n) + vec3<f32>(0.1, 0.7, 1.5) * pow(max(n, 0.0001), 4.0);
         \\    return FragOut(vec4<f32>(col, 1.0), vec4<f32>(0.0));
         \\}
         \\
@@ -642,7 +642,7 @@ pub fn main(init: std.process.Init) !void {
         \\    let V = normalize(frame_u.camera_pos_fog.xyz - v_world_pos);
         \\    let L = normalize(vec3<f32>(0.55, 0.85, 0.45));
         \\    let R = reflect(-V, N);
-        \\    let fresnel = 0.04 + 0.96 * pow(1.0 - max(dot(N, V), 0.0), 4.5);
+        \\    let fresnel = 0.04 + 0.96 * pow(max(1.0 - max(dot(N, V), 0.0), 0.0001), 4.5);
         \\    let sky_grad = mix(vec3<f32>(0.72, 0.85, 0.96), vec3<f32>(0.24, 0.50, 0.82), clamp(R.y, 0.0, 1.0));
         \\    let dims = vec2<f32>(textureDimensions(zengy_scene_depth_tex, 0));
         \\    let screen_uv = frag_coord.xy / max(dims, vec2<f32>(1.0));
@@ -656,9 +656,9 @@ pub fn main(init: std.process.Init) !void {
         \\    let depth_t = 1.0 - exp(-water_depth * 0.95);
         \\    let body_col = mix(shallow_col, deep_col, depth_t);
         \\    let refracted = mix(bg_col * mix(vec3<f32>(1.0), body_col * 2.2, depth_t), body_col, clamp(depth_t * 0.85, 0.15, 0.88));
-        \\    let sss = vec3<f32>(0.04, 0.48, 0.52) * pow(max(dot(V, -L + N * 0.45), 0.0), 3.0) * (0.35 + 0.65 * v_uv.x);
+        \\    let sss = vec3<f32>(0.04, 0.48, 0.52) * pow(max(dot(V, -L + N * 0.45), 0.0001), 3.0) * (0.35 + 0.65 * v_uv.x);
         \\    let H = normalize(L + V);
-        \\    let spec = pow(max(dot(N, H), 0.0), 260.0) * 3.8 + pow(max(dot(N, H), 0.0), 36.0) * 0.22;
+        \\    let spec = pow(max(dot(N, H), 0.0001), 260.0) * 3.8 + pow(max(dot(N, H), 0.0001), 36.0) * 0.22;
         \\    let shore_raw = zengy_water_shore_foam(frag_coord, 0.1, 200.0, 0.38);
         \\    let shore_foam = smoothstep(0.45, 0.85, shore_raw * (0.75 + 0.35 * h_c));
         \\    let water_col = mix(refracted + sss, sky_grad, fresnel) + vec3<f32>(spec);
@@ -672,6 +672,7 @@ pub fn main(init: std.process.Init) !void {
     var water_fs_comp = try shaders.composeWithFeatures(allocator, "game://water_fs.wesl", lib.asResolver(), .{});
     defer water_fs_comp.deinit();
     try lib.register("game://stylized_water_fs.wesl",
+        \\import zengy::prepass;
         \\struct WaterParams {
         \\    base_color: vec4<f32>,
         \\    time: f32,
@@ -689,7 +690,7 @@ pub fn main(init: std.process.Init) !void {
         \\}
         \\fn voronoi_edge(x: vec2<f32>, t: f32) -> f32 {
         \\    let n = floor(x);
-        \\    let f = fract(x);
+        \\    let f = x - n;
         \\    var md = 8.0;
         \\    for (var j = -1; j <= 1; j = j + 1) {
         \\        for (var i = -1; i <= 1; i = i + 1) {
@@ -703,13 +704,14 @@ pub fn main(init: std.process.Init) !void {
         \\    return sqrt(md);
         \\}
         \\@fragment
-        \\fn main(@location(0) v_world_pos: vec3<f32>, @location(1) v_world_normal: vec3<f32>, @location(2) v_uv: vec2<f32>) -> FragOut {
+        \\fn main(@builtin(position) frag_coord: vec4<f32>, @location(0) v_world_pos: vec3<f32>, @location(1) v_world_normal: vec3<f32>, @location(2) v_uv: vec2<f32>) -> FragOut {
         \\    let v1 = voronoi_edge(v_world_pos.xz * 1.6, custom.time);
         \\    let band = floor(v_uv.x * 3.0) / 3.0;
         \\    let water = mix(custom.base_color.rgb * 0.65, custom.base_color.rgb * 1.25, band);
-        \\    let caustic = step(0.76, v1);
-        \\    let crest_foam = step(0.82, v_uv.x);
-        \\    let col = mix(water, vec3<f32>(0.92, 0.98, 1.0), max(caustic * 0.65, crest_foam));
+        \\    let caustic = step(0.78, v1);
+        \\    let shore = step(0.45, zengy_water_shore_foam(frag_coord, 0.1, 200.0, 0.42));
+        \\    let crest_foam = step(0.84, v_uv.x);
+        \\    let col = mix(water, vec3<f32>(0.94, 0.98, 1.0), max(max(caustic * 0.60, crest_foam), shore));
         \\    return FragOut(vec4<f32>(col, 0.92), vec4<f32>(0.0));
         \\}
         \\

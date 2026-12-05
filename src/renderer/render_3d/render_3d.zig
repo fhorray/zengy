@@ -29,6 +29,7 @@ pub const pbr = @import("pbr.zig");
 /// Public custom shader and material contracts for 3D rendering.
 pub const materials = @import("materials.zig");
 pub const shaders = @import("shaders.zig");
+pub const shader_buffer = @import("shader_buffer.zig");
 pub const ibl = @import("ibl.zig");
 pub const cluster = @import("cluster.zig");
 
