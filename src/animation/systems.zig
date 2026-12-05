@@ -71,10 +71,15 @@ pub const AnimationService = struct {
         } else {
             return false;
         }
-        return self.removeClip(clip_id);
+        return self.destroyClipEntry(clip_id);
     }
 
+    /// Releases one reference to `clip_id` (respecting `ref_count`).
     pub fn removeClip(self: *AnimationService, clip_id: u64) bool {
+        return self.releaseClip(clip_id);
+    }
+
+    fn destroyClipEntry(self: *AnimationService, clip_id: u64) bool {
         if (self.clips.fetchRemove(clip_id)) |kv| {
             var c = kv.value.clip;
             c.deinit();

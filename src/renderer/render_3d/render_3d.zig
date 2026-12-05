@@ -1037,15 +1037,23 @@ pub fn spawnGltfScene(
             }
 
             if (opts.animation_service) |anim_svc| {
-                if (bridge.animation_service != null and bridge.animation_service.? != anim_svc) {
-                    bridge.invalidateSceneClips(scene_handle);
+                if (bridge.animation_service) |current| {
+                    if (current != anim_svc) return error.AnimationServiceMismatch;
+                } else {
+                    bridge.animation_service = anim_svc;
                 }
-                bridge.animation_service = anim_svc;
                 const resolved_scene_idx: usize = opts.scene_index orelse gscene.default_scene orelse 0;
                 const scene_key = gltf_asset_loader.SceneClipCacheKey{ .asset = scene_handle, .scene_index = resolved_scene_idx };
                 if (bridge.scene_clips.get(scene_key)) |cached_clips| {
-                    for (cached_clips) |cid| _ = anim_svc.retainClip(cid);
-                    try clips_list.appendSlice(allocator, cached_clips);
+                    try clips_list.ensureUnusedCapacity(allocator, cached_clips.len);
+                    for (cached_clips, 0..) |cid, ci| {
+                        if (!anim_svc.retainClip(cid)) {
+                            for (cached_clips[0..ci]) |prev_cid| _ = anim_svc.releaseClip(prev_cid);
+                            bridge.invalidateSceneClips(scene_handle);
+                            return error.InvalidAnimationClip;
+                        }
+                    }
+                    clips_list.appendSliceAssumeCapacity(cached_clips);
                 } else {
                     var clips_committed = false;
                     errdefer if (!clips_committed) for (clips_list.items) |cid| {
@@ -1120,7 +1128,9 @@ pub fn spawnGltfScene(
                     const cached = try bridge.allocator.dupe(u64, clips_list.items);
                     errdefer bridge.allocator.free(cached);
                     try bridge.scene_clips.put(bridge.allocator, scene_key, cached);
-                    for (cached) |cid| _ = anim_svc.retainClip(cid);
+                    for (cached) |cid| {
+                        if (!anim_svc.retainClip(cid)) return error.InvalidAnimationClip;
+                    }
                 }
                 clips_committed = true;
                 }
@@ -1187,6 +1197,7 @@ pub fn module() engine.Module {
             .version = "0.6.0",
             .provides_capabilities = &.{"engine.render.3d/1"},
             .required_capabilities = &.{ "engine.graphics.device/1", "engine.camera/1" },
+            .optional_capabilities = &.{"engine.animation/1"},
         },
         .build = buildModule,
         .rollback = stopModule,
