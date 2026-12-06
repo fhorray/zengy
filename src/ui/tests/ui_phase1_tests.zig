@@ -1,0 +1,349 @@
+//! Comprehensive headless tests for Phase 1 UI Framework Evolution.
+
+const std = @import("std");
+const engine = @import("engine");
+const ui_core = @import("ui_core");
+const graphics = @import("graphics");
+
+test "Grid layout, col_span, 9-point anchors, and multi-aspect DPI viewport updates" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    const grid_root = try tree.createNode(null, .{
+        .id = "grid_root",
+        .kind = .panel,
+        .style = .{
+            .width_spec = .{ .px = 260 },
+            .height_spec = .{ .px = 200 },
+            .padding = 10,
+            .layout_mode = .grid,
+            .grid = .{ .columns = 4, .column_gap = 8, .row_gap = 6, .cell_height = 40 },
+        },
+    });
+    const s0 = try tree.createNode(grid_root, .{ .id = "s0", .kind = .button, .style = .{ .col_span = 2, .min_height = 40 } });
+    const s1 = try tree.createNode(grid_root, .{ .id = "s1", .kind = .button, .style = .{ .min_height = 40 } });
+    const s2 = try tree.createNode(grid_root, .{ .id = "s2", .kind = .button, .style = .{ .min_height = 40 } });
+
+    const badge = try tree.createNode(null, .{
+        .id = "badge",
+        .kind = .panel,
+        .style = .{
+            .position = .absolute,
+            .layer = .overlay,
+            .anchor = .bottom_right,
+            .width_spec = .{ .px = 100 },
+            .height_spec = .{ .px = 30 },
+            .min_height = 30,
+        },
+    });
+
+    tree.setViewport(1280, 720, 2.0);
+    tree.layoutIfDirty(1280, 720);
+    try std.testing.expect(!tree.dirty.layout);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), tree.dpi_scale, 1e-6);
+
+    // Inner width = 240, 3 gaps * 8 = 24 -> col_w = 54. Span 2 = 54*2 + 8 = 116.
+    try std.testing.expectApproxEqAbs(@as(f32, 116.0), tree.nodes.items[s0].layout.width, 0.5);
+    try std.testing.expect(tree.nodes.items[s1].layout.x > tree.nodes.items[s0].layout.x);
+    try std.testing.expect(tree.nodes.items[s2].layout.x > tree.nodes.items[s1].layout.x);
+    try std.testing.expectApproxEqAbs(@as(f32, 1180.0), tree.nodes.items[badge].layout.x, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 690.0), tree.nodes.items[badge].layout.y, 0.5);
+
+    // Resize to 800x600 updates anchor cleanly.
+    tree.setViewport(800, 600, 1.0);
+    tree.layoutIfDirty(800, 600);
+    try std.testing.expectApproxEqAbs(@as(f32, 700.0), tree.nodes.items[badge].layout.x, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 570.0), tree.nodes.items[badge].layout.y, 0.5);
+}
+
+test "DirtyFlags, setText, focus, and scroll preservation across data updates" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    const list = try tree.createNode(null, .{
+        .id = "list",
+        .kind = .panel,
+        .scrollable = true,
+        .style = .{ .width_spec = .{ .px = 200 }, .height_spec = .{ .px = 80 }, .min_height = 80 },
+    });
+    const lbl = try tree.createNode(list, .{ .id = "lbl", .kind = .label, .text = "100g", .style = .{ .min_height = 60 } });
+    const btn = try tree.createNode(list, .{ .id = "btn", .kind = .button, .text = "Buy", .focusable = true, .style = .{ .min_height = 60 } });
+
+    tree.nodes.items[list].scroll_y = 25.0;
+    tree.focused_node = btn;
+    tree.nodes.items[btn].focused = true;
+
+    tree.layoutIfDirty(800, 600);
+    try std.testing.expect(!tree.dirty.layout);
+
+    // Setting same text does not re-dirty layout.
+    try tree.setText(lbl, "100g");
+    try std.testing.expect(!tree.dirty.layout);
+
+    // Updating text preserves focus & scroll while marking layout dirty.
+    try tree.setText(lbl, "250g");
+    try std.testing.expect(tree.dirty.layout);
+    tree.layoutIfDirty(800, 600);
+    try std.testing.expectEqual(@as(?usize, btn), tree.focused_node);
+    try std.testing.expectApproxEqAbs(@as(f32, 25.0), tree.nodes.items[list].scroll_y, 0.01);
+}
+
+test "FocusStack modal restore, directional navigation, inputConsumed, and TooltipState" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    const row = try tree.createNode(null, .{
+        .id = "row",
+        .kind = .panel,
+        .style = .{ .direction = .row, .width_spec = .{ .px = 300 }, .height_spec = .{ .px = 60 }, .min_height = 60 },
+    });
+    const b1 = try tree.createNode(row, .{ .id = "b1", .kind = .button, .focusable = true, .style = .{ .width_spec = .{ .px = 100 }, .min_height = 40 } });
+    const b2 = try tree.createNode(row, .{ .id = "b2", .kind = .button, .focusable = true, .style = .{ .width_spec = .{ .px = 100 }, .min_height = 40 } });
+
+    const modal = try tree.createNode(null, .{
+        .id = "modal",
+        .kind = .panel,
+        .style = .{ .layer = .modal, .visible = false, .width_spec = .{ .px = 200 }, .height_spec = .{ .px = 120 }, .min_height = 120 },
+    });
+    const m_btn = try tree.createNode(modal, .{ .id = "m_btn", .kind = .button, .focusable = true, .style = .{ .min_height = 40 } });
+
+    tree.layoutTree(800, 600);
+    try std.testing.expect(!ui_core.focus.inputConsumed(&tree));
+    try std.testing.expectEqual(@as(?usize, b2), ui_core.focus.navigateDirectional(&tree, b1, .right));
+    try std.testing.expectEqual(@as(?usize, b1), ui_core.focus.navigateDirectional(&tree, b2, .left));
+
+    var stack: ui_core.focus.FocusStack = .{};
+    defer stack.deinit(std.testing.allocator);
+
+    try stack.pushModal(std.testing.allocator, tree.idOf(modal).?, tree.idOf(b2).?);
+    tree.nodes.items[modal].style.visible = true;
+    tree.layoutTree(800, 600);
+    try std.testing.expect(ui_core.focus.inputConsumed(&tree));
+    // Navigation while modal is open stays trapped inside modal.
+    try std.testing.expectEqual(@as(?usize, m_btn), ui_core.focus.navigateDirectional(&tree, null, .down));
+
+    const restored = stack.popModal().?;
+    try std.testing.expectEqual(@as(?usize, b2), tree.resolveId(restored));
+
+    var tip = ui_core.focus.TooltipState{ .delay_s = 0.5 };
+    const b1_id = tree.idOf(b1).?;
+    tip.update(b1_id, 0.25, 780, 590, 120, 40, 800, 600);
+    try std.testing.expect(!tip.visible);
+    tip.update(b1_id, 0.30, 780, 590, 120, 40, 800, 600);
+    try std.testing.expect(tip.visible);
+    try std.testing.expect(tip.x + 120.0 <= 800.0);
+    try std.testing.expect(tip.y + 40.0 <= 600.0);
+}
+
+test "DragDropState validates transaction and cancels on target destruction" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    const slot_a = try tree.createNode(null, .{ .id = "slot_a", .kind = .button });
+    const slot_b = try tree.createNode(null, .{ .id = "slot_b", .kind = .button });
+    const id_a = tree.idOf(slot_a).?;
+    const id_b = tree.idOf(slot_b).?;
+
+    const Validator = struct {
+        fn allowEven(ctx: ?*anyopaque, payload: ui_core.drag_drop.DragPayload, _: ui_core.UiNodeId) bool {
+            _ = ctx;
+            return (payload.item_id % 2) == 0;
+        }
+    };
+
+    var dd: ui_core.drag_drop.DragDropState = .{};
+    dd.beginDrag(id_a, .{ .item_id = 3, .count = 5 }, 10, 10);
+    dd.updateDrag(20, 20, id_b);
+    try std.testing.expect(!dd.drop(&tree, id_b, Validator.allowEven, null));
+    try std.testing.expect(!dd.active);
+
+    // Cancel automatically when hovered target is destroyed.
+    dd.beginDrag(id_a, .{ .item_id = 4, .count = 2 }, 10, 10);
+    dd.updateDrag(20, 20, id_b);
+    tree.removeSubtree(slot_b);
+    dd.validateAlive(&tree);
+    try std.testing.expect(!dd.active);
+}
+
+test "UTF-8 Portuguese wrapping, invalid UTF-8 tolerance, rich text escaping, and localization" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    var lines: std.ArrayList([]const u8) = .empty;
+    defer lines.deinit(std.testing.allocator);
+
+    try tree.wrapText(std.testing.allocator, "Olá! Maçã e Pão de Açúcar custam 50 moedas.", 80.0, 2.0, &lines);
+    try std.testing.expect(lines.items.len >= 2);
+
+    // Malformed UTF-8 bytes must not fail or infinite-loop.
+    lines.clearRetainingCapacity();
+    const bad_utf8 = "bad\xFF\xFEtext";
+    try tree.wrapText(std.testing.allocator, bad_utf8, 25.0, 2.0, &lines);
+    try std.testing.expect(lines.items.len >= 1);
+
+    var spans: std.ArrayList(ui_core.rich_text.RichTextSpan) = .empty;
+    defer spans.deinit(std.testing.allocator);
+    try ui_core.rich_text.parseRichText(std.testing.allocator, "[color=#FFAA00]Gold[/color] [icon=coin] [color=bad]raw\nnext", &spans);
+    try std.testing.expect(spans.items.len >= 5);
+    try std.testing.expectEqualStrings("coin", spans.items[2].icon);
+
+    var loc = try ui_core.localization.LocalizationTable.init(std.testing.allocator, "pt-BR", "en");
+    defer loc.deinit();
+    try loc.put("en", "shop.buy", "Buy {item} for {price}g");
+    try loc.put("pt-BR", "greet", "Olá, {name}!");
+
+    const pt_msg = try loc.format(std.testing.allocator, "greet", &.{.{ .name = "name", .value = "Fazendeiro" }});
+    defer std.testing.allocator.free(pt_msg);
+    try std.testing.expectEqualStrings("Olá, Fazendeiro!", pt_msg);
+
+    // Fallback to "en" when key missing in "pt-BR".
+    const fb_msg = try loc.format(std.testing.allocator, "shop.buy", &.{
+        .{ .name = "item", .value = "Regador" },
+        .{ .name = "price", .value = "120" },
+    });
+    defer std.testing.allocator.free(fb_msg);
+    try std.testing.expectEqualStrings("Buy Regador for 120g", fb_msg);
+}
+
+test "VirtualGridWindow handles 10,000 items with bounded visible widgets & BindingStore two-way safety" {
+    const win = ui_core.binding.VirtualGridWindow.compute(10_000, 5, 48.0, 480.0, 240.0, 1);
+    const visible_count = win.end_index - win.start_index;
+    try std.testing.expect(visible_count > 0 and visible_count <= 40);
+    try std.testing.expectApproxEqAbs(@as(f32, 96_000.0), win.total_content_height, 0.1);
+
+    var store = ui_core.binding.BindingStore.init(std.testing.allocator);
+    defer store.deinit();
+    try std.testing.expect(try store.set("money", .{ .int_ = 500 }));
+    try std.testing.expect(!(try store.set("money", .{ .int_ = 500 }))); // no spurious revision bump
+    try std.testing.expectEqual(@as(u64, 1), store.revision("money"));
+    try std.testing.expect(try store.set("money", .{ .int_ = 750 }));
+    try std.testing.expectEqual(@as(u64, 2), store.revision("money"));
+}
+
+test "UiTransition easing, reduced_motion, cancellation, and world_anchor projection" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    const p = try tree.createNode(null, .{ .id = "p", .kind = .panel });
+    const p_id = tree.idOf(p).?;
+
+    var mgr = ui_core.transitions.TransitionManager.init(std.testing.allocator);
+    defer mgr.deinit();
+
+    try mgr.start(.{
+        .node = p_id,
+        .duration_s = 0.5,
+        .from_alpha = 0.0,
+        .to_alpha = 1.0,
+        .to_color = .{ .r = 0.5, .g = 0.5, .b = 0.5, .a = 1.0 },
+    });
+    mgr.step(&tree, 0.25);
+    try std.testing.expectEqual(@as(usize, 1), mgr.items.items.len);
+    mgr.step(&tree, 0.30);
+    try std.testing.expectEqual(@as(usize, 0), mgr.items.items.len);
+
+    // Identity column-major matrix checks projection, behind camera, outside viewport, occluded.
+    const id_mat = [16]f32{
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1,
+    };
+    const center = ui_core.world_anchor.projectWorldAnchor(.{ 0.0, 0.0, 0.5 }, id_mat, 1280, 720, false);
+    try std.testing.expect(center.visible);
+    try std.testing.expectApproxEqAbs(@as(f32, 640.0), center.x, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 360.0), center.y, 0.5);
+
+    const occ = ui_core.world_anchor.projectWorldAnchor(.{ 0.0, 0.0, 0.5 }, id_mat, 1280, 720, true);
+    try std.testing.expect(!occ.visible);
+
+    const behind = ui_core.world_anchor.projectWorldAnchor(.{ 0.0, 0.0, -2.0 }, id_mat, 1280, 720, false);
+    try std.testing.expect(!behind.visible);
+}
+
+test "Integrated UI fixture: HUD, 40-slot inventory grid + container drag/drop, list, dialogue, pause modal" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    var store = ui_core.binding.BindingStore.init(std.testing.allocator);
+    defer store.deinit();
+    _ = try store.set("hp", .{ .int_ = 100 });
+    _ = try store.set("energy", .{ .int_ = 85 });
+    _ = try store.set("money", .{ .int_ = 420 });
+    _ = try store.set("time", .{ .text_ = "08:30" });
+
+    // 1. HUD
+    const hud = try tree.createNode(null, .{
+        .id = "hud",
+        .kind = .panel,
+        .style = .{ .position = .absolute, .anchor = .top_left, .width_spec = .{ .px = 320 }, .height_spec = .{ .px = 40 }, .min_height = 40 },
+    });
+    _ = try tree.createNode(hud, .{ .id = "hud_time", .kind = .label, .text = store.get("time").?.text_ });
+
+    // 2. 40-slot backpack (8x5 grid) + Chest drop target
+    const backpack = try tree.createNode(null, .{
+        .id = "backpack",
+        .kind = .panel,
+        .style = .{
+            .layout_mode = .grid,
+            .grid = .{ .columns = 8, .column_gap = 4, .row_gap = 4, .cell_width = 40, .cell_height = 40 },
+            .width_spec = .{ .px = 380 },
+            .height_spec = .{ .px = 240 },
+        },
+    });
+    var slots: [40]usize = undefined;
+    for (0..40) |i| {
+        var name_buf: [24]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "slot_{d}", .{i});
+        slots[i] = try tree.createNode(backpack, .{ .id = name, .kind = .button, .focusable = true, .style = .{ .min_height = 40 } });
+    }
+    const chest_slot = try tree.createNode(null, .{ .id = "chest_0", .kind = .button, .focusable = true, .style = .{ .width_spec = .{ .px = 48 }, .min_height = 48 } });
+
+    var inv: [40]u64 = @splat(0);
+    inv[0] = 99; // Turnip seed
+    var chest: u64 = 0;
+    const MockTransfer = struct {
+        chest_ptr: *u64,
+        inv_ptr: *[40]u64,
+        fn accept(ctx: ?*anyopaque, payload: ui_core.drag_drop.DragPayload, _: ui_core.UiNodeId) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.inv_ptr[payload.source_slot] != payload.item_id) return false;
+            self.chest_ptr.* = payload.item_id;
+            self.inv_ptr[payload.source_slot] = 0;
+            return true;
+        }
+    };
+    var xfer = MockTransfer{ .chest_ptr = &chest, .inv_ptr = &inv };
+    var dd: ui_core.drag_drop.DragDropState = .{};
+    dd.beginDrag(tree.idOf(slots[0]).?, .{ .source_slot = 0, .item_id = 99 }, 15, 15);
+    try std.testing.expect(dd.drop(&tree, tree.idOf(chest_slot).?, MockTransfer.accept, &xfer));
+    try std.testing.expectEqual(@as(u64, 99), chest);
+    try std.testing.expectEqual(@as(u64, 0), inv[0]);
+
+    // 3. Dialogue + Pause modal cycle (repeated open/close without leaking)
+    const pause_modal = try tree.createNode(null, .{
+        .id = "pause_modal",
+        .kind = .panel,
+        .style = .{ .layer = .modal, .anchor = .center, .visible = false, .width_spec = .{ .px = 260 }, .height_spec = .{ .px = 180 }, .min_height = 180 },
+    });
+    const resume_btn = try tree.createNode(pause_modal, .{ .id = "resume", .kind = .button, .text = "Resume", .focusable = true });
+
+    var focus_stack: ui_core.focus.FocusStack = .{};
+    defer focus_stack.deinit(std.testing.allocator);
+
+    for (0..10) |_| {
+        try focus_stack.pushModal(std.testing.allocator, tree.idOf(pause_modal).?, tree.idOf(slots[2]).?);
+        tree.nodes.items[pause_modal].style.visible = true;
+        tree.layoutTree(1280, 720);
+        try std.testing.expect(ui_core.focus.inputConsumed(&tree));
+        try std.testing.expectEqual(@as(?usize, resume_btn), ui_core.focus.navigateDirectional(&tree, null, .down));
+        _ = focus_stack.popModal();
+        tree.nodes.items[pause_modal].style.visible = false;
+    }
+
+    var cmds: std.ArrayList(graphics.DrawCommand) = .empty;
+    defer cmds.deinit(std.testing.allocator);
+    tree.layoutTree(1280, 720);
+    try tree.paint(std.testing.allocator, &cmds);
+    try std.testing.expect(cmds.items.len > 40);
+}

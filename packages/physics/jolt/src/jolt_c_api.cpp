@@ -266,6 +266,7 @@ struct ActiveContactInfo {
 struct CharacterRecord {
     uint64_t id = 0;
     uint64_t entity_u64 = 0;
+    LayerPair layers{};
     Ref<CharacterVirtual> character;
     CharacterContactListener *listener = nullptr;
 };
@@ -3003,10 +3004,46 @@ uint64_t jolt_character_create(JoltWorld *world, const JoltCharacterDesc *desc) 
     CharacterRecord rec;
     rec.id = id;
     rec.entity_u64 = desc->entity_u64;
+    rec.layers.memberships = desc->layer_memberships;
+    rec.layers.filters = desc->layer_filters;
     rec.character = ch;
     world->characters[id] = std::move(rec);
     return id;
 }
+
+namespace {
+
+class CharacterLayerBodyFilter final : public BodyFilter {
+public:
+    const JoltWorld *world;
+    LayerPair char_layers;
+
+    CharacterLayerBodyFilter(const JoltWorld *w, LayerPair layers)
+        : world(w), char_layers(layers) {}
+
+    bool ShouldCollideLocked(const Body &inBody) const override {
+        uint32_t bid_raw = inBody.GetID().GetIndexAndSequenceNumber();
+        auto bit = world->jolt_body_to_handle.find(bid_raw);
+        if (bit != world->jolt_body_to_handle.end()) {
+            auto rec_it = world->bodies.find(bit->second);
+            if (rec_it != world->bodies.end()) {
+                const BodyRecord &rec = rec_it->second;
+                LayerPair body_layers = rec.default_layers;
+                if (!rec.solid_colliders.empty()) {
+                    auto cit = world->colliders.find(rec.solid_colliders[0]);
+                    if (cit != world->colliders.end()) {
+                        body_layers = cit->second.layers;
+                    }
+                }
+                return (char_layers.memberships & body_layers.filters) != 0 &&
+                       (body_layers.memberships & char_layers.filters) != 0;
+            }
+        }
+        return true;
+    }
+};
+
+} // namespace
 
 void jolt_character_destroy(JoltWorld *world, uint64_t char_id) {
     if (!world || char_id == 0) return;
@@ -3046,7 +3083,7 @@ void jolt_character_update(
 
     DefaultBroadPhaseLayerFilter bp_filter(world->obj_vs_bp_filter, Layers::MOVING);
     DefaultObjectLayerFilter obj_filter(world->obj_pair_filter, Layers::MOVING);
-    BodyFilter body_filter;
+    CharacterLayerBodyFilter body_filter(world, it->second.layers);
     ShapeFilter shape_filter;
 
     it->second.character->ExtendedUpdate(
@@ -3192,7 +3229,7 @@ bool jolt_character_set_shape(JoltWorld *world, uint64_t char_id, const JoltShap
 
     DefaultBroadPhaseLayerFilter bp_filter(world->obj_vs_bp_filter, Layers::MOVING);
     DefaultObjectLayerFilter obj_filter(world->obj_pair_filter, Layers::MOVING);
-    BodyFilter body_filter;
+    CharacterLayerBodyFilter body_filter(world, it->second.layers);
     ShapeFilter shape_filter;
 
     bool ok = it->second.character->SetShape(

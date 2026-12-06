@@ -22,6 +22,7 @@ pub const Modules = struct {
     prefab_mod: *std.Build.Module,
     physics_mod: *std.Build.Module,
     animation_mod: *std.Build.Module,
+    character_mod: *std.Build.Module,
     toml_format_mod: *std.Build.Module,
     json_format_mod: *std.Build.Module,
     file_watcher_mod: *std.Build.Module,
@@ -186,6 +187,16 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     });
     animation_mod.addImport("engine", engine_mod);
     animation_mod.addImport("scene", scene_mod);
+    animation_mod.addImport("assets", assets_mod);
+
+    const character_mod = b.addModule("character", .{
+        .root_source_file = b.path("packages/character/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    character_mod.addImport("engine", engine_mod);
+    character_mod.addImport("scene", scene_mod);
+    character_mod.addImport("animation", animation_mod);
 
     // External dependencies (validated for Zig 0.17.1)
     const z_toml_dep = b.dependency("z_toml", .{
@@ -719,6 +730,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .prefab_mod = prefab_mod,
         .physics_mod = physics_mod,
         .animation_mod = animation_mod,
+        .character_mod = character_mod,
         .toml_format_mod = toml_format_mod,
         .json_format_mod = json_format_mod,
         .file_watcher_mod = file_watcher_mod,

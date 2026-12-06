@@ -145,6 +145,24 @@ pub const Batcher = struct {
                 });
                 try self.flush(.white, active, first, 6);
             },
+            .image => |im| {
+                const first = self.mark();
+                try tess.appendTexturedQuadVertices(&self.vertices, self.allocator, .{
+                    .x = im.x * dpi,
+                    .y = im.y * dpi,
+                    .width = im.width * dpi,
+                    .height = im.height * dpi,
+                    .u0 = im.u0,
+                    .v0 = im.v0,
+                    .u1 = im.u1,
+                    .v1 = im.v1,
+                    .color = im.tint,
+                    .texture = im.texture_id,
+                    .scissor = active,
+                });
+                const slot: TextureSlot = if (im.texture_id == 0) .white else .{ .user = im.texture_id };
+                try self.flush(slot, active, first, 6);
+            },
             .rounded_rect => |rr| {
                 const first = self.mark();
                 try tess.appendRoundedRectVertices(

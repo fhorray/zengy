@@ -15,13 +15,16 @@ const engine = @import("engine");
 /// Backend-neutral GPU resource, pipeline and command contract implemented by providers.
 pub const gpu = @import("gpu.zig");
 
+/// Stable module owner identifier used when registering graphics services.
 pub const MODULE_OWNER_ID: u64 = 2002;
 
+/// Generational handle identifying a render target surface managed by `GraphicsDeviceService`.
 pub const RenderTargetHandle = packed struct(u64) {
     index: u32,
     generation: u32,
 };
 
+/// Feature flags and optional adapter report describing the active graphics device's capabilities.
 pub const DeviceCapabilities = struct {
     compute: bool = false,
     depth_texture_sampling: bool = true,
@@ -64,6 +67,7 @@ const RenderTargetSlot = struct {
 /// or the surface had no image to acquire); it is not an error and must not be counted as a presented frame.
 pub const PresentResult = enum { presented, skipped };
 
+/// Optional backend vtable hooks implemented by native GPU providers; when null, `GraphicsDeviceService` runs in headless software mode.
 pub const BackendVTable = struct {
     on_create_surface: ?*const fn (ctx: *anyopaque, handle: RenderTargetHandle, window_handle: u64, width: u32, height: u32) anyerror!void = null,
     on_resize_surface: ?*const fn (ctx: *anyopaque, handle: RenderTargetHandle, width: u32, height: u32) void = null,
@@ -71,6 +75,7 @@ pub const BackendVTable = struct {
     on_present: ?*const fn (ctx: *anyopaque, handle: RenderTargetHandle, commands: []const DrawCommand) anyerror!PresentResult = null,
 };
 
+/// Service managing render target surfaces, per-frame 2D draw commands, registered frame renderers, and shared GPU textures.
 pub const GraphicsDeviceService = struct {
     allocator: std.mem.Allocator,
     targets: std.ArrayList(RenderTargetSlot),
@@ -86,6 +91,7 @@ pub const GraphicsDeviceService = struct {
     /// Textures shared by every renderer (sprites, meshes, materials).
     textures: textures.TextureStore,
 
+    /// Initializes a headless software `GraphicsDeviceService` with no native backend attached.
     pub fn init(allocator: std.mem.Allocator) GraphicsDeviceService {
         return .{
             .allocator = allocator,
@@ -97,6 +103,7 @@ pub const GraphicsDeviceService = struct {
         };
     }
 
+    /// Initializes a `GraphicsDeviceService` backed by a native `BackendVTable`, context pointer, and reported capabilities.
     pub fn initWithBackend(
         allocator: std.mem.Allocator,
         backend: *const BackendVTable,
@@ -115,6 +122,7 @@ pub const GraphicsDeviceService = struct {
         };
     }
 
+    /// Releases all registered frame renderers, shared textures, surface slots, and command buffers.
     pub fn deinit(self: *GraphicsDeviceService) void {
         // Renderers first: their bind groups reference texture views owned by the store.
         if (self.gpu_device) |device| self.renderers.releaseAll(device);
@@ -124,6 +132,7 @@ pub const GraphicsDeviceService = struct {
         self.last_frame_commands.deinit(self.allocator);
     }
 
+    /// Returns the reported `DeviceCapabilities` for this graphics service.
     pub fn capabilities(self: *const GraphicsDeviceService) DeviceCapabilities {
         return self.caps;
     }
@@ -140,6 +149,7 @@ pub const GraphicsDeviceService = struct {
         try self.renderers.register(self.allocator, renderer);
     }
 
+    /// Unregisters a previously registered frame renderer by `name`; returns `true` if one was removed.
     pub fn unregisterRenderer(self: *GraphicsDeviceService, name: []const u8) bool {
         return self.renderers.unregister(name);
     }
@@ -149,10 +159,12 @@ pub const GraphicsDeviceService = struct {
         return self.gpu_device orelse error.GpuUnavailable;
     }
 
+    /// Updates whether the graphics device is available; when `false`, frame and surface operations return `error.DeviceUnavailable`.
     pub fn setDeviceAvailable(self: *GraphicsDeviceService, available: bool) void {
         self.device_available = available;
     }
 
+    /// Creates or reuses a render surface slot bound to `window_handle` with initial pixel dimensions `width` by `height`; returns `error.DeviceUnavailable` if the device is lost.
     pub fn createSurface(self: *GraphicsDeviceService, window_handle: u64, width: u32, height: u32) !RenderTargetHandle {
         if (!self.device_available) return error.DeviceUnavailable;
         for (self.targets.items, 0..) |*slot, i| {
@@ -206,6 +218,7 @@ pub const GraphicsDeviceService = struct {
         return slot;
     }
 
+    /// Updates the pixel dimensions of an existing render surface and notifies the backend; returns `false` if `handle` is stale or invalid.
     pub fn resizeSurface(self: *GraphicsDeviceService, handle: RenderTargetHandle, width: u32, height: u32) bool {
         const slot = self.getSlotMut(handle) orelse return false;
         slot.width = width;
@@ -216,6 +229,7 @@ pub const GraphicsDeviceService = struct {
         return true;
     }
 
+    /// Destroys a render surface, bumps its slot generation, and notifies the backend; returns `false` if `handle` is stale or invalid.
     pub fn destroySurface(self: *GraphicsDeviceService, handle: RenderTargetHandle) bool {
         const slot = self.getSlotMut(handle) orelse return false;
         if (self.backend) |vt| {
@@ -226,6 +240,7 @@ pub const GraphicsDeviceService = struct {
         return true;
     }
 
+    /// Opens a new frame for `handle` and clears the previous frame's recorded draw commands; returns `error.DeviceUnavailable` or `error.InvalidSurfaceHandle`.
     pub fn beginFrame(self: *GraphicsDeviceService, handle: RenderTargetHandle) !void {
         if (!self.device_available) return error.DeviceUnavailable;
         const slot = self.getSlotMut(handle) orelse return error.InvalidSurfaceHandle;
@@ -234,6 +249,7 @@ pub const GraphicsDeviceService = struct {
         self.last_frame_commands.clearRetainingCapacity();
     }
 
+    /// Appends `cmds` to the current open frame for `handle`; returns `error.DeviceUnavailable`, `error.InvalidSurfaceHandle`, or `error.FrameNotStarted`.
     pub fn submitDrawCommands(self: *GraphicsDeviceService, handle: RenderTargetHandle, cmds: []const DrawCommand) !void {
         if (!self.device_available) return error.DeviceUnavailable;
         const slot = self.getSlotMut(handle) orelse return error.InvalidSurfaceHandle;
@@ -270,6 +286,7 @@ pub const GraphicsDeviceService = struct {
         return slot.skipped_frames;
     }
 
+    /// Returns the total number of `.presented` frames for `handle`, or `null` if the handle is invalid or destroyed.
     pub fn presentedFrames(self: *const GraphicsDeviceService, handle: RenderTargetHandle) ?u64 {
         if (handle.index >= self.targets.items.len) return null;
         const slot = &self.targets.items[handle.index];
@@ -277,6 +294,7 @@ pub const GraphicsDeviceService = struct {
         return slot.presented_frames;
     }
 
+    /// Returns the underlying window handle bound to `handle`, or `null` if the handle is invalid or destroyed.
     pub fn getTargetWindowHandle(self: *const GraphicsDeviceService, handle: RenderTargetHandle) ?u64 {
         if (handle.index >= self.targets.items.len) return null;
         const slot = &self.targets.items[handle.index];
@@ -324,6 +342,7 @@ fn stopModule(raw_app: *anyopaque) void {
     _ = app.resources.remove(GraphicsDeviceService);
 }
 
+/// Returns the `official.graphics` `engine.Module` descriptor providing `"engine.graphics.device/1"`.
 pub fn module() engine.Module {
     return .{
         .descriptor = .{
@@ -350,6 +369,7 @@ pub const CaptureImage = struct {
     /// `width * height * 4` floats, row-major, top row first. Owned by the image.
     rgba: []f32,
 
+    /// Frees the owned `rgba` pixel buffer using `allocator` and invalidates `self`.
     pub fn deinit(self: *CaptureImage, allocator: std.mem.Allocator) void {
         allocator.free(self.rgba);
         self.* = undefined;

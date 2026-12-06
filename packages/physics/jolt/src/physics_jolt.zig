@@ -172,6 +172,8 @@ const c = struct {
         shape_offset: [3]f32,
         create_inner_body: bool,
         entity_u64: u64,
+        layer_memberships: u32,
+        layer_filters: u32,
     };
 
     pub const JoltCharacterUpdateSettings = extern struct {
@@ -484,6 +486,8 @@ pub const CharacterDesc = struct {
     shape_offset: [3]f32 = .{ 0, 0, 0 },
     create_inner_body: bool = false,
     entity: engine.EntityHandle = engine.EntityHandle.invalid,
+    layer_memberships: u32 = 0xFFFF_FFFF,
+    layer_filters: u32 = 0xFFFF_FFFF,
 };
 
 /// Movement update parameters for `JoltCharacterController.update`.
@@ -706,6 +710,8 @@ fn createCharacterOnWorld(world: *c.JoltWorld, token: *physics.ValidityToken, de
         .shape_offset = desc.shape_offset,
         .create_inner_body = desc.create_inner_body,
         .entity_u64 = @bitCast(desc.entity),
+        .layer_memberships = desc.layer_memberships,
+        .layer_filters = desc.layer_filters,
     };
     const id = c.jolt_character_create(world, &cd);
     if (id == 0) return error.BackendFailed;

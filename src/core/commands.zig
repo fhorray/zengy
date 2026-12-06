@@ -46,6 +46,7 @@ pub const CommandBuffer = struct {
     commands: std.ArrayList(Command),
     pending_spawns: u32 = 0,
 
+    /// Initializes an empty `CommandBuffer` backed by `allocator` for commands and payload copies.
     pub fn init(allocator: std.mem.Allocator) CommandBuffer {
         return .{
             .allocator = allocator,
@@ -55,11 +56,13 @@ pub const CommandBuffer = struct {
         };
     }
 
+    /// Releases the command list and its internal payload arena.
     pub fn deinit(self: *CommandBuffer) void {
         self.commands.deinit(self.allocator);
         self.arena.deinit();
     }
 
+    /// Discards all queued commands and resets pending-spawn tracking while retaining capacity.
     pub fn clear(self: *CommandBuffer) void {
         self.commands.clearRetainingCapacity();
         _ = self.arena.reset(.retain_capacity);
@@ -85,10 +88,13 @@ pub const CommandBuffer = struct {
         return entity.generation == 0 and entity.index != 0 and entity.index != std.math.maxInt(u32);
     }
 
+    /// Queues despawning `entity` (including pending handles from `spawn()`) for the next `apply()`.
     pub fn despawn(self: *CommandBuffer, entity: EntityHandle) !void {
         try self.commands.append(self.allocator, .{ .despawn = entity });
     }
 
+    /// Queues setting component `T` (and any missing `T.required_components` defaults) on `entity`.
+    /// Rejects cycles (`error.RequiredComponentCycle`) and excessive depth (`error.RequiredComponentDepthExceeded`).
     pub fn set(self: *CommandBuffer, entity: EntityHandle, comptime T: type, value: T) !void {
         const checkpoint = self.commands.items.len;
         errdefer self.commands.items.len = checkpoint;
@@ -126,6 +132,7 @@ pub const CommandBuffer = struct {
         } });
     }
 
+    /// Queues removing component `T` from `entity` when `apply()` runs.
     pub fn remove(self: *CommandBuffer, entity: EntityHandle, comptime T: type) !void {
         try self.commands.append(self.allocator, .{
             .remove_raw = .{
@@ -135,6 +142,7 @@ pub const CommandBuffer = struct {
         });
     }
 
+    /// Copies `envelope`'s name and payload into the buffer's arena and queues an event post for `apply()`.
     pub fn emit(self: *CommandBuffer, envelope: EventEnvelope) !void {
         const scratch = self.arena.allocator();
         const name_copy = try scratch.dupe(u8, envelope.name);
@@ -185,6 +193,7 @@ pub const CommandBuffer = struct {
         return .{ .index = e.index + base, .generation = 0 };
     }
 
+    /// Returns the number of queued commands currently awaiting `apply()`.
     pub fn pendingCount(self: *const CommandBuffer) usize {
         return self.commands.items.len;
     }
@@ -196,6 +205,8 @@ pub const CommandBuffer = struct {
         return entity;
     }
 
+    /// Validates component layouts, reserves world/event storage up front, applies all queued mutations
+    /// and events deterministically, and clears the buffer on completion.
     pub fn apply(self: *CommandBuffer, world: *World, events: *EventBus) !void {
         if (self.commands.items.len == 0) return;
         try world.checkMutable();

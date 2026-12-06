@@ -2,9 +2,14 @@
 
 const engine = @import("engine");
 const scene = @import("scene");
+const assets_pkg = @import("assets");
 const LocalTransform3D = scene.incremental.LocalTransform3D;
+const GlobalTransform3D = scene.incremental.GlobalTransform3D;
 const player = @import("player.zig");
 const systems = @import("systems.zig");
+const assets = @import("assets.zig");
+const attachments = @import("attachments.zig");
+const ik = @import("ik.zig");
 
 /// Owner ID used when registering animation services, components, and systems.
 pub const MODULE_OWNER_ID: u64 = 2018;
@@ -25,16 +30,28 @@ fn buildModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
 
     _ = try app.registerComponent(scene.Name);
+    _ = try app.registerComponent(scene.Parent);
     _ = try app.registerComponent(LocalTransform3D);
+    _ = try app.registerComponent(GlobalTransform3D);
     _ = try app.registerComponent(player.AnimationPlayer);
     _ = try app.registerComponent(player.AnimationTarget);
     _ = try app.registerComponent(player.AnimationTransitions);
     _ = try app.registerComponent(player.AnimationMask);
     _ = try app.registerComponent(player.AnimationGraph);
+    _ = try app.registerComponent(assets.Animator);
+    _ = try app.registerComponent(attachments.BoneAttachment);
+    _ = try app.registerComponent(ik.IKRig);
+    _ = try app.registerComponent(ik.LookAtConstraintComponent);
+    _ = try app.registerComponent(ik.TwoBoneIKConstraint);
+    try app.world.enableChangeTracking(assets.Animator);
 
     try app.resources.insert(systems.AnimationService, systems.AnimationService.init(app.allocator));
     errdefer _ = app.resources.remove(systems.AnimationService);
     const svc = app.resources.get(systems.AnimationService).?;
+
+    if (app.resources.get(assets_pkg.AssetService)) |asset_svc| {
+        try systems.registerWithAssetService(assets_pkg, asset_svc, svc, MODULE_OWNER_ID);
+    }
 
     try app.services.register(.{
         .capability = "engine.animation",
@@ -79,10 +96,48 @@ fn buildModule(raw_app: *anyopaque) !void {
         .writes = engine.access.components(.{LocalTransform3D}),
         .run = systems.animationApplyFixedSystem,
     });
+    try app.addSystem(.{
+        .name = "animation.animator_advance",
+        .sets = &.{systems.SetAdvance.name},
+        .before_sets = &.{systems.SetApply.name},
+        .stage = .update,
+        .reads = engine.access.components(.{ player.AnimationTarget, LocalTransform3D }),
+        .writes = accessPair(.{assets.Animator}, .{systems.AnimationService}),
+        .run = systems.animatorAdvanceSystem,
+    });
+    try app.addSystem(.{
+        .name = "animation.animator_apply",
+        .sets = &.{systems.SetApply.name},
+        .stage = .update,
+        .after = &.{"animation.apply_frame"},
+        .reads = accessPair(.{ player.AnimationTarget, assets.Animator, scene.Parent }, .{systems.AnimationService}),
+        .writes = engine.access.components(.{ LocalTransform3D, GlobalTransform3D }),
+        .run = systems.animatorApplySystem,
+    });
+    try app.addSystem(.{
+        .name = "animation.apply_ik",
+        .stage = .update,
+        .after_sets = &.{systems.SetApply.name},
+        .before = &.{"animation.sync_attachments"},
+        .reads = accessPair(.{ ik.LookAtConstraintComponent, ik.TwoBoneIKConstraint, ik.IKRig, scene.Parent, assets.Animator, player.AnimationTarget }, .{systems.AnimationService}),
+        .writes = engine.access.components(.{ LocalTransform3D, GlobalTransform3D }),
+        .run = ik.applyIKSystem,
+    });
+    try app.addSystem(.{
+        .name = "animation.sync_attachments",
+        .stage = .update,
+        .after_sets = &.{systems.SetApply.name},
+        .reads = engine.access.components(.{ attachments.BoneAttachment, scene.Parent }),
+        .writes = engine.access.components(.{ LocalTransform3D, GlobalTransform3D }),
+        .run = attachments.syncBoneAttachmentsSystem,
+    });
 }
 
 fn stopModule(raw_app: *anyopaque) void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
+    if (app.resources.get(assets_pkg.AssetService)) |asset_svc| {
+        _ = asset_svc.unregisterLoadersByOwner(MODULE_OWNER_ID);
+    }
     _ = app.services.unregisterByOwner(MODULE_OWNER_ID);
     _ = app.resources.remove(systems.AnimationService);
 }

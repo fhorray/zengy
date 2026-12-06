@@ -273,6 +273,7 @@ pub const MaterialSpecializationKey = struct {
     motion_vectors: bool = false,
     pipeline: MaterialPipelineState,
 
+    /// Derives a pipeline specialization key from `mat_desc`, extra feature flags, vertex layout hash, and MSAA sample count.
     pub fn fromDescriptor(
         mat_desc: MaterialDescriptor,
         extra_features: []const []const u8,
@@ -312,6 +313,7 @@ pub const MaterialSpecializationKey = struct {
         };
     }
 
+    /// Computes a 64-bit Wyhash digest of all pipeline specialization fields.
     pub fn hash(self: MaterialSpecializationKey) u64 {
         var h = std.hash.Wyhash.init(0x50495045);
         h.update(std.mem.asBytes(&self.vertex_shader_id));

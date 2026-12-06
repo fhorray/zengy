@@ -20,6 +20,7 @@ pub const AudioSourceHandle = packed struct(u64) {
     index: u32,
     generation: u32,
 
+    /// Sentinel invalid handle representing no audio source.
     pub const invalid: AudioSourceHandle = .{ .index = 0, .generation = 0 };
 };
 
@@ -28,6 +29,7 @@ pub const AudioPlaybackHandle = packed struct(u64) {
     index: u32,
     generation: u32,
 
+    /// Sentinel invalid handle representing no active playback instance.
     pub const invalid: AudioPlaybackHandle = .{ .index = 0, .generation = 0 };
 };
 

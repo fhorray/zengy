@@ -59,6 +59,7 @@ pub const FailureReason = enum {
     backend_failure,
 };
 
+/// Record tracking why an entity or joint failed creation/sync in `epoch`.
 pub const FailedEntityRecord = struct {
     epoch: u32,
     reason: FailureReason,
@@ -153,10 +154,12 @@ pub const PhysicsService = struct {
     skipped_static_count: usize = 0,
     skipped_unchanged_dynamic: usize = 0,
 
+    /// Initializes a `PhysicsService` with default `PhysicsConfig` and no active backend.
     pub fn init(allocator: std.mem.Allocator) PhysicsService {
         return .{ .allocator = allocator };
     }
 
+    /// Initializes a `PhysicsService` with the supplied `config` and no active backend.
     pub fn initWithConfig(allocator: std.mem.Allocator, config: config_mod.PhysicsConfig) PhysicsService {
         return .{
             .allocator = allocator,
@@ -164,6 +167,7 @@ pub const PhysicsService = struct {
         };
     }
 
+    /// Initializes a `PhysicsService` and attaches a validated Zig backend under `DEFAULT_OWNER_ID`.
     pub fn initWithBackend(
         allocator: std.mem.Allocator,
         vtable: *const interface.PhysicsBackendVTable,
@@ -489,20 +493,24 @@ pub const PhysicsService = struct {
         try self.registerBackend(new_owner_id, vtable, backend_ctx);
     }
 
+    /// Returns `true` if either a Zig backend or a C-ABI plugin backend is attached.
     pub fn hasBackend(self: *const PhysicsService) bool {
         return self.backend != null or self.hasPluginBackend();
     }
 
+    /// Returns `true` if a C-ABI plugin backend is currently attached to `slot`.
     pub fn hasPluginBackend(self: *const PhysicsService) bool {
         return self.slot.vtable != null and self.slot.ctx != null;
     }
 
+    /// Returns the owner ID of the active backend, or `0` if no backend is attached.
     pub fn activeOwnerId(self: *const PhysicsService) u64 {
         if (self.hasPluginBackend()) return self.slot.owner_id;
         if (self.backend) |b| return b.owner_id;
         return 0;
     }
 
+    /// Returns the `BackendCapabilities` advertised by the active backend, or empty flags if detached.
     pub fn getCapabilities(self: *const PhysicsService) capabilities.BackendCapabilities {
         if (self.hasPluginBackend()) return cabi.hostCapabilities(&self.slot);
         if (self.backend) |b| return b.vtable.capabilities(b.context);
@@ -518,6 +526,7 @@ pub const PhysicsService = struct {
         try reqs.validate(self.getCapabilities());
     }
 
+    /// Returns `true` if the active backend implements `create_collider` for standalone child colliders.
     pub fn supportsSeparateColliders(self: *const PhysicsService) bool {
         if (self.hasPluginBackend()) {
             const vt = self.slot.vtable orelse return false;
@@ -694,14 +703,17 @@ pub const PhysicsService = struct {
         };
     }
 
+    /// Returns the native backend body ID associated with `entity`, if one exists.
     pub fn bodyIdFor(self: *const PhysicsService, entity: engine.EntityHandle) ?u64 {
         return self.entity_to_body.get(entity);
     }
 
+    /// Returns the native backend collider ID associated with `entity`, if one exists.
     pub fn colliderIdFor(self: *const PhysicsService, entity: engine.EntityHandle) ?u64 {
         return self.entity_to_collider.get(entity);
     }
 
+    /// Returns the native backend joint ID associated with `entity`, if one exists.
     pub fn jointIdFor(self: *const PhysicsService, entity: engine.EntityHandle) ?u64 {
         return self.entity_to_joint.get(entity);
     }
@@ -1211,6 +1223,7 @@ pub const PhysicsService = struct {
     // Body / Collider Updates & Dynamics
     // -----------------------------------------------------------------------------------------
 
+    /// Validates `update` and updates properties of native `body_id` on the active backend.
     pub fn updateBodyInternal(self: *PhysicsService, body_id: u64, update: interface.BodyUpdate) capabilities.PhysicsError!void {
         try validation.validateBodyUpdate(update);
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
@@ -1223,11 +1236,13 @@ pub const PhysicsService = struct {
         return error.MissingPhysicsBackend;
     }
 
+    /// Validates generational `handle` and updates the body via `updateBodyInternal`.
     pub fn updateBodyHandle(self: *PhysicsService, handle: components.PhysicsBodyHandle, update: interface.BodyUpdate) capabilities.PhysicsError!void {
         const id = try self.validateBodyHandle(handle);
         try self.updateBodyInternal(id, update);
     }
 
+    /// Validates `update`, updates native `collider_id`, and adjusts shape-asset ref counts if the shape changed.
     pub fn updateColliderInternal(self: *PhysicsService, collider_id: u64, update: interface.ColliderUpdate) capabilities.PhysicsError!void {
         try validation.validateColliderUpdate(update);
         if (update.shape) |s| try self.validateShapeIfAsset(s);
@@ -1270,11 +1285,13 @@ pub const PhysicsService = struct {
         }
     }
 
+    /// Validates generational `handle` and updates the collider via `updateColliderInternal`.
     pub fn updateColliderHandle(self: *PhysicsService, handle: components.PhysicsColliderHandle, update: interface.ColliderUpdate) capabilities.PhysicsError!void {
         const id = try self.validateColliderHandle(handle);
         try self.updateColliderInternal(id, update);
     }
 
+    /// Validates `pose` (finite position and unit quaternion) and sets the world-space pose of native `body_id`.
     pub fn setBodyPoseInternal(self: *PhysicsService, body_id: u64, pose: interface.BodyPose) capabilities.PhysicsError!void {
         try validation.validatePose(pose);
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
@@ -1289,6 +1306,7 @@ pub const PhysicsService = struct {
         return error.MissingPhysicsBackend;
     }
 
+    /// Validates `pose` and `dt`, then sets the kinematic target of `body_id` (falling back to `set_pose` if omitted).
     pub fn setKinematicTargetInternal(self: *PhysicsService, body_id: u64, pose: interface.BodyPose, dt: f32) capabilities.PhysicsError!void {
         try validation.validatePose(pose);
         try validation.validateDt(dt);
@@ -1308,22 +1326,26 @@ pub const PhysicsService = struct {
         return error.MissingPhysicsBackend;
     }
 
+    /// Validates generational `handle` and sets the body's world-space pose via `setBodyPoseInternal`.
     pub fn setPoseHandle(self: *PhysicsService, handle: components.PhysicsBodyHandle, pose: interface.BodyPose) capabilities.PhysicsError!void {
         const id = try self.validateBodyHandle(handle);
         try self.setBodyPoseInternal(id, pose);
     }
 
+    /// Queries the world-space `BodyPose` of native `body_id` from the active backend.
     pub fn getBodyPoseInternal(self: *const PhysicsService, body_id: u64) ?interface.BodyPose {
         if (self.hasPluginBackend()) return cabi.hostGetPose(&self.slot, body_id);
         if (self.backend) |b| return b.vtable.get_pose(b.context, body_id);
         return null;
     }
 
+    /// Validates generational `handle` and returns the body's world-space `BodyPose`.
     pub fn getPoseHandle(self: *const PhysicsService, handle: components.PhysicsBodyHandle) capabilities.PhysicsError!?interface.BodyPose {
         const id = try self.validateBodyHandle(handle);
         return self.getBodyPoseInternal(id);
     }
 
+    /// Validates `vel` and sets the linear and angular velocity of native `body_id`.
     pub fn setBodyVelocityInternal(self: *PhysicsService, body_id: u64, vel: components.Velocity) capabilities.PhysicsError!void {
         try validation.validateVelocity(vel);
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
@@ -1336,6 +1358,7 @@ pub const PhysicsService = struct {
         return error.MissingPhysicsBackend;
     }
 
+    /// Validates generational `handle` and sets the body's velocity via `setBodyVelocityInternal`.
     pub fn setVelocityHandle(self: *PhysicsService, handle: components.PhysicsBodyHandle, vel: components.Velocity) capabilities.PhysicsError!void {
         const id = try self.validateBodyHandle(handle);
         try self.setBodyVelocityInternal(id, vel);
@@ -1351,6 +1374,7 @@ pub const PhysicsService = struct {
         try world.set(entity, components.Velocity, vel);
     }
 
+    /// Queries the linear and angular `Velocity` of native `body_id` from the active backend.
     pub fn getBodyVelocityInternal(self: *const PhysicsService, body_id: u64) ?components.Velocity {
         if (self.hasPluginBackend()) return cabi.hostGetVelocity(&self.slot, body_id);
         if (self.backend) |b| {
@@ -1359,6 +1383,7 @@ pub const PhysicsService = struct {
         return null;
     }
 
+    /// Validates generational `handle` and returns the body's current `Velocity`.
     pub fn getVelocityHandle(self: *const PhysicsService, handle: components.PhysicsBodyHandle) capabilities.PhysicsError!?components.Velocity {
         const id = try self.validateBodyHandle(handle);
         return self.getBodyVelocityInternal(id);
@@ -1399,11 +1424,13 @@ pub const PhysicsService = struct {
         }
     }
 
+    /// Validates generational `handle` and queues a substep-invariant force/torque via `applyForceInternal`.
     pub fn applyForceHandle(self: *PhysicsService, handle: components.PhysicsBodyHandle, force: [3]f32, torque: [3]f32) capabilities.PhysicsError!void {
         const id = try self.validateBodyHandle(handle);
         try self.applyForceInternal(id, force, torque);
     }
 
+    /// Validates `impulse` and `angular_impulse` and applies an instantaneous impulse to live native `body_id`.
     pub fn applyImpulseInternal(self: *PhysicsService, body_id: u64, impulse: [3]f32, angular_impulse: [3]f32) capabilities.PhysicsError!void {
         try validation.validateVec3Pair(impulse, angular_impulse);
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
@@ -1417,6 +1444,7 @@ pub const PhysicsService = struct {
         return error.MissingPhysicsBackend;
     }
 
+    /// Validates generational `handle` and applies an instantaneous impulse via `applyImpulseInternal`.
     pub fn applyImpulseHandle(self: *PhysicsService, handle: components.PhysicsBodyHandle, impulse: [3]f32, angular_impulse: [3]f32) capabilities.PhysicsError!void {
         const id = try self.validateBodyHandle(handle);
         try self.applyImpulseInternal(id, impulse, angular_impulse);
@@ -1465,17 +1493,20 @@ pub const PhysicsService = struct {
         }) catch return error.BackendFailed;
     }
 
+    /// Validates generational `handle` and queues a substep-invariant world-space point force via `applyForceAtPointInternal`.
     pub fn applyForceAtPointHandle(self: *PhysicsService, handle: components.PhysicsBodyHandle, force: [3]f32, point: [3]f32) capabilities.PhysicsError!void {
         const id = try self.validateBodyHandle(handle);
         try self.applyForceAtPointInternal(id, force, point);
     }
 
+    /// Looks up `entity`'s body ID and queues a substep-invariant world-space point force for this tick.
     pub fn applyEntityForceAtPoint(self: *PhysicsService, entity: engine.EntityHandle, force: [3]f32, point: [3]f32) capabilities.PhysicsError!void {
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         const body_id = self.entity_to_body.get(entity) orelse return error.InvalidBodyHandle;
         try self.applyForceAtPointInternal(body_id, force, point);
     }
 
+    /// Validates `impulse` and world-space `point` and applies an instantaneous point impulse to live native `body_id`.
     pub fn applyImpulseAtPointInternal(self: *PhysicsService, body_id: u64, impulse: [3]f32, point: [3]f32) capabilities.PhysicsError!void {
         try validation.validateVec3Pair(impulse, point);
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
@@ -1489,11 +1520,13 @@ pub const PhysicsService = struct {
         return error.MissingPhysicsBackend;
     }
 
+    /// Validates generational `handle` and applies a world-space point impulse via `applyImpulseAtPointInternal`.
     pub fn applyImpulseAtPointHandle(self: *PhysicsService, handle: components.PhysicsBodyHandle, impulse: [3]f32, point: [3]f32) capabilities.PhysicsError!void {
         const id = try self.validateBodyHandle(handle);
         try self.applyImpulseAtPointInternal(id, impulse, point);
     }
 
+    /// Looks up `entity`'s body ID and applies an instantaneous world-space point impulse.
     pub fn applyEntityImpulseAtPoint(self: *PhysicsService, entity: engine.EntityHandle, impulse: [3]f32, point: [3]f32) capabilities.PhysicsError!void {
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         const body_id = self.entity_to_body.get(entity) orelse return error.InvalidBodyHandle;
@@ -1532,17 +1565,20 @@ pub const PhysicsService = struct {
         }
     }
 
+    /// Validates generational `handle` and queues a substep-invariant torque via `applyTorqueInternal`.
     pub fn applyTorqueHandle(self: *PhysicsService, handle: components.PhysicsBodyHandle, torque: [3]f32) capabilities.PhysicsError!void {
         const id = try self.validateBodyHandle(handle);
         try self.applyTorqueInternal(id, torque);
     }
 
+    /// Looks up `entity`'s body ID and queues a substep-invariant torque for the current tick.
     pub fn applyEntityTorque(self: *PhysicsService, entity: engine.EntityHandle, torque: [3]f32) capabilities.PhysicsError!void {
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         const body_id = self.entity_to_body.get(entity) orelse return error.InvalidBodyHandle;
         try self.applyTorqueInternal(body_id, torque);
     }
 
+    /// Validates `point` and queries the world-space velocity at `point` on live native `body_id`.
     pub fn getPointVelocityInternal(self: *const PhysicsService, body_id: u64, point: [3]f32) capabilities.PhysicsError!?[3]f32 {
         try validation.validateVec3(point);
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
@@ -1555,17 +1591,20 @@ pub const PhysicsService = struct {
         return error.MissingPhysicsBackend;
     }
 
+    /// Validates generational `handle` and queries world-space velocity at `point` via `getPointVelocityInternal`.
     pub fn getPointVelocityHandle(self: *const PhysicsService, handle: components.PhysicsBodyHandle, point: [3]f32) capabilities.PhysicsError!?[3]f32 {
         const id = try self.validateBodyHandle(handle);
         return self.getPointVelocityInternal(id, point);
     }
 
+    /// Looks up `entity`'s body ID and queries the world-space velocity at `point`.
     pub fn getPointVelocity(self: *const PhysicsService, entity: engine.EntityHandle, point: [3]f32) capabilities.PhysicsError!?[3]f32 {
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         const body_id = self.entity_to_body.get(entity) orelse return error.InvalidBodyHandle;
         return self.getPointVelocityInternal(body_id, point);
     }
 
+    /// Validates `mass_props` and updates mass, center of mass, and optional inertia diagonal on live native `body_id`.
     pub fn setMassPropertiesInternal(self: *PhysicsService, body_id: u64, mass_props: components.MassProperties) capabilities.PhysicsError!void {
         try validation.validateMassProperties(mass_props);
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
@@ -1579,17 +1618,20 @@ pub const PhysicsService = struct {
         return error.MissingPhysicsBackend;
     }
 
+    /// Validates generational `handle` and updates mass properties via `setMassPropertiesInternal`.
     pub fn setMassPropertiesHandle(self: *PhysicsService, handle: components.PhysicsBodyHandle, mass_props: components.MassProperties) capabilities.PhysicsError!void {
         const id = try self.validateBodyHandle(handle);
         try self.setMassPropertiesInternal(id, mass_props);
     }
 
+    /// Looks up `entity`'s body ID and updates its mass properties.
     pub fn setMassProperties(self: *PhysicsService, entity: engine.EntityHandle, mass_props: components.MassProperties) capabilities.PhysicsError!void {
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         const body_id = self.entity_to_body.get(entity) orelse return error.InvalidBodyHandle;
         try self.setMassPropertiesInternal(body_id, mass_props);
     }
 
+    /// Puts live native `body_id` to sleep on the active backend.
     pub fn sleepInternal(self: *PhysicsService, body_id: u64) capabilities.PhysicsError!void {
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         if (!self.live_bodies.contains(body_id)) return error.InvalidBodyHandle;
@@ -1602,17 +1644,20 @@ pub const PhysicsService = struct {
         return error.MissingPhysicsBackend;
     }
 
+    /// Validates generational `handle` and puts the body to sleep via `sleepInternal`.
     pub fn sleepHandle(self: *PhysicsService, handle: components.PhysicsBodyHandle) capabilities.PhysicsError!void {
         const id = try self.validateBodyHandle(handle);
         try self.sleepInternal(id);
     }
 
+    /// Looks up `entity`'s body ID and puts it to sleep.
     pub fn sleepEntity(self: *PhysicsService, entity: engine.EntityHandle) capabilities.PhysicsError!void {
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         const body_id = self.entity_to_body.get(entity) orelse return error.InvalidBodyHandle;
         try self.sleepInternal(body_id);
     }
 
+    /// Wakes up live native `body_id` on the active backend.
     pub fn wakeUpInternal(self: *PhysicsService, body_id: u64) capabilities.PhysicsError!void {
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         if (!self.live_bodies.contains(body_id)) return error.InvalidBodyHandle;
@@ -1625,17 +1670,20 @@ pub const PhysicsService = struct {
         return error.MissingPhysicsBackend;
     }
 
+    /// Validates generational `handle` and wakes the body up via `wakeUpInternal`.
     pub fn wakeUpHandle(self: *PhysicsService, handle: components.PhysicsBodyHandle) capabilities.PhysicsError!void {
         const id = try self.validateBodyHandle(handle);
         try self.wakeUpInternal(id);
     }
 
+    /// Looks up `entity`'s body ID and wakes it up.
     pub fn wakeUpEntity(self: *PhysicsService, entity: engine.EntityHandle) capabilities.PhysicsError!void {
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         const body_id = self.entity_to_body.get(entity) orelse return error.InvalidBodyHandle;
         try self.wakeUpInternal(body_id);
     }
 
+    /// Queries whether live native `body_id` is currently sleeping.
     pub fn isSleepingInternal(self: *const PhysicsService, body_id: u64) capabilities.PhysicsError!?bool {
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         if (!self.live_bodies.contains(body_id)) return error.InvalidBodyHandle;
@@ -1647,17 +1695,20 @@ pub const PhysicsService = struct {
         return error.MissingPhysicsBackend;
     }
 
+    /// Validates generational `handle` and returns whether the body is sleeping via `isSleepingInternal`.
     pub fn isSleepingHandle(self: *const PhysicsService, handle: components.PhysicsBodyHandle) capabilities.PhysicsError!?bool {
         const id = try self.validateBodyHandle(handle);
         return self.isSleepingInternal(id);
     }
 
+    /// Looks up `entity`'s body ID and returns whether it is currently sleeping.
     pub fn isEntitySleeping(self: *const PhysicsService, entity: engine.EntityHandle) capabilities.PhysicsError!?bool {
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         const body_id = self.entity_to_body.get(entity) orelse return error.InvalidBodyHandle;
         return self.isSleepingInternal(body_id);
     }
 
+    /// Queries the world-space `Aabb` of live native `body_id`.
     pub fn getBodyBoundsInternal(self: *const PhysicsService, body_id: u64) capabilities.PhysicsError!?interface.Aabb {
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         if (!self.live_bodies.contains(body_id)) return error.InvalidBodyHandle;
@@ -1669,17 +1720,20 @@ pub const PhysicsService = struct {
         return error.MissingPhysicsBackend;
     }
 
+    /// Validates generational `handle` and returns the body's world-space `Aabb` via `getBodyBoundsInternal`.
     pub fn getBodyBoundsHandle(self: *const PhysicsService, handle: components.PhysicsBodyHandle) capabilities.PhysicsError!?interface.Aabb {
         const id = try self.validateBodyHandle(handle);
         return self.getBodyBoundsInternal(id);
     }
 
+    /// Looks up `entity`'s body ID and returns its world-space `Aabb`.
     pub fn getBodyBounds(self: *const PhysicsService, entity: engine.EntityHandle) capabilities.PhysicsError!?interface.Aabb {
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         const body_id = self.entity_to_body.get(entity) orelse return error.InvalidBodyHandle;
         return self.getBodyBoundsInternal(body_id);
     }
 
+    /// Enables or disables simulation participation for live native `body_id`.
     pub fn setBodyEnabledInternal(self: *PhysicsService, body_id: u64, enabled: bool) capabilities.PhysicsError!void {
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         if (!self.live_bodies.contains(body_id)) return error.InvalidBodyHandle;
@@ -1692,17 +1746,20 @@ pub const PhysicsService = struct {
         return error.MissingPhysicsBackend;
     }
 
+    /// Validates generational `handle` and sets the body's enabled state via `setBodyEnabledInternal`.
     pub fn setBodyEnabledHandle(self: *PhysicsService, handle: components.PhysicsBodyHandle, enabled: bool) capabilities.PhysicsError!void {
         const id = try self.validateBodyHandle(handle);
         try self.setBodyEnabledInternal(id, enabled);
     }
 
+    /// Looks up `entity`'s body ID and enables or disables it in the simulation.
     pub fn setBodyEnabled(self: *PhysicsService, entity: engine.EntityHandle, enabled: bool) capabilities.PhysicsError!void {
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         const body_id = self.entity_to_body.get(entity) orelse return error.InvalidBodyHandle;
         try self.setBodyEnabledInternal(body_id, enabled);
     }
 
+    /// Queries the combined `BodyState` (pose, velocity, sleep/enabled flags) of live native `body_id`.
     pub fn getBodyStateInternal(self: *const PhysicsService, body_id: u64) capabilities.PhysicsError!?interface.BodyState {
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         if (!self.live_bodies.contains(body_id)) return error.InvalidBodyHandle;
@@ -1714,11 +1771,13 @@ pub const PhysicsService = struct {
         return error.MissingPhysicsBackend;
     }
 
+    /// Validates generational `handle` and returns the body's `BodyState` via `getBodyStateInternal`.
     pub fn getBodyStateHandle(self: *const PhysicsService, handle: components.PhysicsBodyHandle) capabilities.PhysicsError!?interface.BodyState {
         const id = try self.validateBodyHandle(handle);
         return self.getBodyStateInternal(id);
     }
 
+    /// Looks up `entity`'s body ID and returns its combined `BodyState`.
     pub fn getBodyState(self: *const PhysicsService, entity: engine.EntityHandle) capabilities.PhysicsError!?interface.BodyState {
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
         const body_id = self.entity_to_body.get(entity) orelse return error.InvalidBodyHandle;
@@ -1814,6 +1873,7 @@ pub const PhysicsService = struct {
         return out;
     }
 
+    /// Validates `desc`, normalizes direction, and returns the closest raycast hit (or `null` on miss).
     pub fn raycast(self: *const PhysicsService, desc: queries.RaycastDesc) capabilities.PhysicsError!?queries.RaycastHit {
         try validation.validateRaycastDesc(desc);
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
@@ -1829,6 +1889,7 @@ pub const PhysicsService = struct {
         return error.MissingPhysicsBackend;
     }
 
+    /// Validates `desc`, normalizes direction, and collects all raycast hits into `out_hits`.
     pub fn raycastAll(
         self: *const PhysicsService,
         desc: queries.RaycastDesc,
@@ -1848,6 +1909,7 @@ pub const PhysicsService = struct {
         return error.UnsupportedPhysicsCapability;
     }
 
+    /// Validates `desc` (including any shape asset handle), normalizes direction, and returns the closest shape-cast hit.
     pub fn shapeCast(self: *const PhysicsService, desc: queries.ShapeCastDesc) capabilities.PhysicsError!?queries.ShapeCastHit {
         try validation.validateShapeCastDesc(desc);
         if (!self.hasBackend()) return error.MissingPhysicsBackend;
@@ -1864,6 +1926,7 @@ pub const PhysicsService = struct {
         return error.MissingPhysicsBackend;
     }
 
+    /// Validates `desc` (including any shape asset handle), normalizes direction, and collects all shape-cast hits into `out_hits`.
     pub fn shapeCastAll(
         self: *const PhysicsService,
         desc: queries.ShapeCastDesc,
@@ -1884,6 +1947,7 @@ pub const PhysicsService = struct {
         return error.UnsupportedPhysicsCapability;
     }
 
+    /// Validates sphere parameters and collects overlapping hits into `out_hits`.
     pub fn overlapSphere(
         self: *const PhysicsService,
         center: [3]f32,
@@ -1904,6 +1968,7 @@ pub const PhysicsService = struct {
         return error.UnsupportedPhysicsCapability;
     }
 
+    /// Validates oriented box parameters and collects overlapping hits into `out_hits`.
     pub fn overlapBox(
         self: *const PhysicsService,
         center: [3]f32,
@@ -1925,6 +1990,7 @@ pub const PhysicsService = struct {
         return error.UnsupportedPhysicsCapability;
     }
 
+    /// Validates oriented capsule parameters and collects overlapping hits into `out_hits`.
     pub fn overlapCapsule(
         self: *const PhysicsService,
         center: [3]f32,
@@ -1947,6 +2013,7 @@ pub const PhysicsService = struct {
         return error.UnsupportedPhysicsCapability;
     }
 
+    /// Validates `desc` (including any shape asset handle) and collects overlapping hits into `out_hits`.
     pub fn overlapShape(
         self: *const PhysicsService,
         desc: queries.OverlapShapeDesc,
@@ -1966,6 +2033,7 @@ pub const PhysicsService = struct {
         return error.UnsupportedPhysicsCapability;
     }
 
+    /// Validates `point` and `max_distance` and returns the closest collider surface point within `max_distance`.
     pub fn closestPoint(
         self: *const PhysicsService,
         point: [3]f32,
@@ -1985,6 +2053,7 @@ pub const PhysicsService = struct {
         return error.MissingPhysicsBackend;
     }
 
+    /// Validates `shape` and `transform` and returns `true` if the posed shape intersects any matching collider.
     pub fn intersects(
         self: *const PhysicsService,
         shape: components.ColliderShape,
@@ -2021,6 +2090,7 @@ pub const PhysicsService = struct {
     // Events & Contact Hooks
     // -----------------------------------------------------------------------------------------
 
+    /// Drains pending `CollisionEvent` records from the active backend into `out_events`, returning the number written.
     pub fn drainEvents(self: *const PhysicsService, out_events: []events.CollisionEvent) usize {
         if (!self.hasBackend() or out_events.len == 0) return 0;
         const caps = self.getCapabilities();
@@ -2096,6 +2166,7 @@ pub const PhysicsService = struct {
         _ = self.unregisterContactHooksByOwner(owner_id);
     }
 
+    /// Unregisters a contact hook after verifying `handle.owner_id`, and syncs backend hooks.
     pub fn unregisterContactHook(self: *PhysicsService, handle: interface.ContactHookHandle) capabilities.PhysicsError!void {
         for (self.contact_hooks.items, 0..) |entry, idx| {
             if (entry.id == handle.id) {
@@ -2108,6 +2179,7 @@ pub const PhysicsService = struct {
         return error.HookNotFound;
     }
 
+    /// Removes all contact hooks owned by `owner_id`, syncs backend hooks if any were removed, and returns the count removed.
     pub fn unregisterContactHooksByOwner(self: *PhysicsService, owner_id: u64) usize {
         var removed: usize = 0;
         var i: usize = 0;

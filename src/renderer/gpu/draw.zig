@@ -131,6 +131,18 @@ pub const DrawCommand = union(enum) {
         kind: IconKind,
         color: Color,
     },
+    image: struct {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        texture_id: u64,
+        u0: f32 = 0.0,
+        v0: f32 = 0.0,
+        u1: f32 = 1.0,
+        v1: f32 = 1.0,
+        tint: Color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
+    },
     text: struct {
         x: f32,
         y: f32,

@@ -15,7 +15,10 @@ pub fn build(b: *std.Build) void {
 
     const zengy = b.dependency("zengy", .{ .target = target, .optimize = optimize });
     const engine_mod = zengy.module("engine");
+    const zengy_mod = zengy.module("zengy");
     const physics_mod = zengy.module("physics");
+    const animation_mod = zengy.module("animation");
+    const character_mod = zengy.module("character");
 
     const jolt_dep = b.dependency("jolt", .{});
 
@@ -224,11 +227,32 @@ pub fn build(b: *std.Build) void {
             .link_libcpp = true,
             .imports = &.{
                 .{ .name = "engine", .module = engine_mod },
+                .{ .name = "zengy", .module = zengy_mod },
                 .{ .name = "physics", .module = physics_mod },
                 .{ .name = "physics_jolt", .module = physics_jolt_mod },
+                .{ .name = "character", .module = character_mod },
+                .{ .name = "animation", .module = animation_mod },
                 .{ .name = "build_options", .module = test_options.createModule() },
             },
         }),
     });
     test_step.dependOn(&b.addRunArtifact(jolt_tests).step);
+
+    const character_jolt_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/character_jolt_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .link_libcpp = true,
+            .imports = &.{
+                .{ .name = "engine", .module = engine_mod },
+                .{ .name = "zengy", .module = zengy_mod },
+                .{ .name = "physics", .module = physics_mod },
+                .{ .name = "physics_jolt", .module = physics_jolt_mod },
+                .{ .name = "character", .module = character_mod },
+            },
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(character_jolt_tests).step);
 }

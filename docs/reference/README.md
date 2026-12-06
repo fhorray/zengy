@@ -1,6 +1,18 @@
 # API reference
 
-Curated reference to public SDK entrypoints and key operations. This is not an automatically generated exhaustive signature listing; the pinned source links are authoritative for overloads, full structs and error sets. SDK examples assume an initialized application unless stated otherwise.
+Curated reference to public SDK entrypoints and key operations. For exhaustive signatures and type definitions matching your exact checkout, generate the native Zig Autodoc and machine-readable AI index directly from the build system:
+
+```sh
+# Native HTML Autodoc (serve via HTTP for local preview)
+zig build docs -Dzengy-profile=headless
+zig build docs -Dzengy-profile=desktop
+
+# Deterministic AI JSON + Domain Markdown + Validation
+zig build api-export
+zig build docs-check -Dzengy-profile=headless
+```
+
+Outputs are written to `zig-out/docs/api/{headless,desktop}/index.html`, `zig-out/docs/api/packages/character/index.html`, `zig-out/docs/api-index.json`, `zig-out/docs/llms.txt`, and `zig-out/docs/ai/*.md`. SDK examples assume an initialized application unless stated otherwise.
 
 ## Contents
 
