@@ -5,7 +5,8 @@
 //! - Full GLB 2.0 + glTF 2.0 scene importer (`loadGltfSceneFromMemory` -> `GltfScene`)
 //!   supporting multi-buffer (GLB BIN, base64 data URIs, external buffers), multi-mesh,
 //!   multi-primitive (with morph target count, `JOINTS_0`, `WEIGHTS_0`), PBR materials,
-//!   textures/images, node hierarchy, scenes, skins (`inverseBindMatrices`), and animations.
+//!   textures/images, node hierarchy and extras metadata, scenes, skins
+//!   (`inverseBindMatrices`), and animations.
 
 const std = @import("std");
 const pbr = @import("pbr.zig");
@@ -163,10 +164,15 @@ pub const GltfNode = struct {
     rotation: [4]f32 = .{ 0.0, 0.0, 0.0, 1.0 },
     scale: [3]f32 = .{ 1.0, 1.0, 1.0 },
     matrix: ?[16]f32 = null,
+    /// Compact JSON serialization of the source node's glTF `extras`, if present.
+    /// The node owns this string. The importer preserves application-defined data but does not
+    /// interpret its schema or convert it into engine components.
+    extras_json: ?[]u8 = null,
 
     pub fn deinit(self: *GltfNode, allocator: std.mem.Allocator) void {
         if (self.name) |n| allocator.free(n);
         if (self.children.len > 0) allocator.free(self.children);
+        if (self.extras_json) |extras| allocator.free(extras);
     }
 };
 
@@ -966,6 +972,10 @@ fn loadGltfSceneInternal(
                 .name = try optName(allocator, n_obj),
                 .mesh = if (n_obj.get("mesh")) |m| try jsonUsize(m) else null,
                 .skin = if (n_obj.get("skin")) |s| try jsonUsize(s) else null,
+                .extras_json = if (n_obj.get("extras")) |extras|
+                    try std.json.Stringify.valueAlloc(allocator, extras, .{})
+                else
+                    null,
             };
             errdefer node.deinit(allocator);
             if (n_obj.get("children")) |ch_val| {

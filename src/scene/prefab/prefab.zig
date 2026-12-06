@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const engine = @import("engine");
+const assets = @import("assets");
 
 pub const MODULE_OWNER_ID: u64 = 2030;
 
@@ -25,7 +26,14 @@ pub const cooked = @import("cooked.zig");
 pub const streaming = @import("streaming.zig");
 
 /// Errors returned by `Prefab` construction.
-pub const PrefabError = error{ DuplicateLocalId, UnknownParent, UnknownEntity, ParentCycle };
+pub const PrefabError = error{
+    DuplicateLocalId,
+    UnknownParent,
+    UnknownEntity,
+    ParentCycle,
+    InvalidAssetDependencyUri,
+    DuplicateAssetDependency,
+};
 
 /// Overrides one field of one component on one prefab entity at instantiation time.
 pub const Override = struct {
@@ -44,6 +52,12 @@ pub const Resolver = struct {
     lookup: *const fn (ctx: ?*anyopaque, name: []const u8) ?*const Prefab,
 };
 
+/// Checks whether an authored asset URI is available before a prefab is instantiated.
+pub const AssetDependencyResolver = struct {
+    context: ?*anyopaque = null,
+    contains: *const fn (context: ?*anyopaque, uri: []const u8) bool,
+};
+
 /// Maximum depth of nested prefabs; deeper (or cyclic) nesting is an error.
 pub const max_nesting_depth: usize = 16;
 
@@ -55,12 +69,15 @@ pub const InstantiateOptions = struct {
     root_parent: ?engine.EntityHandle = null,
     link: ?LinkFn = null,
     link_ctx: ?*anyopaque = null,
+    /// Required when any prefab in the nested tree declares asset dependencies.
+    asset_resolver: ?AssetDependencyResolver = null,
 };
 
 /// Reusable entity-tree template. Owns all of its strings and blobs.
 pub const Prefab = struct {
     arena: std.heap.ArenaAllocator,
     entities: std.ArrayList(Entity) = .empty,
+    asset_dependencies: std.ArrayList([]const u8) = .empty,
 
     pub const Entity = struct {
         local_id: []const u8,
@@ -84,6 +101,8 @@ pub const Prefab = struct {
         added: [][]u8,
         removed: [][]u8,
         changed: [][]u8,
+        /// True when the target prefab's declared asset URI set differs from the base.
+        asset_dependencies_changed: bool = false,
 
         pub fn deinit(self: *Diff) void {
             for (self.added) |id| self.allocator.free(id);
@@ -100,6 +119,7 @@ pub const Prefab = struct {
         var copy = Prefab.init(allocator);
         errdefer copy.deinit();
         const a = copy.arena.allocator();
+        for (self.asset_dependencies.items) |uri| try copy.addAssetDependency(uri);
         for (self.entities.items) |entity| {
             // Register every ID before wiring parents so valid hierarchies do not depend on
             // storage order (for example, after a merge reparents an earlier row under a later one).
@@ -160,7 +180,13 @@ pub const Prefab = struct {
             allocator.free(removed_slice);
         }
         const changed_slice = try changed.toOwnedSlice(allocator);
-        return .{ .allocator = allocator, .added = added_slice, .removed = removed_slice, .changed = changed_slice };
+        return .{
+            .allocator = allocator,
+            .added = added_slice,
+            .removed = removed_slice,
+            .changed = changed_slice,
+            .asset_dependencies_changed = !dependenciesEqual(base, target),
+        };
     }
 
     /// Three-way entity merge. Remote edits apply only where local still matches base; local wins
@@ -188,8 +214,34 @@ pub const Prefab = struct {
                 if (entityEqual(base_entity, merged.entities.items[li])) try merged.removeEntity(li);
             }
         }
+        for (remote.asset_dependencies.items) |uri| {
+            if (!containsDependency(base, uri) and !containsDependency(&merged, uri)) try merged.addAssetDependency(uri);
+        }
+        for (base.asset_dependencies.items) |uri| {
+            if (!containsDependency(remote, uri) and containsDependency(&merged, uri)) removeDependency(&merged, uri);
+        }
         try merged.validateHierarchy();
         return merged;
+    }
+
+    fn containsDependency(self: *const Prefab, uri: []const u8) bool {
+        for (self.asset_dependencies.items) |existing| if (std.mem.eql(u8, existing, uri)) return true;
+        return false;
+    }
+
+    fn dependenciesEqual(a: *const Prefab, b: *const Prefab) bool {
+        if (a.asset_dependencies.items.len != b.asset_dependencies.items.len) return false;
+        for (a.asset_dependencies.items) |uri| if (!containsDependency(b, uri)) return false;
+        return true;
+    }
+
+    fn removeDependency(self: *Prefab, uri: []const u8) void {
+        for (self.asset_dependencies.items, 0..) |existing, index| {
+            if (std.mem.eql(u8, existing, uri)) {
+                _ = self.asset_dependencies.orderedRemove(index);
+                return;
+            }
+        }
     }
 
     fn appendOwnedId(allocator: std.mem.Allocator, list: *std.ArrayList([]u8), id: []const u8) !void {
@@ -289,6 +341,24 @@ pub const Prefab = struct {
             if (std.mem.eql(u8, e.local_id, local_id)) return i;
         }
         return null;
+    }
+
+    /// Declares a URI dependency required by this prefab. URIs are validated and deduplicated.
+    pub fn addAssetDependency(self: *Prefab, uri: []const u8) !void {
+        _ = assets.AssetUri.parse(uri) catch return error.InvalidAssetDependencyUri;
+        if (self.containsDependency(uri)) return error.DuplicateAssetDependency;
+        const owned = try self.arena.allocator().dupe(u8, uri);
+        try self.asset_dependencies.append(self.arena.allocator(), owned);
+    }
+
+    /// Validates every declared asset dependency URI and rejects duplicates.
+    pub fn validateAssetDependencies(self: *const Prefab) !void {
+        for (self.asset_dependencies.items, 0..) |uri, index| {
+            _ = assets.AssetUri.parse(uri) catch return error.InvalidAssetDependencyUri;
+            for (self.asset_dependencies.items[0..index]) |previous| {
+                if (std.mem.eql(u8, previous, uri)) return error.DuplicateAssetDependency;
+            }
+        }
     }
 
     /// Adds an entity. `parent` must name an entity that was added earlier, which makes the
@@ -482,11 +552,17 @@ fn prepareInto(
     prefab: *const Prefab,
     overrides: []const Override,
     resolver: ?Resolver,
+    asset_resolver: ?AssetDependencyResolver,
     list: *std.ArrayList(PreparedEntity),
     base_parent: ?u32,
     stack: *[max_nesting_depth][]const u8,
     depth: usize,
 ) !void {
+    try prefab.validateAssetDependencies();
+    for (prefab.asset_dependencies.items) |uri| {
+        const dependency_resolver = asset_resolver orelse return error.MissingAssetResolver;
+        if (!dependency_resolver.contains(dependency_resolver.context, uri)) return error.MissingAssetDependency;
+    }
     for (overrides) |ov| {
         if (prefab.indexOf(ov.local_id) == null) return error.UnknownOverrideTarget;
     }
@@ -520,13 +596,15 @@ fn prepareInto(
         }
         const sub = res.lookup(res.ctx, n.prefab_name) orelse return error.UnknownPrefab;
         stack[depth] = n.prefab_name;
-        try prepareInto(a, types, sub, n.overrides, resolver, list, @intCast(base + ei), stack, depth + 1);
+        try prepareInto(a, types, sub, n.overrides, resolver, asset_resolver, list, @intCast(base + ei), stack, depth + 1);
     }
 }
 
 /// Builds the instance plan for `prefab` (decode, migrate, override, expand nested prefabs).
-/// Does not touch any `World`. Errors: `UnknownOverrideTarget`, `UnknownSchema`, `MissingMigration`,
-/// `FieldNotFound`, `UnknownPrefab`, `NestedPrefabCycle`, `NestingTooDeep`, `OutOfMemory`.
+/// Does not touch any `World`. Declared asset dependencies require `asset_resolver` and must all
+/// resolve before a plan is returned. Errors include `UnknownOverrideTarget`, `UnknownSchema`,
+/// `MissingMigration`, `FieldNotFound`, `UnknownPrefab`, `MissingAssetDependency`,
+/// `NestedPrefabCycle`, `NestingTooDeep`, and `OutOfMemory`.
 pub fn prepare(
     allocator: std.mem.Allocator,
     types: *const engine.TypeRegistry,
@@ -539,7 +617,7 @@ pub fn prepare(
     var list: std.ArrayList(PreparedEntity) = .empty;
     var stack: [max_nesting_depth][]const u8 = undefined;
     stack[0] = "";
-    try prepareInto(a, types, prefab, opts.overrides, opts.resolver, &list, null, &stack, 0);
+    try prepareInto(a, types, prefab, opts.overrides, opts.resolver, opts.asset_resolver, &list, null, &stack, 0);
     return .{ .arena = arena, .entities = list.items, .top_level = prefab.entities.items.len };
 }
 

@@ -166,6 +166,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .optimize = optimize,
     });
     scene_mod.addImport("engine", engine_mod);
+    scene_mod.addImport("assets", assets_mod);
 
     const prefab_mod = b.createModule(.{
         .root_source_file = b.path("src/scene/prefab/prefab.zig"),
@@ -173,6 +174,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .optimize = optimize,
     });
     prefab_mod.addImport("engine", engine_mod);
+    prefab_mod.addImport("assets", assets_mod);
 
     const physics_mod = b.addModule("physics", .{
         .root_source_file = b.path("src/physics/physics.zig"),

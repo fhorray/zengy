@@ -8,6 +8,8 @@ const testing = std.testing;
 const engine = @import("engine");
 const scene = @import("scene");
 
+const authoring = scene.authoring;
+
 test "Transform2D parent-child propagation and SceneSnapshot restore" {
     var app = engine.App.init(testing.allocator, .{ .max_frames = 1 });
     defer app.deinit();
@@ -52,6 +54,254 @@ test "Transform2D parent-child propagation and SceneSnapshot restore" {
     }
     rq.deinit();
     try testing.expect(found_parent_link);
+}
+
+test "glTF scene metadata preserves stable IDs and rejects unsupported authoring schemas" {
+    const extras =
+        \\{"zengy":{"schema":"zengy.scene/1","stable_id":"village.front_door","role":"door-anchor","asset_uri":"project://village/doors.glb#Door"},"game":{"destination":"village.interior"}}
+    ;
+    var metadata = try authoring.parseNodeMetadata(testing.allocator, extras);
+    defer metadata.deinit();
+    try testing.expectEqualStrings("village.front_door", metadata.stable_id.?);
+    try testing.expectEqualStrings("door-anchor", metadata.role.?);
+    try testing.expectEqualStrings("project://village/doors.glb#Door", metadata.asset_uri.?);
+
+    try testing.expectError(error.InvalidSceneMetadata, authoring.parseNodeMetadata(testing.allocator,
+        \\{"zengy":{"schema":"zengy.scene/1"}}
+    ));
+    try testing.expectError(error.UnsupportedSceneMetadataSchema, authoring.parseNodeMetadata(testing.allocator,
+        \\{"zengy":{"schema":"zengy.scene/2","stable_id":"village.front_door"}}
+    ));
+}
+
+test "stable metadata validation reports missing and duplicate IDs with source indices" {
+    const nodes = [_]authoring.MetadataNode{
+        .{ .node_index = 3, .stable_id = "house.root", .requires_stable_id = true },
+        .{ .node_index = 8, .stable_id = "house.root" },
+        .{ .node_index = 11, .stable_id = null, .requires_stable_id = true },
+    };
+    var report = try authoring.validateMetadataNodes(testing.allocator, &nodes, false);
+    defer report.deinit();
+    try testing.expect(!report.isValid());
+    try testing.expectEqual(@as(usize, 2), report.diagnostics.items.len);
+    try testing.expectEqual(authoring.MetadataDiagnostic.Code.duplicate_stable_id, report.diagnostics.items[0].code);
+    try testing.expectEqual(@as(?usize, 3), report.diagnostics.items[0].first_node_index);
+    try testing.expectEqual(authoring.MetadataDiagnostic.Code.missing_stable_id, report.diagnostics.items[1].code);
+}
+
+test "editable scene document validates references, serializes, and round-trips placement transforms" {
+    var placements = [_]authoring.ScenePlacement{
+        .{
+            .id = "village.house.blacksmith",
+            .source_node_id = "village.blacksmith.root",
+            .prefab_uri = "project://prefabs/house.prefab.json",
+            .transform = .{ .translation = .{ 2, 0, -4 }, .rotation_euler_radians = .{ 0, 1.25, 0 }, .scale = .{ 1, 1, 1 } },
+        },
+        .{
+            .id = "village.house.blacksmith.door",
+            .parent_id = "village.house.blacksmith",
+            .source_node_id = "village.blacksmith.front_door",
+            .asset_uri = "project://village/blacksmith.glb#Scene0",
+        },
+    };
+    const dependencies = [_][]const u8{
+        "project://materials/village.mat",
+        "project://collision/village.phys",
+    };
+    const document = authoring.SceneDocument{
+        .source_uri = "project://village/blacksmith.glb#Scene0",
+        .asset_dependencies = &dependencies,
+        .placements = &placements,
+    };
+    const encoded = try authoring.encodeSceneDocument(testing.allocator, &document);
+    defer testing.allocator.free(encoded);
+    var parsed = try authoring.parseSceneDocument(testing.allocator, encoded);
+    defer parsed.deinit();
+    try testing.expectEqual(@as(usize, 2), parsed.value.placements.len);
+    try testing.expectEqualStrings("village.blacksmith.front_door", parsed.value.placements[1].source_node_id.?);
+    try testing.expectApproxEqAbs(@as(f32, 1.25), parsed.value.placements[0].transform.rotation_euler_radians[1], 1e-6);
+
+    placements[0].parent_id = "village.house.blacksmith.door";
+    placements[1].parent_id = "village.house.blacksmith";
+    try testing.expectError(error.ParentCycle, authoring.validateSceneDocument(testing.allocator, &document));
+}
+
+test "scene document asset resolver reports missing prefab and collision dependencies" {
+    const ResolverState = struct {
+        uris: []const []const u8,
+
+        fn contains(context: ?*anyopaque, uri: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            for (self.uris) |candidate| if (std.mem.eql(u8, candidate, uri)) return true;
+            return false;
+        }
+    };
+    var placements = [_]authoring.ScenePlacement{
+        .{ .id = "house", .prefab_uri = "project://prefabs/house.prefab.json" },
+    };
+    const dependencies = [_][]const u8{"project://collision/house.phys"};
+    const document = authoring.SceneDocument{
+        .source_uri = "project://scenes/village.glb",
+        .asset_dependencies = &dependencies,
+        .placements = &placements,
+    };
+    var state = ResolverState{ .uris = &.{
+        "project://scenes/village.glb",
+        "project://prefabs/house.prefab.json",
+    } };
+    try testing.expectError(error.MissingAssetDependency, authoring.validateAssetReferences(&document, .{
+        .context = &state,
+        .contains = ResolverState.contains,
+    }));
+    state.uris = &.{
+        "project://scenes/village.glb",
+        "project://prefabs/house.prefab.json",
+        "project://collision/house.phys",
+    };
+    try authoring.validateAssetReferences(&document, .{ .context = &state, .contains = ResolverState.contains });
+}
+
+const PlacementTestState = struct {
+    spawned: usize = 0,
+    despawned: usize = 0,
+    fail_parent_link: bool = false,
+    parent_links: std.AutoHashMap(u64, u64),
+
+    fn contains(_: ?*anyopaque, _: []const u8) bool {
+        return true;
+    }
+
+    fn spawn(context: ?*anyopaque, world: *engine.World, _: *const authoring.ScenePlacement) anyerror!engine.EntityHandle {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        const entity = try world.spawn();
+        self.spawned += 1;
+        return entity;
+    }
+
+    fn setParent(context: ?*anyopaque, _: *engine.World, child: engine.EntityHandle, parent: engine.EntityHandle) anyerror!void {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        if (self.fail_parent_link) return error.ParentLinkRejected;
+        try self.parent_links.put(child.toU64(), parent.toU64());
+    }
+
+    fn despawn(context: ?*anyopaque, world: *engine.World, entity: engine.EntityHandle) void {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        _ = world.despawn(entity) catch unreachable;
+        self.despawned += 1;
+    }
+};
+
+test "scene document batch placement supports forward parents and owns spawned entities" {
+    var world = engine.World.init(testing.allocator, .{ .index = 3, .generation = 1 });
+    defer world.deinit();
+    var placements = [_]authoring.ScenePlacement{
+        .{ .id = "village.house.front_door", .parent_id = "village.house", .source_node_id = "house.door" },
+        .{ .id = "village.house", .prefab_uri = "project://prefabs/house.prefab.json" },
+    };
+    const document = authoring.SceneDocument{ .source_uri = "project://scenes/village.json", .placements = &placements };
+    var state = PlacementTestState{ .parent_links = std.AutoHashMap(u64, u64).init(testing.allocator) };
+    defer state.parent_links.deinit();
+    var batch = try authoring.instantiateDocument(testing.allocator, &world, &document, .{
+        .context = &state,
+        .contains = PlacementTestState.contains,
+    }, .{
+        .context = &state,
+        .spawn = PlacementTestState.spawn,
+        .set_parent = PlacementTestState.setParent,
+        .despawn = PlacementTestState.despawn,
+    });
+    const door = batch.find("village.house.front_door").?;
+    const house = batch.find("village.house").?;
+    try testing.expectEqual(house.toU64(), state.parent_links.get(door.toU64()).?);
+    try testing.expect(world.isAlive(door) and world.isAlive(house));
+    batch.deinit();
+    try testing.expect(!world.isAlive(door) and !world.isAlive(house));
+    try testing.expectEqual(@as(usize, 2), state.despawned);
+}
+
+test "scene document batch placement rolls back entities when hierarchy linking fails" {
+    var world = engine.World.init(testing.allocator, .{ .index = 4, .generation = 1 });
+    defer world.deinit();
+    var placements = [_]authoring.ScenePlacement{
+        .{ .id = "child", .parent_id = "parent", .source_node_id = "scene.child" },
+        .{ .id = "parent", .asset_uri = "project://assets/parent.glb" },
+    };
+    const document = authoring.SceneDocument{ .source_uri = "project://scenes/test.json", .placements = &placements };
+    var state = PlacementTestState{
+        .fail_parent_link = true,
+        .parent_links = std.AutoHashMap(u64, u64).init(testing.allocator),
+    };
+    defer state.parent_links.deinit();
+    try testing.expectError(error.ParentLinkRejected, authoring.instantiateDocument(testing.allocator, &world, &document, .{
+        .context = &state,
+        .contains = PlacementTestState.contains,
+    }, .{
+        .context = &state,
+        .spawn = PlacementTestState.spawn,
+        .set_parent = PlacementTestState.setParent,
+        .despawn = PlacementTestState.despawn,
+    }));
+    try testing.expectEqual(@as(usize, 2), state.spawned);
+    try testing.expectEqual(@as(usize, 2), state.despawned);
+}
+
+test "scene reimport reports renamed, reidentified, deleted overridden, and added nodes" {
+    const previous = [_]authoring.SourceNode{
+        .{ .stable_id = "house.door", .name = "Door" },
+        .{ .stable_id = "tree.old", .name = "Oak" },
+        .{ .stable_id = "marker.spawn", .name = "Spawn" },
+    };
+    const current = [_]authoring.SourceNode{
+        .{ .stable_id = "house.door", .name = "Front Door" },
+        .{ .stable_id = "tree.reidentified", .name = "Oak" },
+        .{ .stable_id = "tree.birch", .name = "Birch" },
+    };
+    var placements = [_]authoring.ScenePlacement{
+        .{ .id = "door.placed", .source_node_id = "house.door", .asset_uri = "project://village/doors.glb" },
+        .{ .id = "oak.override", .source_node_id = "tree.old", .asset_uri = "project://village/trees.glb" },
+        .{ .id = "spawn.override", .source_node_id = "marker.spawn", .prefab_uri = "project://prefabs/spawn.prefab.json" },
+    };
+    const document = authoring.SceneDocument{ .source_uri = "project://village.glb", .placements = &placements };
+    var report = try authoring.diffSourceNodes(testing.allocator, &previous, &current, &document);
+    defer report.deinit();
+
+    var renamed = false;
+    var reidentified = false;
+    var deleted_override = false;
+    var added = false;
+    for (report.issues.items) |issue| switch (issue.kind) {
+        .renamed => renamed = std.mem.eql(u8, issue.stable_id, "house.door"),
+        .stable_id_changed => reidentified = std.mem.eql(u8, issue.stable_id, "tree.old") and
+            std.mem.eql(u8, issue.replacement_stable_id.?, "tree.reidentified") and issue.has_placement_override,
+        .deleted_node_has_override => deleted_override = std.mem.eql(u8, issue.stable_id, "marker.spawn"),
+        .added => added = std.mem.eql(u8, issue.stable_id, "tree.birch"),
+        .removed => {},
+    };
+    try testing.expect(renamed and reidentified and deleted_override and added);
+    try testing.expectEqualStrings("tree.old", placements[1].source_node_id.?);
+}
+
+test "placement transform history applies undo redo and discards an abandoned redo branch" {
+    var placements = [_]authoring.ScenePlacement{
+        .{ .id = "tree.001", .source_node_id = "village.tree.001", .asset_uri = "project://village/tree.glb" },
+    };
+    var document = authoring.SceneDocument{ .source_uri = "project://village.glb", .placements = &placements };
+    var history = authoring.TransformHistory.init(testing.allocator);
+    defer history.deinit();
+
+    const first = authoring.PlacementTransform{ .translation = .{ 4, 0, 2 } };
+    try testing.expect(try history.setTransform(&document, "tree.001", first));
+    try testing.expectEqual(first, placements[0].transform);
+    try testing.expect(try history.undo(&document));
+    try testing.expectEqual(authoring.PlacementTransform{}, placements[0].transform);
+    try testing.expect(try history.redo(&document));
+    try testing.expectEqual(first, placements[0].transform);
+    try testing.expect(try history.undo(&document));
+
+    const branch = authoring.PlacementTransform{ .translation = .{ -3, 0, 7 } };
+    try testing.expect(try history.setTransform(&document, "tree.001", branch));
+    try testing.expect(!(try history.redo(&document)));
+    try testing.expectEqual(branch, placements[0].transform);
 }
 
 test "Transform2D propagates parent rotation + scale and breaks Parent cycles safely" {

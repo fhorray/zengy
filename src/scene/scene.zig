@@ -16,6 +16,9 @@ pub const graph = @import("graph.zig");
 /// `LocalTransform2D/3D` + `GlobalTransform2D/3D` with incremental propagation (see `incremental.zig`).
 pub const incremental = @import("incremental.zig");
 
+/// glTF metadata, editable placement documents, reimport reports, and placement undo/redo.
+pub const authoring = @import("authoring.zig");
+
 /// Skeletal skinning components and joint matrix palette computation (see `skin.zig`).
 pub const skin = @import("skin.zig");
 

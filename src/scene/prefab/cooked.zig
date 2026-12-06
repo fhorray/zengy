@@ -1,7 +1,8 @@
 //! Cooked (runtime-ready) binary prefab format.
 //!
 //! Layout (all integers little-endian):
-//! `"ZPFB" | format_version u16 | flags u16 | entity_count u32 | entities... | crc32 u32`
+//! `"ZPFB" | format_version u16 | flags u16 | dependency_count u32 | dependencies... |
+//! entity_count u32 | entities... | crc32 u32`
 //! where each entity is `local_id str | parent_index u32 (0xFFFFFFFF = none) | component_count u32 |
 //! blob... | nested u8 | [prefab_name str | override_count u32 | override...]`, a blob/str is a `u32` length
 //! plus bytes, and an override is `local_id str | stable_id u128 | field str | tag u8 | payload`.
@@ -18,10 +19,10 @@ const FieldType = engine.reflection.FieldType;
 const FieldValue = engine.reflection.FieldValue;
 
 pub const magic = "ZPFB";
-pub const format_version: u16 = 1;
+pub const format_version: u16 = 2;
 const no_parent: u32 = 0xFFFF_FFFF;
 
-pub const CookError = error{ OutOfMemory, EntityNotFound };
+pub const CookError = error{ OutOfMemory, EntityNotFound } || prefab_mod.PrefabError;
 pub const LoadError = error{ CorruptPrefab, UnsupportedCookedVersion, OutOfMemory } || prefab_mod.PrefabError;
 
 fn putU32(out: *std.ArrayList(u8), a: std.mem.Allocator, v: u32) !void {
@@ -60,6 +61,7 @@ fn putValue(out: *std.ArrayList(u8), a: std.mem.Allocator, v: FieldValue) !void 
 
 /// Serializes `prefab` into the cooked format. Caller frees the result with `allocator`.
 pub fn cook(allocator: std.mem.Allocator, prefab: *const prefab_mod.Prefab) CookError![]u8 {
+    try prefab.validateAssetDependencies();
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, magic);
@@ -67,6 +69,8 @@ pub fn cook(allocator: std.mem.Allocator, prefab: *const prefab_mod.Prefab) Cook
     std.mem.writeInt(u16, hdr[0..2], format_version, .little);
     std.mem.writeInt(u16, hdr[2..4], 0, .little);
     try out.appendSlice(allocator, &hdr);
+    try putU32(&out, allocator, @intCast(prefab.asset_dependencies.items.len));
+    for (prefab.asset_dependencies.items) |uri| try putStr(&out, allocator, uri);
     try putU32(&out, allocator, @intCast(prefab.entities.items.len));
 
     for (prefab.entities.items) |ent| {
@@ -150,7 +154,7 @@ fn readValue(r: *Reader) !FieldValue {
 
 /// Loads a cooked prefab. The result owns copies of everything it needs; `bytes` may be freed.
 pub fn load(allocator: std.mem.Allocator, bytes: []const u8) LoadError!prefab_mod.Prefab {
-    if (bytes.len < magic.len + 4 + 4 + 4) return error.CorruptPrefab;
+    if (bytes.len < magic.len + 4 + 4 + 4 + 4 + 4) return error.CorruptPrefab;
     const body = bytes[0 .. bytes.len - 4];
     const stored = std.mem.readInt(u32, bytes[bytes.len - 4 ..][0..4], .little);
     if (std.hash.Crc32.hash(body) != stored) return error.CorruptPrefab;
@@ -160,12 +164,20 @@ pub fn load(allocator: std.mem.Allocator, bytes: []const u8) LoadError!prefab_mo
     const version = std.mem.readInt(u16, (try r.take(2))[0..2], .little);
     if (version != format_version) return error.UnsupportedCookedVersion;
     _ = try r.take(2); // flags, reserved
+    const dependency_count = try r.u32_();
+    if (@as(u64, dependency_count) * 4 > body.len) return error.CorruptPrefab;
+
+    var pf = prefab_mod.Prefab.init(allocator);
+    errdefer pf.deinit();
+    var dependency_index: u32 = 0;
+    while (dependency_index < dependency_count) : (dependency_index += 1) {
+        try pf.addAssetDependency(try r.str());
+    }
+
     const count = try r.u32_();
     // Each entity needs at least 14 bytes; reject absurd counts before allocating anything.
     if (@as(u64, count) * 14 > body.len) return error.CorruptPrefab;
 
-    var pf = prefab_mod.Prefab.init(allocator);
-    errdefer pf.deinit();
     const parent_indices = try allocator.alloc(u32, count);
     defer allocator.free(parent_indices);
 

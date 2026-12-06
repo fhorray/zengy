@@ -109,6 +109,18 @@ pub const Mat4 = struct {
         } };
     }
 
+    /// Builds a right-handed rotation around the Z axis in radians.
+    pub fn rotationZ(rad: f32) Mat4 {
+        const c = @cos(rad);
+        const s = @sin(rad);
+        return .{ .m = .{
+            c,  s, 0, 0,
+            -s, c, 0, 0,
+            0,  0, 1, 0,
+            0,  0, 0, 1,
+        } };
+    }
+
     /// Right-handed look-at view matrix.
     pub fn lookAt(eye: Vec3, target: Vec3, up: Vec3) Mat4 {
         const f = Vec3.normalize(Vec3.sub(target, eye));

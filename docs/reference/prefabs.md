@@ -2,7 +2,7 @@
 
 **Namespace:** `zengy.scene.prefab`
 
-`PrefabLibrary`, `Prefab`, `Prepared`, `InstantiateOptions`, and `Instance` provide prepare, commit, reinstantiate, merge, and diff operations. JSON and cooked prefab formats require valid schemas. `prefab.prepare` produces an owned plan without mutating a `World`; `prefab.commit` applies one directly when atomic, unbudgeted creation is appropriate.
+`PrefabLibrary`, `Prefab`, `Prepared`, `InstantiateOptions`, and `Instance` provide prepare, commit, reinstantiate, merge, and diff operations. JSON and cooked prefab formats require valid schemas. Prefabs declare and validate `asset_dependencies`; `prepare` requires the application resolver to confirm every declared URI before producing a plan. The cooked binary format is version 2 and includes those dependencies. `prefab.prepare` produces an owned plan without mutating a `World`; `prefab.commit` applies one directly when atomic, unbudgeted creation is appropriate.
 
 ## Region lifecycle
 
