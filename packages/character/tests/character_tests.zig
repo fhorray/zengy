@@ -3,6 +3,7 @@
 const std = @import("std");
 const engine = @import("engine");
 const scene = @import("scene");
+const animation = @import("animation");
 const character = @import("character");
 
 const LocalTransform3D = scene.incremental.LocalTransform3D;
@@ -514,13 +515,18 @@ test "profile rebuild rollback preserves old controller, stance, and PoseHistory
     try std.testing.expect(preserved_hist.initialized);
     try std.testing.expectApproxEqAbs(old_hist.curr_pos[0], preserved_hist.curr_pos[0], 1e-4);
 
-    // Now allow creation to succeed -> rebuilds to new handle and preserves crouch stance!
+    // Even if backend recovers, it must NOT retry infinitely until cc.profile changes again.
     mock.fail_creates = false;
+    try app.tick(1.0 / 60.0);
+    try std.testing.expectEqual(old_handle, svc.getHandle(e).?);
+
+    // Once cc.profile changes again, it rebuilds to a new handle and preserves crouch stance!
+    app.world.get(e, character.CharacterController).?.profile.capsule_radius = 0.50;
     try app.tick(1.0 / 60.0);
     const new_handle = svc.getHandle(e).?;
     try std.testing.expect(new_handle != old_handle);
     try std.testing.expectEqual(@as(usize, 1), mock.activeCount());
-    try std.testing.expectEqual(@as(f32, 0.45), mock.bodies.get(new_handle).?.radius);
+    try std.testing.expectEqual(@as(f32, 0.50), mock.bodies.get(new_handle).?.radius);
     try std.testing.expectEqual(@as(f32, 0.25), mock.bodies.get(new_handle).?.half_height);
     try std.testing.expectEqual(character.CharacterStance.crouching, app.world.getConst(e, character.CharacterMovementState).?.stance);
 }
@@ -552,4 +558,150 @@ test "external CharacterService is preserved when owns_service is false" {
     try std.testing.expect(preserved.?.hasBackend());
     try std.testing.expectEqual(@as(usize, 1), mock.activeCount());
     try std.testing.expect((app.services.getService("engine.character.controller", 1) catch null) == null);
+}
+
+test "P1-11: applied_profile stays consistent with backend and avoids infinite retries on rebuild failure" {
+    const allocator = std.testing.allocator;
+    var mock = character.MockCharacterBackend.init(allocator);
+    defer mock.deinit();
+
+    var app = try setupApp(allocator, &mock);
+    defer app.deinit();
+
+    const initial_profile = character.CharacterProfile{
+        .capsule_radius = 0.35,
+        .max_walk_speed = 4.0,
+        .acceleration = 100.0,
+    };
+    const e = try spawnCharacter(&app, .{ 0, 0.9, 0 }, initial_profile);
+    try app.tick(1.0 / 60.0);
+
+    const svc = app.resources.get(character.CharacterService).?;
+    const old_handle = svc.getHandle(e).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.35), svc.getAppliedProfile(e).?.capsule_radius, 1e-5);
+    try std.testing.expect(!app.world.getConst(e, character.CharacterMovementState).?.profile_rebuild_failed);
+
+    // Request a new profile with larger radius and higher walk speed while backend creation fails.
+    mock.fail_creates = true;
+    app.world.get(e, character.CharacterController).?.profile = .{
+        .capsule_radius = 0.60,
+        .max_walk_speed = 12.0,
+        .acceleration = 100.0,
+    };
+    try app.tick(1.0 / 60.0);
+
+    // Must emit profile_rebuild_failed once and keep applied_profile at initial_profile.
+    var saw_fail_event = false;
+    for (svc.events.items) |ev| {
+        if (std.meta.eql(ev.entity, e) and ev.kind == .profile_rebuild_failed) {
+            saw_fail_event = true;
+        }
+    }
+    try std.testing.expect(saw_fail_event);
+    try std.testing.expectEqual(old_handle, svc.getHandle(e).?);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.35), svc.getAppliedProfile(e).?.capsule_radius, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), svc.getAppliedProfile(e).?.max_walk_speed, 1e-5);
+    try std.testing.expect(app.world.getConst(e, character.CharacterMovementState).?.profile_rebuild_failed);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), app.world.getConst(e, character.CharacterMovementState).?.applied_profile.max_walk_speed, 1e-5);
+
+    // Movement must still use applied_profile (max_walk_speed = 4.0, not 12.0).
+    app.world.get(e, character.MovementIntent).?.direction = .{ 1, 0, 0 };
+    for (0..10) |_| {
+        try app.tick(1.0 / 60.0);
+        // Must not re-emit profile_rebuild_failed on subsequent ticks with unchanged cc.profile.
+        for (svc.events.items) |ev| {
+            try std.testing.expect(ev.kind != .profile_rebuild_failed);
+        }
+    }
+    const state = app.world.getConst(e, character.CharacterMovementState).?.*;
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), state.speed, 0.05);
+
+    // Changing cc.profile again when backend is healthy succeeds and updates applied_profile.
+    mock.fail_creates = false;
+    app.world.get(e, character.CharacterController).?.profile.capsule_radius = 0.45;
+    try app.tick(1.0 / 60.0);
+
+    try std.testing.expect(svc.getHandle(e).? != old_handle);
+    try std.testing.expect(!app.world.getConst(e, character.CharacterMovementState).?.profile_rebuild_failed);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.45), svc.getAppliedProfile(e).?.capsule_radius, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 12.0), app.world.getConst(e, character.CharacterMovementState).?.applied_profile.max_walk_speed, 1e-5);
+}
+
+fn runAnimatorRootMotionAtFps(allocator: std.mem.Allocator, fps: f64) !f32 {
+    var mock = character.MockCharacterBackend.init(allocator);
+    defer mock.deinit();
+
+    var app = engine.App.init(allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+
+    try app.registerModule(scene.module());
+    try app.registerModule(animation.module());
+    try app.registerModule(character.module());
+    try app.initialize();
+
+    const svc = app.resources.get(character.CharacterService).?;
+    svc.setBackend(&mock, character.MockCharacterBackend.vtable());
+    const anim_svc = app.resources.get(animation.AnimationService).?;
+
+    const root_target = animation.targetIdFromName("Root");
+    var clip = try animation.AnimationClip.init(allocator, 1.0, "root_walk");
+    errdefer clip.deinit();
+    try clip.addVec3Track(root_target, .translation, &.{ 0.0, 1.0 }, &.{
+        .{ 0.0, 0.0, 0.0 },
+        .{ 0.0, 0.0, -6.0 },
+    }, .linear);
+    const clip_id = try anim_svc.registerClip(clip);
+    const states = [_]animation.AnimationState{
+        .{ .id = 1, .name = "walk", .kind = .{ .clip = clip_id }, .looping = false },
+    };
+    const sm = [_]animation.AnimationStateMachine{.{
+        .states = &states,
+        .transitions = &.{},
+        .initial_state_id = 1,
+    }};
+    const ctrl_id = try anim_svc.registerController(.{
+        .name = "root_motion_ctrl",
+        .state_machines = &sm,
+    });
+
+    const char_ent = try spawnCharacter(&app, .{ 0, 0.9, 0 }, .{
+        .root_motion_mode = .override_horizontal,
+    });
+    const root_bone = try app.world.spawn();
+    try app.world.set(root_bone, scene.incremental.LocalTransform3D, .{});
+    try app.world.set(root_bone, animation.AnimationTarget, .{ .player = char_ent, .id = root_target });
+    try scene.graph.reparent(&app.world, root_bone, char_ent, .{});
+
+    try app.world.set(char_ent, animation.Animator, .{
+        .controller_id = ctrl_id,
+        .root_bone_target = root_target,
+    });
+
+    // Initial paused tick binds the controller and initializes the root extractor baseline at t=0.
+    app.world.get(char_ent, animation.Animator).?.paused = true;
+    try app.tick(1.0 / 60.0);
+    app.world.get(char_ent, animation.Animator).?.paused = false;
+
+    const frame_count: usize = @intFromFloat(@round(fps));
+    const frame_dt: f64 = 1.0 / fps;
+    for (0..frame_count) |_| {
+        try app.tick(frame_dt);
+    }
+
+    // Pause animator and step one final fixed tick to flush the last update's accumulated root motion.
+    app.world.get(char_ent, animation.Animator).?.paused = true;
+    try app.tick(1.0 / 60.0);
+
+    return app.world.getConst(char_ent, LocalTransform3D).?.translation[2];
+}
+
+test "P1-10: Animator root motion transfers cleanly across 30, 60, and 144 FPS vs 60 Hz fixed_update" {
+    const allocator = std.testing.allocator;
+    const z_30 = try runAnimatorRootMotionAtFps(allocator, 30.0);
+    const z_60 = try runAnimatorRootMotionAtFps(allocator, 60.0);
+    const z_144 = try runAnimatorRootMotionAtFps(allocator, 144.0);
+
+    try std.testing.expectApproxEqAbs(@as(f32, -6.0), z_30, 0.05);
+    try std.testing.expectApproxEqAbs(@as(f32, -6.0), z_60, 0.05);
+    try std.testing.expectApproxEqAbs(@as(f32, -6.0), z_144, 0.05);
 }

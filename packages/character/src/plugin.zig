@@ -2,6 +2,7 @@
 
 const engine = @import("engine");
 const scene = @import("scene");
+const animation = @import("animation");
 const components = @import("components.zig");
 const service_mod = @import("controller_service.zig");
 const systems = @import("systems.zig");
@@ -42,6 +43,8 @@ fn buildModule(raw_app: *anyopaque) !void {
     _ = try app.registerComponent(CharacterMovementState);
     _ = try app.registerComponent(CharacterTeleportRequest);
     _ = try app.registerComponent(PresentationTransform3D);
+    _ = try app.registerComponent(scene.graph.HierarchyLinks);
+    _ = try app.registerComponent(animation.Animator);
     try app.world.enableChangeTracking(CharacterController);
 
     const owns_service = !app.resources.contains(CharacterService);
@@ -112,6 +115,17 @@ fn buildModule(raw_app: *anyopaque) !void {
         .writes = engine.access.components(.{PresentationTransform3D}),
         .run = systems.interpolateCharactersSystem,
     });
+    const has_animation = (app.services.getService("engine.animation", 1) catch null) != null;
+    if (has_animation) {
+        try app.addSystem(.{
+            .name = "character.sync_animator_root_motion",
+            .stage = .update,
+            .after_sets = &.{animation.SetAdvance.name},
+            .reads = engine.access.components(.{ CharacterController, scene.Parent, scene.graph.HierarchyLinks }),
+            .writes = engine.access.components(.{ MovementIntent, animation.Animator }),
+            .run = systems.syncAnimatorRootMotionSystem,
+        });
+    }
 }
 
 fn stopModule(raw_app: *anyopaque) void {

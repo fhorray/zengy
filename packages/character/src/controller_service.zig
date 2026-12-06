@@ -78,6 +78,17 @@ pub const ProfileSnapshot = struct {
             a.collision_layer == b.collision_layer and
             a.collision_mask == b.collision_mask;
     }
+
+    pub fn hash(self: ProfileSnapshot) u64 {
+        var h = std.hash.Wyhash.init(0);
+        h.update(std.mem.asBytes(&self.capsule_radius));
+        h.update(std.mem.asBytes(&self.capsule_half_height));
+        h.update(std.mem.asBytes(&self.max_slope_angle_rad));
+        h.update(std.mem.asBytes(&self.push_strength));
+        h.update(std.mem.asBytes(&self.collision_layer));
+        h.update(std.mem.asBytes(&self.collision_mask));
+        return h.final();
+    }
 };
 
 /// Deterministic headless character backend for unit tests and server/headless simulation.
@@ -300,6 +311,8 @@ pub const CharacterService = struct {
     entity_to_handle: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     pose_history: std.AutoHashMapUnmanaged(u64, PoseHistory) = .empty,
     profile_snapshots: std.AutoHashMapUnmanaged(u64, ProfileSnapshot) = .empty,
+    applied_profiles: std.AutoHashMapUnmanaged(u64, CharacterProfile) = .empty,
+    failed_profile_hashes: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     events: std.ArrayList(CharacterEvent) = .empty,
 
     /// Initializes a `CharacterService` without a backend attached.
@@ -313,6 +326,8 @@ pub const CharacterService = struct {
         self.entity_to_handle.deinit(self.allocator);
         self.pose_history.deinit(self.allocator);
         self.profile_snapshots.deinit(self.allocator);
+        self.applied_profiles.deinit(self.allocator);
+        self.failed_profile_hashes.deinit(self.allocator);
         self.events.deinit(self.allocator);
     }
 
@@ -335,6 +350,10 @@ pub const CharacterService = struct {
         self.pose_history = .empty;
         self.profile_snapshots.deinit(self.allocator);
         self.profile_snapshots = .empty;
+        self.applied_profiles.deinit(self.allocator);
+        self.applied_profiles = .empty;
+        self.failed_profile_hashes.deinit(self.allocator);
+        self.failed_profile_hashes = .empty;
         self.backend_ctx = null;
         self.backend_vtable = null;
     }
@@ -377,13 +396,15 @@ pub const CharacterService = struct {
         try self.entity_to_handle.put(self.allocator, key, handle);
         errdefer _ = self.entity_to_handle.remove(key);
         try self.profile_snapshots.put(self.allocator, key, ProfileSnapshot.fromProfile(desc.profile));
+        try self.applied_profiles.put(self.allocator, key, desc.profile);
+        _ = self.failed_profile_hashes.remove(key);
         return handle;
     }
 
     /// Transactionally rebuilds the backend controller for `entity` with `profile` and `stance`.
     /// Creates the new backend handle before destroying the old one, preserving pose, velocity,
     /// stance, and `PoseHistory`. If creation or stance restoration fails, the previous controller
-    /// remains intact and registered.
+    /// remains intact and registered, and `applied_profile` is preserved.
     pub fn rebuildController(
         self: *CharacterService,
         entity: engine.EntityHandle,
@@ -400,12 +421,16 @@ pub const CharacterService = struct {
 
         const cur_pos = vt.getPosition(ctx, old_handle);
         const cur_vel = vt.getVelocity(ctx, old_handle);
+        const req_snap = ProfileSnapshot.fromProfile(profile);
 
-        const new_handle = try vt.create(ctx, .{
+        const new_handle = vt.create(ctx, .{
             .entity = entity,
             .profile = profile,
             .position = cur_pos,
-        });
+        }) catch |err| {
+            self.failed_profile_hashes.put(self.allocator, key, req_snap.hash()) catch {};
+            return err;
+        };
         errdefer vt.destroy(ctx, new_handle);
 
         if (stance == .crouching) {
@@ -414,14 +439,19 @@ pub const CharacterService = struct {
                 .half_height = profile.crouch_half_height,
                 .prev_half_height = profile.capsule_half_height,
             });
-            if (!accepted) return error.StanceRestoreFailed;
+            if (!accepted) {
+                self.failed_profile_hashes.put(self.allocator, key, req_snap.hash()) catch {};
+                return error.StanceRestoreFailed;
+            }
             vt.setPosition(ctx, new_handle, cur_pos);
         }
 
         vt.setVelocity(ctx, new_handle, cur_vel);
 
         handle_ptr.* = new_handle;
-        snap_ptr.* = ProfileSnapshot.fromProfile(profile);
+        snap_ptr.* = req_snap;
+        try self.applied_profiles.put(self.allocator, key, profile);
+        _ = self.failed_profile_hashes.remove(key);
         vt.destroy(ctx, old_handle);
         return new_handle;
     }
@@ -431,6 +461,8 @@ pub const CharacterService = struct {
         const key: u64 = @bitCast(entity);
         _ = self.pose_history.remove(key);
         _ = self.profile_snapshots.remove(key);
+        _ = self.applied_profiles.remove(key);
+        _ = self.failed_profile_hashes.remove(key);
         const removed = self.entity_to_handle.fetchRemove(key) orelse return;
         if (self.backend_ctx) |ctx| {
             if (self.backend_vtable) |vt| {
@@ -439,10 +471,40 @@ pub const CharacterService = struct {
         }
     }
 
-    /// Returns true if backend-owned fields of `profile` differ from the recorded snapshot for `entity`.
+    /// Returns true if backend-owned fields of `profile` differ from the recorded snapshot for `entity`
+    /// and this exact profile configuration has not already failed a rebuild.
     pub fn needsProfileRebuild(self: *const CharacterService, entity: engine.EntityHandle, profile: CharacterProfile) bool {
-        const snap = self.profile_snapshots.get(@bitCast(entity)) orelse return false;
-        return !snap.eql(ProfileSnapshot.fromProfile(profile));
+        const key: u64 = @bitCast(entity);
+        const snap = self.profile_snapshots.get(key) orelse return false;
+        const req_snap = ProfileSnapshot.fromProfile(profile);
+        if (snap.eql(req_snap)) return false;
+        if (self.failed_profile_hashes.get(key)) |failed_hash| {
+            if (failed_hash == req_snap.hash()) return false;
+        }
+        return true;
+    }
+
+    /// Synchronizes non-backend profile fields (e.g. `max_walk_speed`) into `applied_profiles`
+    /// when the requested backend snapshot matches the active backend snapshot, clearing any
+    /// prior rebuild-failure marker.
+    pub fn syncProfileState(self: *CharacterService, entity: engine.EntityHandle, profile: CharacterProfile) void {
+        const key: u64 = @bitCast(entity);
+        const snap = self.profile_snapshots.get(key) orelse return;
+        const req_snap = ProfileSnapshot.fromProfile(profile);
+        if (snap.eql(req_snap)) {
+            _ = self.failed_profile_hashes.remove(key);
+            self.applied_profiles.put(self.allocator, key, profile) catch {};
+        }
+    }
+
+    /// Returns the currently applied `CharacterProfile` active on the backend for `entity`.
+    pub fn getAppliedProfile(self: *const CharacterService, entity: engine.EntityHandle) ?CharacterProfile {
+        return self.applied_profiles.get(@bitCast(entity));
+    }
+
+    /// Returns true if the most recent profile rebuild for `entity` failed.
+    pub fn hasProfileRebuildFailed(self: *const CharacterService, entity: engine.EntityHandle) bool {
+        return self.failed_profile_hashes.contains(@bitCast(entity));
     }
 
     /// Records the latest simulated world-space pose for `entity`.

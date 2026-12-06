@@ -196,6 +196,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     });
     character_mod.addImport("engine", engine_mod);
     character_mod.addImport("scene", scene_mod);
+    character_mod.addImport("animation", animation_mod);
 
     // External dependencies (validated for Zig 0.17.1)
     const z_toml_dep = b.dependency("z_toml", .{

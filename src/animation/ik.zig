@@ -6,6 +6,7 @@ const scene = @import("scene");
 const LocalTransform3D = scene.incremental.LocalTransform3D;
 const GlobalTransform3D = scene.incremental.GlobalTransform3D;
 const pose = @import("pose.zig");
+const systems = @import("systems.zig");
 
 /// Angular limits and blend weight for `solveLookAt`.
 pub const LookAtConstraint = struct {
@@ -411,4 +412,6 @@ pub fn applyIKSystem(ctx: *engine.SystemContext) !void {
         _ = computeAndUpdateGlobal(ctx.world, comp.end_entity, 0);
         propagateDescendants(ctx.world, comp.root_entity, 0);
     }
+
+    try systems.propagateSkeletonGlobals(ctx);
 }

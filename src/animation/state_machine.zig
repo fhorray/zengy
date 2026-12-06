@@ -177,6 +177,20 @@ pub const AnimationStateMachine = struct {
     }
 };
 
+/// Time interval `[prev_time, curr_time]` stepped for a state during `StateMachineRuntime.step`.
+pub const EventInterval = struct {
+    state_id: u32,
+    prev_time: f32,
+    curr_time: f32,
+    weight: f32 = 1.0,
+};
+
+/// Event intervals produced by a single `StateMachineRuntime.step` tick.
+pub const StepResult = struct {
+    outgoing_interval: ?EventInterval = null,
+    active_interval: ?EventInterval = null,
+};
+
 /// Mutable runtime execution state for an `AnimationStateMachine` (pure value type, zero heap allocations).
 pub const StateMachineRuntime = struct {
     current_state: u32 = 0,
@@ -209,13 +223,16 @@ pub const StateMachineRuntime = struct {
 
     /// Advances the state machine by `dt` seconds, evaluating transitions by priority and `exit_time`.
     /// Trigger parameters are consumed only for the transition that is actually chosen.
+    /// Returns `StepResult` containing event intervals for both outgoing and active states.
     pub fn step(
         self: *StateMachineRuntime,
         sm: *const AnimationStateMachine,
         params: *ParameterSet,
         dt: f32,
-    ) void {
-        if (!std.math.isFinite(dt) or dt < 0.0) return;
+    ) StepResult {
+        if (!std.math.isFinite(dt) or dt < 0.0) return .{};
+
+        var result = StepResult{};
 
         if (self.active_transition != null) {
             self.prev_state_prev_time = self.prev_state_time;
@@ -231,14 +248,27 @@ pub const StateMachineRuntime = struct {
             }
         }
 
+        const prev_active_state = self.current_state;
+        const prev_active_time = self.state_time;
         const speed: f32 = if (sm.findState(self.current_state)) |st|
             (if (std.math.isFinite(st.speed)) st.speed else 1.0)
         else
             1.0;
         self.state_time += dt * speed;
+        const stepped_active_time = self.state_time;
 
         if (self.active_transition != null) {
             self.transition_elapsed += dt;
+            if (self.transition_mode == .crossfade and dt > 0.0) {
+                if (self.prev_state) |ps| {
+                    result.outgoing_interval = .{
+                        .state_id = ps,
+                        .prev_time = self.prev_state_prev_time,
+                        .curr_time = self.prev_state_time,
+                        .weight = 1.0 - self.transitionAlpha(),
+                    };
+                }
+            }
             if (self.transition_elapsed >= self.transition_duration) {
                 self.active_transition = null;
                 self.prev_state = null;
@@ -308,6 +338,24 @@ pub const StateMachineRuntime = struct {
 
             self.current_state = tr.to_state;
             self.state_time = 0.0;
+
+            if (dt > 0.0) {
+                result.outgoing_interval = .{
+                    .state_id = prev_active_state,
+                    .prev_time = prev_active_time,
+                    .curr_time = stepped_active_time,
+                    .weight = if (dur > 0.0) 1.0 - self.transitionAlpha() else 1.0,
+                };
+            }
+        } else if (dt > 0.0) {
+            result.active_interval = .{
+                .state_id = self.current_state,
+                .prev_time = prev_active_time,
+                .curr_time = stepped_active_time,
+                .weight = self.transitionAlpha(),
+            };
         }
+
+        return result;
     }
 };

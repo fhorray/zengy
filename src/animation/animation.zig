@@ -43,6 +43,7 @@ pub const AnimationGraphNode = player.AnimationGraphNode;
 pub const AnimationGraph = player.AnimationGraph;
 
 pub const AnimationService = systems.AnimationService;
+pub const LoadedControllerAsset = systems.LoadedControllerAsset;
 pub const AnimationEventPayload = systems.AnimationEventPayload;
 pub const evaluateGraphNode = systems.evaluateGraphNode;
 pub const registerWithAssetService = systems.registerWithAssetService;
@@ -77,6 +78,8 @@ pub const StateTransition = state_machine.StateTransition;
 pub const StateKind = state_machine.StateKind;
 pub const AnimationState = state_machine.AnimationState;
 pub const AnimationStateMachine = state_machine.AnimationStateMachine;
+pub const EventInterval = state_machine.EventInterval;
+pub const StepResult = state_machine.StepResult;
 pub const StateMachineRuntime = state_machine.StateMachineRuntime;
 
 pub const LayerBlendMode = layers.LayerBlendMode;

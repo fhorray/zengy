@@ -3,6 +3,7 @@
 const std = @import("std");
 const engine = @import("engine");
 const scene = @import("scene");
+const animation = @import("animation");
 const components = @import("components.zig");
 const movement = @import("movement.zig");
 const grounding = @import("grounding.zig");
@@ -167,10 +168,78 @@ fn worldToLocalPose(
     return .{ .pos = local_pos, .rot = local_rot };
 }
 
+fn quatToYawRad(q: [4]f32) f32 {
+    const x = q[0];
+    const y = q[1];
+    const z = q[2];
+    const w = q[3];
+    const len_sq = x * x + y * y + z * z + w * w;
+    if (!std.math.isFinite(len_sq) or len_sq <= 1e-8) return 0.0;
+    const inv_len = 1.0 / @sqrt(len_sq);
+    const nx = x * inv_len;
+    const ny = y * inv_len;
+    const nz = z * inv_len;
+    const nw = w * inv_len;
+    const siny_cosp = 2.0 * (nw * ny + nx * nz);
+    const cosy_cosp = 1.0 - 2.0 * (ny * ny + nz * nz);
+    const yaw = std.math.atan2(siny_cosp, cosy_cosp);
+    return if (std.math.isFinite(yaw)) yaw else 0.0;
+}
+
+fn findAnimatorInSubtree(world: *engine.World, root: engine.EntityHandle) ?*animation.Animator {
+    if (world.get(root, animation.Animator)) |anim| return anim;
+    var stack: [64]engine.EntityHandle = undefined;
+    var sp: usize = 0;
+    var it = scene.graph.children(world, root);
+    while (it.next()) |child| {
+        if (sp < stack.len) {
+            stack[sp] = child;
+            sp += 1;
+        }
+    }
+    var visited: usize = 0;
+    while (sp > 0 and visited < 64) {
+        sp -= 1;
+        visited += 1;
+        const cur = stack[sp];
+        if (world.get(cur, animation.Animator)) |anim| return anim;
+        var cit = scene.graph.children(world, cur);
+        while (cit.next()) |grandchild| {
+            if (sp < stack.len) {
+                stack[sp] = grandchild;
+                sp += 1;
+            }
+        }
+    }
+    return null;
+}
+
+/// Transfers per-frame root motion from `animation.Animator` (on the character entity or its
+/// visual descendant) into `MovementIntent.accumulateRootMotion`, resetting `anim.root_motion`
+/// so root motion accumulates cleanly across mismatched frame and fixed-update rates.
+pub fn syncAnimatorRootMotionSystem(ctx: *engine.SystemContext) !void {
+    var q = try ctx.query(.{ .read = .{CharacterController}, .write = .{MovementIntent} });
+    defer q.deinit();
+
+    while (q.next()) |row| {
+        const cc = row.read(CharacterController);
+        if (!cc.active) continue;
+        const anim = findAnimatorInSubtree(ctx.world, row.entity) orelse continue;
+        if (!anim.enabled) continue;
+
+        const rm = anim.root_motion;
+        const yaw = quatToYawRad(rm.rotation);
+        const intent = row.write(MovementIntent);
+        intent.accumulateRootMotion(rm.translation, yaw);
+        anim.root_motion = animation.RootMotionDelta.zero;
+    }
+}
+
 /// Ensures every active `CharacterController` has a live backend handle and reaps handles
 /// for despawned, removed, or deactivated entities, as well as profile-changed rebuilds.
 pub fn reconcileControllersSystem(ctx: *engine.SystemContext) !void {
     const svc = ctx.resources.get(CharacterService) orelse return;
+    svc.clearEvents();
     if (!svc.hasBackend()) return;
 
     var removed = ctx.removedSince(CharacterController);
@@ -193,17 +262,32 @@ pub fn reconcileControllersSystem(ctx: *engine.SystemContext) !void {
             continue;
         }
 
-        if (svc.hasController(row.entity) and svc.needsProfileRebuild(row.entity, cc.profile)) {
-            const stance: CharacterStance = if (ctx.world.getConst(row.entity, CharacterMovementState)) |s|
-                s.stance
-            else
-                .standing;
-            if (svc.rebuildController(row.entity, cc.profile, stance)) |new_handle| {
-                cc.runtime_handle = new_handle;
-            } else |_| {
-                // Keep the previous functional controller intact if rebuilding fails.
+        if (svc.hasController(row.entity)) {
+            if (svc.needsProfileRebuild(row.entity, cc.profile)) {
+                const stance: CharacterStance = if (ctx.world.getConst(row.entity, CharacterMovementState)) |s|
+                    s.stance
+                else
+                    .standing;
+                if (svc.rebuildController(row.entity, cc.profile, stance)) |new_handle| {
+                    cc.runtime_handle = new_handle;
+                } else |_| {
+                    // Keep the previous functional controller intact if rebuilding fails,
+                    // and emit a one-shot failure event.
+                    const ev = CharacterEvent{
+                        .entity = row.entity,
+                        .kind = .profile_rebuild_failed,
+                        .stance = stance,
+                    };
+                    try svc.pushEvent(ev);
+                    ctx.events.post(.{
+                        .name = "character.profile_rebuild_failed",
+                        .payload = std.mem.asBytes(&ev),
+                        .entity_handle = row.entity.toU64(),
+                    }) catch {};
+                }
+                continue;
             }
-            continue;
+            svc.syncProfileState(row.entity, cc.profile);
         }
 
         if (cc.runtime_handle == null or !svc.hasController(row.entity)) {
@@ -235,8 +319,6 @@ pub fn simulateCharactersSystem(ctx: *engine.SystemContext) !void {
     const backend_ctx = svc.backend_ctx orelse return;
     const vt = svc.backend_vtable orelse return;
 
-    svc.clearEvents();
-
     const dt = ctx.fixedDeltaSeconds();
     var q = try ctx.query(.{ .read = .{CharacterController} });
     defer q.deinit();
@@ -245,6 +327,7 @@ pub fn simulateCharactersSystem(ctx: *engine.SystemContext) !void {
         const cc = row.read(CharacterController);
         if (!cc.active) continue;
         const handle = svc.getHandle(row.entity) orelse continue;
+        const active_profile = svc.getAppliedProfile(row.entity) orelse cc.profile;
 
         const prev_state: CharacterMovementState = if (ctx.world.getConst(row.entity, CharacterMovementState)) |s|
             s.*
@@ -282,9 +365,9 @@ pub fn simulateCharactersSystem(ctx: *engine.SystemContext) !void {
         const desired_stance: CharacterStance = if (intent.crouch_requested) .crouching else .standing;
         if (desired_stance != prev_state.stance) {
             const accepted = vt.setShape(backend_ctx, handle, .{
-                .radius = cc.profile.capsule_radius,
-                .half_height = cc.profile.halfHeightForStance(desired_stance),
-                .prev_half_height = cc.profile.halfHeightForStance(prev_state.stance),
+                .radius = active_profile.capsule_radius,
+                .half_height = active_profile.halfHeightForStance(desired_stance),
+                .prev_half_height = active_profile.halfHeightForStance(prev_state.stance),
             });
             if (accepted) {
                 next_stance = desired_stance;
@@ -302,19 +385,19 @@ pub fn simulateCharactersSystem(ctx: *engine.SystemContext) !void {
         var rel_vel = grounding.toGroundRelativeVelocity(backend_vel, prev_state.grounded, prev_state.ground_velocity);
 
         // 5. Integrate horizontal + vertical velocity, slope slide, and root motion.
-        const target_speed = movement.targetHorizontalSpeed(cc.profile, intent, next_stance);
-        rel_vel = movement.integrateHorizontalVelocity(rel_vel, intent.direction, target_speed, cc.profile, cur_grounded, dt);
-        rel_vel[1] = movement.integrateVerticalVelocity(rel_vel[1], cur_ground_state, intent.jump_requested, cc.profile, dt);
+        const target_speed = movement.targetHorizontalSpeed(active_profile, intent, next_stance);
+        rel_vel = movement.integrateHorizontalVelocity(rel_vel, intent.direction, target_speed, active_profile, cur_grounded, dt);
+        rel_vel[1] = movement.integrateVerticalVelocity(rel_vel[1], cur_ground_state, intent.jump_requested, active_profile, dt);
         rel_vel = movement.applySlopeSlide(rel_vel, cur_ground_normal, cur_ground_state);
         const world_rm_delta = movement.localToWorldRootMotion(intent.root_motion_delta, prev_state.facing);
-        rel_vel = movement.applyRootMotionWithMode(rel_vel, world_rm_delta, dt, cc.profile.root_motion_mode);
+        rel_vel = movement.applyRootMotionWithMode(rel_vel, world_rm_delta, dt, active_profile.root_motion_mode);
 
         // 6. Re-apply platform velocity only if still grounded (not jumping off).
         const apply_platform = cur_grounded and !(intent.jump_requested and rel_vel[1] > 0.0);
         const desired_world_vel = grounding.toWorldVelocity(rel_vel, apply_platform, cur_ground_vel);
 
         vt.setVelocity(backend_ctx, handle, desired_world_vel);
-        try vt.update(backend_ctx, handle, dt, .{ 0, -cc.profile.gravity, 0 }, cc.profile.step_height);
+        try vt.update(backend_ctx, handle, dt, .{ 0, -active_profile.gravity, 0 }, active_profile.step_height);
 
         // 7. Read post-step state from backend.
         const post_pos = vt.getPosition(backend_ctx, handle);
@@ -334,12 +417,12 @@ pub fn simulateCharactersSystem(ctx: *engine.SystemContext) !void {
         const blocked = expected_dist > 1e-3 and actual_dist < expected_dist * 0.5;
 
         const post_rel_vel = grounding.toGroundRelativeVelocity(post_vel, post_grounded, post_ground_vel);
-        var next_facing = switch (cc.profile.facing_mode) {
-            .movement_direction => movement.updateFacing(prev_state.facing, intent.direction, cc.profile.turn_speed_rad_s, dt),
-            .target_direction => movement.updateFacing(prev_state.facing, intent.facing_target, cc.profile.turn_speed_rad_s, dt),
+        var next_facing = switch (active_profile.facing_mode) {
+            .movement_direction => movement.updateFacing(prev_state.facing, intent.direction, active_profile.turn_speed_rad_s, dt),
+            .target_direction => movement.updateFacing(prev_state.facing, intent.facing_target, active_profile.turn_speed_rad_s, dt),
             .manual => movement.updateFacing(.{ 0, 0, -1 }, prev_state.facing, 0.0, 0.0),
         };
-        if (cc.profile.root_motion_mode != .disabled and @abs(intent.root_motion_yaw) > 1e-6) {
+        if (active_profile.root_motion_mode != .disabled and @abs(intent.root_motion_yaw) > 1e-6) {
             next_facing = movement.rotateFacingYaw(next_facing, intent.root_motion_yaw);
         }
 
@@ -355,6 +438,8 @@ pub fn simulateCharactersSystem(ctx: *engine.SystemContext) !void {
             .facing = next_facing,
             .blocked = blocked,
             .speed = movement.horizontalSpeed(post_rel_vel),
+            .applied_profile = active_profile,
+            .profile_rebuild_failed = svc.hasProfileRebuildFailed(row.entity),
         };
 
         if (ctx.world.get(row.entity, CharacterMovementState)) |state_ptr| {
@@ -373,6 +458,7 @@ pub fn simulateCharactersSystem(ctx: *engine.SystemContext) !void {
                 .left_ground => "character.left_ground",
                 .blocked => "character.blocked",
                 .stance_changed => "character.stance_changed",
+                .profile_rebuild_failed => "character.profile_rebuild_failed",
             };
             ctx.events.post(.{
                 .name = ev_name,

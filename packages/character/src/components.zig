@@ -169,6 +169,10 @@ pub const CharacterMovementState = struct {
     blocked: bool = false,
     /// Horizontal speed magnitude (relative to ground) in m/s.
     speed: f32 = 0.0,
+    /// The profile currently active on the backend (distinct from requested `CharacterController.profile` if a rebuild failed).
+    applied_profile: CharacterProfile = .{},
+    /// True if the most recent requested profile rebuild failed on the backend.
+    profile_rebuild_failed: bool = false,
 };
 
 /// High-level locomotion state derived from `CharacterMovementState` for animation/audio graphs.
@@ -210,6 +214,7 @@ pub const CharacterEventKind = enum(u8) {
     left_ground = 1,
     blocked = 2,
     stance_changed = 3,
+    profile_rebuild_failed = 4,
 };
 
 /// Edge-triggered event emitted when a character changes grounding, stance, or hits an obstacle.

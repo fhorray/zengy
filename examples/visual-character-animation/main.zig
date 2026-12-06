@@ -262,12 +262,300 @@ const SceneCharacterBackend = struct {
     }
 };
 
+/// Character backend driven by `physics.PhysicsService` (`shapeCast` + `raycast`) against Jolt rigid bodies.
+const PhysicsServiceCharacterBackend = struct {
+    const Body = struct {
+        entity: engine.EntityHandle,
+        pos: [3]f32,
+        vel: [3]f32 = .{ 0, 0, 0 },
+        radius: f32,
+        half_height: f32,
+        max_slope_angle_rad: f32,
+        collision_mask: u32 = 0xFFFF_FFFF,
+        ground_state: character.GroundState = .in_air,
+        ground_normal: [3]f32 = .{ 0, 1, 0 },
+        ground_vel: [3]f32 = .{ 0, 0, 0 },
+    };
+
+    allocator: std.mem.Allocator,
+    phys: *const physics.PhysicsService,
+    platform_entity: engine.EntityHandle = engine.EntityHandle.invalid,
+    platform_vx: f32 = 0.0,
+    bodies: std.AutoHashMapUnmanaged(u64, Body) = .empty,
+    next_handle: u64 = 1,
+
+    pub fn init(allocator: std.mem.Allocator, phys: *const physics.PhysicsService, platform_entity: engine.EntityHandle) PhysicsServiceCharacterBackend {
+        return .{
+            .allocator = allocator,
+            .phys = phys,
+            .platform_entity = platform_entity,
+        };
+    }
+
+    pub fn deinit(self: *PhysicsServiceCharacterBackend) void {
+        self.bodies.deinit(self.allocator);
+    }
+
+    pub fn vtable() *const character.CharacterBackendVTable {
+        return &VTABLE;
+    }
+
+    const VTABLE = character.CharacterBackendVTable{
+        .create = createImpl,
+        .destroy = destroyImpl,
+        .update = updateImpl,
+        .setPosition = setPositionImpl,
+        .getPosition = getPositionImpl,
+        .setVelocity = setVelocityImpl,
+        .getVelocity = getVelocityImpl,
+        .setShape = setShapeImpl,
+        .getGroundState = getGroundStateImpl,
+        .getGroundNormal = getGroundNormalImpl,
+        .getGroundVelocity = getGroundVelocityImpl,
+    };
+
+    fn fromCtx(ctx: *anyopaque) *PhysicsServiceCharacterBackend {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    fn createImpl(ctx: *anyopaque, desc: character.CharacterCreateDesc) anyerror!u64 {
+        const self = fromCtx(ctx);
+        const h = self.next_handle;
+        self.next_handle += 1;
+        try self.bodies.put(self.allocator, h, .{
+            .entity = desc.entity,
+            .pos = desc.position,
+            .radius = desc.profile.capsule_radius,
+            .half_height = desc.profile.capsule_half_height,
+            .max_slope_angle_rad = desc.profile.max_slope_angle_rad,
+            .collision_mask = desc.profile.collision_mask,
+        });
+        return h;
+    }
+
+    fn destroyImpl(ctx: *anyopaque, handle: u64) void {
+        const self = fromCtx(ctx);
+        _ = self.bodies.remove(handle);
+    }
+
+    fn updateImpl(ctx: *anyopaque, handle: u64, dt: f32, gravity: [3]f32, step_height: f32) anyerror!void {
+        const self = fromCtx(ctx);
+        const b = self.bodies.getPtr(handle) orelse return error.InvalidHandle;
+        _ = gravity;
+        if (!std.math.isFinite(dt) or dt <= 0.0) return;
+
+        const shape = physics.ColliderShape{ .capsule = .{
+            .radius = b.radius,
+            .half_height = b.half_height,
+        } };
+        const filter = physics.QueryFilter{
+            .exclude_entity = b.entity,
+            .layers = b.collision_mask,
+        };
+
+        // 1. Horizontal sweep with step-up support and wall sliding.
+        const dx = b.vel[0] * dt;
+        const dz = b.vel[2] * dt;
+        const horiz_dist = @sqrt(dx * dx + dz * dz);
+        if (horiz_dist > 1e-5) {
+            const hdir = [3]f32{ dx / horiz_dist, 0.0, dz / horiz_dist };
+            const hit_opt = self.phys.shapeCast(.{
+                .shape = shape,
+                .origin = b.pos,
+                .direction = hdir,
+                .max_distance = horiz_dist + 0.01,
+                .filter = filter,
+            }) catch null;
+
+            if (hit_opt) |hit| {
+                var stepped = false;
+                if (step_height > 0.01) {
+                    const step_origin = [3]f32{ b.pos[0], b.pos[1] + step_height, b.pos[2] };
+                    const step_hit = self.phys.shapeCast(.{
+                        .shape = shape,
+                        .origin = step_origin,
+                        .direction = hdir,
+                        .max_distance = horiz_dist + 0.01,
+                        .filter = filter,
+                    }) catch null;
+                    const step_dist = if (step_hit) |sh| @max(0.0, sh.distance - 0.005) else horiz_dist;
+                    if (step_dist > hit.distance + 1e-3) {
+                        const move_d = @min(horiz_dist, step_dist);
+                        const after_step = [3]f32{
+                            step_origin[0] + hdir[0] * move_d,
+                            step_origin[1],
+                            step_origin[2] + hdir[2] * move_d,
+                        };
+                        const down_hit = self.phys.shapeCast(.{
+                            .shape = shape,
+                            .origin = after_step,
+                            .direction = .{ 0.0, -1.0, 0.0 },
+                            .max_distance = step_height + 0.02,
+                            .filter = filter,
+                        }) catch null;
+                        if (down_hit) |dh| {
+                            b.pos = .{
+                                after_step[0],
+                                after_step[1] - dh.distance + 0.002,
+                                after_step[2],
+                            };
+                            stepped = true;
+                        }
+                    }
+                }
+                if (!stepped) {
+                    const safe_d = @max(0.0, hit.distance - 0.005);
+                    b.pos[0] += hdir[0] * safe_d;
+                    b.pos[2] += hdir[2] * safe_d;
+                    const rem = @max(0.0, horiz_dist - safe_d);
+                    const n_xz_sq = hit.normal[0] * hit.normal[0] + hit.normal[2] * hit.normal[2];
+                    if (n_xz_sq > 1e-6) {
+                        const inv_n = 1.0 / @sqrt(n_xz_sq);
+                        const nx = hit.normal[0] * inv_n;
+                        const nz = hit.normal[2] * inv_n;
+                        const vn = b.vel[0] * nx + b.vel[2] * nz;
+                        if (vn < 0.0) {
+                            b.vel[0] -= vn * nx;
+                            b.vel[2] -= vn * nz;
+                        }
+                        const rem_dx = hdir[0] * rem;
+                        const rem_dz = hdir[2] * rem;
+                        const rn = rem_dx * nx + rem_dz * nz;
+                        if (rn < 0.0) {
+                            b.pos[0] += rem_dx - rn * nx;
+                            b.pos[2] += rem_dz - rn * nz;
+                        }
+                    }
+                }
+            } else {
+                b.pos[0] += dx;
+                b.pos[2] += dz;
+            }
+        }
+
+        // 2. Vertical sweep & grounding via shapeCast + raycast.
+        const dy = b.vel[1] * dt;
+        if (dy > 1e-5) {
+            const up_hit = self.phys.shapeCast(.{
+                .shape = shape,
+                .origin = b.pos,
+                .direction = .{ 0.0, 1.0, 0.0 },
+                .max_distance = dy + 0.01,
+                .filter = filter,
+            }) catch null;
+            if (up_hit) |hit| {
+                b.pos[1] += @max(0.0, hit.distance - 0.005);
+                b.vel[1] = 0.0;
+            } else {
+                b.pos[1] += dy;
+            }
+            b.ground_state = .in_air;
+            b.ground_normal = .{ 0, 1, 0 };
+            b.ground_vel = .{ 0, 0, 0 };
+        } else {
+            const probe_origin = [3]f32{ b.pos[0], b.pos[1] + 0.02, b.pos[2] };
+            const down_dist = @abs(dy) + 0.05;
+            const down_hit = self.phys.shapeCast(.{
+                .shape = shape,
+                .origin = probe_origin,
+                .direction = .{ 0.0, -1.0, 0.0 },
+                .max_distance = down_dist + 0.02,
+                .filter = filter,
+            }) catch null;
+            if (down_hit) |hit| {
+                b.pos[1] = probe_origin[1] - hit.distance + 0.002;
+                b.vel[1] = 0.0;
+
+                var normal = hit.normal;
+                if (self.phys.raycast(.{
+                    .origin = b.pos,
+                    .direction = .{ 0.0, -1.0, 0.0 },
+                    .max_distance = b.radius + b.half_height + 0.15,
+                    .filter = filter,
+                }) catch null) |rhit| {
+                    normal = rhit.normal;
+                }
+                const ny = std.math.clamp(normal[1], -1.0, 1.0);
+                const slope_angle = std.math.acos(ny);
+                b.ground_state = if (slope_angle <= b.max_slope_angle_rad) .on_ground else .on_steep_ground;
+                b.ground_normal = normal;
+                b.ground_vel = if (std.meta.eql(hit.entity, self.platform_entity))
+                    .{ self.platform_vx, 0.0, 0.0 }
+                else
+                    .{ 0.0, 0.0, 0.0 };
+            } else {
+                b.pos[1] += dy;
+                b.ground_state = .in_air;
+                b.ground_normal = .{ 0, 1, 0 };
+                b.ground_vel = .{ 0, 0, 0 };
+            }
+        }
+    }
+
+    fn setPositionImpl(ctx: *anyopaque, handle: u64, pos: [3]f32) void {
+        const self = fromCtx(ctx);
+        if (self.bodies.getPtr(handle)) |b| b.pos = pos;
+    }
+
+    fn getPositionImpl(ctx: *anyopaque, handle: u64) [3]f32 {
+        const self = fromCtx(ctx);
+        return if (self.bodies.get(handle)) |b| b.pos else .{ 0, 0, 0 };
+    }
+
+    fn setVelocityImpl(ctx: *anyopaque, handle: u64, vel: [3]f32) void {
+        const self = fromCtx(ctx);
+        if (self.bodies.getPtr(handle)) |b| b.vel = vel;
+    }
+
+    fn getVelocityImpl(ctx: *anyopaque, handle: u64) [3]f32 {
+        const self = fromCtx(ctx);
+        return if (self.bodies.get(handle)) |b| b.vel else .{ 0, 0, 0 };
+    }
+
+    fn setShapeImpl(ctx: *anyopaque, handle: u64, shape_desc: character.CharacterShapeDesc) bool {
+        const self = fromCtx(ctx);
+        const b = self.bodies.getPtr(handle) orelse return false;
+        const old_hh = shape_desc.prev_half_height orelse b.half_height;
+        const offset_y = character.movement.crouchCenterOffsetHalfHeight(old_hh, shape_desc.half_height);
+        if (offset_y > 1e-5) {
+            const hit = self.phys.shapeCast(.{
+                .shape = .{ .capsule = .{ .radius = b.radius, .half_height = b.half_height } },
+                .origin = b.pos,
+                .direction = .{ 0.0, 1.0, 0.0 },
+                .max_distance = 2.0 * offset_y + 0.01,
+                .filter = .{ .exclude_entity = b.entity, .layers = b.collision_mask },
+            }) catch null;
+            if (hit != null) return false;
+        }
+        b.pos[1] += offset_y;
+        b.radius = shape_desc.radius;
+        b.half_height = shape_desc.half_height;
+        return true;
+    }
+
+    fn getGroundStateImpl(ctx: *anyopaque, handle: u64) character.GroundState {
+        const self = fromCtx(ctx);
+        return if (self.bodies.get(handle)) |b| b.ground_state else .in_air;
+    }
+
+    fn getGroundNormalImpl(ctx: *anyopaque, handle: u64) [3]f32 {
+        const self = fromCtx(ctx);
+        return if (self.bodies.get(handle)) |b| b.ground_normal else .{ 0, 1, 0 };
+    }
+
+    fn getGroundVelocityImpl(ctx: *anyopaque, handle: u64) [3]f32 {
+        const self = fromCtx(ctx);
+        return if (self.bodies.get(handle)) |b| b.ground_vel else .{ 0, 0, 0 };
+    }
+};
+
 const DemoState = struct {
     allocator: std.mem.Allocator,
     app: *engine.App,
     gfx: *graphics.GraphicsDeviceService,
     input: *window.InputService,
     backend: *SceneCharacterBackend,
+    phys_backend: ?*PhysicsServiceCharacterBackend = null,
     rt: graphics.RenderTargetHandle,
     cam_entity: engine.EntityHandle,
     platform_entity: engine.EntityHandle,
@@ -546,7 +834,61 @@ fn stepPlatformSystem(ctx: *engine.SystemContext) !void {
     const st = ctx.resources.get(DemoState) orelse return;
     const dt: f32 = @floatCast(ctx.fixedDeltaSeconds());
     st.backend.stepPlatform(dt);
+    if (st.phys_backend) |pb| pb.platform_vx = st.backend.platform_vx;
     if (ctx.world.get(st.platform_entity, scene.incremental.LocalTransform3D)) |pt| pt.translation = .{ st.backend.platform_x, 0.2, 5.0 };
+}
+
+fn quatFromMat4(m: [16]f32) [4]f32 {
+    const sx = @sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+    const sy = @sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6]);
+    const sz = @sqrt(m[8] * m[8] + m[9] * m[9] + m[10] * m[10]);
+    if (sx <= 1e-6 or sy <= 1e-6 or sz <= 1e-6) return .{ 0, 0, 0, 1 };
+
+    const m00 = m[0] / sx;
+    const m10 = m[1] / sx;
+    const m20 = m[2] / sx;
+    const m01 = m[4] / sy;
+    const m11 = m[5] / sy;
+    const m21 = m[6] / sy;
+    const m02 = m[8] / sz;
+    const m12 = m[9] / sz;
+    const m22 = m[10] / sz;
+
+    const trace = m00 + m11 + m22;
+    var q: [4]f32 = undefined;
+    if (trace > 0.0) {
+        const s = @sqrt(trace + 1.0) * 2.0;
+        q = .{ (m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s };
+    } else if (m00 > m11 and m00 > m22) {
+        const s = @sqrt(1.0 + m00 - m11 - m22) * 2.0;
+        q = .{ 0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s };
+    } else if (m11 > m22) {
+        const s = @sqrt(1.0 + m11 - m00 - m22) * 2.0;
+        q = .{ (m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s };
+    } else {
+        const s = @sqrt(1.0 + m22 - m00 - m11) * 2.0;
+        q = .{ (m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s };
+    }
+    const len = @sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    if (len > 1e-6 and std.math.isFinite(len)) {
+        return .{ q[0] / len, q[1] / len, q[2] / len, q[3] / len };
+    }
+    return .{ 0, 0, 0, 1 };
+}
+
+fn readCharacterPose(world: *const engine.World, entity: engine.EntityHandle) ?struct { pos: [3]f32, rot: [4]f32 } {
+    if (world.getConst(entity, scene.incremental.PresentationTransform3D)) |pt| {
+        if (pt.active) {
+            return .{
+                .pos = .{ pt.m[12], pt.m[13], pt.m[14] },
+                .rot = quatFromMat4(pt.m),
+            };
+        }
+    }
+    if (world.getConst(entity, scene.incremental.LocalTransform3D)) |lt| {
+        return .{ .pos = lt.translation, .rot = lt.rotation };
+    }
+    return null;
 }
 
 fn syncCharacterToAnimatorSystem(ctx: *engine.SystemContext) !void {
@@ -559,15 +901,15 @@ fn syncCharacterToAnimatorSystem(ctx: *engine.SystemContext) !void {
     for (pairs) |pair| {
         const cc = ctx.world.getConst(pair.char_ent, character.CharacterController) orelse continue;
         const mstate = ctx.world.getConst(pair.char_ent, character.CharacterMovementState) orelse continue;
-        const char_xf = ctx.world.getConst(pair.char_ent, scene.incremental.LocalTransform3D) orelse continue;
+        const char_pose = readCharacterPose(ctx.world, pair.char_ent) orelse continue;
 
         // Place GLB visual root so feet rest at capsule bottom, and rotate 180 deg Y
         // because UAL1_Standard.glb faces +Z while character.facingToQuat uses -Z forward.
         if (ctx.world.get(pair.root_ent, scene.incremental.LocalTransform3D)) |vis_xf| {
             const half_h = cc.profile.halfHeightForStance(mstate.stance);
-            const feet_y = char_xf.translation[1] - (cc.profile.capsule_radius + half_h);
-            vis_xf.translation = .{ char_xf.translation[0], feet_y, char_xf.translation[2] };
-            const q = char_xf.rotation;
+            const feet_y = char_pose.pos[1] - (cc.profile.capsule_radius + half_h);
+            vis_xf.translation = .{ char_pose.pos[0], feet_y, char_pose.pos[2] };
+            const q = char_pose.rot;
             vis_xf.rotation = .{ -q[2], q[3], q[0], -q[1] };
         }
 
@@ -580,9 +922,9 @@ fn syncCharacterToAnimatorSystem(ctx: *engine.SystemContext) !void {
     }
 
     // Update third-person camera following player character.
-    if (ctx.world.getConst(st.player_char, scene.incremental.LocalTransform3D)) |pxf| {
+    if (readCharacterPose(ctx.world, st.player_char)) |ppose| {
         if (ctx.world.get(st.cam_entity, camera.CameraPose)) |pose| {
-            const target = [3]f32{ pxf.translation[0], pxf.translation[1] + 0.5, pxf.translation[2] };
+            const target = [3]f32{ ppose.pos[0], ppose.pos[1] + 0.5, ppose.pos[2] };
             const horiz = st.cam_dist * @cos(st.cam_pitch);
             const vert = st.cam_dist * @sin(st.cam_pitch);
             const cam_x = target[0] + @sin(st.cam_yaw) * horiz;
@@ -728,7 +1070,20 @@ pub fn main(init: std.process.Init) !void {
     };
 
     const char_svc = app.resources.get(character.CharacterService).?;
-    char_svc.setBackend(&char_backend, SceneCharacterBackend.vtable());
+    var phys_char_backend: ?PhysicsServiceCharacterBackend = null;
+    defer if (phys_char_backend) |*pb| pb.deinit();
+
+    const phys_svc = app.resources.get(physics.PhysicsService);
+    const use_jolt_physics = jolt_plugin_handle != null and if (phys_svc) |ps|
+        ps.hasBackend() and ps.getCapabilities().shape_cast and ps.getCapabilities().raycast
+    else
+        false;
+    if (use_jolt_physics) {
+        phys_char_backend = PhysicsServiceCharacterBackend.init(allocator, phys_svc.?, engine.EntityHandle.invalid);
+        char_svc.setBackend(&phys_char_backend.?, PhysicsServiceCharacterBackend.vtable());
+    } else {
+        char_svc.setBackend(&char_backend, SceneCharacterBackend.vtable());
+    }
 
     const i_entry = try app.services.getService("engine.input", 1);
     const input_svc: *window.InputService = @ptrCast(@alignCast(@constCast(i_entry.api_ptr)));
@@ -838,6 +1193,7 @@ pub fn main(init: std.process.Init) !void {
     try app.world.set(plat_ent, physics.Collider, .{
         .shape = .{ .box = .{ .half_x = 1.5, .half_y = 0.2, .half_z = 1.5 } },
     });
+    if (phys_char_backend) |*pb| pb.platform_entity = plat_ent;
 
     // Sun & camera
     const sun = try app.world.spawn();
@@ -927,6 +1283,7 @@ pub fn main(init: std.process.Init) !void {
         .gfx = gfx_svc,
         .input = input_svc,
         .backend = &char_backend,
+        .phys_backend = if (phys_char_backend) |*pb| pb else null,
         .rt = rt,
         .cam_entity = cam_entity,
         .platform_entity = plat_ent,

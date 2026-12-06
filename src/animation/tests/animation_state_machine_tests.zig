@@ -190,14 +190,14 @@ test "StateMachineRuntime priority, exit_time, selective trigger consumption, an
     // Both walk (priority 1) and jump (priority 5) are satisfied -> jump wins, jump trigger consumed.
     _ = params.setFloat(1, 2.0);
     _ = params.setTrigger(2);
-    rt.step(&sm, &params, 0.1);
+    _ = rt.step(&sm, &params, 0.1);
     try std.testing.expectEqual(@as(u32, 3), rt.current_state);
     try std.testing.expect(!params.isTriggered(2));
     try std.testing.expect(rt.active_transition != null);
 
     // Interrupt active transition with hurt (any_state, can_interrupt = true).
     _ = params.setTrigger(3);
-    rt.step(&sm, &params, 0.05);
+    _ = rt.step(&sm, &params, 0.05);
     try std.testing.expectEqual(@as(u32, 4), rt.current_state);
     try std.testing.expect(!params.isTriggered(3));
     try std.testing.expectEqual(@as(?u32, 3), rt.prev_state);
@@ -205,9 +205,9 @@ test "StateMachineRuntime priority, exit_time, selective trigger consumption, an
 
     // Test exit_time on jump -> idle.
     rt = animation.StateMachineRuntime{ .current_state = 3 };
-    rt.step(&sm, &params, 0.2);
+    _ = rt.step(&sm, &params, 0.2);
     try std.testing.expectEqual(@as(u32, 3), rt.current_state);
-    rt.step(&sm, &params, 0.25);
+    _ = rt.step(&sm, &params, 0.25);
     try std.testing.expectEqual(@as(u32, 1), rt.current_state);
 }
 
@@ -392,13 +392,19 @@ test "AnimationControllerAsset register/retain/release lifecycle and expanded va
     var svc = animation.AnimationService.init(std.testing.allocator);
     defer svc.deinit();
 
+    const tid = animation.targetIdFromName("Root");
+    const cid1 = try svc.registerClip(try makeTranslationClip(std.testing.allocator, tid, 1.0, .{ 0, 0, 0 }, .{ 1, 0, 0 }));
+    const cid2 = try svc.registerClip(try makeTranslationClip(std.testing.allocator, tid, 1.0, .{ 0, 0, 0 }, .{ 2, 0, 0 }));
+    const cid3 = try svc.registerClip(try makeTranslationClip(std.testing.allocator, tid, 1.0, .{ 0, 0, 0 }, .{ 3, 0, 0 }));
+    std.debug.assert(cid1 == 1 and cid2 == 2 and cid3 == 3);
+
     const params = [_]animation.ParameterDef{
         .{ .id = 1, .name = "speed", .default_value = .{ .float = 0.0 } },
         .{ .id = 2, .name = "is_airborne", .default_value = .{ .bool_ = false } },
     };
     const bs_samples = [_]animation.Sample1D{
-        .{ .position = 0.0, .clip_id = 1 },
-        .{ .position = 5.0, .clip_id = 2 },
+        .{ .position = 0.0, .clip_id = cid1 },
+        .{ .position = 5.0, .clip_id = cid2 },
     };
     const bs1 = [_]animation.BlendSpace1D{
         .{ .id = 10, .name = "locomotion", .param_x_id = 1, .samples = &bs_samples },
@@ -408,7 +414,7 @@ test "AnimationControllerAsset register/retain/release lifecycle and expanded va
     };
     const states_ok = [_]animation.AnimationState{
         .{ .id = 1, .name = "idle", .kind = .{ .blend_space_1d = 10 } },
-        .{ .id = 2, .name = "air", .kind = .{ .clip = 3 } },
+        .{ .id = 2, .name = "air", .kind = .{ .clip = cid3 } },
     };
     const trans_ok = [_]animation.StateTransition{
         .{ .from_state = 1, .to_state = 2, .duration_s = 0.2, .conditions = &conds_ok },
@@ -424,8 +430,8 @@ test "AnimationControllerAsset register/retain/release lifecycle and expanded va
         .blend_spaces_1d = &bs1,
     };
     try ctrl.validate();
-    try ctrl.validateWithClips(&.{ 1, 2, 3 });
-    try std.testing.expectError(error.InvalidClipReference, ctrl.validateWithClips(&.{ 1, 2 }));
+    try ctrl.validateWithClips(&.{ cid1, cid2, cid3 });
+    try std.testing.expectError(error.InvalidClipReference, ctrl.validateWithClips(&.{ cid1, cid2 }));
 
     const ctrl_id = try svc.registerController(ctrl);
     try std.testing.expect(svc.getController(ctrl_id) != null);
@@ -1167,10 +1173,15 @@ test "AssetService loads .animctrl JSON and registers AnimationControllerAsset" 
     try app.registerModule(animation.module());
     try app.initialize();
 
-    const handle = try asset_svc.loadUri("memory://hero.animctrl");
-    const ctrl_id_ptr = asset_svc.getTyped(u64, handle) orelse return error.TestUnexpectedResult;
     const anim_svc = app.resources.get(animation.AnimationService).?;
-    const ctrl = anim_svc.getController(ctrl_id_ptr.*).?;
+    const tid = animation.targetIdFromName("Root");
+    _ = try anim_svc.registerClip(try makeTranslationClip(std.testing.allocator, tid, 1.0, .{ 0, 0, 0 }, .{ 1, 0, 0 }));
+    _ = try anim_svc.registerClip(try makeTranslationClip(std.testing.allocator, tid, 1.0, .{ 0, 0, 0 }, .{ 2, 0, 0 }));
+
+    const handle = try asset_svc.loadUri("memory://hero.animctrl");
+    const loaded_ctrl = asset_svc.getTyped(animation.LoadedControllerAsset, handle) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(loaded_ctrl.registered);
+    const ctrl = anim_svc.getController(loaded_ctrl.controller_id).?;
     try std.testing.expectEqualStrings("hero_ctrl", ctrl.name);
     try std.testing.expectEqual(@as(usize, 2), ctrl.parameters.len);
     try std.testing.expectEqual(@as(usize, 1), ctrl.state_machines.len);
@@ -1247,4 +1258,400 @@ test "Steady-state Animator evaluation performs zero AnimationService allocation
         try app.tick(0.016);
     }
     try std.testing.expectEqual(@as(usize, 0), counting.alloc_count);
+}
+
+test "P0-01 & P0-02: Async .animctrl loading via AssetService.requestLoad and unload releases controller & clips" {
+    const assets_pkg = animation.assets_pkg;
+
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+
+    try app.resources.insert(assets_pkg.AssetService, assets_pkg.AssetService.init(std.testing.allocator));
+    errdefer _ = app.resources.remove(assets_pkg.AssetService);
+    const asset_svc = app.resources.get(assets_pkg.AssetService).?;
+
+    var mem_src = assets_pkg.MemoryAssetSource.init(std.testing.allocator);
+    defer mem_src.deinit();
+    const json_src =
+        \\{
+        \\  "name": "async_hero",
+        \\  "version": 1,
+        \\  "parameters": [
+        \\    { "id": 1, "name": "speed", "type": "float", "default": 0.0 }
+        \\  ],
+        \\  "state_machines": [
+        \\    {
+        \\      "initial_state_id": 1,
+        \\      "states": [
+        \\        { "id": 1, "name": "idle", "clip_id": 1 }
+        \\      ]
+        \\    }
+        \\  ]
+        \\}
+    ;
+    try mem_src.put("async_hero.animctrl", json_src);
+    try asset_svc.registerSource(mem_src.descriptor("mem", "memory", 100, 9999));
+
+    try app.registerModule(animation.module());
+    try app.initialize();
+
+    const anim_svc = app.resources.get(animation.AnimationService).?;
+    const tid = animation.targetIdFromName("Root");
+    const cid = try anim_svc.registerClip(try makeTranslationClip(std.testing.allocator, tid, 1.0, .{ 0, 0, 0 }, .{ 1, 0, 0 }));
+
+    var pool = try engine.TaskPool.init(std.testing.allocator, std.testing.io, .{});
+    defer pool.deinit();
+
+    var req = try asset_svc.requestLoad(&pool, "memory://async_hero.animctrl");
+    defer req.deinit();
+    try std.testing.expect(try pool.runOne());
+    const handle = (try req.complete()).?;
+
+    const loaded = asset_svc.getTyped(animation.LoadedControllerAsset, handle) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(loaded.registered);
+    const ctrl_id = loaded.controller_id;
+    try std.testing.expect(anim_svc.getController(ctrl_id) != null);
+
+    // Clip ref_count is 2 (caller + controller); releasing caller leaves controller's ref alive.
+    try std.testing.expect(!anim_svc.releaseClip(cid));
+    try std.testing.expect(anim_svc.getClip(cid) != null);
+
+    // Unloading the .animctrl asset + collecting garbage releases the controller and its retained clip.
+    try std.testing.expect(try asset_svc.unload(handle));
+    asset_svc.collectGarbage();
+    try std.testing.expect(anim_svc.getController(ctrl_id) == null);
+    try std.testing.expect(anim_svc.getClip(cid) == null);
+}
+
+test "P1-01: 120 spawn/despawn streaming cycles leave scratch_gather and animator_runtimes empty" {
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(animation.module());
+    try app.initialize();
+
+    const svc = app.resources.get(animation.AnimationService).?;
+    const tid = animation.targetIdFromName("Root");
+    const cid = try svc.registerClip(try makeTranslationClip(std.testing.allocator, tid, 1.0, .{ 0, 0, 0 }, .{ 1, 0, 0 }));
+    const states = [_]animation.AnimationState{.{ .id = 1, .name = "idle", .kind = .{ .clip = cid } }};
+    const sms = [_]animation.AnimationStateMachine{.{ .states = &states, .initial_state_id = 1 }};
+    const ctrl_id = try svc.registerController(.{ .name = "stream_ctrl", .state_machines = &sms });
+
+    // Also spawn an AnimationTarget pointing to a non-Animator entity (e.g. plain AnimationPlayer).
+    const plain_player = try app.world.spawn();
+    try app.world.set(plain_player, animation.AnimationPlayer, .{});
+    const plain_bone = try app.world.spawn();
+    try app.world.set(plain_bone, scene.incremental.LocalTransform3D, .{});
+    try app.world.set(plain_bone, animation.AnimationTarget, .{ .id = tid, .player = plain_player });
+
+    for (0..120) |_| {
+        const rig = try app.world.spawn();
+        const bone = try app.world.spawn();
+        try app.world.set(rig, animation.Animator, .{ .controller_id = ctrl_id });
+        try app.world.set(bone, scene.incremental.LocalTransform3D, .{});
+        try app.world.set(bone, animation.AnimationTarget, .{ .id = tid, .player = rig });
+
+        try app.tick(0.016);
+        try std.testing.expectEqual(@as(usize, 1), svc.animator_runtimes.count());
+        try std.testing.expectEqual(@as(usize, 1), svc.scratch_gather.count());
+
+        try std.testing.expect(try app.world.despawn(bone));
+        try std.testing.expect(try app.world.despawn(rig));
+        try app.tick(0.016);
+        try std.testing.expectEqual(@as(usize, 0), svc.animator_runtimes.count());
+        try std.testing.expectEqual(@as(usize, 0), svc.scratch_gather.count());
+    }
+}
+
+test "P1-02: OOM during registerController leaves zero leaked clip ref_counts" {
+    const tid = animation.targetIdFromName("Root");
+    var base_svc = animation.AnimationService.init(std.testing.allocator);
+    defer base_svc.deinit();
+    const c1 = try base_svc.registerClip(try makeTranslationClip(std.testing.allocator, tid, 1.0, .{ 0, 0, 0 }, .{ 1, 0, 0 }));
+    const c2 = try base_svc.registerClip(try makeTranslationClip(std.testing.allocator, tid, 1.0, .{ 0, 0, 0 }, .{ 2, 0, 0 }));
+
+    const params = [_]animation.ParameterDef{
+        .{ .id = 1, .name = "speed", .default_value = .{ .float = 0.0 } },
+    };
+    const bs_samples = [_]animation.Sample1D{
+        .{ .position = 0.0, .clip_id = c1 },
+        .{ .position = 1.0, .clip_id = c2 },
+    };
+    const bs1 = [_]animation.BlendSpace1D{
+        .{ .id = 1, .name = "bs", .param_x_id = 1, .samples = &bs_samples },
+    };
+    const states = [_]animation.AnimationState{
+        .{ .id = 1, .name = "idle", .kind = .{ .clip = c1 } },
+        .{ .id = 2, .name = "move", .kind = .{ .blend_space_1d = 1 } },
+    };
+    const sms = [_]animation.AnimationStateMachine{
+        .{ .states = &states, .initial_state_id = 1 },
+    };
+    const ctrl = animation.AnimationControllerAsset{
+        .name = "oom_ctrl",
+        .parameters = &params,
+        .state_machines = &sms,
+        .blend_spaces_1d = &bs1,
+    };
+
+    // Missing clip reference is rejected immediately.
+    const bad_states = [_]animation.AnimationState{.{ .id = 1, .name = "bad", .kind = .{ .clip = 99999 } }};
+    const bad_sms = [_]animation.AnimationStateMachine{.{ .states = &bad_states, .initial_state_id = 1 }};
+    try std.testing.expectError(error.InvalidClipReference, base_svc.registerController(.{
+        .name = "missing_clip_ctrl",
+        .state_machines = &bad_sms,
+    }));
+
+    // Induce OOM at every allocation index up to success.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        base_svc.allocator = failing.allocator();
+        if (base_svc.registerController(ctrl)) |ctrl_id| {
+            base_svc.allocator = std.testing.allocator;
+            try std.testing.expect(base_svc.releaseController(ctrl_id));
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            base_svc.allocator = std.testing.allocator;
+            try std.testing.expectEqual(@as(u32, 1), base_svc.clips.getPtr(c1).?.ref_count);
+            try std.testing.expectEqual(@as(u32, 1), base_svc.clips.getPtr(c2).?.ref_count);
+        }
+    }
+}
+
+test "P1-03 & P1-04: Transition boundary events and reverse playback (speed < 0) events" {
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(animation.module());
+    try app.initialize();
+
+    const svc = app.resources.get(animation.AnimationService).?;
+    const tid = animation.targetIdFromName("Foot");
+
+    const c_out = try svc.registerClip(try makeTranslationClip(std.testing.allocator, tid, 1.0, .{ 0, 0, 0 }, .{ 1, 0, 0 }));
+    try svc.addClipEvent(c_out, .{ .time_s = 0.24, .name = "boundary_ev" });
+    try svc.addClipEvent(c_out, .{ .time_s = 0.45, .name = "final_fade_ev" });
+
+    const c_rev = try svc.registerClip(try makeTranslationClip(std.testing.allocator, tid, 1.0, .{ 0, 0, 0 }, .{ 1, 0, 0 }));
+    try svc.addClipEvent(c_rev, .{ .time_s = 0.75, .name = "rev_ev" });
+
+    const params = [_]animation.ParameterDef{
+        .{ .id = 1, .name = "go", .default_value = .{ .bool_ = false } },
+    };
+    const cond = [_]animation.TransitionCondition{.{ .param_id = 1, .op = .is_true }};
+    const states = [_]animation.AnimationState{
+        .{ .id = 1, .name = "s_out", .kind = .{ .clip = c_out } },
+        .{ .id = 2, .name = "s_rev", .kind = .{ .clip = c_rev }, .looping = true, .speed = -1.0 },
+    };
+    // Transition triggers at exit_time = 0.25 with crossfade duration = 0.25 (finishes at outgoing 0.50).
+    const trans = [_]animation.StateTransition{
+        .{ .from_state = 1, .to_state = 2, .exit_time = 0.25, .duration_s = 0.25, .mode = .crossfade, .conditions = &cond },
+    };
+    const sms = [_]animation.AnimationStateMachine{.{ .states = &states, .transitions = &trans, .initial_state_id = 1 }};
+    const ctrl_id = try svc.registerController(.{ .name = "ev_boundary_ctrl", .parameters = &params, .state_machines = &sms });
+
+    const EventLog = struct {
+        boundary_hits: usize = 0,
+        final_fade_hits: usize = 0,
+        rev_hits: usize = 0,
+
+        fn onBoundary(ctx: ?*anyopaque, _: engine.events.EventEnvelope) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.boundary_hits += 1;
+        }
+        fn onFinalFade(ctx: ?*anyopaque, _: engine.events.EventEnvelope) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.final_fade_hits += 1;
+        }
+        fn onRev(ctx: ?*anyopaque, _: engine.events.EventEnvelope) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.rev_hits += 1;
+        }
+    };
+    var log = EventLog{};
+    _ = try app.events.subscribe(9901, "boundary_ev", EventLog.onBoundary, &log);
+    _ = try app.events.subscribe(9902, "final_fade_ev", EventLog.onFinalFade, &log);
+    _ = try app.events.subscribe(9903, "rev_ev", EventLog.onRev, &log);
+
+    const rig = try app.world.spawn();
+    try app.world.set(rig, animation.Animator, .{ .controller_id = ctrl_id });
+
+    try app.tick(0.20); // state 1 at 0.20
+    _ = app.world.get(rig, animation.Animator).?.params.setBool(1, true);
+    try app.tick(0.05); // state 1 steps 0.20 -> 0.25, crosses 0.24s AND triggers transition!
+    try std.testing.expectEqual(@as(usize, 1), log.boundary_hits);
+
+    // Crossfade runs 0.25s in 2 steps: 0.25->0.40, then 0.40->0.50 (finishes in this tick, crossing 0.45!).
+    try app.tick(0.15);
+    try app.tick(0.10);
+    try std.testing.expectEqual(@as(usize, 1), log.final_fade_hits);
+
+    // State 2 has speed = -1.0 (looping): 0.0 -> -0.35 wraps to 0.65, crossing 0.75 in reverse!
+    try app.tick(0.15);
+    try std.testing.expectEqual(@as(usize, 1), log.rev_hits);
+}
+
+test "P1-05: Parameter names > 32 bytes and duplicate parameter names are rejected" {
+    const long_name = "this_parameter_name_is_longer_than_32_bytes";
+    try std.testing.expect(long_name.len > animation.ParameterSet.MAX_NAME_LEN);
+
+    var set = animation.ParameterSet{};
+    try std.testing.expectError(error.ParameterNameTooLong, set.register(.{
+        .id = 1,
+        .name = long_name,
+        .default_value = .{ .float = 0.0 },
+    }));
+
+    try set.register(.{ .id = 1, .name = "speed", .default_value = .{ .float = 0.0 } });
+    try std.testing.expectError(error.DuplicateParameterName, set.register(.{
+        .id = 2,
+        .name = "speed",
+        .default_value = .{ .float = 1.0 },
+    }));
+
+    const bad_long_params = [_]animation.ParameterDef{
+        .{ .id = 1, .name = long_name, .default_value = .{ .bool_ = false } },
+    };
+    const bad_long_ctrl = animation.AnimationControllerAsset{
+        .name = "long_param_ctrl",
+        .parameters = &bad_long_params,
+    };
+    try std.testing.expectError(error.ParameterNameTooLong, bad_long_ctrl.validate());
+
+    const dup_name_params = [_]animation.ParameterDef{
+        .{ .id = 1, .name = "dup", .default_value = .{ .bool_ = false } },
+        .{ .id = 2, .name = "dup", .default_value = .{ .bool_ = true } },
+    };
+    const dup_name_ctrl = animation.AnimationControllerAsset{
+        .name = "dup_param_ctrl",
+        .parameters = &dup_name_params,
+    };
+    try std.testing.expectError(error.DuplicateParameterName, dup_name_ctrl.validate());
+}
+
+test "P1-08 & P2-01: Arbitrary bone spawn order (Child before Parent) computes exact GlobalTransform3D and BoneAttachment" {
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(animation.module());
+    try app.initialize();
+
+    const svc = app.resources.get(animation.AnimationService).?;
+    const parent_tid = animation.targetIdFromName("ParentBone");
+    const child_tid = animation.targetIdFromName("ChildBone");
+
+    var clip = try animation.AnimationClip.init(std.testing.allocator, 1.0, "hier");
+    try clip.addVec3Track(parent_tid, .translation, &.{ 0.0, 1.0 }, &.{ .{ 10, 0, 0 }, .{ 10, 0, 0 } }, .linear);
+    try clip.addVec3Track(child_tid, .translation, &.{ 0.0, 1.0 }, &.{ .{ 0, 5, 0 }, .{ 0, 5, 0 } }, .linear);
+    const cid = try svc.registerClip(clip);
+
+    const states = [_]animation.AnimationState{.{ .id = 1, .name = "pose", .kind = .{ .clip = cid } }};
+    const sms = [_]animation.AnimationStateMachine{.{ .states = &states, .initial_state_id = 1 }};
+    const ctrl_id = try svc.registerController(.{ .name = "hier_ctrl", .state_machines = &sms });
+
+    const rig = try app.world.spawn();
+    try app.world.set(rig, animation.Animator, .{ .controller_id = ctrl_id });
+
+    // Spawn Child BEFORE Parent!
+    const child = try app.world.spawn();
+    const parent = try app.world.spawn();
+    const sword = try app.world.spawn();
+
+    try app.world.set(child, scene.Parent, .{ .entity = parent });
+    try app.world.set(child, scene.incremental.LocalTransform3D, .{});
+    try app.world.set(child, scene.incremental.GlobalTransform3D, .{});
+    try app.world.set(child, animation.AnimationTarget, .{ .id = child_tid, .player = rig });
+
+    try app.world.set(parent, scene.incremental.LocalTransform3D, .{});
+    try app.world.set(parent, scene.incremental.GlobalTransform3D, .{});
+    try app.world.set(parent, animation.AnimationTarget, .{ .id = parent_tid, .player = rig });
+
+    try app.world.set(sword, scene.incremental.LocalTransform3D, .{});
+    try app.world.set(sword, scene.incremental.GlobalTransform3D, .{});
+    try app.world.set(sword, animation.BoneAttachment, .{
+        .skeleton_entity = rig,
+        .bone_entity = child,
+        .offset_pos = .{ 0, 0, 2 },
+    });
+
+    try app.tick(0.016);
+    const child_gxf = app.world.getConst(child, scene.incremental.GlobalTransform3D).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 10.0), child_gxf.m[12], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), child_gxf.m[13], 1e-4);
+
+    const sword_gxf = app.world.getConst(sword, scene.incremental.GlobalTransform3D).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 10.0), sword_gxf.m[12], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), sword_gxf.m[13], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), sword_gxf.m[14], 1e-4);
+}
+
+test "P1-06 & P1-07: Bone topology change mid-transition invalidates interrupted pose and captures new entity rest pose" {
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(animation.module());
+    try app.initialize();
+
+    const svc = app.resources.get(animation.AnimationService).?;
+    const tid_a = animation.targetIdFromName("BoneA");
+    const tid_b = animation.targetIdFromName("BoneB");
+
+    const c1 = try svc.registerClip(try makeTranslationClip(std.testing.allocator, tid_a, 1.0, .{ 0, 0, 0 }, .{ 0, 0, 0 }));
+    const c2 = try svc.registerClip(try makeTranslationClip(std.testing.allocator, tid_a, 1.0, .{ 10, 0, 0 }, .{ 10, 0, 0 }));
+    const c3 = try svc.registerClip(try makeTranslationClip(std.testing.allocator, tid_a, 1.0, .{ 20, 0, 0 }, .{ 20, 0, 0 }));
+
+    const params = [_]animation.ParameterDef{
+        .{ .id = 1, .name = "go2", .default_value = .{ .bool_ = false } },
+        .{ .id = 2, .name = "hurt", .default_value = .{ .trigger = false } },
+    };
+    const cond2 = [_]animation.TransitionCondition{.{ .param_id = 1, .op = .is_true }};
+    const cond3 = [_]animation.TransitionCondition{.{ .param_id = 2, .op = .triggered }};
+    const states = [_]animation.AnimationState{
+        .{ .id = 1, .name = "s1", .kind = .{ .clip = c1 } },
+        .{ .id = 2, .name = "s2", .kind = .{ .clip = c2 } },
+        .{ .id = 3, .name = "s3", .kind = .{ .clip = c3 } },
+    };
+    const transitions = [_]animation.StateTransition{
+        .{ .from_state = 1, .to_state = 2, .duration_s = 1.0, .conditions = &cond2 },
+        .{ .any_state = true, .to_state = 3, .priority = 5, .duration_s = 1.0, .conditions = &cond3 },
+    };
+    const sms = [_]animation.AnimationStateMachine{.{ .states = &states, .transitions = &transitions, .initial_state_id = 1 }};
+    const ctrl_id = try svc.registerController(.{ .name = "topo_ctrl", .parameters = &params, .state_machines = &sms });
+
+    const rig = try app.world.spawn();
+    const bone_a = try app.world.spawn();
+    const bone_b = try app.world.spawn();
+    try app.world.set(rig, animation.Animator, .{ .controller_id = ctrl_id });
+    try app.world.set(bone_a, scene.incremental.LocalTransform3D, .{});
+    try app.world.set(bone_a, animation.AnimationTarget, .{ .id = tid_a, .player = rig });
+    try app.world.set(bone_b, scene.incremental.LocalTransform3D, .{ .translation = .{ 1, 2, 3 } });
+    try app.world.set(bone_b, animation.AnimationTarget, .{ .id = tid_b, .player = rig });
+
+    try app.tick(0.016);
+    _ = app.world.get(rig, animation.Animator).?.params.setBool(1, true);
+    try app.tick(0.0);
+    try app.tick(0.4);
+    _ = app.world.get(rig, animation.Animator).?.params.setTrigger(2);
+    try app.tick(0.0);
+    try std.testing.expect(svc.hasInterruptedPose(rig, 0));
+
+    // Replace bone_b with a new entity reusing tid_b with a different rest pose (7, 8, 9) mid-transition!
+    try std.testing.expect(try app.world.despawn(bone_b));
+    const bone_b2 = try app.world.spawn();
+    try app.world.set(bone_b2, scene.incremental.LocalTransform3D, .{ .translation = .{ 7, 8, 9 } });
+    try app.world.set(bone_b2, animation.AnimationTarget, .{ .id = tid_b, .player = rig });
+
+    try app.tick(0.016);
+    // Topology change must invalidate interrupted_poses so bone_count mismatch cannot happen.
+    try std.testing.expect(!svc.hasInterruptedPose(rig, 0));
+    // New entity bone_b2 must keep its own rest pose (7, 8, 9), not old bone_b's (1, 2, 3)!
+    const b2_lxf = app.world.getConst(bone_b2, scene.incremental.LocalTransform3D).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 7.0), b2_lxf.translation[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 8.0), b2_lxf.translation[1], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 9.0), b2_lxf.translation[2], 1e-4);
+
+    // Removing all targets must also cleanly rebuild SkeletonBinding to 0 bones.
+    try std.testing.expect(try app.world.despawn(bone_a));
+    try std.testing.expect(try app.world.despawn(bone_b2));
+    try app.tick(0.016);
+    const rt = svc.getAnimatorRuntime(rig).?;
+    try std.testing.expectEqual(@as(usize, 0), rt.binding.entities.items.len);
 }

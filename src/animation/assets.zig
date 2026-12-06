@@ -13,7 +13,9 @@ const root_motion = @import("root_motion.zig");
 pub const ControllerValidationError = error{
     EmptyControllerName,
     EmptyParameterName,
+    ParameterNameTooLong,
     DuplicateParameterId,
+    DuplicateParameterName,
     InvalidParameterReference,
     IncompatibleParameterType,
     ParameterCapacityExceeded,
@@ -105,11 +107,13 @@ pub const AnimationControllerAsset = struct {
 
         for (self.parameters, 0..) |p, i| {
             if (p.name.len == 0) return error.EmptyParameterName;
+            if (p.name.len > parameters.ParameterSet.MAX_NAME_LEN) return error.ParameterNameTooLong;
             if (p.default_value == .float and !std.math.isFinite(p.default_value.float)) {
                 return error.NonFiniteValue;
             }
             for (self.parameters[i + 1 ..]) |other| {
                 if (other.id == p.id) return error.DuplicateParameterId;
+                if (std.mem.eql(u8, other.name, p.name)) return error.DuplicateParameterName;
             }
         }
 

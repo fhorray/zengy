@@ -119,7 +119,7 @@ fn buildModule(raw_app: *anyopaque) !void {
         .stage = .update,
         .after_sets = &.{systems.SetApply.name},
         .before = &.{"animation.sync_attachments"},
-        .reads = engine.access.components(.{ ik.LookAtConstraintComponent, ik.TwoBoneIKConstraint, ik.IKRig, scene.Parent }),
+        .reads = accessPair(.{ ik.LookAtConstraintComponent, ik.TwoBoneIKConstraint, ik.IKRig, scene.Parent, assets.Animator, player.AnimationTarget }, .{systems.AnimationService}),
         .writes = engine.access.components(.{ LocalTransform3D, GlobalTransform3D }),
         .run = ik.applyIKSystem,
     });

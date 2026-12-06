@@ -50,6 +50,7 @@ pub const SetIntent = systems.SetIntent;
 pub const SetSimulate = systems.SetSimulate;
 pub const SetSync = systems.SetSync;
 pub const SetInterpolate = systems.SetInterpolate;
+pub const syncAnimatorRootMotionSystem = systems.syncAnimatorRootMotionSystem;
 
 /// Returns the `engine.Module` for registering `official.character` with an `engine.App`.
 pub const module = plugin.module;

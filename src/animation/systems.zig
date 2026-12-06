@@ -37,12 +37,14 @@ pub const SkeletonBinding = struct {
     entities: std.ArrayList(engine.EntityHandle) = .empty,
     target_ids: std.ArrayList(clip_mod.TargetId) = .empty,
     rest_poses: std.ArrayList(pose_mod.BonePose) = .empty,
+    topo_order: std.ArrayListUnmanaged(usize) = .empty,
 
     pub fn deinit(self: *SkeletonBinding, allocator: std.mem.Allocator) void {
         self.target_map.deinit(allocator);
         self.entities.deinit(allocator);
         self.target_ids.deinit(allocator);
         self.rest_poses.deinit(allocator);
+        self.topo_order.deinit(allocator);
     }
 
     pub fn findBone(self: *const SkeletonBinding, target_id: clip_mod.TargetId) ?usize {
@@ -232,12 +234,36 @@ pub const AnimationService = struct {
     pub fn registerController(self: *AnimationService, asset: assets_mod.AnimationControllerAsset) !u64 {
         try asset.validate();
 
+        // Validate that all referenced clip IDs exist in `self.clips` before allocating or retaining.
+        var clip_ref_count: usize = 0;
+        for (asset.state_machines) |sm| {
+            for (sm.states) |st| {
+                if (st.kind == .clip) {
+                    if (!self.clips.contains(st.kind.clip)) return error.InvalidClipReference;
+                    clip_ref_count += 1;
+                }
+            }
+        }
+        for (asset.blend_spaces_1d) |bs| {
+            for (bs.samples) |s| {
+                if (!self.clips.contains(s.clip_id)) return error.InvalidClipReference;
+                clip_ref_count += 1;
+            }
+        }
+        for (asset.blend_spaces_2d) |bs| {
+            for (bs.samples) |s| {
+                if (!self.clips.contains(s.clip_id)) return error.InvalidClipReference;
+                clip_ref_count += 1;
+            }
+        }
+
         const arena = try self.allocator.create(std.heap.ArenaAllocator);
         errdefer self.allocator.destroy(arena);
         arena.* = std.heap.ArenaAllocator.init(self.allocator);
         errdefer arena.deinit();
 
         const a = arena.allocator();
+        const cloned_name = try a.dupe(u8, asset.name);
         const cloned_params = try a.alloc(parameters_mod.ParameterDef, asset.parameters.len);
         for (asset.parameters, 0..) |p, i| {
             cloned_params[i] = .{
@@ -301,37 +327,36 @@ pub const AnimationService = struct {
             };
         }
 
-        // Retain all registered clips referenced by states and blend spaces.
+        // Pre-reserve both retained_list and controllers map before mutating any clip ref_count.
         var retained_list: std.ArrayList(u64) = .empty;
-        errdefer {
-            for (retained_list.items) |cid| _ = self.releaseClip(cid);
-            retained_list.deinit(a);
-        }
+        try retained_list.ensureUnusedCapacity(a, clip_ref_count);
+        try self.controllers.ensureUnusedCapacity(self.allocator, 1);
+
         for (cloned_sms) |sm| {
             for (sm.states) |st| {
                 if (st.kind == .clip) {
                     const cid = st.kind.clip;
-                    if (self.retainClip(cid)) try retained_list.append(a, cid);
+                    if (self.retainClip(cid)) retained_list.appendAssumeCapacity(cid);
                 }
             }
         }
         for (cloned_bs1) |bs| {
             for (bs.samples) |s| {
-                if (self.retainClip(s.clip_id)) try retained_list.append(a, s.clip_id);
+                if (self.retainClip(s.clip_id)) retained_list.appendAssumeCapacity(s.clip_id);
             }
         }
         for (cloned_bs2) |bs| {
             for (bs.samples) |s| {
-                if (self.retainClip(s.clip_id)) try retained_list.append(a, s.clip_id);
+                if (self.retainClip(s.clip_id)) retained_list.appendAssumeCapacity(s.clip_id);
             }
         }
 
         const id = self.next_controller_id;
         self.next_controller_id += 1;
-        try self.controllers.put(self.allocator, id, .{
+        self.controllers.putAssumeCapacity(id, .{
             .arena = arena,
             .asset = .{
-                .name = try a.dupe(u8, asset.name),
+                .name = cloned_name,
                 .version = asset.version,
                 .parameters = cloned_params,
                 .state_machines = cloned_sms,
@@ -417,6 +442,10 @@ pub const AnimationService = struct {
                 _ = self.releaseController(rt.initialized_controller_id);
             }
             rt.deinit(self.allocator);
+        }
+        if (self.scratch_gather.fetchRemove(key)) |skv| {
+            var list = skv.value;
+            list.deinit(self.allocator);
         }
     }
 };
@@ -703,6 +732,24 @@ fn parseAnimCtrlJson(alloc: std.mem.Allocator, source: []const u8) !assets_mod.A
     };
 }
 
+/// Self-contained `.animctrl` asset payload staged on worker threads and registered with
+/// `AnimationService` on the host thread during `AssetService` commit.
+pub const LoadedControllerAsset = struct {
+    arena: std.heap.ArenaAllocator,
+    asset: assets_mod.AnimationControllerAsset,
+    anim_svc: *AnimationService,
+    controller_id: u64 = 0,
+    registered: bool = false,
+
+    pub fn deinit(self: *LoadedControllerAsset) void {
+        if (self.registered) {
+            _ = self.anim_svc.releaseController(self.controller_id);
+            self.registered = false;
+        }
+        self.arena.deinit();
+    }
+};
+
 /// Registers an `AssetLoaderVTable` for `.animctrl` JSON controller assets with `AssetsMod.AssetService`
 /// without introducing a compile-time dependency from `animation` on `assets`.
 pub fn registerWithAssetService(
@@ -718,9 +765,34 @@ pub fn registerWithAssetService(
 
         fn loadFn(load_ctx: *AssetsMod.AssetLoadContext, source: []const u8) anyerror!void {
             const svc: *AnimationService = @ptrCast(@alignCast(load_ctx.loader_context orelse return error.MissingLoaderContext));
-            const asset = try parseAnimCtrlJson(load_ctx.temp_allocator, source);
-            const ctrl_id = try svc.registerController(asset);
-            try load_ctx.setPrimaryTyped(u64, "animation.controller", ctrl_id);
+            var arena = std.heap.ArenaAllocator.init(load_ctx.allocator);
+            errdefer arena.deinit();
+
+            const asset = try parseAnimCtrlJson(arena.allocator(), source);
+            try asset.validate();
+
+            try load_ctx.setPrimaryTyped(LoadedControllerAsset, "animation.controller", .{
+                .arena = arena,
+                .asset = asset,
+                .anim_svc = svc,
+            });
+            load_ctx.setOnCommitRemap(onCommitRemapFn, svc);
+        }
+
+        fn onCommitRemapFn(
+            user_data: ?*anyopaque,
+            primary_typed_value: ?*anyopaque,
+            _: AssetsMod.loader.HandleRemapTable,
+        ) void {
+            const svc: *AnimationService = @ptrCast(@alignCast(user_data orelse return));
+            const payload: *LoadedControllerAsset = @ptrCast(@alignCast(primary_typed_value orelse return));
+            if (svc.registerController(payload.asset)) |ctrl_id| {
+                payload.controller_id = ctrl_id;
+                payload.registered = true;
+            } else |_| {
+                payload.controller_id = 0;
+                payload.registered = false;
+            }
         }
     };
     try asset_svc.registerLoader(.{
@@ -1268,7 +1340,8 @@ fn emitStateClipEvents(
     weight: f32,
 ) !void {
     const st = sm.findState(state_id) orelse return;
-    if (t_curr_raw <= t_prev_raw) return;
+    if (!std.math.isFinite(t_prev_raw) or !std.math.isFinite(t_curr_raw)) return;
+    if (t_curr_raw == t_prev_raw) return;
     const cid: u64 = switch (st.kind) {
         .clip => |c| c,
         .blend_space_1d => |bs_id| blk: {
@@ -1295,26 +1368,103 @@ fn emitStateClipEvents(
         const curr_loop: i64 = @intFromFloat(@floor(t_curr_raw / c.duration_s));
         const t0 = wrapClipTime(c, t_prev_raw, true);
         const t1 = wrapClipTime(c, t_curr_raw, true);
-        if (curr_loop == prev_loop) {
-            try emitCrossedEvents(ctx, entity, cid, c, t0, t1, weight);
-        } else {
-            try emitCrossedEvents(ctx, entity, cid, c, t0, c.duration_s, weight);
-            const full: usize = @intCast(@min(@max(curr_loop - prev_loop - 1, 0), 16));
-            for (0..full) |_| {
-                try emitCrossedEvents(ctx, entity, cid, c, 0.0, c.duration_s, weight);
+        if (t_curr_raw > t_prev_raw) {
+            if (curr_loop == prev_loop) {
+                try emitCrossedEvents(ctx, entity, cid, c, t0, t1, weight);
+            } else {
+                try emitCrossedEvents(ctx, entity, cid, c, t0, c.duration_s, weight);
+                const full: usize = @intCast(@min(@max(curr_loop - prev_loop - 1, 0), 16));
+                for (0..full) |_| {
+                    try emitCrossedEvents(ctx, entity, cid, c, 0.0, c.duration_s, weight);
+                }
+                try emitCrossedEvents(ctx, entity, cid, c, 0.0, t1, weight);
             }
-            try emitCrossedEvents(ctx, entity, cid, c, 0.0, t1, weight);
+        } else {
+            if (curr_loop == prev_loop) {
+                try emitCrossedEvents(ctx, entity, cid, c, t0, t1, weight);
+            } else {
+                if (t0 > 0.0) {
+                    try emitCrossedEvents(ctx, entity, cid, c, t0, 0.0, weight);
+                }
+                const full: usize = @intCast(@min(@max(prev_loop - curr_loop - 1, 0), 16));
+                for (0..full) |_| {
+                    try emitCrossedEvents(ctx, entity, cid, c, c.duration_s, 0.0, weight);
+                }
+                if (t1 < c.duration_s) {
+                    try emitCrossedEvents(ctx, entity, cid, c, c.duration_s, t1, weight);
+                }
+            }
         }
     } else {
         const t0 = std.math.clamp(t_prev_raw, 0.0, c.duration_s);
         const t1 = std.math.clamp(t_curr_raw, 0.0, c.duration_s);
-        if (t1 > t0) {
+        if (t1 != t0) {
             try emitCrossedEvents(ctx, entity, cid, c, t0, t1, weight);
         }
     }
 }
 
+fn buildTopoOrder(
+    world: *const engine.World,
+    allocator: std.mem.Allocator,
+    binding: *SkeletonBinding,
+) !void {
+    const n = binding.entities.items.len;
+    binding.topo_order.clearRetainingCapacity();
+    if (n == 0) return;
+    try binding.topo_order.ensureTotalCapacity(allocator, n);
+
+    var entity_to_idx: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+    defer entity_to_idx.deinit(allocator);
+    try entity_to_idx.ensureTotalCapacity(allocator, @intCast(n));
+    for (binding.entities.items, 0..) |ent, i| {
+        entity_to_idx.putAssumeCapacity(@bitCast(ent), i);
+    }
+
+    // 0 = unvisited, 1 = visiting (cycle guard), 2 = visited
+    const state = try allocator.alloc(u8, n);
+    defer allocator.free(state);
+    @memset(state, 0);
+
+    const StackItem = struct { idx: usize, expanded: bool };
+    var stack: std.ArrayListUnmanaged(StackItem) = .empty;
+    defer stack.deinit(allocator);
+
+    for (0..n) |start| {
+        if (state[start] != 0) continue;
+        try stack.append(allocator, .{ .idx = start, .expanded = false });
+        while (stack.items.len > 0) {
+            const top = stack.items[stack.items.len - 1];
+            if (top.expanded) {
+                _ = stack.pop();
+                if (state[top.idx] != 2) {
+                    state[top.idx] = 2;
+                    binding.topo_order.appendAssumeCapacity(top.idx);
+                }
+                continue;
+            }
+            if (state[top.idx] != 0) {
+                _ = stack.pop();
+                continue;
+            }
+            state[top.idx] = 1;
+            stack.items[stack.items.len - 1].expanded = true;
+
+            const ent = binding.entities.items[top.idx];
+            if (world.getConst(ent, scene.Parent)) |p| {
+                const p_key: u64 = @bitCast(p.entity);
+                if (entity_to_idx.get(p_key)) |p_idx| {
+                    if (state[p_idx] == 0) {
+                        try stack.append(allocator, .{ .idx = p_idx, .expanded = false });
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn syncRuntimeBones(
+    world: *const engine.World,
     allocator: std.mem.Allocator,
     rt: *AnimationService.AnimatorRuntime,
     targets: []const TargetGatherEntry,
@@ -1330,24 +1480,38 @@ fn syncRuntimeBones(
     }
     if (!changed) return;
 
-    // Preserve previously captured rest poses so animated LocalTransform3D values never
-    // overwrite an existing target's rest pose when other targets are added or removed.
-    rt.binding.entities.clearRetainingCapacity();
-    rt.binding.target_ids.clearRetainingCapacity();
+    // Invalidate any mid-transition interrupted pose snapshots when bone topology changes.
+    for (&rt.interrupted_poses) |*ip| {
+        if (ip.*) |*buf| {
+            buf.deinit();
+            ip.* = null;
+        }
+    }
+    rt.has_interrupted_pose = @splat(false);
+
+    // Preserve previously captured rest poses only when both TargetId AND EntityHandle match
+    // so a new entity reusing a TargetId captures its own rest pose.
     var new_rests: std.ArrayList(pose_mod.BonePose) = .empty;
     defer new_rests.deinit(allocator);
     try new_rests.ensureTotalCapacity(allocator, targets.len);
+    for (targets) |entry| {
+        const rest = if (rt.binding.target_map.get(entry.target_id)) |old_idx| blk: {
+            if (std.meta.eql(rt.binding.entities.items[old_idx], entry.entity)) {
+                break :blk rt.binding.rest_poses.items[old_idx];
+            }
+            break :blk entry.rest_pose;
+        } else entry.rest_pose;
+        new_rests.appendAssumeCapacity(rest);
+    }
+
+    rt.binding.entities.clearRetainingCapacity();
+    rt.binding.target_ids.clearRetainingCapacity();
     try rt.binding.entities.ensureTotalCapacity(allocator, targets.len);
     try rt.binding.target_ids.ensureTotalCapacity(allocator, targets.len);
 
     for (targets) |entry| {
-        const rest = if (rt.binding.target_map.get(entry.target_id)) |old_idx|
-            rt.binding.rest_poses.items[old_idx]
-        else
-            entry.rest_pose;
         rt.binding.entities.appendAssumeCapacity(entry.entity);
         rt.binding.target_ids.appendAssumeCapacity(entry.target_id);
-        new_rests.appendAssumeCapacity(rest);
     }
 
     rt.binding.rest_poses.clearRetainingCapacity();
@@ -1358,6 +1522,8 @@ fn syncRuntimeBones(
     for (targets, 0..) |entry, idx| {
         rt.binding.target_map.putAssumeCapacity(entry.target_id, idx);
     }
+
+    try buildTopoOrder(world, allocator, &rt.binding);
 
     try rt.ensureBoneCount(targets.len);
     for (targets, 0..) |entry, idx| {
@@ -1400,6 +1566,7 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
         defer tq.deinit();
         while (tq.next()) |trow| {
             const target = trow.read(player_mod.AnimationTarget);
+            if (ctx.world.getConst(target.player, assets_mod.Animator) == null) continue;
             const owner_key: u64 = @bitCast(target.player);
             const gop = try svc.scratch_gather.getOrPut(svc.allocator, owner_key);
             if (!gop.found_existing) gop.value_ptr.* = .empty;
@@ -1433,9 +1600,11 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
         const rt = try svc.getOrCreateAnimatorRuntime(row.entity);
 
         const entity_key: u64 = @bitCast(row.entity);
-        if (svc.scratch_gather.get(entity_key)) |list| {
-            try syncRuntimeBones(svc.allocator, rt, list.items);
-        }
+        const gathered_items: []const TargetGatherEntry = if (svc.scratch_gather.get(entity_key)) |list|
+            list.items
+        else
+            &.{};
+        try syncRuntimeBones(ctx.world, svc.allocator, rt, gathered_items);
 
         if (rt.initialized_controller_id != anim.controller_id) {
             if (rt.initialized_controller_id != 0) {
@@ -1493,8 +1662,10 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
                 );
             }
 
+            const was_interrupted = rt.has_interrupted_pose[li];
+            var step_res = state_machine_mod.StepResult{};
             if (eff_dt > 0.0 or !anim.paused) {
-                sm_rt.step(sm, &anim.params, eff_dt);
+                step_res = sm_rt.step(sm, &anim.params, eff_dt);
             }
 
             if (sm_rt.active_transition == null) {
@@ -1509,16 +1680,14 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
                 rt.root_extractors[li].reset();
             }
 
-            // Emit clip events for the active state (and outgoing state during .crossfade transitions).
+            // Emit clip events for the active state and any outgoing state interval.
             if (eff_dt > 0.0) {
-                const ev_t0 = if (sm_rt.current_state == prev_state_id) prev_state_time else 0.0;
-                const alpha = sm_rt.transitionAlpha();
-                try emitStateClipEvents(ctx, svc, controller, sm, &anim.params, row.entity, sm_rt.current_state, ev_t0, sm_rt.state_time, alpha);
-                if (sm_rt.active_transition != null and sm_rt.transition_mode == .crossfade and !rt.has_interrupted_pose[li]) {
-                    if (sm_rt.prev_state) |ps| {
-                        if (sm_rt.prev_state_time > sm_rt.prev_state_prev_time) {
-                            try emitStateClipEvents(ctx, svc, controller, sm, &anim.params, row.entity, ps, sm_rt.prev_state_prev_time, sm_rt.prev_state_time, 1.0 - alpha);
-                        }
+                if (step_res.active_interval) |ai| {
+                    try emitStateClipEvents(ctx, svc, controller, sm, &anim.params, row.entity, ai.state_id, ai.prev_time, ai.curr_time, ai.weight);
+                }
+                if (step_res.outgoing_interval) |oi| {
+                    if (sm_rt.current_state != prev_state_id or !was_interrupted) {
+                        try emitStateClipEvents(ctx, svc, controller, sm, &anim.params, row.entity, oi.state_id, oi.prev_time, oi.curr_time, oi.weight);
                     }
                 }
             }
@@ -1547,7 +1716,9 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
                     var clip_start = rt.layer_pose.rest_poses[root_idx];
                     var clip_end = rt.layer_pose.rest_poses[root_idx];
                     var dur: f32 = 0.0;
+                    var looping: bool = false;
                     if (sm.findState(sm_rt.current_state)) |st| {
+                        looping = st.looping;
                         if (st.kind == .clip) {
                             if (svc.getClip(st.kind.clip)) |c| {
                                 dur = c.duration_s;
@@ -1560,14 +1731,22 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
                             }
                         }
                     }
-                    anim.root_motion = rt.root_extractors[0].extractWithTime(
-                        prev_state_time,
-                        sm_rt.state_time,
-                        dur,
-                        curr_root,
-                        clip_start,
-                        clip_end,
-                    );
+                    anim.root_motion = if (looping)
+                        rt.root_extractors[0].extractWithTime(
+                            prev_state_time,
+                            sm_rt.state_time,
+                            dur,
+                            curr_root,
+                            clip_start,
+                            clip_end,
+                        )
+                    else
+                        rt.root_extractors[0].extract(
+                            curr_root,
+                            false,
+                            clip_start,
+                            clip_end,
+                        );
                     root_motion_mod.RootMotionExtractor.zeroVisualRoot(
                         &rt.layer_pose.poses[root_idx],
                         rt.layer_pose.rest_poses[root_idx],
@@ -1623,11 +1802,56 @@ fn computeAndUpdateGlobal(world: *engine.World, entity: engine.EntityHandle, dep
     return lm;
 }
 
+/// Propagates `GlobalTransform3D` in persistent topological order (`topo_order`, parents before children)
+/// for all active `Animator` skeletons.
+pub fn propagateSkeletonGlobals(ctx: *engine.SystemContext) !void {
+    const svc = ctx.resources.get(AnimationService) orelse return;
+    var aq = try ctx.query(.{
+        .read = .{assets_mod.Animator},
+    });
+    defer aq.deinit();
+
+    while (aq.next()) |arow| {
+        const anim = arow.read(assets_mod.Animator);
+        if (!anim.enabled) continue;
+        if (svc.getController(anim.controller_id) == null) continue;
+        const rt = svc.getAnimatorRuntime(arow.entity) orelse continue;
+
+        for (rt.binding.topo_order.items) |bone_idx| {
+            const bone_ent = rt.binding.entities.items[bone_idx];
+            if (!ctx.world.isAlive(bone_ent)) continue;
+            const lxf = ctx.world.getConst(bone_ent, LocalTransform3D) orelse continue;
+            const lm = scene.incremental.trs4(lxf.*);
+            const global_m = if (ctx.world.getConst(bone_ent, scene.Parent)) |p| blk: {
+                if (ctx.world.isAlive(p.entity)) {
+                    const parent_is_same_rig = if (ctx.world.getConst(p.entity, player_mod.AnimationTarget)) |pt|
+                        std.meta.eql(pt.player, arow.entity)
+                    else
+                        false;
+                    if (parent_is_same_rig) {
+                        if (ctx.world.getConst(p.entity, GlobalTransform3D)) |pg| {
+                            break :blk scene.incremental.mul4(pg.m, lm);
+                        }
+                    } else if (computeAndUpdateGlobal(ctx.world, p.entity, 0)) |pm| {
+                        break :blk scene.incremental.mul4(pm, lm);
+                    }
+                }
+                break :blk lm;
+            } else lm;
+            if (ctx.world.get(bone_ent, GlobalTransform3D)) |g| {
+                g.m = global_m;
+            }
+        }
+    }
+}
+
 /// Applies evaluated `Animator` `PoseBuffer`s onto `AnimationTarget` entities' `LocalTransform3D`
-/// and propagates `GlobalTransform3D` so downstream IK and attachment systems observe current-frame transforms.
+/// and propagates `GlobalTransform3D` in topological order so downstream IK and attachment systems
+/// observe current-frame transforms regardless of ECS entity spawn or query order.
 pub fn animatorApplySystem(ctx: *engine.SystemContext) !void {
     const svc = ctx.resources.get(AnimationService) orelse return;
 
+    // Pass 1: Write all LocalTransform3D values.
     var q = try ctx.query(.{
         .read = .{player_mod.AnimationTarget},
         .write = .{LocalTransform3D},
@@ -1646,6 +1870,8 @@ pub fn animatorApplySystem(ctx: *engine.SystemContext) !void {
         lxf.translation = bp.translation;
         lxf.rotation = bp.rotation;
         lxf.scale = bp.scale;
-        _ = computeAndUpdateGlobal(ctx.world, row.entity, 0);
     }
+
+    // Pass 2: Propagate GlobalTransform3D in persistent topological order.
+    try propagateSkeletonGlobals(ctx);
 }

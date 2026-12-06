@@ -49,9 +49,9 @@ pub const ParameterSet = struct {
         }
 
         fn setName(self: *Entry, src: []const u8) void {
-            const len: usize = @min(src.len, MAX_NAME_LEN);
-            @memcpy(self.name_buf[0..len], src[0..len]);
-            self.name_len = @intCast(len);
+            std.debug.assert(src.len <= MAX_NAME_LEN);
+            @memcpy(self.name_buf[0..src.len], src);
+            self.name_len = @intCast(src.len);
         }
     };
 
@@ -69,6 +69,12 @@ pub const ParameterSet = struct {
 
     /// Registers a parameter definition and initializes its value to `def.default_value`.
     pub fn register(self: *ParameterSet, def: ParameterDef) !void {
+        if (def.name.len > MAX_NAME_LEN) return error.ParameterNameTooLong;
+        for (self.entries[0..self.count]) |*e| {
+            if (e.id != def.id and std.mem.eql(u8, e.name(), def.name)) {
+                return error.DuplicateParameterName;
+            }
+        }
         for (self.entries[0..self.count]) |*e| {
             if (e.id == def.id) {
                 e.setName(def.name);
