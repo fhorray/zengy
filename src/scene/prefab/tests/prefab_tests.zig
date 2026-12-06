@@ -6,6 +6,53 @@ const engine = @import("engine");
 const prefab = @import("prefab");
 const toml_format = @import("toml_format");
 
+const StreamTestComponent = struct { value: u32 };
+
+fn makeStreamPlan(allocator: std.mem.Allocator, entity_count: usize) !prefab.Prepared {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    const entities = try a.alloc(prefab.PreparedEntity, entity_count);
+    for (entities, 0..) |*entity, index| {
+        const value: StreamTestComponent = .{ .value = @intCast(index) };
+        const bytes = try a.dupe(u8, std.mem.asBytes(&value));
+        const components = try a.alloc(prefab.PreparedComponent, 1);
+        components[0] = .{ .name = @typeName(StreamTestComponent), .size = @sizeOf(StreamTestComponent), .bytes = bytes };
+        entity.* = .{ .parent = null, .components = components };
+    }
+    return .{ .arena = arena, .entities = entities, .top_level = entity_count };
+}
+
+fn countVisibleStreamEntities(world: *engine.World) !usize {
+    var query = try world.query(.{ .read = .{StreamTestComponent} });
+    defer query.deinit();
+    var count: usize = 0;
+    while (query.next()) |_| count += 1;
+    return count;
+}
+
+fn defineStreamRegion(streamer: *prefab.streaming.CellStreamer, id: u128) !void {
+    try streamer.defineRegion(.{ .id = id, .scene_uri = "scene://test/region" });
+}
+
+fn pumpRegion(
+    streamer: *prefab.streaming.CellStreamer,
+    world: *engine.World,
+    id: u128,
+    target: prefab.streaming.RegionState,
+    max_entities: usize,
+) !void {
+    for (0..256) |_| {
+        if (streamer.state(id).? == target) return;
+        _ = try streamer.update(world, testing.io, .{ .max_entities = max_entities, .max_operations = 2_048, .max_work_ns = 0 });
+    }
+    return error.RegionPumpLimitExceeded;
+}
+
+fn failRegionParticipants(_: ?*anyopaque, _: *engine.World, _: *const prefab.streaming.RegionDefinition, _: []const engine.EntityHandle) anyerror!void {
+    return error.ParticipantStartFailed;
+}
+
 const Link = struct { child: engine.EntityHandle, parent: engine.EntityHandle };
 var links: [8]Link = undefined;
 var link_count: usize = 0;
@@ -455,55 +502,447 @@ test "cooked load rejects cyclic parent indices" {
     try testing.expectError(error.ParentCycle, prefab.cooked.load(testing.allocator, bytes));
 }
 
-test "streaming: budgeted commit, duplicate/cancel handling, atomic failure, unload" {
-    var types = engine.TypeRegistry.init(testing.allocator);
-    defer types.deinit();
-    const stats = try makeStatsTypes(&types);
+test "region streaming stages oversized plans behind a gate and unloads within budgets" {
     var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
     defer world.deinit();
+    var streamer = prefab.streaming.CellStreamer.init(testing.allocator);
+    defer streamer.deinit();
+    try defineStreamRegion(&streamer, 1);
 
-    var cell = prefab.Prefab.init(testing.allocator);
-    defer cell.deinit();
-    try addStatsEntity(&cell, stats, "a", null, 1);
-    try addStatsEntity(&cell, stats, "b", "a", 2);
-    try addStatsEntity(&cell, stats, "c", "a", 3);
+    const token = try streamer.requestRegion(1);
+    var ticket = try streamer.preparationTicket(token);
+    defer ticket.deinit();
+    try testing.expectEqualStrings("scene://test/region", ticket.definition.scene_uri);
+    try testing.expect(try streamer.publishPrepared(token, try makeStreamPlan(testing.allocator, 5), .{}));
 
-    var st = prefab.streaming.CellStreamer.init(testing.allocator);
-    defer st.deinit();
+    const first = try streamer.update(&world, testing.io, .{ .max_entities = 2, .max_operations = 20, .max_work_ns = 0 });
+    try testing.expectEqual(@as(usize, 2), first.spawned_entities);
+    try testing.expectEqual(prefab.streaming.RegionState.activating, streamer.state(1).?);
+    try testing.expectEqual(@as(usize, 0), try countVisibleStreamEntities(&world));
+    try testing.expectEqual(@as(usize, 2), world.entity_count);
+    try pumpRegion(&streamer, &world, 1, .active, 2);
+    try testing.expectEqual(@as(usize, 5), try countVisibleStreamEntities(&world));
+    try testing.expectEqual(@as(usize, 5), streamer.owned_entity_count);
 
-    // Prepare off to the side (no world access), then queue three cells.
-    try st.request("north", try prefab.prepare(testing.allocator, &types, &cell, .{}), .{});
-    try st.request("south", try prefab.prepare(testing.allocator, &types, &cell, .{}), .{});
-    try st.request("east", try prefab.prepare(testing.allocator, &types, &cell, .{}), .{});
-    try testing.expectError(error.CellAlreadyQueued, st.request("north", try prefab.prepare(testing.allocator, &types, &cell, .{}), .{}));
-    try testing.expect(st.cancel("east"));
-    try testing.expect(!st.cancel("east"));
+    try testing.expect(streamer.beginUnload(1));
+    var live_query = try world.query(.{ .read = .{StreamTestComponent} });
+    try testing.expectError(error.MutationDuringActiveQuery, streamer.update(&world, testing.io, .{ .max_entities = 1, .max_work_ns = 0 }));
+    live_query.deinit();
+    try pumpRegion(&streamer, &world, 1, .unloaded, 1);
+    try testing.expectEqual(@as(usize, 0), world.entity_count);
+    try testing.expectEqual(@as(usize, 0), streamer.owned_entity_count);
+}
 
-    // Budget of 4 entities: "north" (3) loads, "south" (3) would exceed it and waits.
-    try testing.expectEqual(@as(usize, 3), try st.update(&world, 4));
-    try testing.expect(st.isLoaded("north") and st.isQueued("south"));
-    try testing.expectEqual(@as(usize, 3), world.entity_count);
-    // A budget smaller than any cell still makes progress (one cell per call).
-    try testing.expectEqual(@as(usize, 3), try st.update(&world, 1));
-    try testing.expectEqual(@as(usize, 6), world.entity_count);
-    try testing.expectEqual(@as(usize, 0), try st.update(&world, 100));
-    try testing.expectError(error.CellAlreadyLoaded, st.request("north", try prefab.prepare(testing.allocator, &types, &cell, .{}), .{}));
+test "region streaming ignores cancelled worker generations and allows a fresh request" {
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 2 });
+    defer world.deinit();
+    var streamer = prefab.streaming.CellStreamer.init(testing.allocator);
+    defer streamer.deinit();
+    try defineStreamRegion(&streamer, 2);
 
-    // Unloading removes exactly that cell's entities.
-    try testing.expect(st.unload(&world, "north"));
-    try testing.expect(!st.unload(&world, "north"));
-    try testing.expectEqual(@as(usize, 3), world.entity_count);
+    const stale = try streamer.requestRegion(2);
+    var stale_ticket = try streamer.preparationTicket(stale);
+    try testing.expect(try streamer.cancelRegion(2));
+    try testing.expectError(error.RegionCleanupPending, streamer.requestRegion(2));
+    try testing.expect(streamer.completePreparation(stale));
+    try testing.expect(!streamer.completePreparation(stale));
+    const current = try streamer.requestRegion(2);
+    try testing.expect(current.generation > stale.generation);
+    var ticket = try streamer.preparationTicket(current);
+    defer ticket.deinit();
+    try testing.expect(!try streamer.publishPrepared(stale, try makeStreamPlan(testing.allocator, 2), .{}));
+    try testing.expectEqual(prefab.streaming.RegionState.preparing, streamer.state(2).?);
+    try testing.expect(try streamer.publishPrepared(current, try makeStreamPlan(testing.allocator, 2), .{}));
+    stale_ticket.deinit();
+    try pumpRegion(&streamer, &world, 2, .active, 8);
+    try testing.expect(streamer.beginUnload(2));
+    try pumpRegion(&streamer, &world, 2, .unloaded, 8);
+}
 
-    // A failing commit (link error) is atomic and does not wedge the queue.
-    const failing = struct {
-        fn link(_: ?*anyopaque, _: *engine.World, _: engine.EntityHandle, _: engine.EntityHandle) anyerror!void {
-            return error.LinkFailed;
+test "region streaming rolls back failed participant activation without exposing entities" {
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 3 });
+    defer world.deinit();
+    var streamer = prefab.streaming.CellStreamer.init(testing.allocator);
+    defer streamer.deinit();
+    try streamer.setLifecycleHooks(.{ .activate_fn = failRegionParticipants });
+    try defineStreamRegion(&streamer, 3);
+    const token = try streamer.requestRegion(3);
+    var ticket = try streamer.preparationTicket(token);
+    defer ticket.deinit();
+    try testing.expect(try streamer.publishPrepared(token, try makeStreamPlan(testing.allocator, 4), .{}));
+
+    try testing.expectError(error.ParticipantStartFailed, streamer.update(&world, testing.io, .{ .max_entities = 8, .max_operations = 100, .max_work_ns = 0 }));
+    try testing.expectEqual(prefab.streaming.RegionState.failed, streamer.state(3).?);
+    try testing.expectEqual(@as(usize, 0), try countVisibleStreamEntities(&world));
+    try testing.expectEqual(@as(usize, 4), world.entity_count);
+    for (0..8) |_| {
+        if (streamer.owned_entity_count == 0) break;
+        _ = try streamer.update(&world, testing.io, .{ .max_entities = 1, .max_work_ns = 0 });
+    }
+    _ = try streamer.update(&world, testing.io, .{ .max_entities = 1, .max_work_ns = 0 });
+    // A terminal state is reached only after its staged entities and plan have been released.
+    try testing.expectEqual(@as(usize, 0), world.entity_count);
+    try testing.expectEqual(@as(usize, 0), streamer.owned_entity_count);
+}
+
+test "regions wait for dependencies, preload portal destinations, and tick on game time" {
+    const SimulationCounter = struct { calls: usize = 0, elapsed_ms: u64 = 0 };
+    const callbacks = struct {
+        fn tick(ctx: ?*anyopaque, _: u128, _: prefab.streaming.SimulationTier, elapsed_ms: u64) anyerror!void {
+            const counter: *SimulationCounter = @ptrCast(@alignCast(ctx.?));
+            counter.calls += 1;
+            counter.elapsed_ms += elapsed_ms;
         }
-    }.link;
-    try st.request("bad", try prefab.prepare(testing.allocator, &types, &cell, .{}), .{ .link = failing });
-    try testing.expectError(error.LinkFailed, st.update(&world, 100));
-    try testing.expectEqual(@as(usize, 3), world.entity_count);
-    try testing.expect(!st.isQueued("bad") and !st.isLoaded("bad"));
+    };
+    var counter: SimulationCounter = .{};
+    var streamer = prefab.streaming.CellStreamer.init(testing.allocator);
+    defer streamer.deinit();
+    try streamer.setLifecycleHooks(.{ .context = &counter, .simulation_tick_fn = callbacks.tick });
+    try streamer.defineRegion(.{
+        .id = 10,
+        .scene_uri = "scene://village",
+        .portals = &.{.{ .id = 99, .target_region = 11, .source_anchor = 100, .target_anchor = 101 }},
+        .spawn_anchors = &.{.{ .id = 100, .position = .{ 0, 0, 0 } }},
+    });
+    try streamer.defineRegion(.{
+        .id = 11,
+        .scene_uri = "scene://interior/inn",
+        .dependencies = &.{10},
+        .spawn_anchors = &.{.{ .id = 101, .position = .{ 1, 0, 0 } }},
+    });
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 4 });
+    defer world.deinit();
+
+    const village = try streamer.requestRegion(10);
+    var village_ticket = try streamer.preparationTicket(village);
+    defer village_ticket.deinit();
+    try testing.expect(try streamer.publishPrepared(village, try makeStreamPlan(testing.allocator, 1), .{}));
+    const interior = try streamer.requestPortalDestination(10, 99);
+    try testing.expectEqual(interior, try streamer.requestPortalDestination(10, 99));
+    var interior_ticket = try streamer.preparationTicket(interior);
+    defer interior_ticket.deinit();
+    try testing.expect(try streamer.publishPrepared(interior, try makeStreamPlan(testing.allocator, 1), .{}));
+    try pumpRegion(&streamer, &world, 10, .active, 8);
+    try pumpRegion(&streamer, &world, 11, .active, 8);
+    try testing.expect(streamer.portalReady(10, 99));
+    try testing.expect(!streamer.beginUnload(10));
+    try testing.expectError(error.RegionHasActiveDependents, streamer.cancelRegion(10));
+    try streamer.setSimulationTier(11, .abstract, 0);
+    try streamer.advanceGameTime(500);
+    try streamer.advanceGameTime(1_000);
+    try testing.expectEqual(@as(usize, 2), counter.calls);
+    try testing.expectEqual(@as(u64, 1_000), counter.elapsed_ms);
+
+    try streamer.beginShutdown();
+    try pumpRegion(&streamer, &world, 10, .unloaded, 2);
+    try testing.expectEqual(prefab.streaming.RegionState.unloaded, streamer.state(11).?);
+    try testing.expect(streamer.isShutdownComplete());
+}
+
+test "region lifecycle retries capture and removes physics navigation and animation participants" {
+    const Fixture = struct {
+        retained_assets: usize = 0,
+        physics_bodies: usize = 0,
+        navigation_tiles: usize = 0,
+        animators: usize = 0,
+        audio_sources: usize = 0,
+        ui_prompts: usize = 0,
+        deactivations: usize = 0,
+        capture_attempts: usize = 0,
+    };
+    const callbacks = struct {
+        fn context(ctx: ?*anyopaque) *Fixture {
+            return @ptrCast(@alignCast(ctx.?));
+        }
+        fn acquire(ctx: ?*anyopaque, _: *const prefab.streaming.RegionDefinition) anyerror!void {
+            context(ctx).retained_assets += 1;
+        }
+        fn release(ctx: ?*anyopaque, _: *const prefab.streaming.RegionDefinition) void {
+            context(ctx).retained_assets -= 1;
+        }
+        fn activate(ctx: ?*anyopaque, _: *engine.World, _: *const prefab.streaming.RegionDefinition, handles: []const engine.EntityHandle) anyerror!void {
+            const fixture = context(ctx);
+            fixture.physics_bodies += handles.len;
+            fixture.navigation_tiles += handles.len;
+            fixture.animators += handles.len;
+            fixture.audio_sources += handles.len;
+            fixture.ui_prompts += handles.len;
+        }
+        fn deactivate(ctx: ?*anyopaque, _: *engine.World, _: *const prefab.streaming.RegionDefinition, handles: []const engine.EntityHandle) anyerror!void {
+            const fixture = context(ctx);
+            fixture.deactivations += 1;
+            fixture.physics_bodies -= handles.len;
+            fixture.navigation_tiles -= handles.len;
+            fixture.animators -= handles.len;
+            fixture.audio_sources -= handles.len;
+            fixture.ui_prompts -= handles.len;
+        }
+        fn capture(ctx: ?*anyopaque, allocator: std.mem.Allocator, _: *engine.World, _: *const prefab.streaming.RegionDefinition, _: []const engine.EntityHandle) anyerror!?[]u8 {
+            const fixture = context(ctx);
+            fixture.capture_attempts += 1;
+            if (fixture.capture_attempts == 1) return error.PersistenceUnavailable;
+            return try allocator.dupe(u8, "persisted-region-state");
+        }
+    };
+
+    var fixture: Fixture = .{};
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 7 });
+    defer world.deinit();
+    var streamer = prefab.streaming.CellStreamer.init(testing.allocator);
+    defer streamer.deinit();
+    try streamer.setLifecycleHooks(.{
+        .context = &fixture,
+        .acquire_fn = callbacks.acquire,
+        .release_fn = callbacks.release,
+        .activate_fn = callbacks.activate,
+        .deactivate_fn = callbacks.deactivate,
+        .capture_state_fn = callbacks.capture,
+    });
+    try defineStreamRegion(&streamer, 22);
+    const token = try streamer.requestRegion(22);
+    var ticket = try streamer.preparationTicket(token);
+    defer ticket.deinit();
+    try testing.expect(try streamer.publishPrepared(token, try makeStreamPlan(testing.allocator, 1), .{}));
+    try pumpRegion(&streamer, &world, 22, .active, 8);
+    try testing.expectEqual(@as(usize, 1), fixture.retained_assets);
+    try testing.expectEqual(@as(usize, 1), fixture.physics_bodies);
+    try testing.expectEqual(@as(usize, 1), fixture.navigation_tiles);
+    try testing.expectEqual(@as(usize, 1), fixture.animators);
+    try testing.expectEqual(@as(usize, 1), fixture.audio_sources);
+    try testing.expectEqual(@as(usize, 1), fixture.ui_prompts);
+
+    try testing.expect(streamer.beginUnload(22));
+    _ = try streamer.update(&world, testing.io, .{ .max_operations = 1, .max_work_ns = 0 });
+    try testing.expectEqual(@as(usize, 0), fixture.physics_bodies);
+    try testing.expectEqual(@as(usize, 0), fixture.navigation_tiles);
+    try testing.expectEqual(@as(usize, 0), fixture.animators);
+    try testing.expectEqual(@as(usize, 0), fixture.audio_sources);
+    try testing.expectEqual(@as(usize, 0), fixture.ui_prompts);
+    try testing.expectError(error.PersistenceUnavailable, streamer.update(&world, testing.io, .{ .max_operations = 1, .max_work_ns = 0 }));
+    try testing.expectEqual(prefab.streaming.RegionState.deactivating, streamer.state(22).?);
+    try testing.expectEqual(@as(usize, 1), world.entity_count);
+    try testing.expectEqual(@as(usize, 1), fixture.deactivations);
+
+    try pumpRegion(&streamer, &world, 22, .unloaded, 1);
+    try testing.expectEqual(@as(usize, 2), fixture.capture_attempts);
+    try testing.expectEqual(@as(usize, 0), fixture.retained_assets);
+    try testing.expectEqualStrings("persisted-region-state", streamer.regionState(22).?.payload);
+    try testing.expectEqual(@as(usize, 0), world.entity_count);
+}
+
+test "region streaming rejects prepared plans beyond the shared staging budget" {
+    var streamer = prefab.streaming.CellStreamer.initWithOptions(testing.allocator, .{ .max_owned_entities = 8, .max_staged_entities = 10 });
+    defer streamer.deinit();
+    try defineStreamRegion(&streamer, 27);
+    try defineStreamRegion(&streamer, 28);
+    try defineStreamRegion(&streamer, 32);
+    const first = try streamer.requestRegion(27);
+    var first_ticket = try streamer.preparationTicket(first);
+    defer first_ticket.deinit();
+    const second = try streamer.requestRegion(28);
+    var second_ticket = try streamer.preparationTicket(second);
+    defer second_ticket.deinit();
+    try testing.expect(try streamer.publishPrepared(first, try makeStreamPlan(testing.allocator, 3), .{}));
+    try testing.expectError(error.RegionExceedsCapacity, streamer.publishPrepared(second, try makeStreamPlan(testing.allocator, 3), .{}));
+    try testing.expectEqual(prefab.streaming.RegionState.failed, streamer.state(28).?);
+    try testing.expectEqual(@as(usize, 6), streamer.reserved_staged_entities);
+    const oversized = try streamer.requestRegion(32);
+    var oversized_ticket = try streamer.preparationTicket(oversized);
+    defer oversized_ticket.deinit();
+    try testing.expectError(error.RegionExceedsCapacity, streamer.publishPrepared(oversized, try makeStreamPlan(testing.allocator, 6), .{}));
+    try testing.expect(try streamer.cancelRegion(27));
+    try testing.expectEqual(@as(usize, 0), streamer.reserved_staged_entities);
+}
+
+test "region streaming reserves concurrent ownership capacity" {
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 8 });
+    defer world.deinit();
+    var streamer = prefab.streaming.CellStreamer.initWithOptions(testing.allocator, .{ .max_owned_entities = 4, .max_staged_entities = 12 });
+    defer streamer.deinit();
+    try defineStreamRegion(&streamer, 23);
+    try defineStreamRegion(&streamer, 24);
+    const first = try streamer.requestRegion(23);
+    var first_ticket = try streamer.preparationTicket(first);
+    defer first_ticket.deinit();
+    const second = try streamer.requestRegion(24);
+    var second_ticket = try streamer.preparationTicket(second);
+    defer second_ticket.deinit();
+    try testing.expect(try streamer.publishPrepared(first, try makeStreamPlan(testing.allocator, 3), .{}));
+    try testing.expect(try streamer.publishPrepared(second, try makeStreamPlan(testing.allocator, 3), .{}));
+
+    try pumpRegion(&streamer, &world, 23, .active, 8);
+    try testing.expectEqual(prefab.streaming.RegionState.ready, streamer.state(24).?);
+    try testing.expectEqual(@as(usize, 3), streamer.owned_entity_count);
+    try testing.expect(streamer.beginUnload(23));
+    try pumpRegion(&streamer, &world, 23, .unloaded, 2);
+    try pumpRegion(&streamer, &world, 24, .active, 8);
+    try testing.expectEqual(@as(usize, 3), streamer.owned_entity_count);
+    try testing.expect(streamer.beginUnload(24));
+    try pumpRegion(&streamer, &world, 24, .unloaded, 2);
+    try testing.expectEqual(@as(usize, 0), world.entity_count);
+}
+
+test "region update shares operation budget fairly across ready regions" {
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 9 });
+    defer world.deinit();
+    var streamer = prefab.streaming.CellStreamer.initWithOptions(testing.allocator, .{ .max_owned_entities = 6, .max_staged_entities = 12 });
+    defer streamer.deinit();
+    try defineStreamRegion(&streamer, 25);
+    try defineStreamRegion(&streamer, 26);
+    const first = try streamer.requestRegion(25);
+    var first_ticket = try streamer.preparationTicket(first);
+    defer first_ticket.deinit();
+    const second = try streamer.requestRegion(26);
+    var second_ticket = try streamer.preparationTicket(second);
+    defer second_ticket.deinit();
+    try testing.expect(try streamer.publishPrepared(first, try makeStreamPlan(testing.allocator, 3), .{}));
+    try testing.expect(try streamer.publishPrepared(second, try makeStreamPlan(testing.allocator, 3), .{}));
+
+    const report = try streamer.update(&world, testing.io, .{ .max_entities = 2, .max_operations = 4, .max_work_ns = 0 });
+    try testing.expectEqual(@as(usize, 2), report.spawned_entities);
+    try testing.expectEqual(@as(usize, 1), streamer.progress(25).?.completed_entities);
+    try testing.expectEqual(@as(usize, 1), streamer.progress(26).?.completed_entities);
+    try pumpRegion(&streamer, &world, 25, .active, 8);
+    try pumpRegion(&streamer, &world, 26, .active, 8);
+    try testing.expectEqual(@as(usize, 6), streamer.owned_entity_count);
+    try testing.expect(streamer.beginUnload(25));
+    try testing.expect(streamer.beginUnload(26));
+    try pumpRegion(&streamer, &world, 25, .unloaded, 2);
+    try pumpRegion(&streamer, &world, 26, .unloaded, 2);
+}
+
+test "abstract simulation catches up unloaded region state deterministically across save restore" {
+    const Counter = struct { calls: usize = 0, elapsed_ms: u64 = 0 };
+    const callbacks = struct {
+        fn tick(ctx: ?*anyopaque, _: u128, tier: prefab.streaming.SimulationTier, elapsed_ms: u64) anyerror!void {
+            try testing.expectEqual(prefab.streaming.SimulationTier.abstract, tier);
+            const counter: *Counter = @ptrCast(@alignCast(ctx.?));
+            counter.calls += 1;
+            counter.elapsed_ms += elapsed_ms;
+        }
+    };
+
+    var first_counter: Counter = .{};
+    var source = prefab.streaming.CellStreamer.init(testing.allocator);
+    defer source.deinit();
+    try source.setLifecycleHooks(.{ .context = &first_counter, .simulation_tick_fn = callbacks.tick });
+    try source.defineRegion(.{ .id = 29, .scene_uri = "scene://offline-farm", .simulation = .{ .tier = .abstract } });
+    try source.advanceGameTime(500);
+    try source.advanceGameTime(500);
+    try source.advanceGameTime(1_500);
+    try testing.expectEqual(@as(usize, 2), first_counter.calls);
+    try testing.expectEqual(@as(u64, 1_500), first_counter.elapsed_ms);
+    const snapshots = try source.exportRegionStates(testing.allocator);
+    defer prefab.streaming.CellStreamer.freeRegionStates(testing.allocator, snapshots);
+    try testing.expectEqual(@as(u64, 1_500), snapshots[0].simulation_time_ms);
+
+    var restored_counter: Counter = .{};
+    var restored = prefab.streaming.CellStreamer.init(testing.allocator);
+    defer restored.deinit();
+    try restored.setLifecycleHooks(.{ .context = &restored_counter, .simulation_tick_fn = callbacks.tick });
+    try restored.defineRegion(.{ .id = 29, .scene_uri = "scene://offline-farm", .simulation = .{ .tier = .abstract } });
+    try restored.restoreRegionState(.{
+        .id = snapshots[0].id,
+        .schema_version = snapshots[0].schema_version,
+        .payload = snapshots[0].payload,
+        .simulation_time_ms = snapshots[0].simulation_time_ms,
+    });
+    try restored.advanceGameTime(1_750);
+    try testing.expectEqual(@as(usize, 1), restored_counter.calls);
+    try testing.expectEqual(@as(u64, 250), restored_counter.elapsed_ms);
+}
+
+test "region transfer preserves entity GUID and detached persistent entities survive unload" {
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 5 });
+    defer world.deinit();
+    var streamer = prefab.streaming.CellStreamer.init(testing.allocator);
+    defer streamer.deinit();
+    try defineStreamRegion(&streamer, 20);
+    try defineStreamRegion(&streamer, 21);
+    const first = try streamer.requestRegion(20);
+    var first_ticket = try streamer.preparationTicket(first);
+    defer first_ticket.deinit();
+    try testing.expect(try streamer.publishPrepared(first, try makeStreamPlan(testing.allocator, 1), .{}));
+    const second = try streamer.requestRegion(21);
+    var second_ticket = try streamer.preparationTicket(second);
+    defer second_ticket.deinit();
+    try testing.expect(try streamer.publishPrepared(second, try makeStreamPlan(testing.allocator, 1), .{}));
+    try pumpRegion(&streamer, &world, 20, .active, 8);
+    try pumpRegion(&streamer, &world, 21, .active, 8);
+
+    var query = try world.query(.{ .read = .{StreamTestComponent} });
+    const player = query.next().?.entity;
+    query.deinit();
+    const guid = world.getGuid(player).?;
+    try streamer.transferEntity(&world, player, 20, 21);
+    try testing.expectEqual(guid, world.getGuid(player).?);
+    try testing.expectEqual(@as(usize, 2), world.entity_count);
+    try streamer.detachPersistentEntity(&world, player, 21);
+
+    try testing.expect(streamer.beginUnload(20));
+    try pumpRegion(&streamer, &world, 20, .unloaded, 2);
+    try testing.expect(streamer.beginUnload(21));
+    try pumpRegion(&streamer, &world, 21, .unloaded, 2);
+    try testing.expect(world.isAlive(player) and world.isVisible(player));
+    try testing.expectEqual(guid, world.getGuid(player).?);
+    try testing.expectEqual(@as(usize, 1), try countVisibleStreamEntities(&world));
+    _ = try world.despawn(player);
+}
+
+test "unloaded region state exports and restores through preparation tickets" {
+    var source = prefab.streaming.CellStreamer.init(testing.allocator);
+    defer source.deinit();
+    try defineStreamRegion(&source, 30);
+    try defineStreamRegion(&source, 31);
+    try source.setRegionState(30, 2, "farm-progress-v2");
+    try source.setRegionState(31, 1, "village-progress-v1");
+    const snapshots = try source.exportRegionStates(testing.allocator);
+    defer prefab.streaming.CellStreamer.freeRegionStates(testing.allocator, snapshots);
+    try testing.expectEqual(@as(usize, 2), snapshots.len);
+    try testing.expectEqual(@as(u128, 30), snapshots[0].id);
+
+    var restored = prefab.streaming.CellStreamer.init(testing.allocator);
+    defer restored.deinit();
+    try defineStreamRegion(&restored, 30);
+    try restored.restoreRegionState(.{
+        .id = 30,
+        .schema_version = snapshots[0].schema_version,
+        .payload = snapshots[0].payload,
+        .simulation_time_ms = snapshots[0].simulation_time_ms,
+    });
+    const token = try restored.requestRegion(30);
+    var ticket = try restored.preparationTicket(token);
+    defer ticket.deinit();
+    try testing.expectEqual(@as(u32, 2), ticket.state_schema_version);
+    try testing.expectEqualStrings("farm-progress-v2", ticket.state_payload);
+    try testing.expectEqual(snapshots[0].simulation_time_ms, ticket.simulation_time_ms);
+    try testing.expect(restored.failPreparation(token, error.FixturePreparationFailed));
+}
+
+test "region lifecycle remains bounded across repeated traversals" {
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 6 });
+    defer world.deinit();
+    var streamer = prefab.streaming.CellStreamer.initWithOptions(testing.allocator, .{ .max_owned_entities = 8, .max_staged_entities = 8 });
+    defer streamer.deinit();
+    try defineStreamRegion(&streamer, 40);
+    for (0..100) |_| {
+        const token = try streamer.requestRegion(40);
+        var ticket = try streamer.preparationTicket(token);
+        try testing.expect(try streamer.publishPrepared(token, try makeStreamPlan(testing.allocator, 4), .{}));
+        ticket.deinit();
+        try pumpRegion(&streamer, &world, 40, .active, 2);
+        try testing.expectEqual(@as(usize, 4), streamer.resourceCounts().owned_entities);
+        try testing.expect(streamer.beginUnload(40));
+        try pumpRegion(&streamer, &world, 40, .unloaded, 2);
+        const counts = streamer.resourceCounts();
+        try testing.expectEqual(@as(usize, 0), counts.owned_entities);
+        try testing.expectEqual(@as(usize, 0), counts.staged_entities);
+        try testing.expectEqual(@as(usize, 0), counts.reserved_staged_entities);
+        try testing.expectEqual(@as(usize, 0), counts.reserved_owned_entities);
+        try testing.expectEqual(@as(usize, 0), world.entity_count);
+    }
+    try streamer.beginShutdown();
+    try testing.expect(streamer.isShutdownComplete());
 }
 
 test "fuzz: the cooked loader never crashes or reads out of bounds on mutated or random input" {

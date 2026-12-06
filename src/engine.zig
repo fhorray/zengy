@@ -42,6 +42,8 @@ pub const AppConfig = app.AppConfig;
 pub const AppState = app.AppState;
 
 pub const World = world.World;
+/// Shared visibility gate for entities staged before atomic region activation.
+pub const VisibilityGate = world.VisibilityGate;
 pub const WorldId = world.WorldId;
 pub const EntityHandle = world.EntityHandle;
 pub const EntityGuid = world.EntityGuid;

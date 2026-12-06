@@ -1034,8 +1034,10 @@ pub const TypeRegistry = struct {
 
     /// Selects entities and reflected component types for a portable world snapshot.
     pub const WorldSerializeOptions = struct {
-        /// Null serializes every live entity; an explicit slice preserves its order.
+        /// Null serializes every visible entity; an explicit slice preserves its order.
         entities: ?[]const world_mod.EntityHandle = null,
+        /// Includes query-hidden staged entities when explicitly selecting their handles.
+        include_hidden_entities: bool = false,
         /// Null includes all registered latest schemas; an empty slice includes none.
         included_types: ?[]const StableTypeId = null,
         /// Excluded types are applied after `included_types`.
@@ -1071,7 +1073,7 @@ pub const TypeRegistry = struct {
         if (opts.entities) |selected| {
             if (selected.len <= 16) {
                 for (selected, 0..) |entity, index| {
-                    if (!world.isAlive(entity)) return error.InvalidEntityHandle;
+                    if (!(if (opts.include_hidden_entities) world.isAlive(entity) else world.isVisible(entity))) return error.InvalidEntityHandle;
                     for (selected[0..index]) |previous| {
                         if (std.meta.eql(previous, entity)) return error.DuplicateEntity;
                     }
@@ -1081,7 +1083,7 @@ pub const TypeRegistry = struct {
                 defer seen.deinit(allocator);
                 try seen.ensureTotalCapacity(allocator, @intCast(selected.len));
                 for (selected) |entity| {
-                    if (!world.isAlive(entity)) return error.InvalidEntityHandle;
+                    if (!(if (opts.include_hidden_entities) world.isAlive(entity) else world.isVisible(entity))) return error.InvalidEntityHandle;
                     const entry = try seen.getOrPut(allocator, entity.toU64());
                     if (entry.found_existing) return error.DuplicateEntity;
                 }
@@ -1092,7 +1094,7 @@ pub const TypeRegistry = struct {
         } else {
             for (world.generations.items, 0..) |gen, idx| {
                 const h = world_mod.EntityHandle{ .index = @intCast(idx), .generation = gen };
-                if (world.isAlive(h)) try alive_entities.append(allocator, h);
+                if (world.isVisible(h)) try alive_entities.append(allocator, h);
             }
         }
 

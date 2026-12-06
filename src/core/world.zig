@@ -61,6 +61,22 @@ pub const EntityHandle = packed struct(u64) {
     }
 };
 
+/// Shared query-visibility gate for entities staged as one logical activation group.
+/// Change `active` only at a scheduler boundary; query readers use acquire loads.
+pub const VisibilityGate = struct {
+    active: bool = false,
+
+    /// Publishes the gate state to concurrent query readers.
+    pub fn setActive(self: *VisibilityGate, active: bool) void {
+        @atomicStore(bool, &self.active, active, .release);
+    }
+
+    /// Returns whether entities using this gate participate in queries.
+    pub fn isActive(self: *const VisibilityGate) bool {
+        return @atomicLoad(bool, &self.active, .acquire);
+    }
+};
+
 /// Persistent 128-bit entity identifier preserved across scene snapshots.
 pub const EntityGuid = u128;
 /// Deterministic hash identifier for a component type.
@@ -396,6 +412,7 @@ pub const World = struct {
     id: WorldId,
     generations: std.ArrayList(u32),
     alive_flags: std.ArrayList(bool),
+    visibility_gates: std.ArrayList(?*VisibilityGate),
     free_indices: std.ArrayList(u32),
     free_list_rebuild_needed: bool = false,
     guids: std.ArrayList(EntityGuid),
@@ -434,6 +451,7 @@ pub const World = struct {
             .id = id,
             .generations = .empty,
             .alive_flags = .empty,
+            .visibility_gates = .empty,
             .free_indices = .empty,
             .guids = .empty,
             .next_guid = 1,
@@ -473,6 +491,7 @@ pub const World = struct {
 
         self.generations.deinit(self.allocator);
         self.alive_flags.deinit(self.allocator);
+        self.visibility_gates.deinit(self.allocator);
         self.free_indices.deinit(self.allocator);
         self.guids.deinit(self.allocator);
         self.pending_entity_references.deinit(self.allocator);
@@ -530,6 +549,7 @@ pub const World = struct {
                 word.* = 0;
             }
             self.alive_flags.items[index] = false;
+            self.visibility_gates.items[index] = null;
             var low = (self.generations.items[index] +% 1) & 0x00FF_FFFF;
             if (low == 0) low = 1;
             self.generations.items[index] = self.gen_tag | low;
@@ -869,6 +889,17 @@ pub const World = struct {
     /// Allocates a live entity (reusing a free slot when available) with a fresh `EntityGuid`.
     /// Fails if structural mutations are currently disallowed.
     pub fn spawn(self: *World) !EntityHandle {
+        return self.spawnWithVisibilityGate(null);
+    }
+
+    /// Allocates a query-hidden entity owned by `gate` until the gate is activated.
+    /// The gate must remain alive until every gated entity is despawned or detached.
+    pub fn spawnGated(self: *World, gate: *VisibilityGate) !EntityHandle {
+        if (gate.isActive()) return error.VisibilityGateAlreadyActive;
+        return self.spawnWithVisibilityGate(gate);
+    }
+
+    fn spawnWithVisibilityGate(self: *World, gate: ?*VisibilityGate) !EntityHandle {
         try self.checkMutable();
         try self.rebuildFreeIndicesIfNeeded();
 
@@ -877,6 +908,7 @@ pub const World = struct {
             self.next_guid += 1;
             const gen = self.generations.items[idx];
             self.alive_flags.items[idx] = true;
+            self.visibility_gates.items[idx] = gate;
             self.guids.items[idx] = guid;
             self.entity_count += 1;
             return .{ .index = idx, .generation = gen };
@@ -884,6 +916,7 @@ pub const World = struct {
 
         try self.generations.ensureUnusedCapacity(self.allocator, 1);
         try self.alive_flags.ensureUnusedCapacity(self.allocator, 1);
+        try self.visibility_gates.ensureUnusedCapacity(self.allocator, 1);
         try self.guids.ensureUnusedCapacity(self.allocator, 1);
         try self.membership.ensureUnusedCapacity(self.allocator, self.membership_words);
 
@@ -893,6 +926,7 @@ pub const World = struct {
         self.membership.appendNTimesAssumeCapacity(0, self.membership_words);
         self.generations.appendAssumeCapacity(self.gen_tag | 1);
         self.alive_flags.appendAssumeCapacity(true);
+        self.visibility_gates.appendAssumeCapacity(gate);
         self.guids.appendAssumeCapacity(guid);
         self.entity_count += 1;
         return .{ .index = idx, .generation = self.gen_tag | 1 };
@@ -940,6 +974,7 @@ pub const World = struct {
         }
 
         self.alive_flags.items[entity.index] = false;
+        self.visibility_gates.items[entity.index] = null;
         // Only the low 24 bits count; the world tag stays put.
         var low = (self.generations.items[entity.index] +% 1) & 0x00FF_FFFF;
         if (low == 0) low = 1;
@@ -955,6 +990,21 @@ pub const World = struct {
         if (entity.index >= self.generations.items.len) return false;
         return self.alive_flags.items[entity.index] and
             self.generations.items[entity.index] == entity.generation;
+    }
+
+    /// Returns true when a live entity is visible to ECS queries and world snapshots.
+    pub fn isVisible(self: *const World, entity: EntityHandle) bool {
+        if (!self.isAlive(entity)) return false;
+        const gate = self.visibility_gates.items[entity.index] orelse return true;
+        return gate.isActive();
+    }
+
+    /// Reassigns a live entity to a visibility gate, or detaches it with null.
+    /// Structural mutation is rejected while queries or parallel systems are active.
+    pub fn setVisibilityGate(self: *World, entity: EntityHandle, gate: ?*VisibilityGate) !void {
+        try self.checkMutable();
+        if (!self.isAlive(entity)) return error.InvalidEntity;
+        self.visibility_gates.items[entity.index] = gate;
     }
 
     /// Returns the persistent `EntityGuid` of a live entity, or `null` if dead or invalid.
@@ -1043,6 +1093,12 @@ pub const World = struct {
     /// Resolves pending references whose owner and target GUIDs are now resident in this world.
     /// Unresolved links remain queued for later region loads. Returns the number of links resolved.
     pub fn resolvePendingEntityReferences(self: *World) !usize {
+        return self.resolvePendingEntityReferencesForGate(null);
+    }
+
+    /// Resolves references for visible entities and entities staged behind `gate`.
+    /// This lets one hidden region fix internal references before opening its visibility gate.
+    pub fn resolvePendingEntityReferencesForGate(self: *World, gate: ?*VisibilityGate) !usize {
         try self.checkMutable();
         if (self.pending_entity_references.items.len == 0) return 0;
 
@@ -1051,29 +1107,36 @@ pub const World = struct {
         try by_guid.ensureTotalCapacity(self.allocator, @intCast(self.entity_count));
         for (self.alive_flags.items, 0..) |alive, index| {
             if (!alive) continue;
+            const entity = EntityHandle{ .index = @intCast(index), .generation = self.generations.items[index] };
+            if (!self.isVisible(entity) and (gate == null or self.visibility_gates.items[index] != gate)) continue;
             const guid = self.guids.items[index];
             const inserted = by_guid.getOrPutAssumeCapacity(guid);
             if (inserted.found_existing) return error.DuplicateEntityGuid;
-            inserted.value_ptr.* = .{ .index = @intCast(index), .generation = self.generations.items[index] };
+            inserted.value_ptr.* = entity;
         }
 
-        var resolved: usize = 0;
+        const Resolution = struct { owner: EntityHandle, target: EntityHandle, reference: PendingEntityReference };
+        var resolutions: std.ArrayList(Resolution) = .empty;
+        defer resolutions.deinit(self.allocator);
+        for (self.pending_entity_references.items) |reference| {
+            const owner = by_guid.get(reference.owner_guid) orelse continue;
+            const target = by_guid.get(reference.target_guid) orelse continue;
+            const raw = self.getRawConst(owner, reference.component_type_id) orelse return error.PendingReferenceOwnerComponentMissing;
+            if (reference.field_offset > raw.len or raw.len - reference.field_offset < @sizeOf(EntityHandle)) return error.PendingReferenceFieldOutOfBounds;
+            try resolutions.append(self.allocator, .{ .owner = owner, .target = target, .reference = reference });
+        }
+
+        for (resolutions.items) |resolution| {
+            const raw = self.getRaw(resolution.owner, resolution.reference.component_type_id).?;
+            @memcpy(raw[resolution.reference.field_offset..][0..@sizeOf(EntityHandle)], std.mem.asBytes(&resolution.target));
+        }
+
+        const resolved: usize = resolutions.items.len;
         var write_index: usize = 0;
         for (self.pending_entity_references.items) |reference| {
-            const owner = by_guid.get(reference.owner_guid) orelse {
-                self.pending_entity_references.items[write_index] = reference;
-                write_index += 1;
-                continue;
-            };
-            const target = by_guid.get(reference.target_guid) orelse {
-                self.pending_entity_references.items[write_index] = reference;
-                write_index += 1;
-                continue;
-            };
-            const raw = self.getRaw(owner, reference.component_type_id) orelse return error.PendingReferenceOwnerComponentMissing;
-            if (reference.field_offset > raw.len or raw.len - reference.field_offset < @sizeOf(EntityHandle)) return error.PendingReferenceFieldOutOfBounds;
-            @memcpy(raw[reference.field_offset..][0..@sizeOf(EntityHandle)], std.mem.asBytes(&target));
-            resolved += 1;
+            if (by_guid.contains(reference.owner_guid) and by_guid.contains(reference.target_guid)) continue;
+            self.pending_entity_references.items[write_index] = reference;
+            write_index += 1;
         }
         self.pending_entity_references.items.len = write_index;
         return resolved;
@@ -1201,6 +1264,7 @@ pub const World = struct {
             if (end_index > std.math.maxInt(u32)) return error.EntityCapacityExceeded;
             try self.generations.ensureUnusedCapacity(self.allocator, new_slots);
             try self.alive_flags.ensureUnusedCapacity(self.allocator, new_slots);
+            try self.visibility_gates.ensureUnusedCapacity(self.allocator, new_slots);
             try self.guids.ensureUnusedCapacity(self.allocator, new_slots);
             const membership_extra = std.math.mul(usize, new_slots, self.membership_words) catch return error.EntityCapacityExceeded;
             try self.membership.ensureUnusedCapacity(self.allocator, membership_extra);
@@ -1247,6 +1311,7 @@ pub const World = struct {
             self.entity_count -= 1;
             if (i < reused) {
                 self.alive_flags.items[entity.index] = false;
+                self.visibility_gates.items[entity.index] = null;
                 self.guids.items[entity.index] = prior_guids[i];
                 self.free_indices.appendAssumeCapacity(entity.index);
             } else {
@@ -1254,6 +1319,7 @@ pub const World = struct {
                 self.membership.items.len -= self.membership_words;
                 _ = self.generations.pop();
                 _ = self.alive_flags.pop();
+                _ = self.visibility_gates.pop();
                 _ = self.guids.pop();
             }
         }
@@ -1762,6 +1828,7 @@ pub fn Query(comptime spec: anytype) type {
         }
 
         fn filtersMatch(self: *const Self, entity: EntityHandle) bool {
+            if (!self.world.isVisible(entity)) return false;
             inline for (0..without_types.len) |idx| {
                 if (self.without_pools[idx]) |pool| {
                     if (pool.has(entity)) return false;

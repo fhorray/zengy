@@ -3131,6 +3131,69 @@ test "world snapshots retain unresolved GUID references until another region is 
     try testing.expectEqual(target_guid, restored.getGuid(resolved_target).?);
 }
 
+test "world snapshots exclude visibility-gated entities unless explicitly opted in" {
+    var registry = engine.reflection.TypeRegistry.init(testing.allocator);
+    defer registry.deinit();
+    var source = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer source.deinit();
+    var gate: engine.VisibilityGate = .{};
+    const staged = try source.spawnGated(&gate);
+    try testing.expect(source.isAlive(staged));
+    try testing.expect(!source.isVisible(staged));
+
+    var ordinary: std.ArrayList(u8) = .empty;
+    defer ordinary.deinit(testing.allocator);
+    try registry.serializeWorld(testing.allocator, &source, &ordinary);
+    var ordinary_copy = engine.World.init(testing.allocator, .{ .index = 1, .generation = 1 });
+    defer ordinary_copy.deinit();
+    try testing.expectEqual(@as(usize, 0), try registry.deserializeWorld(testing.allocator, &ordinary_copy, ordinary.items, .{}));
+
+    var rejected: std.ArrayList(u8) = .empty;
+    defer rejected.deinit(testing.allocator);
+    try testing.expectError(error.InvalidEntityHandle, registry.serializeWorldFiltered(testing.allocator, &source, &rejected, .{ .entities = &.{staged} }));
+    try testing.expectEqual(@as(usize, 0), rejected.items.len);
+
+    var included: std.ArrayList(u8) = .empty;
+    defer included.deinit(testing.allocator);
+    try registry.serializeWorldFiltered(testing.allocator, &source, &included, .{ .entities = &.{staged}, .include_hidden_entities = true });
+    var included_copy = engine.World.init(testing.allocator, .{ .index = 2, .generation = 1 });
+    defer included_copy.deinit();
+    try testing.expectEqual(@as(usize, 1), try registry.deserializeWorld(testing.allocator, &included_copy, included.items, .{}));
+}
+
+test "pending GUID references resolve for staged entities before the visibility gate opens" {
+    var registry = engine.reflection.TypeRegistry.init(testing.allocator);
+    defer registry.deinit();
+    const schema = try registry.registerSchema("game", "RegionLink", 1, .blittable, &.{
+        .{ .name = "target", .field_type = .entity_ref_t },
+    });
+    var world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer world.deinit();
+    var gate: engine.VisibilityGate = .{};
+    const component_type = try world.registerDynamicComponent("game.RegionLink", schema.byte_size);
+    const target = try world.spawnGated(&gate);
+    const owner = try world.spawnGated(&gate);
+    const target_guid = world.getGuid(target).?;
+    const owner_guid = world.getGuid(owner).?;
+    const zeroed: [@sizeOf(engine.EntityHandle)]u8 = @splat(0);
+    try world.setRaw(owner, component_type, &zeroed);
+    try world.appendPendingEntityReferences(&.{.{
+        .owner_guid = owner_guid,
+        .target_guid = target_guid,
+        .component_type_id = component_type,
+        .field_offset = 0,
+    }});
+
+    try testing.expectEqual(@as(usize, 1), try world.resolvePendingEntityReferencesForGate(&gate));
+    const resolved = std.mem.bytesToValue(engine.EntityHandle, world.getRawConst(owner, component_type).?);
+    try testing.expectEqual(target, resolved);
+    try testing.expect(!world.isVisible(owner));
+    try testing.expect(!world.isVisible(target));
+    gate.setActive(true);
+    try testing.expect(world.isVisible(owner));
+    try testing.expect(world.isVisible(target));
+}
+
 test "world snapshots preserve 10k persistent references across restart" {
     const entity_count = 10_000;
     var registry = engine.reflection.TypeRegistry.init(testing.allocator);

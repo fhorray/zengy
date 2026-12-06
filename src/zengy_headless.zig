@@ -110,6 +110,8 @@ pub const App = core.App;
 pub const AppConfig = core.AppConfig;
 /// ECS world type.
 pub const World = core.World;
+/// Shared visibility gate for entities staged before atomic region activation.
+pub const VisibilityGate = core.VisibilityGate;
 /// Entity handle type.
 pub const EntityHandle = core.EntityHandle;
 /// Scheduler system context.
