@@ -189,6 +189,8 @@ test "UTF-8 Portuguese wrapping, invalid UTF-8 tolerance, rich text escaping, an
 
     var loc = try ui_core.localization.LocalizationTable.init(std.testing.allocator, "pt-BR", "en");
     defer loc.deinit();
+    try loc.setLocale("en");
+    try loc.setLocale("pt-BR");
     try loc.put("en", "shop.buy", "Buy {item} for {price}g");
     try loc.put("pt-BR", "greet", "Olá, {name}!");
 
@@ -347,7 +349,6 @@ test "Integrated UI fixture: HUD, 40-slot inventory grid + container drag/drop, 
     try tree.paint(std.testing.allocator, &cmds);
     try std.testing.expect(cmds.items.len > 40);
 }
-
 
 test "UiTree: pressed/disabled states, hierarchical opacity, shadow, and transform hit-testing" {
     var tree = ui_core.UiTree.init(std.testing.allocator);
