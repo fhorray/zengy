@@ -1738,3 +1738,34 @@ test "buildSemanticSnapshot captures live nodes, roles, and states" {
     try std.testing.expect(snapshot.items[2].selected);
     try std.testing.expect(snapshot.items[2].disabled);
 }
+
+test "Milestone D: core-only UiRuntime stress (1000 create/destroy + paint cycles, zero leaks)" {
+    var rt = ui_core.runtime.UiRuntime.init(std.testing.allocator);
+    defer rt.deinit();
+
+    var frame_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer frame_arena.deinit();
+
+    for (0..1000) |i| {
+        const panel = try rt.tree.createNode(null, .{
+            .id = "stress_panel",
+            .kind = .panel,
+            .style = .{ .position = .absolute, .left = 10, .top = 10, .width_spec = .{ .px = 200 }, .height_spec = .{ .px = 80 } },
+        });
+        _ = try rt.tree.createNode(panel, .{
+            .id = "stress_btn",
+            .kind = .button,
+            .text = "Action",
+            .focusable = true,
+        });
+        try rt.bindings.setAndNotify("score", .{ .int_ = @intCast(i) });
+        rt.step(1.0 / 60.0, 1.0 / 60.0, 1280, 720, 1.0);
+
+        _ = frame_arena.reset(.retain_capacity);
+        var cmds: std.ArrayList(graphics.DrawCommand) = .empty;
+        try rt.paint(frame_arena.allocator(), &cmds);
+        try std.testing.expect(cmds.items.len >= 2);
+
+        rt.tree.removeSubtree(panel);
+    }
+}
