@@ -10,6 +10,9 @@ const std = @import("std");
 const engine = @import("engine");
 const window = @import("window");
 
+/// Device-independent action mapping, contexts, settings, and fixed-tick events.
+pub const advanced = @import("advanced.zig");
+
 /// Module owner identifier for `official.input`.
 pub const MODULE_OWNER_ID: u64 = 2017;
 

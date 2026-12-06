@@ -3,6 +3,10 @@ const engine = @import("engine");
 const window = @import("window");
 const input = @import("input");
 
+test {
+    _ = @import("advanced_tests.zig");
+}
+
 test "ButtonInput tracks pressed, justPressed, and justReleased transitions" {
     var keys: input.ButtonInput(input.KeyCode) = .{};
     try std.testing.expect(!keys.pressed(.key_w));

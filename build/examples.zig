@@ -87,6 +87,23 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         "test-procedural-world",
     );
 
+    // Headless public consumer example for action mappings and fixed-tick input.
+    const input_actions_mod = b.createModule(.{
+        .root_source_file = b.path("examples/input-actions/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    input_actions_mod.addImport("input", input_mod);
+    input_actions_mod.addImport("window", window_mod);
+    const input_actions_exe = b.addExecutable(.{
+        .name = "input-actions",
+        .root_module = input_actions_mod,
+    });
+    b.installArtifact(input_actions_exe);
+    const input_actions_run = b.addRunArtifact(input_actions_exe);
+    const input_actions_step = b.step("run-input-actions", "Run the headless input actions consumer example");
+    input_actions_step.dependOn(&input_actions_run.step);
+
     // Headless ECS example (Phase 1 gate)
     const headless_mod = b.createModule(.{
         .root_source_file = b.path("examples/headless-ecs/main.zig"),
