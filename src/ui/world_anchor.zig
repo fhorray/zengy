@@ -49,3 +49,72 @@ pub fn projectWorldAnchor(
         .visible = true,
     };
 }
+
+/// Result of projecting and clamping a 3D world anchor to viewport edges.
+pub const ClampedScreenAnchor = struct {
+    x: f32,
+    y: f32,
+    on_screen: bool,
+    clamped: bool,
+    arrow_angle_rad: f32,
+};
+
+/// Projects a 3D world position and clamps off-screen or behind-camera anchors to the viewport
+/// border (`edge_margin`), computing `arrow_angle_rad` for directional indicators.
+pub fn projectWorldAnchorClamped(
+    view_proj: [16]f32,
+    world_pos: [3]f32,
+    viewport_w: f32,
+    viewport_h: f32,
+    edge_margin: f32,
+) ClampedScreenAnchor {
+    const raw = projectWorldAnchor(world_pos, view_proj, viewport_w, viewport_h, false);
+    if (raw.visible) {
+        return .{
+            .x = raw.x,
+            .y = raw.y,
+            .on_screen = true,
+            .clamped = false,
+            .arrow_angle_rad = 0.0,
+        };
+    }
+
+    const wx = world_pos[0];
+    const wy = world_pos[1];
+    const wz = world_pos[2];
+    const clip_x = view_proj[0] * wx + view_proj[4] * wy + view_proj[8] * wz + view_proj[12];
+    const clip_y = view_proj[1] * wx + view_proj[5] * wy + view_proj[9] * wz + view_proj[13];
+    const clip_w = view_proj[3] * wx + view_proj[7] * wy + view_proj[11] * wz + view_proj[15];
+
+    const inv_w = if (@abs(clip_w) > 1e-6) 1.0 / @abs(clip_w) else 1.0;
+    const ndc_x = clip_x * inv_w;
+    const ndc_y = clip_y * inv_w;
+    const proj_x = (ndc_x * 0.5 + 0.5) * viewport_w;
+    const proj_y = (0.5 - ndc_y * 0.5) * viewport_h;
+
+    const cx = viewport_w * 0.5;
+    const cy = viewport_h * 0.5;
+    var dx = proj_x - cx;
+    var dy = proj_y - cy;
+    if (clip_w <= 0.0) {
+        dx = -dx;
+        dy = -dy;
+    }
+    if (@abs(dx) < 1e-4 and @abs(dy) < 1e-4) {
+        dy = 1.0;
+    }
+    const angle = std.math.atan2(dy, dx);
+    const max_x = @max(1.0, cx - edge_margin);
+    const max_y = @max(1.0, cy - edge_margin);
+    const scale_x = if (@abs(dx) > 1e-5) max_x / @abs(dx) else std.math.inf(f32);
+    const scale_y = if (@abs(dy) > 1e-5) max_y / @abs(dy) else std.math.inf(f32);
+    const s = @min(scale_x, scale_y);
+
+    return .{
+        .x = cx + dx * s,
+        .y = cy + dy * s,
+        .on_screen = false,
+        .clamped = true,
+        .arrow_angle_rad = angle,
+    };
+}

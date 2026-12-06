@@ -118,12 +118,34 @@ pub fn parseIntoTree(allocator: std.mem.Allocator, source: []const u8, tree: *ui
             null;
 
         if (kind) |k| {
+            var style: ui_core.UiStyle = .{};
+            const cr_str = extractAttr(attrs, "corner-radius");
+            if (cr_str.len > 0) {
+                if (std.fmt.parseFloat(f32, cr_str)) |cr| {
+                    style.corner_radii = .{ cr, cr, cr, cr };
+                } else |_| {}
+            }
+            const op_str = extractAttr(attrs, "opacity");
+            if (op_str.len > 0) {
+                if (std.fmt.parseFloat(f32, op_str)) |op| {
+                    style.opacity = op;
+                } else |_| {}
+            }
+            const ta_str = extractAttr(attrs, "text-align");
+            if (std.mem.eql(u8, ta_str, "center")) style.text_align = .center else if (std.mem.eql(u8, ta_str, "right")) style.text_align = .right else if (std.mem.eql(u8, ta_str, "left")) style.text_align = .left;
+            const dir_str = extractAttr(attrs, "direction");
+            if (std.mem.eql(u8, dir_str, "row")) style.direction = .row else if (std.mem.eql(u8, dir_str, "column")) style.direction = .column;
+
             const parent = if (stack.items.len > 0) stack.items[stack.items.len - 1] else null;
             const node_idx = try tree.createNode(parent, .{
                 .id = id,
                 .kind = k,
                 .text = text,
                 .action = action,
+                .style = style,
+                .focusable = std.mem.eql(u8, extractAttr(attrs, "focusable"), "true"),
+                .scrollable = std.mem.eql(u8, extractAttr(attrs, "scrollable"), "true"),
+                .rich_text = std.mem.eql(u8, extractAttr(attrs, "rich-text"), "true"),
             });
             if (!self_closing) {
                 try stack.append(allocator, node_idx);
