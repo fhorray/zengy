@@ -62,11 +62,18 @@ pub const UiRouter = struct {
             if (tree.resolveId(top.root_id)) |idx| {
                 tree.nodes.items[idx].style.visible = true;
             }
+            var restored_focus = false;
             if (top.restore_focus_id) |fid| {
                 if (tree.resolveId(fid)) |fidx| {
                     tree.setFocus(fidx, true);
+                    restored_focus = true;
                 }
             }
+            if (!restored_focus) {
+                tree.sanitizeFocus();
+            }
+        } else {
+            tree.sanitizeFocus();
         }
         tree.markLayoutDirty();
         return popped.root_id;

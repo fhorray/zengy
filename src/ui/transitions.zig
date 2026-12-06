@@ -211,6 +211,7 @@ pub const SpringSpec = struct {
 
     /// Advances the spring by `dt` seconds using semi-implicit Euler integration.
     pub fn step(self: *SpringSpec, dt_raw: f32) f32 {
+        if (!std.math.isFinite(dt_raw)) return self.value;
         const dt = std.math.clamp(dt_raw, 0.0, 0.05);
         const force = (self.target - self.value) * self.stiffness;
         const damp = -self.velocity * self.damping;

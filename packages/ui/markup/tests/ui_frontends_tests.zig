@@ -31,3 +31,38 @@ test "HTML-like markup parses into expected UiTree IR" {
     try testing.expectEqual(ui_core.NodeKind.button, tree_html.nodes.items[2].kind);
     try testing.expectEqualStrings("debug.clear", tree_html.nodes.items[2].action);
 }
+
+test "ui_markup handles self-closing tags, unknown tags, comments, and attribute edge cases" {
+    var tree = ui_core.UiTree.init(testing.allocator);
+    defer tree.deinit();
+
+    const src =
+        \\<!-- comment with > and < inside -->
+        \\<panel id='root' direction="row">
+        \\  <unknown-wrapper attr="val">
+        \\    <label disabled id="lbl" text="a > \"b\"" />
+        \\  </unknown-wrapper>
+        \\  <button focusable="true" action='go' />
+        \\</panel>
+    ;
+
+    try ui_markup.parseIntoTree(testing.allocator, src, &tree);
+
+    try testing.expectEqual(@as(usize, 3), tree.nodeCount());
+    try testing.expectEqualStrings("root", tree.nodes.items[0].id);
+    try testing.expectEqual(ui_core.FlexDirection.row, tree.nodes.items[0].style.direction);
+    try testing.expectEqualStrings("lbl", tree.nodes.items[1].id);
+    try testing.expectEqualStrings("a > \\\"b\\\"", tree.nodes.items[1].text);
+    try testing.expectEqualStrings("go", tree.nodes.items[2].action);
+    try testing.expect(tree.nodes.items[2].focusable);
+}
+
+test "ui_markup rejects unclosed and mismatched tags" {
+    var tree1 = ui_core.UiTree.init(testing.allocator);
+    defer tree1.deinit();
+    try testing.expectError(error.UnclosedTag, ui_markup.parseIntoTree(testing.allocator, "<panel id=\"a\">", &tree1));
+
+    var tree2 = ui_core.UiTree.init(testing.allocator);
+    defer tree2.deinit();
+    try testing.expectError(error.MismatchedClosingTag, ui_markup.parseIntoTree(testing.allocator, "<panel></label>", &tree2));
+}

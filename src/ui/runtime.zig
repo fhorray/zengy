@@ -69,4 +69,37 @@ pub const UiRuntime = struct {
     ) !void {
         try self.tree.paint(frame_allocator, out_cmds);
     }
+
+    /// Destroys a single node (and any descendants) while atomically cleaning up
+    /// attached behaviors, event listeners, binding subscriptions, and transitions.
+    pub fn destroyNode(self: *UiRuntime, idx: usize) void {
+        self.destroySubtree(idx);
+    }
+
+    /// Destroys the subtree rooted at `idx` and cleans up all runtime subsystem state
+    /// (behaviors, event listeners, binding subscriptions, and transitions) for every
+    /// node in the subtree before removing it from `tree`.
+    pub fn destroySubtree(self: *UiRuntime, idx: usize) void {
+        if (idx >= self.tree.nodes.items.len) return;
+        if (!self.tree.nodes.items[idx].alive) return;
+        self.cleanupSubtreeSubsystems(idx);
+        self.tree.removeSubtree(idx);
+    }
+
+    fn cleanupSubtreeSubsystems(self: *UiRuntime, idx: usize) void {
+        if (idx >= self.tree.nodes.items.len) return;
+        const node = &self.tree.nodes.items[idx];
+        if (!node.alive) return;
+
+        for (node.children.items) |c_idx| {
+            self.cleanupSubtreeSubsystems(c_idx);
+        }
+
+        if (self.tree.idOf(idx)) |id| {
+            _ = self.behaviors.detach(id);
+            self.events.offNode(id);
+            self.bindings.unsubscribeNode(id);
+            self.transitions.cancel(id);
+        }
+    }
 };

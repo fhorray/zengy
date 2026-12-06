@@ -211,6 +211,9 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "graphics", .mod = graphics_mod },
         .{ .name = "ui_core", .mod = ui_core_mod },
     }, null);
+    addModuleTest(b, test_step, "src/ui/tests/ui_integration_tests.zig", target, optimize, false, &.{
+        .{ .name = "ui_core", .mod = ui_core_mod },
+    }, null);
 
     addModuleTest(b, test_step, "packages/ui/markup/tests/ui_frontends_tests.zig", target, optimize, false, &.{
         .{ .name = "ui_core", .mod = ui_core_mod },

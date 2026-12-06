@@ -134,7 +134,7 @@ pub const UiCanvas = struct {
     /// Emits a stroked rectangle outline with the given `thickness`.
     pub fn strokeRect(self: *UiCanvas, x: f32, y: f32, w: f32, h: f32, thickness: f32, color: graphics.Color) CanvasError!void {
         const t = @max(0.0, thickness);
-        if (t <= 0.0) return;
+        if (t <= 0.0 or w <= 0.0 or h <= 0.0) return;
         const col = self.applyOpacity(color);
         if (col.a <= 0.0) return;
         // Top, bottom, left, right edges
@@ -163,6 +163,7 @@ pub const UiCanvas = struct {
 
     /// Emits a line segment from `(x0, y0)` to `(x1, y1)` using `DrawCommand.rect` segments.
     pub fn drawLine(self: *UiCanvas, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: graphics.Color) CanvasError!void {
+        if (thickness <= 0.0) return;
         const col = self.applyOpacity(color);
         if (col.a <= 0.0) return;
         const t = @max(1.0, thickness);
@@ -184,10 +185,10 @@ pub const UiCanvas = struct {
             try self.fillRect(x0 - t * 0.5, min_y, t, @abs(dy), color);
             return;
         }
-        // Stepped quad segments along the line
+        // Stepped quad segments along the line (inclusive of both endpoints)
         const steps: usize = @max(1, @as(usize, @intFromFloat(@ceil(dist / @max(1.0, t * 0.5)))));
         const inv_steps = 1.0 / @as(f32, @floatFromInt(steps));
-        for (0..steps) |i| {
+        for (0..steps + 1) |i| {
             const f = @as(f32, @floatFromInt(i)) * inv_steps;
             const px = x0 + dx * f;
             const py = y0 + dy * f;

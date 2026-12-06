@@ -12,8 +12,32 @@ const ui_core = @import("ui_core");
 pub const MarkupError = error{
     MalformedTag,
     UnclosedTag,
+    UnexpectedClosingTag,
+    MismatchedClosingTag,
     OutOfMemory,
 };
+
+fn findTagEnd(source: []const u8, start: usize) ?usize {
+    var i = start;
+    var in_quote: ?u8 = null;
+    while (i < source.len) : (i += 1) {
+        const c = source[i];
+        if (in_quote) |q| {
+            if (c == '\\' and i + 1 < source.len) {
+                i += 1;
+            } else if (c == q) {
+                in_quote = null;
+            }
+        } else {
+            if (c == '"' or c == '\'') {
+                in_quote = c;
+            } else if (c == '>') {
+                return i;
+            }
+        }
+    }
+    return null;
+}
 
 fn extractAttr(attrs: []const u8, key: []const u8) []const u8 {
     var i: usize = 0;
@@ -24,20 +48,32 @@ fn extractAttr(attrs: []const u8, key: []const u8) []const u8 {
         const key_start = i;
         while (i < attrs.len and attrs[i] != '=' and !std.ascii.isWhitespace(attrs[i])) : (i += 1) {}
         const attr_key = attrs[key_start..i];
-        while (i < attrs.len and (attrs[i] == '=' or std.ascii.isWhitespace(attrs[i]))) : (i += 1) {}
-        if (i >= attrs.len) break;
+        while (i < attrs.len and std.ascii.isWhitespace(attrs[i])) : (i += 1) {}
 
         var val: []const u8 = "";
-        if (attrs[i] == '"') {
+        if (i < attrs.len and attrs[i] == '=') {
             i += 1;
-            const val_start = i;
-            while (i < attrs.len and attrs[i] != '"') : (i += 1) {}
-            val = attrs[val_start..i];
-            if (i < attrs.len and attrs[i] == '"') i += 1;
-        } else {
-            const val_start = i;
-            while (i < attrs.len and !std.ascii.isWhitespace(attrs[i])) : (i += 1) {}
-            val = attrs[val_start..i];
+            while (i < attrs.len and std.ascii.isWhitespace(attrs[i])) : (i += 1) {}
+            if (i >= attrs.len) break;
+
+            if (attrs[i] == '"' or attrs[i] == '\'') {
+                const quote = attrs[i];
+                i += 1;
+                const val_start = i;
+                while (i < attrs.len and attrs[i] != quote) {
+                    if (attrs[i] == '\\' and i + 1 < attrs.len) {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                val = attrs[val_start..i];
+                if (i < attrs.len and attrs[i] == quote) i += 1;
+            } else {
+                const val_start = i;
+                while (i < attrs.len and !std.ascii.isWhitespace(attrs[i])) : (i += 1) {}
+                val = attrs[val_start..i];
+            }
         }
 
         if (std.mem.eql(u8, attr_key, key)) {
@@ -50,7 +86,7 @@ fn extractAttr(attrs: []const u8, key: []const u8) []const u8 {
 /// Parses a minimal HTML-like markup document into a UiTree IR.
 pub fn parseIntoTree(allocator: std.mem.Allocator, source: []const u8, tree: *ui_core.UiTree) !void {
     const StackEntry = struct {
-        idx: usize,
+        idx: ?usize,
         tag_name: []const u8,
     };
     var stack: std.ArrayList(StackEntry) = .empty;
@@ -59,7 +95,12 @@ pub fn parseIntoTree(allocator: std.mem.Allocator, source: []const u8, tree: *ui
     var i: usize = 0;
     while (i < source.len) {
         const lt = std.mem.indexOfScalarPos(u8, source, i, '<') orelse break;
-        const gt = std.mem.indexOfScalarPos(u8, source, lt + 1, '>') orelse return error.MalformedTag;
+        if (lt + 4 <= source.len and std.mem.eql(u8, source[lt + 1 .. lt + 4], "!--")) {
+            const comment_end = std.mem.indexOfPos(u8, source, lt + 4, "-->") orelse return error.MalformedTag;
+            i = comment_end + 3;
+            continue;
+        }
+        const gt = findTagEnd(source, lt + 1) orelse return error.MalformedTag;
         const tag_body = std.mem.trim(u8, source[lt + 1 .. gt], " \t\r\n");
         i = gt + 1;
 
@@ -78,6 +119,7 @@ pub fn parseIntoTree(allocator: std.mem.Allocator, source: []const u8, tree: *ui
 
         const self_closing = tag_body[tag_body.len - 1] == '/';
         const clean_body = if (self_closing) std.mem.trimEnd(u8, tag_body[0 .. tag_body.len - 1], " \t") else tag_body;
+        if (clean_body.len == 0) continue;
 
         var space_idx: usize = 0;
         while (space_idx < clean_body.len and !std.ascii.isWhitespace(clean_body[space_idx])) : (space_idx += 1) {}
@@ -144,7 +186,15 @@ pub fn parseIntoTree(allocator: std.mem.Allocator, source: []const u8, tree: *ui
             const dir_str = extractAttr(attrs, "direction");
             if (std.mem.eql(u8, dir_str, "row")) style.direction = .row else if (std.mem.eql(u8, dir_str, "column")) style.direction = .column;
 
-            const parent = if (stack.items.len > 0) stack.items[stack.items.len - 1].idx else null;
+            var parent: ?usize = null;
+            var s_idx = stack.items.len;
+            while (s_idx > 0) {
+                s_idx -= 1;
+                if (stack.items[s_idx].idx) |p_idx| {
+                    parent = p_idx;
+                    break;
+                }
+            }
             const node_idx = try tree.createNode(parent, .{
                 .id = id,
                 .kind = k,
@@ -158,6 +208,9 @@ pub fn parseIntoTree(allocator: std.mem.Allocator, source: []const u8, tree: *ui
             if (!self_closing) {
                 try stack.append(allocator, .{ .idx = node_idx, .tag_name = tag_name });
             }
+        } else if (!self_closing) {
+            try stack.append(allocator, .{ .idx = null, .tag_name = tag_name });
         }
     }
+    if (stack.items.len > 0) return error.UnclosedTag;
 }

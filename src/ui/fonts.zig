@@ -73,10 +73,29 @@ pub const FontRegistry = struct {
         };
     }
 
+    /// Resolves a font slot by raw `index` (e.g. `UiStyle.font_id`), or `null` if out of range.
+    pub fn resolveByIndex(self: *const FontRegistry, index: u32) ?FontDescriptor {
+        if (index >= self.entries.items.len) return null;
+        const entry = self.entries.items[index];
+        return .{
+            .name = entry.name_owned,
+            .base_px = entry.base_px,
+            .line_height = entry.line_height,
+        };
+    }
+
     /// Computes the scale factor for `font_size_px` relative to the font's `base_px`,
     /// falling back to `font_size_px / 16.0` when `handle` is not found.
     pub fn scaleFor(self: *const FontRegistry, handle: FontHandle, font_size_px: f32) f32 {
         const base = if (self.resolve(handle)) |desc| desc.base_px else 16.0;
+        if (base <= 0.0 or font_size_px <= 0.0) return 1.0;
+        return font_size_px / base;
+    }
+
+    /// Computes the scale factor for `font_size_px` using a raw font slot `index`,
+    /// falling back to `font_size_px / 16.0` when `index` is not found.
+    pub fn scaleForIndex(self: *const FontRegistry, index: u32, font_size_px: f32) f32 {
+        const base = if (self.resolveByIndex(index)) |desc| desc.base_px else 16.0;
         if (base <= 0.0 or font_size_px <= 0.0) return 1.0;
         return font_size_px / base;
     }

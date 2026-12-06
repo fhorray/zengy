@@ -66,6 +66,8 @@ pub const MaterialRegistry = struct {
 
     /// Registers a new UI material and returns its generational handle.
     pub fn create(self: *MaterialRegistry, desc: UiMaterialDescriptor) !UiMaterialHandle {
+        // Reserve capacity in free_indices so destroy() can never fail to record a freed slot.
+        try self.free_indices.ensureTotalCapacity(self.allocator, self.slots.items.len + 1);
         if (self.free_indices.items.len > 0) {
             const idx = self.free_indices.pop().?;
             var slot = &self.slots.items[idx];
@@ -104,7 +106,7 @@ pub const MaterialRegistry = struct {
         slot.alive = false;
         slot.generation +%= 1;
         if (slot.generation == 0) slot.generation = 1;
-        self.free_indices.append(self.allocator, handle.index) catch {};
+        self.free_indices.appendAssumeCapacity(handle.index);
         return true;
     }
 

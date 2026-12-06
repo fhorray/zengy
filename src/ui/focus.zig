@@ -53,7 +53,9 @@ pub const FocusStack = struct {
 
 /// Returns true when UI currently consumes gameplay input (visible `.modal` layer, focused `.textbox`, or active pointer capture).
 pub fn inputConsumed(tree: *const ui_core.UiTree) bool {
-    if (tree.pointer_capture_node != null) return true;
+    if (tree.pointer_capture_node) |pc_idx| {
+        if (pc_idx < tree.nodes.items.len and tree.nodes.items[pc_idx].alive) return true;
+    }
     for (tree.roots.items) |r_idx| {
         const r = &tree.nodes.items[r_idx];
         if (r.alive and r.style.visible and r.style.layer == .modal) return true;
@@ -183,8 +185,8 @@ pub const TooltipState = struct {
         }
 
         const margin: f32 = 8.0;
-        const max_x = @max(0.0, viewport_w - tip_w - margin);
-        const max_y = @max(0.0, viewport_h - tip_h - margin);
+        const max_x = @max(margin, viewport_w - tip_w - margin);
+        const max_y = @max(margin, viewport_h - tip_h - margin);
         self.x = std.math.clamp(px + 12.0, margin, max_x);
         self.y = std.math.clamp(py + 16.0, margin, max_y);
     }

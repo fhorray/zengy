@@ -77,7 +77,6 @@ const UiShowcaseState = struct {
     input: *window.InputService,
     tree: *ui_core.UiTree,
     rt: graphics.RenderTargetHandle,
-    cmds: std.ArrayList(graphics.DrawCommand),
     frame_arena: std.heap.ArenaAllocator,
     focus_stack: ui_core.focus.FocusStack = .{},
     drag_drop: ui_core.drag_drop.DragDropState = .{},
@@ -281,11 +280,11 @@ const UiShowcaseState = struct {
 
     fn toggleModal(self: *UiShowcaseState) !void {
         self.modal_open = !self.modal_open;
-        self.tree.nodes.items[self.modal_backdrop_idx].style.visible = self.modal_open;
+        self.tree.setVisibility(self.modal_backdrop_idx, self.modal_open);
         if (self.modal_open) {
             const prev_focus = if (self.tree.focused_node) |fi| self.tree.idOf(fi) else null;
             try self.focus_stack.pushModal(self.allocator, self.tree.idOf(self.modal_root_idx).?, prev_focus);
-            self.tree.nodes.items[self.modal_root_idx].style.visible = true;
+            self.tree.setVisibility(self.modal_root_idx, true);
             self.tree.setFocus(self.modal_resume_idx, false);
 
             try self.transitions.start(.{
@@ -305,14 +304,13 @@ const UiShowcaseState = struct {
                 .to_color = .{ .r = 0.075, .g = 0.098, .b = 0.142, .a = 0.98 },
             });
         } else {
-            self.tree.nodes.items[self.modal_root_idx].style.visible = false;
+            self.tree.setVisibility(self.modal_root_idx, false);
+            var restored_idx: ?usize = null;
             if (self.focus_stack.popModal()) |prev_id| {
-                if (self.tree.resolveId(prev_id)) |idx| {
-                    self.tree.setFocus(idx, false);
-                }
+                restored_idx = self.tree.resolveId(prev_id);
             }
+            self.tree.setFocus(restored_idx, false);
         }
-        self.tree.markLayoutDirty();
     }
 };
 
@@ -371,6 +369,7 @@ fn onUiAction(user_ctx: ?*anyopaque, ev: engine.EventEnvelope) void {
                 st.credits -= cost;
                 st.stamina = @min(@as(i64, 100), st.stamina + 2);
                 st.addSampleItem() catch {};
+                st.refreshAllTexts() catch {};
             }
         }
     }
@@ -492,16 +491,20 @@ fn uiUpdateSystem(ctx: *engine.SystemContext) !void {
         }
     }
 
-    const badge = &st.tree.nodes.items[st.drag_badge_idx];
-    badge.style.visible = st.drag_drop.active;
+    st.tree.setVisibility(st.drag_badge_idx, st.drag_drop.active);
     if (st.drag_drop.active) {
-        badge.style.left = st.drag_drop.pointer_x + 12.0;
-        badge.style.top = st.drag_drop.pointer_y + 12.0;
+        const badge = &st.tree.nodes.items[st.drag_badge_idx];
+        const new_left = st.drag_drop.pointer_x + 12.0;
+        const new_top = st.drag_drop.pointer_y + 12.0;
+        if (badge.style.left != new_left or badge.style.top != new_top) {
+            badge.style.left = new_left;
+            badge.style.top = new_top;
+            st.tree.markLayoutDirty();
+        }
         st.tree.nodes.items[st.drag_badge_icon_idx].paint_extra = .{
             .image = .{ .texture_id = st.itemTex(st.drag_drop.payload.item_id), .width = 24, .height = 24 },
         };
         try st.tree.setText(st.drag_badge_idx, st.itemName(st.drag_drop.payload.item_id));
-        st.tree.markLayoutDirty();
     }
 
     var tip_hover_id: ?ui_core.UiNodeId = null;
@@ -525,13 +528,16 @@ fn uiUpdateSystem(ctx: *engine.SystemContext) !void {
         }
     }
     st.tooltip.update(tip_hover_id, dt, st.input.mouse_x, st.input.mouse_y, 240.0, 36.0, log_w, log_h);
-    const tip_node = &st.tree.nodes.items[st.tooltip_idx];
-    tip_node.style.visible = st.tooltip.visible and !st.drag_drop.active and !st.modal_open;
-    if (tip_node.style.visible) {
-        tip_node.style.left = st.tooltip.x;
-        tip_node.style.top = st.tooltip.y;
+    const tip_visible = st.tooltip.visible and !st.drag_drop.active and !st.modal_open;
+    st.tree.setVisibility(st.tooltip_idx, tip_visible);
+    if (tip_visible) {
+        const tip_node = &st.tree.nodes.items[st.tooltip_idx];
+        if (tip_node.style.left != st.tooltip.x or tip_node.style.top != st.tooltip.y) {
+            tip_node.style.left = st.tooltip.x;
+            tip_node.style.top = st.tooltip.y;
+            st.tree.markLayoutDirty();
+        }
         try st.tree.setText(st.tooltip_idx, UiShowcaseState.itemFullTitle(tip_item));
-        st.tree.markLayoutDirty();
     }
 
     if (st.modal_open and !st.transitions.reduced_motion) {
@@ -539,17 +545,22 @@ fn uiUpdateSystem(ctx: *engine.SystemContext) !void {
         st.tree.nodes.items[st.modal_wheel_idx].paint_extra = .{
             .color_wheel = .{ .hue_deg = st.wheel_hue, .ring_width = 10.0 },
         };
+        st.tree.markPaintDirty();
     }
 
     st.toasts.step(dt);
-    const toast_node = &st.tree.nodes.items[st.toast_banner_idx];
     if (st.toasts.items.items.len > 0) {
         const latest = st.toasts.items.items[st.toasts.items.items.len - 1];
-        toast_node.style.visible = true;
-        toast_node.style.opacity = std.math.clamp(latest.remaining_s * 1.5, 0.0, 1.0);
+        st.tree.setVisibility(st.toast_banner_idx, true);
+        const new_op = std.math.clamp(latest.remaining_s * 1.5, 0.0, 1.0);
+        const toast_node = &st.tree.nodes.items[st.toast_banner_idx];
+        if (toast_node.style.opacity != new_op) {
+            toast_node.style.opacity = new_op;
+            st.tree.markPaintDirty();
+        }
         try st.tree.setText(st.toast_banner_idx, latest.message);
     } else {
-        toast_node.style.visible = false;
+        st.tree.setVisibility(st.toast_banner_idx, false);
     }
 
     st.transitions.step(st.tree, dt);
@@ -1392,7 +1403,6 @@ pub fn main() !void {
         .input = input,
         .tree = tree,
         .rt = rt,
-        .cmds = .empty,
         .frame_arena = std.heap.ArenaAllocator.init(allocator),
         .loc = loc,
         .bindings = ui_core.binding.BindingStore.init(allocator),
@@ -1436,7 +1446,6 @@ pub fn main() !void {
     const st_ptr = app.resources.get(UiShowcaseState).?;
     defer {
         st_ptr.frame_arena.deinit();
-        st_ptr.cmds.deinit(allocator);
         st_ptr.focus_stack.deinit(allocator);
         st_ptr.bindings.deinit();
         st_ptr.transitions.deinit();
