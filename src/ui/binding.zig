@@ -30,9 +30,13 @@ pub const BindingStore = struct {
         updating: bool = false,
     };
 
+    /// Maximum nested `setAndNotify` call depth before reentrant notifications are suppressed.
+    pub const max_notify_depth: u32 = 16;
+
     allocator: std.mem.Allocator,
     entries: std.StringHashMapUnmanaged(Entry) = .empty,
     subscriptions: std.ArrayList(Subscription) = .empty,
+    notify_depth: u32 = 0,
 
     /// Initializes an empty `BindingStore`.
     pub fn init(allocator: std.mem.Allocator) BindingStore {
@@ -132,13 +136,29 @@ pub const BindingStore = struct {
     }
 
     /// Sets `key` to `value` and notifies matching subscribers if the value changed.
+    /// Suppresses same-key reentrancy and caps nested cross-key notifications at `max_notify_depth`.
     pub fn setAndNotify(self: *BindingStore, key: []const u8, value: BindingValue) !void {
+        if (self.notify_depth >= max_notify_depth) return;
         if (try self.set(key, value)) {
-            const val = self.get(key) orelse return;
+            const entry = self.entries.getPtr(key) orelse return;
+            entry.updating = true;
+            defer if (self.entries.getPtr(key)) |e| {
+                e.updating = false;
+            };
+
+            self.notify_depth += 1;
+            defer self.notify_depth -= 1;
+
+            const val = entry.value;
+            var targets: std.ArrayList(struct { cb: BindingListenerFn, ctx: ?*anyopaque }) = .empty;
+            defer targets.deinit(self.allocator);
             for (self.subscriptions.items) |sub| {
                 if (std.mem.eql(u8, sub.key, key)) {
-                    sub.cb(sub.ctx, sub.key, val);
+                    try targets.append(self.allocator, .{ .cb = sub.cb, .ctx = sub.ctx });
                 }
+            }
+            for (targets.items) |t| {
+                t.cb(t.ctx, key, val);
             }
         }
     }

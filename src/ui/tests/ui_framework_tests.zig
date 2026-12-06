@@ -1769,3 +1769,218 @@ test "Milestone D: core-only UiRuntime stress (1000 create/destroy + paint cycle
         rt.tree.removeSubtree(panel);
     }
 }
+
+test "UiCanvas.drawLine diagonal endpoints, zero thickness, and curve tracing" {
+    var cmds: std.ArrayList(graphics.DrawCommand) = .empty;
+    defer cmds.deinit(std.testing.allocator);
+
+    var cv = ui_core.canvas.UiCanvas.init(std.testing.allocator, &cmds);
+
+    // Zero or negative thickness emits nothing.
+    try cv.drawLine(0.0, 0.0, 20.0, 20.0, 0.0, .{ .r = 1, .g = 1, .b = 1, .a = 1 });
+    try std.testing.expectEqual(@as(usize, 0), cmds.items.len);
+
+    // Diagonal line covers both start (0,0) and end (10,10).
+    try cv.drawLine(0.0, 0.0, 10.0, 10.0, 2.0, .{ .r = 1, .g = 0, .b = 0, .a = 1 });
+    try std.testing.expect(cmds.items.len >= 2);
+    const first = cmds.items[0].rect;
+    const last = cmds.items[cmds.items.len - 1].rect;
+    try std.testing.expectApproxEqAbs(@as(f32, -1.0), first.x, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, -1.0), first.y, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 9.0), last.x, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 9.0), last.y, 1e-4);
+}
+
+test "Grid layout tracks row_span beyond 64 columns and flex_wrap percent is not doubled" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    // 70-column grid: item at col 66 with row_span = 2 must block col 66 on row 1.
+    const grid = try tree.createNode(null, .{
+        .id = "wide_grid",
+        .kind = .panel,
+        .style = .{
+            .width_spec = .{ .px = 700 },
+            .height_spec = .{ .px = 100 },
+            .padding = 0,
+            .layout_mode = .grid,
+            .grid = .{ .columns = 70, .column_gap = 0, .row_gap = 0, .cell_width = 10, .cell_height = 20 },
+        },
+    });
+    _ = try tree.createNode(grid, .{
+        .id = "span_head",
+        .kind = .panel,
+        .style = .{ .col_span = 66, .min_height = 20 },
+    });
+    const tall = try tree.createNode(grid, .{
+        .id = "tall_66",
+        .kind = .panel,
+        .style = .{ .row_span = 2, .min_height = 40 },
+    });
+    _ = try tree.createNode(grid, .{
+        .id = "tail_row0",
+        .kind = .panel,
+        .style = .{ .col_span = 3, .min_height = 20 },
+    });
+    const row1_fill = try tree.createNode(grid, .{
+        .id = "row1_fill",
+        .kind = .panel,
+        .style = .{ .col_span = 66, .min_height = 20 },
+    });
+    const row1_after_tall = try tree.createNode(grid, .{
+        .id = "row1_after_tall",
+        .kind = .panel,
+        .style = .{ .min_height = 20 },
+    });
+
+    // flex_wrap with 50% width child in a 200px container should yield 100px, not 50px.
+    const wrap_box = try tree.createNode(null, .{
+        .id = "wrap_box",
+        .kind = .panel,
+        .style = .{
+            .direction = .row,
+            .flex_wrap = .wrap,
+            .width_spec = .{ .px = 200 },
+            .height_spec = .{ .px = 100 },
+            .padding = 0,
+            .gap = 0,
+        },
+    });
+    const half = try tree.createNode(wrap_box, .{
+        .id = "half",
+        .kind = .panel,
+        .style = .{ .width_spec = .{ .percent = 50 }, .min_height = 20 },
+    });
+
+    tree.layoutTree(800, 600);
+    try std.testing.expectApproxEqAbs(@as(f32, 660.0), tree.nodes.items[tall].layout.x, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), tree.nodes.items[row1_fill].layout.x, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 20.0), tree.nodes.items[row1_fill].layout.y, 0.5);
+    // Col 66 is occupied by `tall_66`, so `row1_after_tall` must skip to col 67 (x = 670).
+    try std.testing.expectApproxEqAbs(@as(f32, 670.0), tree.nodes.items[row1_after_tall].layout.x, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 100.0), tree.nodes.items[half].layout.width, 0.5);
+}
+
+test "PaintExtra.image supports ImageFit and FontRegistry resolves font_size_px in UiTree" {
+    var font_reg = ui_core.fonts.FontRegistry.init(std.testing.allocator);
+    defer font_reg.deinit();
+    const font_h = try font_reg.register(.{ .name = "UI", .base_px = 16.0 });
+
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+    tree.setFontRegistry(&font_reg);
+
+    const img_node = try tree.createNode(null, .{
+        .id = "img_contain",
+        .kind = .panel,
+        .style = .{
+            .position = .absolute,
+            .left = 0,
+            .top = 0,
+            .width_spec = .{ .px = 200 },
+            .height_spec = .{ .px = 100 },
+            .opacity = 0.5,
+        },
+        .paint_extra = .{
+            .image = .{
+                .texture_id = 42,
+                .width = 100,
+                .height = 100,
+                .fit = .contain,
+                .tint = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
+            },
+        },
+    });
+    _ = img_node;
+
+    const lbl = try tree.createNode(null, .{
+        .id = "scaled_lbl",
+        .kind = .label,
+        .text = "Hi",
+        .style = .{
+            .font_handle = font_h,
+            .font_size_px = 48.0, // 48 / 16 = 3.0 scale
+        },
+    });
+
+    tree.layoutTree(800, 600);
+    try std.testing.expectApproxEqAbs(@as(f32, 3.0), tree.resolveFontScale(tree.nodes.items[lbl].style), 1e-5);
+
+    var cmds: std.ArrayList(graphics.DrawCommand) = .empty;
+    defer cmds.deinit(std.testing.allocator);
+    try tree.paint(std.testing.allocator, &cmds);
+
+    var saw_fitted_image = false;
+    var saw_scaled_text = false;
+    for (cmds.items) |cmd| {
+        switch (cmd) {
+            .image => |im| {
+                saw_fitted_image = true;
+                try std.testing.expectApproxEqAbs(@as(f32, 50.0), im.x, 0.5);
+                try std.testing.expectApproxEqAbs(@as(f32, 0.0), im.y, 0.5);
+                try std.testing.expectApproxEqAbs(@as(f32, 100.0), im.width, 0.5);
+                try std.testing.expectApproxEqAbs(@as(f32, 100.0), im.height, 0.5);
+                try std.testing.expectApproxEqAbs(@as(f32, 0.5), im.tint.a, 1e-5);
+            },
+            .text => |tx| {
+                if (std.mem.eql(u8, tx.content, "Hi")) {
+                    saw_scaled_text = true;
+                    try std.testing.expectApproxEqAbs(@as(f32, 3.0), tx.scale, 1e-5);
+                }
+            },
+            else => {},
+        }
+    }
+    try std.testing.expect(saw_fitted_image);
+    try std.testing.expect(saw_scaled_text);
+}
+
+test "BehaviorHost.updateAll prunes destroyed nodes and UiTree clears modal state on removeSubtree" {
+    const State = struct {
+        unmounts: *usize,
+        updates: *usize,
+    };
+    const desc = ui_core.behavior.BehaviorDescriptor(State){
+        .update = struct {
+            fn call(s: *State, _: *ui_core.UiTree, _: ui_core.UiNodeId, _: f32) void {
+                s.updates.* += 1;
+            }
+        }.call,
+        .unmount = struct {
+            fn call(s: *State, _: std.mem.Allocator) void {
+                s.unmounts.* += 1;
+            }
+        }.call,
+    };
+
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    const modal = try tree.createNode(null, .{
+        .id = "modal",
+        .kind = .panel,
+        .style = .{ .layer = .modal },
+    });
+    const m_btn = try tree.createNode(modal, .{ .id = "m_btn", .kind = .button, .focusable = true });
+    tree.sanitizeFocus();
+    try std.testing.expectEqual(@as(?usize, modal), tree.last_modal_root);
+
+    var host = ui_core.behavior.BehaviorHost.init(std.testing.allocator);
+    defer host.deinit();
+
+    var unmounts: usize = 0;
+    var updates: usize = 0;
+    _ = try host.attach(State, tree.idOf(m_btn).?, desc, State{ .unmounts = &unmounts, .updates = &updates });
+
+    host.updateAll(&tree, 0.016);
+    try std.testing.expectEqual(@as(usize, 1), updates);
+    try std.testing.expectEqual(@as(usize, 0), unmounts);
+
+    tree.removeSubtree(modal);
+    try std.testing.expectEqual(@as(?usize, null), tree.last_modal_root);
+
+    // updateAll should prune the destroyed node's behavior and invoke unmount once.
+    host.updateAll(&tree, 0.016);
+    try std.testing.expectEqual(@as(usize, 1), updates);
+    try std.testing.expectEqual(@as(usize, 1), unmounts);
+}

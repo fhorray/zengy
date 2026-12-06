@@ -128,6 +128,7 @@ pub const EventRouter = struct {
         target_idx: usize,
         event: *UiEvent,
     ) !void {
+        if (event.stop_propagation) return;
         if (target_idx >= tree.nodes.items.len) return;
         const target_node = tree.nodes.items[target_idx];
         if (!target_node.alive) return;
@@ -144,57 +145,57 @@ pub const EventRouter = struct {
             cur_parent = p_node.parent;
         }
 
+        var snapshot: std.ArrayList(ListenerEntry) = .empty;
+        defer snapshot.deinit(self.allocator);
+
         // 1. Capture phase: root -> parent
         var i: usize = ancestors.items.len;
         while (i > 0) {
             i -= 1;
             const anc_idx = ancestors.items[i];
-            const anc_id = nodeIdForIndex(tree, anc_idx);
+            const anc_id = tree.idOf(anc_idx) orelse continue;
             event.phase = .capture;
             event.current_target = anc_id;
-            self.invokeListeners(anc_id, event, true);
+            try self.invokeListeners(&snapshot, anc_id, event, true);
             if (event.stop_propagation) return;
         }
 
         // 2. Target phase
-        const target_id = nodeIdForIndex(tree, target_idx);
+        const target_id = tree.idOf(target_idx) orelse return;
         event.phase = .target;
         event.current_target = target_id;
-        for (self.listeners.items) |entry| {
-            if (entry.node_id == target_id and entry.kind == event.kind) {
-                entry.listener(entry.ctx, event);
-                if (event.stop_propagation) return;
-            }
-        }
+        try self.invokeListeners(&snapshot, target_id, event, null);
+        if (event.stop_propagation) return;
 
         // 3. Bubble phase: parent -> root
         for (ancestors.items) |anc_idx| {
-            const anc_id = nodeIdForIndex(tree, anc_idx);
+            const anc_id = tree.idOf(anc_idx) orelse continue;
             event.phase = .bubble;
             event.current_target = anc_id;
-            self.invokeListeners(anc_id, event, false);
+            try self.invokeListeners(&snapshot, anc_id, event, false);
             if (event.stop_propagation) return;
         }
     }
 
     fn invokeListeners(
         self: *const EventRouter,
+        snapshot: *std.ArrayList(ListenerEntry),
         node_id: ui_core.UiNodeId,
         event: *UiEvent,
-        capture: bool,
-    ) void {
+        capture_filter: ?bool,
+    ) !void {
+        snapshot.clearRetainingCapacity();
         for (self.listeners.items) |entry| {
-            if (entry.node_id == node_id and entry.kind == event.kind and entry.capture == capture) {
-                entry.listener(entry.ctx, event);
-                if (event.stop_propagation) return;
+            if (entry.node_id == node_id and entry.kind == event.kind) {
+                if (capture_filter) |cf| {
+                    if (entry.capture != cf) continue;
+                }
+                try snapshot.append(self.allocator, entry);
             }
         }
-    }
-
-    fn nodeIdForIndex(tree: *const ui_core.UiTree, idx: usize) ui_core.UiNodeId {
-        return .{
-            .index = @intCast(idx),
-            .generation = tree.nodes.items[idx].generation,
-        };
+        for (snapshot.items) |entry| {
+            entry.listener(entry.ctx, event);
+            if (event.stop_propagation) return;
+        }
     }
 };

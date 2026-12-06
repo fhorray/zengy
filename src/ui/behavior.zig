@@ -247,13 +247,18 @@ pub const BehaviorHost = struct {
             }
         }.call;
 
-        try self.entries.put(self.allocator, key, .{
+        self.entries.put(self.allocator, key, .{
             .node_id = node_id,
             .state = state_ptr,
             .vtable = &static_vt,
             .type_id = typeId(State),
             .destroy_fn = destroy,
-        });
+        }) catch |err| {
+            if (static_vt.unmount) |unmount_fn| {
+                unmount_fn(state_ptr, self.allocator);
+            }
+            return err;
+        };
         return state_ptr;
     }
 
@@ -317,8 +322,24 @@ pub const BehaviorHost = struct {
         return cb(entry.state, tree, node_id, event_ptr);
     }
 
-    /// Invokes `update` on all attached behaviors that implement it.
+    /// Prunes behaviors whose `UiNodeId` is no longer alive in `tree`, then invokes
+    /// `update` on all remaining attached behaviors that implement it.
     pub fn updateAll(self: *BehaviorHost, tree: *ui_core.UiTree, dt: f32) void {
+        var i: usize = 0;
+        while (i < self.entries.count()) {
+            const entry = self.entries.values()[i];
+            if (tree.resolveId(entry.node_id) == null) {
+                const key: u64 = @bitCast(entry.node_id);
+                if (self.entries.fetchSwapRemove(key)) |kv| {
+                    if (kv.value.vtable.unmount) |unmount_fn| {
+                        unmount_fn(kv.value.state, self.allocator);
+                    }
+                    kv.value.destroy_fn(kv.value.state, self.allocator);
+                }
+                continue;
+            }
+            i += 1;
+        }
         for (self.entries.values()) |entry| {
             if (entry.vtable.update) |cb| {
                 cb(entry.state, tree, entry.node_id, dt);

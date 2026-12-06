@@ -94,12 +94,30 @@ pub const DragDropState = struct {
         return true;
     }
 
+    /// Cancels an active drag when Escape is pressed, returning `true` if a drag was cancelled.
+    pub fn handleKeyCancel(self: *DragDropState, key_is_escape: bool) bool {
+        if (!self.active or !key_is_escape) return false;
+        self.cancelDrag();
+        return true;
+    }
+
+    /// Cancels an active drag on focus loss, returning `true` if a drag was cancelled.
+    pub fn handleFocusLost(self: *DragDropState) bool {
+        if (!self.active) return false;
+        self.cancelDrag();
+        return true;
+    }
+
     /// Cancels any active drag without applying changes.
     pub fn cancelDrag(self: *DragDropState) void {
         self.active = false;
         self.source_node = null;
         self.hover_target = null;
         self.payload = .{};
+        self.pointer_x = 0;
+        self.pointer_y = 0;
+        self.start_x = 0;
+        self.start_y = 0;
         self.threshold_met = false;
     }
 };

@@ -274,6 +274,7 @@ pub const PaintExtra = union(enum) {
         u1: f32 = 1.0,
         v1: f32 = 1.0,
         tint: graphics.Color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
+        fit: material.ImageFit = .center,
     },
     viewport: struct {
         texture_id: u64,
@@ -368,6 +369,7 @@ pub const UiStyle = struct {
     focus_ring_color: graphics.Color = .{ .r = 0.25, .g = 0.58, .b = 0.96, .a = 0.70 },
     font_scale: f32 = 2.0,
     font_id: u32 = 0,
+    font_handle: ?fonts.FontHandle = null,
     font_size_px: ?f32 = null,
     text_align: TextAlign = .left,
     text_overflow: TextOverflow = .clip,
@@ -492,6 +494,7 @@ pub const UiTree = struct {
     text_cursor: usize = 0,
     measure_text_fn: ?TextMeasureFn = null,
     measure_text_ctx: ?*anyopaque = null,
+    font_registry: ?*const fonts.FontRegistry = null,
     dirty: DirtyFlags = .{},
     dpi_scale: f32 = 1.0,
     /// Global UI scale multiplier applied on top of `dpi_scale`.
@@ -644,6 +647,29 @@ pub const UiTree = struct {
         }
     }
 
+    /// Attaches or detaches a `FontRegistry` used to resolve `font_handle` / `font_id` and `font_size_px`.
+    pub fn setFontRegistry(self: *UiTree, reg: ?*const fonts.FontRegistry) void {
+        if (self.font_registry == reg) return;
+        self.font_registry = reg;
+        self.markLayoutDirty();
+    }
+
+    /// Resolves the effective text scale factor for `style` using `font_size_px` and `font_registry` when set.
+    pub fn resolveFontScale(self: *const UiTree, style: UiStyle) f32 {
+        if (style.font_size_px) |px| {
+            if (px > 0.0) {
+                if (self.font_registry) |reg| {
+                    if (style.font_handle) |fh| {
+                        return reg.scaleFor(fh, px);
+                    }
+                    return reg.scaleForIndex(style.font_id, px);
+                }
+                return px / 16.0;
+            }
+        }
+        return if (style.font_scale > 0.0) style.font_scale else 1.0;
+    }
+
     fn measureTextWidth(self: *const UiTree, txt: []const u8, scale: f32) f32 {
         if (self.measure_text_fn) |f| {
             return f(self.measure_text_ctx, txt, scale);
@@ -699,7 +725,11 @@ pub const UiTree = struct {
         self.hovered_node = null;
         self.pressed_node = null;
         self.pointer_capture_node = null;
+        self.last_modal_root = null;
+        self.modal_restore_focus = null;
         self.focus_visible = false;
+        self.text_cursor = 0;
+        self.markLayoutDirty();
     }
 
     /// Frees a node's owned strings and marks it dead with a fresh generation.
@@ -882,6 +912,7 @@ pub const UiTree = struct {
         if (self.hovered_node == idx) self.hovered_node = null;
         if (self.pressed_node == idx) self.pressed_node = null;
         if (self.pointer_capture_node == idx) self.pointer_capture_node = null;
+        if (self.last_modal_root == idx) self.last_modal_root = null;
 
         self.killNode(node);
         node.parent = null;
@@ -982,7 +1013,7 @@ pub const UiTree = struct {
             .grow => return avail_w,
             .auto => {
                 if (node.kind == .label or node.kind == .button) {
-                    const txt_w = measureTextSimple(node.text, node.style.font_scale).width + pad.left + pad.right;
+                    const txt_w = self.measureTextWidth(node.text, self.resolveFontScale(node.style)) + pad.left + pad.right;
                     return std.math.clamp(@max(txt_w, node.style.min_width), node.style.min_width, @min(avail_w, node.style.max_width));
                 }
                 return std.math.clamp(avail_w, node.style.min_width, node.style.max_width);
@@ -1068,7 +1099,13 @@ pub const UiTree = struct {
             var col_idx: usize = 0;
             var row_y: f32 = y + pad.top - scroll_y;
             var cur_row_h: f32 = 0;
-            var row_occ: [64]u16 = std.mem.zeroes([64]u16);
+            var row_occ_stack: [64]u16 = std.mem.zeroes([64]u16);
+            const row_occ_heap: ?[]u16 = if (cols > row_occ_stack.len) self.allocator.alloc(u16, cols) catch null else null;
+            defer if (row_occ_heap) |buf| self.allocator.free(buf);
+            const row_occ: []u16 = if (row_occ_heap) |buf| blk: {
+                @memset(buf, 0);
+                break :blk buf;
+            } else row_occ_stack[0..@min(cols, row_occ_stack.len)];
 
             for (0..children_len) |ci| {
                 const c_idx = self.nodes.items[idx].children.items[ci];
@@ -1084,7 +1121,7 @@ pub const UiTree = struct {
                         row_y += cur_row_h + row_gap;
                         col_idx = 0;
                         cur_row_h = 0;
-                        for (&row_occ) |*occ| {
+                        for (row_occ) |*occ| {
                             if (occ.* > 0) occ.* -= 1;
                         }
                         continue;
@@ -1126,7 +1163,7 @@ pub const UiTree = struct {
                     row_y += cur_row_h + row_gap;
                     col_idx = 0;
                     cur_row_h = 0;
-                    for (&row_occ) |*occ| {
+                    for (row_occ) |*occ| {
                         if (occ.* > 0) occ.* -= 1;
                     }
                 }
@@ -1176,7 +1213,7 @@ pub const UiTree = struct {
                     switch (resolveWidthSpec(c_node.style)) {
                         .grow => |g| break :blk if (total_grow > 0) avail_for_grow * (@max(@as(f32, 0.01), g) / total_grow) else 0,
                         .px => |px_w| break :blk px_w,
-                        .percent => |pct| break :blk inner_w * (pct * 0.01),
+                        .percent => break :blk inner_w,
                         .auto => {
                             if (c_node.children.items.len == 0 and (c_node.kind == .label or c_node.kind == .button)) {
                                 break :blk self.estimateIntrinsicWidth(c_idx, inner_w);
@@ -2043,20 +2080,21 @@ pub const UiTree = struct {
             },
             .image => |im| {
                 if (im.texture_id != 0) {
-                    const w = if (im.width > 0) im.width else node.layout.width;
-                    const h = if (im.height > 0) im.height else node.layout.height;
+                    const tex_w = if (im.width > 0) im.width else draw_rect.width;
+                    const tex_h = if (im.height > 0) im.height else draw_rect.height;
+                    const fitted = material.computeImageFitRect(draw_rect, tex_w, tex_h, im.fit);
                     try out_cmds.append(allocator, .{
                         .image = .{
-                            .x = node.layout.x + (node.layout.width - w) * 0.5,
-                            .y = node.layout.y + (node.layout.height - h) * 0.5,
-                            .width = w,
-                            .height = h,
+                            .x = fitted.x,
+                            .y = fitted.y,
+                            .width = fitted.width,
+                            .height = fitted.height,
                             .texture_id = im.texture_id,
                             .u0 = im.u0,
                             .v0 = im.v0,
                             .u1 = im.u1,
                             .v1 = im.v1,
-                            .tint = im.tint,
+                            .tint = withOpacity(im.tint, eff_opacity),
                         },
                     });
                 }
@@ -2095,7 +2133,7 @@ pub const UiTree = struct {
             });
         }
 
-        const s_txt = if (node.style.font_scale > 0.0) node.style.font_scale else 1.0;
+        const s_txt = self.resolveFontScale(node.style);
         const line_h_txt = 8.0 * s_txt;
         const line_step_txt = line_h_txt * 1.25;
         var nl_count: usize = 0;
@@ -2156,7 +2194,7 @@ pub const UiTree = struct {
                                 .y = ry,
                                 .content = t.slice,
                                 .color = withOpacity(t.color orelse effective_text, eff_opacity),
-                                .scale = node.style.font_scale,
+                                .scale = s_txt,
                                 .align_mode = .left,
                                 .box_width = 0,
                             },
@@ -2194,7 +2232,7 @@ pub const UiTree = struct {
                     break :blk m_buf;
                 } else node.text;
 
-                var eff_scale = node.style.font_scale;
+                var eff_scale = s_txt;
                 var display_text = raw_text;
                 if (inner_w_txt > 8.0) {
                     const full_w = self.measureTextWidth(raw_text, eff_scale);
@@ -2262,7 +2300,7 @@ pub const UiTree = struct {
                         .b = node.style.text_color.b,
                         .a = node.style.text_color.a * 0.45,
                     },
-                    .scale = node.style.font_scale,
+                    .scale = s_txt,
                     .align_mode = switch (node.style.text_align) {
                         .left => .left,
                         .center => .center,
