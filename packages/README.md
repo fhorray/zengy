@@ -4,6 +4,7 @@ See the [public package catalog](../docs/packages/official/README.md) for availa
 
 | Public name | Source directory | Role |
 |---|---|---|
+| navigation | navigation | Optional Recast/Detour provider and agent steering |
 | `physics-jolt` | `physics/jolt` | Optional native solver |
 | `physics-rapier` | `physics/rapier` | Optional native solver |
 | `scripting-lua` | `scripting/lua` | Embedded runtime |

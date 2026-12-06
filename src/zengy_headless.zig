@@ -47,6 +47,8 @@ pub const scene = struct {
 };
 /// Asset loading and resource management.
 pub const assets = @import("assets");
+/// Backend-neutral navigation mesh and path query contracts.
+pub const navigation = @import("navigation");
 /// Physics capability contracts.
 pub const physics = @import("physics");
 /// Backend-neutral audio contracts.
