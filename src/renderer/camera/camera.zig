@@ -476,6 +476,108 @@ pub const FreeCameraState = struct {
     initialized: bool = false,
 };
 
+/// Follow camera configuration and runtime state for a camera entity. The target's
+/// presentation transform is preferred when active; gameplay remains authoritative
+/// on its own transform. Region bounds constrain the camera position in world space.
+pub const CameraRig = struct {
+    target: ?engine.EntityHandle = null,
+    offset: [3]f32 = .{ 0, 7, 9 },
+    look_offset: [3]f32 = .{ 0, 1, 0 },
+    response: f32 = 12,
+    zoom: f32 = 1,
+    min_zoom: f32 = 0.55,
+    max_zoom: f32 = 1.8,
+    teleport_distance: f32 = 12,
+    bounds: ?@import("engine").spatial.Aabb3 = null,
+    initialized: bool = false,
+    last_target: ?engine.EntityHandle = null,
+
+    /// Applies multiplicative zoom and clamps it to the configured interval.
+    pub fn zoomBy(self: *CameraRig, amount: f32) void {
+        if (!std.math.isFinite(amount) or !std.math.isFinite(self.zoom)) return;
+        self.zoom = std.math.clamp(self.zoom * amount, @min(self.min_zoom, self.max_zoom), @max(self.min_zoom, self.max_zoom));
+    }
+
+    /// Forces the next rig update to snap to its target, for teleports or region loads.
+    pub fn reset(self: *CameraRig) void {
+        self.initialized = false;
+    }
+};
+
+/// `.post_update` system that follows a presentation or propagated target pose.
+/// It runs after scene transform propagation and before camera projection updates.
+pub fn cameraRigSystem(ctx: *engine.SystemContext) !void {
+    var q = try ctx.query(.{ .write = .{ CameraRig, CameraPose } });
+    defer q.deinit();
+    while (q.next()) |row| {
+        const rig = row.write(CameraRig);
+        const pose = row.write(CameraPose);
+        const target_handle = rig.target orelse {
+            rig.initialized = false;
+            continue;
+        };
+        if (!ctx.world.isAlive(target_handle)) {
+            rig.target = null;
+            rig.initialized = false;
+            continue;
+        }
+        const matrix = if (ctx.world.getConst(target_handle, scene.incremental.PresentationTransform3D)) |p|
+            (if (p.active) p.m else if (ctx.world.getConst(target_handle, scene.incremental.GlobalTransform3D)) |g| g.m else scene.incremental.identity4)
+        else if (ctx.world.getConst(target_handle, scene.incremental.GlobalTransform3D)) |g|
+            g.m
+        else
+            continue;
+        const target_pos = [3]f32{ matrix[12], matrix[13], matrix[14] };
+        if (!std.math.isFinite(target_pos[0]) or !std.math.isFinite(target_pos[1]) or !std.math.isFinite(target_pos[2])) continue;
+        var desired = [3]f32{
+            target_pos[0] + rig.offset[0] * rig.zoom,
+            target_pos[1] + rig.offset[1] * rig.zoom,
+            target_pos[2] + rig.offset[2] * rig.zoom,
+        };
+        if (!std.math.isFinite(desired[0]) or !std.math.isFinite(desired[1]) or !std.math.isFinite(desired[2]) or
+            !std.math.isFinite(rig.look_offset[0]) or !std.math.isFinite(rig.look_offset[1]) or !std.math.isFinite(rig.look_offset[2])) continue;
+        if (rig.bounds) |bounds| {
+            var valid_bounds = true;
+            inline for (0..3) |axis| {
+                if (!std.math.isFinite(bounds.min[axis]) or !std.math.isFinite(bounds.max[axis]) or bounds.min[axis] > bounds.max[axis]) valid_bounds = false;
+            }
+            if (valid_bounds) {
+                inline for (0..3) |axis| {
+                    desired[axis] = std.math.clamp(desired[axis], bounds.min[axis], bounds.max[axis]);
+                }
+            }
+        }
+        var snap = !rig.initialized or !sameHandle(rig.last_target, rig.target);
+        const displacement = distance3(pose.position, desired);
+        if (std.math.isFinite(rig.teleport_distance) and rig.teleport_distance >= 0 and displacement > rig.teleport_distance) snap = true;
+        if (snap) {
+            pose.position = desired;
+        } else {
+            const dt = if (std.math.isFinite(ctx.dt)) @max(ctx.dt, 0) else 0;
+            const response = if (std.math.isFinite(rig.response)) @max(rig.response, 0) else 0;
+            const alpha = 1.0 - @exp(-response * dt);
+            inline for (0..3) |axis| pose.position[axis] += (desired[axis] - pose.position[axis]) * alpha;
+        }
+        const look = [3]f32{ target_pos[0] + rig.look_offset[0], target_pos[1] + rig.look_offset[1], target_pos[2] + rig.look_offset[2] };
+        pose.forward = vec3Normalize(.{ look[0] - pose.position[0], look[1] - pose.position[1], look[2] - pose.position[2] });
+        pose.up = .{ 0, 1, 0 };
+        rig.initialized = true;
+        rig.last_target = rig.target;
+    }
+}
+
+fn sameHandle(a: ?engine.EntityHandle, b: ?engine.EntityHandle) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return a.?.index == b.?.index and a.?.generation == b.?.generation;
+}
+
+fn distance3(a: [3]f32, b: [3]f32) f32 {
+    const x = a[0] - b[0];
+    const y = a[1] - b[1];
+    const z = a[2] - b[2];
+    return @sqrt(x * x + y * y + z * z);
+}
+
 /// `.update` system driving `CameraPose` from `FreeCamera` and `official.input` resources.
 pub fn freeCameraSystem(ctx: *engine.SystemContext) !void {
     const keys = ctx.resources.get(input.KeyInput) orelse return;
@@ -547,6 +649,7 @@ pub fn freeCameraSystem(ctx: *engine.SystemContext) !void {
 
 fn buildModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
+    errdefer stopModule(raw_app);
     try app.resources.insert(CameraService, CameraService.init(app.allocator));
     const svc = app.resources.get(CameraService).?;
 
@@ -567,9 +670,15 @@ fn buildModule(raw_app: *anyopaque) !void {
     });
     const has_scene = app.scheduler.hasSystem("scene.propagate_local_3d");
     try app.scheduler.addSystem(.{
-        .name = "camera_update",
+        .name = "camera.follow_rig",
         .stage = .post_update,
         .after = if (has_scene) &.{"scene.propagate_local_3d"} else &.{},
+        .run = cameraRigSystem,
+    });
+    try app.scheduler.addSystem(.{
+        .name = "camera_update",
+        .stage = .post_update,
+        .after = if (has_scene) &.{ "scene.propagate_local_3d", "camera.follow_rig" } else &.{"camera.follow_rig"},
         .run = cameraUpdateSystem,
     });
 }
@@ -585,7 +694,7 @@ pub fn module() engine.Module {
     return .{
         .descriptor = .{
             .id = PROVIDER_ID,
-            .version = "0.1.0",
+            .version = "0.2.0",
             .provides_capabilities = &.{"engine.camera/1"},
             .required_capabilities = &.{},
         },

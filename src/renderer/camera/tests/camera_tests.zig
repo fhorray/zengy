@@ -103,3 +103,57 @@ test "Camera follows GlobalTransform3D hierarchy when attached to a parented ent
 
     app.shutdown();
 }
+
+test "CameraRig prefers presentation pose, smooths follow, clamps bounds, zooms, and resets on teleport" {
+    var app = engine.App.init(std.testing.allocator, .{});
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    try app.registerModule(camera.module());
+    try app.initialize();
+
+    const target = try app.world.spawn();
+    var authored = scene.incremental.GlobalTransform3D{};
+    authored.m[12] = 40;
+    authored.m[13] = 3;
+    authored.m[14] = 50;
+    try app.world.set(target, scene.incremental.GlobalTransform3D, authored);
+    var presentation = scene.incremental.PresentationTransform3D{};
+    presentation.m[12] = 4;
+    presentation.m[13] = 1;
+    presentation.m[14] = 3;
+    try app.world.set(target, scene.incremental.PresentationTransform3D, presentation);
+
+    const cam_e = try app.world.spawn();
+    try app.world.set(cam_e, camera.Camera, .{});
+    try app.world.set(cam_e, camera.Projection, .{ .orthographic = .{ .scaling_mode = .{ .fixed_vertical = 12 } } });
+    try app.world.set(cam_e, camera.CameraPose, .{});
+    try app.world.set(cam_e, camera.CameraRig, .{
+        .target = target,
+        .offset = .{ 0, 5, 10 },
+        .teleport_distance = 4,
+        .bounds = .{ .min = .{ -2, 0, -20 }, .max = .{ 2, 8, 20 } },
+    });
+    try app.tick(1.0 / 60.0);
+    const pose = app.world.get(cam_e, camera.CameraPose).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 2), pose.position[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 6), pose.position[1], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 13), pose.position[2], 1e-4);
+
+    presentation.m[14] = 4;
+    app.world.get(target, scene.incremental.PresentationTransform3D).?.* = presentation;
+    try app.tick(0.1);
+    try std.testing.expect(pose.position[2] > 13 and pose.position[2] < 14);
+    const rig = app.world.get(cam_e, camera.CameraRig).?;
+    rig.zoomBy(100);
+    try std.testing.expectApproxEqAbs(rig.max_zoom, rig.zoom, 1e-4);
+    rig.zoom = 1;
+    presentation.m[14] = 100;
+    app.world.get(target, scene.incremental.PresentationTransform3D).?.* = presentation;
+    try app.tick(0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 20), pose.position[2], 1e-4);
+
+    _ = try app.world.despawn(target);
+    try app.tick(0.01);
+    try std.testing.expect(rig.target == null);
+    app.shutdown();
+}

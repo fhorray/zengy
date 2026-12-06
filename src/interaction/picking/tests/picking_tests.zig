@@ -93,3 +93,53 @@ test "PickingService unifies UI, 2D, and 3D hits, emits pointer events, and upda
     try testing.expectEqual(@as(usize, 1), counts.up);
     try testing.expectEqual(box_e.index, counts.last_leave_index);
 }
+
+fn visibleAlways(_: ?*anyopaque, _: [3]f32, _: [3]f32, _: engine.EntityHandle) bool {
+    return true;
+}
+
+fn blockedAlways(_: ?*anyopaque, _: [3]f32, _: [3]f32, _: engine.EntityHandle) bool {
+    return false;
+}
+
+test "InteractionService filters range layers UI and line of sight, then confirms only live target" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    const target = try app.world.spawn();
+    try app.world.set(target, picking.Pickable3D, .{ .layers = 0b10 });
+    try app.world.set(target, picking.Interactable, .{ .prompt_id = 42, .range = 4, .layers = 0b10, .require_line_of_sight = true });
+    const high_priority = try app.world.spawn();
+    try app.world.set(high_priority, picking.Interactable, .{ .prompt_id = 77, .range = 4, .layers = 0b10, .priority = 5 });
+    const hit = picking.PickHit{ .entity = target, .backend_kind = .world_3d, .depth = 3, .hit_world = .{ 0, 0, 3 } };
+    const proximity_hit = picking.PickHit{ .entity = high_priority, .backend_kind = .custom, .depth = 2, .hit_world = .{ 0, 0, 2 } };
+    var service = picking.InteractionService{};
+
+    service.updateHover(&app.world, hit, .{ 0, 0, 0 }, 5, 0b10, true);
+    try testing.expect(service.hovered == null);
+    service.updateHover(&app.world, hit, .{ 0, 0, 0 }, 2, 0b10, false);
+    try testing.expect(service.hovered == null);
+    service.updateHover(&app.world, hit, .{ 0, 0, 0 }, 5, 0b01, false);
+    try testing.expect(service.hovered == null);
+    service.updateHover(&app.world, hit, .{ 0, 0, 0 }, 5, 0b10, false);
+    try testing.expect(service.hovered == null); // required visibility has no provider
+
+    service.setLineOfSight(.{ .visible = blockedAlways });
+    service.updateHover(&app.world, hit, .{ 0, 0, 0 }, 5, 0b10, false);
+    try testing.expect(service.hovered == null);
+    service.setLineOfSight(.{ .visible = visibleAlways });
+    service.updateHoverCandidates(&app.world, &.{ hit, proximity_hit }, .{ 0, 0, 0 }, 5, 0b10, false);
+    try testing.expectEqual(high_priority.index, service.hovered.?.target.index);
+    service.updateHover(&app.world, hit, .{ 0, 0, 0 }, 5, 0b10, false);
+    try testing.expectEqual(@as(u64, 42), service.hovered.?.prompt_id);
+    service.selectHovered();
+    try testing.expectEqual(target.index, service.confirm(&app.world).?.target.index);
+    service.selectHovered();
+    service.updateHover(&app.world, null, .{ 0, 0, 9 }, 5, 0b10, false);
+    try testing.expect(service.confirm(&app.world) == null); // stale selection cannot outlive current range
+    service.updateHover(&app.world, hit, .{ 0, 0, 0 }, 5, 0b10, true);
+    try testing.expect(service.confirm(&app.world) == null);
+    service.updateHover(&app.world, hit, .{ 0, 0, 0 }, 5, 0b10, false);
+    service.selectHovered();
+    _ = try app.world.despawn(target);
+    try testing.expect(service.confirm(&app.world) == null);
+}

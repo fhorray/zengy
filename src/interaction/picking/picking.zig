@@ -15,6 +15,8 @@ const render_3d = @import("render_3d");
 
 /// Owner ID used when registering `official.picking` services.
 pub const MODULE_OWNER_ID: u64 = 2043;
+/// Capability identifier for game-owned interaction targeting.
+pub const INTERACTION_CAPABILITY_ID = "engine.interaction";
 
 /// Identifies which layer produced a picking hit.
 pub const PickingBackendKind = enum(u8) {
@@ -58,6 +60,150 @@ pub const Pickable3D = struct {
     offset: [3]f32 = .{ 0, 0, 0 },
     enabled: bool = true,
     focus_policy: FocusPolicy = .block,
+    /// Bit field used by gameplay and editor ray queries.
+    layers: u64 = 1,
+};
+
+/// Gameplay-owned interaction metadata. `prompt_id` is a stable game key, not UI text.
+pub const Interactable = struct {
+    prompt_id: u64 = 0,
+    range: f32 = 3.0,
+    priority: i32 = 0,
+    layers: u64 = 1,
+    enabled: bool = true,
+    require_line_of_sight: bool = false,
+};
+
+/// Result of a successful target selection or confirmation. The game owns the
+/// prompt text and validates the gameplay effect again when applying it.
+pub const InteractionIntent = struct {
+    target: engine.EntityHandle,
+    prompt_id: u64,
+    hit_world: [3]f32,
+    distance: f32,
+};
+
+/// Optional provider hook for physics-backed visibility tests. Returning false
+/// rejects the candidate; no physics package is required by picking itself. The
+/// callback context is borrowed and must outlive its registration in the service.
+pub const LineOfSightVTable = struct {
+    ctx: ?*anyopaque = null,
+    visible: *const fn (ctx: ?*anyopaque, origin: [3]f32, target: [3]f32, entity: engine.EntityHandle) bool,
+};
+
+/// Stateful bridge from pointer picks to game-owned interaction intents.
+/// Hover, explicit selection and confirmation are kept as separate states.
+pub const InteractionService = struct {
+    hovered: ?InteractionIntent = null,
+    selected: ?InteractionIntent = null,
+    last_confirmed: ?InteractionIntent = null,
+    origin: [3]f32 = .{ 0, 0, 0 },
+    max_range: f32 = 3,
+    layer_mask: u64 = std.math.maxInt(u64),
+    line_of_sight: ?LineOfSightVTable = null,
+
+    /// Replaces the optional physics/provider visibility check.
+    pub fn setLineOfSight(self: *InteractionService, check: ?LineOfSightVTable) void {
+        self.line_of_sight = check;
+    }
+
+    /// Updates hover from the top ray hit. UI focus, non-3D hits, blockers,
+    /// out-of-range targets, disabled targets, and layer mismatches clear it.
+    pub fn updateHover(self: *InteractionService, world: *engine.World, hit: ?PickHit, origin: [3]f32, max_range: f32, layer_mask: u64, ui_blocked: bool) void {
+        self.origin = origin;
+        self.max_range = if (std.math.isFinite(max_range)) @max(0, max_range) else 0;
+        self.layer_mask = layer_mask;
+        self.hovered = null;
+        if (ui_blocked) {
+            self.selected = null;
+            return;
+        }
+        const candidate = hit orelse return;
+        if ((candidate.backend_kind != .world_3d and candidate.backend_kind != .custom) or !world.isAlive(candidate.entity)) return;
+        const target = world.getConst(candidate.entity, Interactable) orelse return;
+        const pickable = world.getConst(candidate.entity, Pickable3D);
+        if (!target.enabled or target.range < 0 or !std.math.isFinite(target.range)) return;
+        if (target.layers & layer_mask == 0) return;
+        if (pickable) |p| if (!p.enabled or p.layers & layer_mask == 0) return;
+        const distance = distance3(origin, candidate.hit_world);
+        if (!std.math.isFinite(distance) or distance > @min(self.max_range, target.range)) return;
+        if (target.require_line_of_sight) {
+            const visibility = self.line_of_sight orelse return;
+            if (!visibility.visible(visibility.ctx, origin, candidate.hit_world, candidate.entity)) return;
+        }
+        self.hovered = .{ .target = candidate.entity, .prompt_id = target.prompt_id, .hit_world = candidate.hit_world, .distance = distance };
+    }
+
+    /// Chooses from ray or proximity candidates by interaction priority, then
+    /// nearest distance, then stable entity handle. A UI block clears all candidates.
+    pub fn updateHoverCandidates(self: *InteractionService, world: *engine.World, candidates: []const PickHit, origin: [3]f32, max_range: f32, layer_mask: u64, ui_blocked: bool) void {
+        self.hovered = null;
+        self.origin = origin;
+        self.max_range = if (std.math.isFinite(max_range)) @max(0, max_range) else 0;
+        self.layer_mask = layer_mask;
+        if (ui_blocked) {
+            self.selected = null;
+            return;
+        }
+        var best_priority: i32 = std.math.minInt(i32);
+        var best: ?InteractionIntent = null;
+        for (candidates) |candidate| {
+            self.updateHover(world, candidate, origin, max_range, layer_mask, false);
+            const intent = self.hovered orelse continue;
+            const priority = world.getConst(intent.target, Interactable).?.priority;
+            if (best == null or priority > best_priority or (priority == best_priority and precedes(intent, best.?))) {
+                best = intent;
+                best_priority = priority;
+            }
+        }
+        self.hovered = best;
+    }
+
+    /// Selects the currently hovered target, or clears selection when none is valid.
+    pub fn selectHovered(self: *InteractionService) void {
+        self.selected = self.hovered;
+    }
+
+    /// Revalidates target lifetime, layer, visibility, and current origin-to-hit range.
+    /// The game must still validate authoritative range and state at impact time.
+    pub fn confirm(self: *InteractionService, world: *engine.World) ?InteractionIntent {
+        var intent = self.selected orelse return null;
+        if (!world.isAlive(intent.target)) {
+            self.selected = null;
+            return null;
+        }
+        const target = world.getConst(intent.target, Interactable) orelse {
+            self.selected = null;
+            return null;
+        };
+        if (!target.enabled or target.range < 0 or !std.math.isFinite(target.range) or target.layers & self.layer_mask == 0) {
+            self.selected = null;
+            return null;
+        }
+        if (world.getConst(intent.target, Pickable3D)) |pickable| {
+            if (!pickable.enabled or pickable.layers & self.layer_mask == 0) {
+                self.selected = null;
+                return null;
+            }
+        }
+        intent.distance = distance3(self.origin, intent.hit_world);
+        if (!std.math.isFinite(intent.distance) or intent.distance > @min(self.max_range, target.range)) {
+            self.selected = null;
+            return null;
+        }
+        if (target.require_line_of_sight) {
+            const visibility = self.line_of_sight orelse {
+                self.selected = null;
+                return null;
+            };
+            if (!visibility.visible(visibility.ctx, self.origin, intent.hit_world, intent.target)) {
+                self.selected = null;
+                return null;
+            }
+        }
+        self.last_confirmed = intent;
+        return intent;
+    }
 };
 
 /// ECS component enabling 2D bounds picking in viewport coordinates.
@@ -152,6 +298,19 @@ fn sameEntity(a: ?engine.EntityHandle, b: ?engine.EntityHandle) bool {
     if (a == null and b == null) return true;
     if (a == null or b == null) return false;
     return a.?.index == b.?.index and a.?.generation == b.?.generation;
+}
+
+fn distance3(a: [3]f32, b: [3]f32) f32 {
+    const x = a[0] - b[0];
+    const y = a[1] - b[1];
+    const z = a[2] - b[2];
+    return @sqrt(x * x + y * y + z * z);
+}
+
+fn precedes(a: InteractionIntent, b: InteractionIntent) bool {
+    if (a.distance != b.distance) return a.distance < b.distance;
+    if (a.target.index != b.target.index) return a.target.index < b.target.index;
+    return a.target.generation < b.target.generation;
 }
 
 fn intersectRayAabbNormal(
@@ -354,7 +513,9 @@ pub const PickingService = struct {
         std.mem.sort(PickHit, hits.items, {}, struct {
             fn lessThan(_: void, a: PickHit, b: PickHit) bool {
                 if (a.priority != b.priority) return a.priority > b.priority;
-                return a.depth < b.depth;
+                if (a.depth != b.depth) return a.depth < b.depth;
+                if (a.entity.index != b.entity.index) return a.entity.index < b.entity.index;
+                return a.entity.generation < b.entity.generation;
             }
         }.lessThan);
 
@@ -491,8 +652,11 @@ fn pickingUpdateSystem(ctx: *engine.SystemContext) !void {
 
 fn buildModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
+    errdefer stopModule(raw_app);
     try app.resources.insert(InputFocus, .{});
     const focus = app.resources.get(InputFocus).?;
+    try app.resources.insert(InteractionService, .{});
+    const interaction = app.resources.get(InteractionService).?;
 
     try app.resources.insert(PickingService, try PickingService.init(app.allocator));
     const svc = app.resources.get(PickingService).?;
@@ -515,6 +679,15 @@ fn buildModule(raw_app: *anyopaque) !void {
         .api_ptr = svc,
         .api_size = @sizeOf(PickingService),
     });
+    try app.services.register(.{
+        .capability = INTERACTION_CAPABILITY_ID,
+        .major_version = 1,
+        .provider_id = "official.picking",
+        .owner_id = MODULE_OWNER_ID,
+        .exclusive = true,
+        .api_ptr = interaction,
+        .api_size = @sizeOf(InteractionService),
+    });
 
     try app.addSystem(.{
         .name = "picking.update",
@@ -526,6 +699,7 @@ fn buildModule(raw_app: *anyopaque) !void {
 fn stopModule(raw_app: *anyopaque) void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
     _ = app.services.unregisterByOwner(MODULE_OWNER_ID);
+    _ = app.resources.remove(InteractionService);
     _ = app.resources.remove(PickingService);
     _ = app.resources.remove(InputFocus);
 }
@@ -535,11 +709,12 @@ pub fn module() engine.Module {
     return .{
         .descriptor = .{
             .id = "official.picking",
-            .version = "0.1.0",
-            .provides_capabilities = &.{ "engine.picking/1", "engine.input_focus/1" },
+            .version = "0.3.0",
+            .provides_capabilities = &.{ "engine.picking/1", "engine.input_focus/1", "engine.interaction/1" },
             .required_capabilities = &.{},
         },
         .build = buildModule,
+        .rollback = stopModule,
         .stop = stopModule,
     };
 }

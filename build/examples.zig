@@ -890,7 +890,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const run_camera_step = b.step("run-camera", "Run the headless Camera & Projection example");
     run_camera_step.dependOn(&run_camera.step);
 
-    // Visual Camera & Bevy-style Input demo. Run with `zig build run-visual-camera`.
+    // Camera follow and farm interaction demo. Run with `zig build run-visual-camera`.
     const visual_camera_mod = b.createModule(.{
         .root_source_file = b.path("examples/visual-camera/main.zig"),
         .target = target,
@@ -908,6 +908,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     visual_camera_mod.addImport("input", input_mod);
     visual_camera_mod.addImport("camera", camera_mod);
     visual_camera_mod.addImport("render_3d", render_3d_mod);
+    visual_camera_mod.addImport("scene", scene_mod);
 
     const visual_camera_exe = b.addExecutable(.{
         .name = "visual-camera",
@@ -919,7 +920,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     run_visual_camera.setCwd(b.path("."));
     run_visual_camera.step.dependOn(b.getInstallStep());
     if (wgpu_missing) |fail| run_visual_camera.step.dependOn(&fail.step);
-    const run_visual_camera_step = b.step("run-visual-camera", "Open the Visual Camera & Input demo");
+    const run_visual_camera_step = b.step("run-visual-camera", "Open the camera and farm interaction demo");
     run_visual_camera_step.dependOn(&run_visual_camera.step);
 
     // Visual PS5 DualSense / Gamepad & Haptics demo. Run with `zig build run-visual-gamepad`.
