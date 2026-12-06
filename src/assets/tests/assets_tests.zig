@@ -1170,7 +1170,7 @@ test "Audit2 P0-01 & P1-01: swapReloadedLoaderContext survives assets reallocati
         last_mesh: assets.AssetHandle,
     };
     const RemapHelper = struct {
-        fn remap(_: ?*anyopaque, raw_primary: ?*anyopaque, table: assets.loader.HandleRemapTable) void {
+        fn remap(_: ?*anyopaque, raw_primary: ?*anyopaque, table: assets.loader.HandleRemapTable) anyerror!void {
             const m: *Model = @ptrCast(@alignCast(raw_primary.?));
             m.first_mesh = table.remap(m.first_mesh);
             m.last_mesh = table.remap(m.last_mesh);

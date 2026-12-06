@@ -132,9 +132,20 @@ pub const MovementIntent = struct {
 };
 
 /// Arbitrates between `current` and `candidate` movement intents so higher `authority` wins.
-/// Replaces `current.*` and returns `true` when `candidate.authority >= current.authority`.
+/// Replaces `current.*` when `candidate.authority > current.authority`.
+/// When `candidate.authority == current.authority`, preserves unconsumed `jump_requested`,
+/// `root_motion_delta`, and `root_motion_yaw` from `current` while updating continuous fields.
 pub fn arbitrateIntent(current: *MovementIntent, candidate: MovementIntent) bool {
     if (candidate.authority < current.authority) return false;
+    if (candidate.authority == current.authority) {
+        const prev_jump = current.jump_requested;
+        const prev_rm_delta = current.root_motion_delta;
+        const prev_rm_yaw = current.root_motion_yaw;
+        current.* = candidate;
+        current.jump_requested = prev_jump or candidate.jump_requested;
+        current.accumulateRootMotion(prev_rm_delta, prev_rm_yaw);
+        return true;
+    }
     current.* = candidate;
     return true;
 }
@@ -147,6 +158,13 @@ pub const CharacterController = struct {
     runtime_handle: ?u64 = null,
     /// Whether this controller is actively simulated.
     active: bool = true,
+    /// Optional explicit entity holding the `animation.Animator` for root motion.
+    /// When set, `syncAnimatorRootMotionSystem` checks this entity first before
+    /// falling back to a depth-first search of the character's child hierarchy.
+    animator_entity: ?engine.EntityHandle = null,
+    /// When `true`, root motion is expected to be synced in fixed update rather than
+    /// the variable-rate frame update.
+    root_motion_in_fixed_update: bool = false,
 };
 
 /// Output kinematic and grounding state published each fixed tick.
@@ -232,3 +250,43 @@ pub const CharacterTeleportRequest = struct {
     /// Whether to zero the character's linear velocity on teleport.
     reset_velocity: bool = true,
 };
+
+test "arbitrateIntent preserves unconsumed jump and root motion at equal authority" {
+    var current = MovementIntent{
+        .direction = .{ 1, 0, 0 },
+        .jump_requested = true,
+        .root_motion_delta = .{ 0.25, 0.0, 0.5 },
+        .root_motion_yaw = 0.1,
+        .authority = 1,
+    };
+    const candidate = MovementIntent{
+        .direction = .{ 0, 0, -1 },
+        .jump_requested = false,
+        .root_motion_delta = .{ 0.1, 0.0, 0.0 },
+        .root_motion_yaw = 0.05,
+        .authority = 1,
+    };
+    try std.testing.expect(arbitrateIntent(&current, candidate));
+    try std.testing.expectEqual([3]f32{ 0, 0, -1 }, current.direction);
+    try std.testing.expect(current.jump_requested);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.35), current.root_motion_delta[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), current.root_motion_delta[2], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.15), current.root_motion_yaw, 1e-6);
+
+    // Higher authority overrides completely.
+    const cutscene = MovementIntent{
+        .direction = .{ 0, 0, 0 },
+        .jump_requested = false,
+        .authority = 2,
+    };
+    try std.testing.expect(arbitrateIntent(&current, cutscene));
+    try std.testing.expect(!current.jump_requested);
+    try std.testing.expectEqual([3]f32{ 0, 0, 0 }, current.root_motion_delta);
+    try std.testing.expectEqual(@as(f32, 0.0), current.root_motion_yaw);
+}
+
+test "CharacterController defaults animator_entity and root_motion_in_fixed_update" {
+    const cc = CharacterController{};
+    try std.testing.expect(cc.animator_entity == null);
+    try std.testing.expect(!cc.root_motion_in_fixed_update);
+}

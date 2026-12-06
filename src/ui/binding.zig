@@ -46,14 +46,19 @@ pub const BindingStore = struct {
             defer e.updating = false;
 
             if (valuesEqual(e.value, value)) return false;
+            const new_val: BindingValue = if (value == .text_)
+                .{ .text_ = try self.allocator.dupe(u8, value.text_) }
+            else
+                value;
             if (e.value == .text_) self.allocator.free(e.value.text_);
-            e.value = if (value == .text_) .{ .text_ = try self.allocator.dupe(u8, value.text_) } else value;
+            e.value = new_val;
             e.revision += 1;
             return true;
         }
         const key_copy = try self.allocator.dupe(u8, key);
         errdefer self.allocator.free(key_copy);
         const stored: BindingValue = if (value == .text_) .{ .text_ = try self.allocator.dupe(u8, value.text_) } else value;
+        errdefer if (stored == .text_) self.allocator.free(stored.text_);
         try self.entries.put(self.allocator, key_copy, .{ .value = stored, .revision = 1 });
         return true;
     }
@@ -97,19 +102,20 @@ pub const VirtualGridWindow = struct {
         overscan_rows: usize,
     ) VirtualGridWindow {
         const cols: usize = @max(@as(usize, 1), @as(usize, columns));
-        const rh: f32 = if (row_height > 1.0) row_height else 1.0;
+        const rh: f32 = if (std.math.isFinite(row_height) and row_height > 1.0) row_height else 1.0;
         const total_rows = (total_items + cols - 1) / cols;
         const total_h = @as(f32, @floatFromInt(total_rows)) * rh;
-        if (total_items == 0 or viewport_height <= 0.0) {
+        if (total_items == 0 or !std.math.isFinite(viewport_height) or viewport_height <= 0.0) {
             return .{ .start_index = 0, .end_index = 0, .total_content_height = total_h };
         }
 
-        const clamped_scroll = std.math.clamp(scroll_y, 0.0, @max(@as(f32, 0.0), total_h - viewport_height));
+        const safe_scroll = if (std.math.isFinite(scroll_y)) scroll_y else 0.0;
+        const clamped_scroll = std.math.clamp(safe_scroll, 0.0, @max(@as(f32, 0.0), total_h - viewport_height));
         const first_vis_row: usize = @intFromFloat(@floor(clamped_scroll / rh));
-        const vis_rows: usize = @intFromFloat(@ceil(viewport_height / rh));
+        const last_vis_row_excl: usize = @intFromFloat(@ceil((clamped_scroll + viewport_height) / rh));
 
         const start_row = if (first_vis_row > overscan_rows) first_vis_row - overscan_rows else 0;
-        const end_row = @min(total_rows, first_vis_row + vis_rows + overscan_rows);
+        const end_row = @min(total_rows, last_vis_row_excl + overscan_rows);
         return .{
             .start_index = @min(total_items, start_row * cols),
             .end_index = @min(total_items, end_row * cols),

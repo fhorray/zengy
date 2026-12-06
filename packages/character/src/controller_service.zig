@@ -399,6 +399,7 @@ pub const CharacterService = struct {
         try self.entity_to_handle.put(self.allocator, key, handle);
         errdefer _ = self.entity_to_handle.remove(key);
         try self.profile_snapshots.put(self.allocator, key, ProfileSnapshot.fromProfile(desc.profile));
+        errdefer _ = self.profile_snapshots.remove(key);
         try self.applied_profiles.put(self.allocator, key, desc.profile);
         _ = self.failed_profile_hashes.remove(key);
         return handle;
@@ -451,9 +452,11 @@ pub const CharacterService = struct {
 
         vt.setVelocity(ctx, new_handle, cur_vel);
 
+        try self.applied_profiles.ensureUnusedCapacity(self.allocator, 1);
+
         handle_ptr.* = new_handle;
         snap_ptr.* = req_snap;
-        try self.applied_profiles.put(self.allocator, key, profile);
+        self.applied_profiles.putAssumeCapacity(key, profile);
         _ = self.failed_profile_hashes.remove(key);
         vt.destroy(ctx, old_handle);
         return new_handle;

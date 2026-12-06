@@ -38,6 +38,7 @@ pub const SkeletonBinding = struct {
     target_ids: std.ArrayList(clip_mod.TargetId) = .empty,
     rest_poses: std.ArrayList(pose_mod.BonePose) = .empty,
     topo_order: std.ArrayListUnmanaged(usize) = .empty,
+    parent_entities: std.ArrayListUnmanaged(?engine.EntityHandle) = .empty,
 
     /// Releases all maps and lists backing this `SkeletonBinding`.
     pub fn deinit(self: *SkeletonBinding, allocator: std.mem.Allocator) void {
@@ -46,6 +47,7 @@ pub const SkeletonBinding = struct {
         self.target_ids.deinit(allocator);
         self.rest_poses.deinit(allocator);
         self.topo_order.deinit(allocator);
+        self.parent_entities.deinit(allocator);
     }
 
     /// Looks up the bone slot index for `target_id` in O(1), or returns `null` if unbound.
@@ -189,6 +191,18 @@ pub const AnimationService = struct {
     /// Returns a borrowed pointer to the registered clip for `clip_id`, or `null` if not found.
     pub fn getClip(self: *const AnimationService, clip_id: u64) ?*const clip_mod.AnimationClip {
         if (self.clips.getPtr(clip_id)) |e| return &e.clip;
+        return null;
+    }
+
+    /// Finds a registered clip ID by its `AnimationClip.name` (or URI).
+    /// Returns `null` if no registered clip matches `name`.
+    pub fn findClipByName(self: *const AnimationService, name: []const u8) ?u64 {
+        var it = self.clips.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.clip.name) |clip_name| {
+                if (std.mem.eql(u8, clip_name, name)) return entry.key_ptr.*;
+            }
+        }
         return null;
     }
 
@@ -521,7 +535,28 @@ fn parseConditionOp(s: []const u8) !state_machine_mod.ConditionOp {
     return error.InvalidAnimCtrlJson;
 }
 
-fn parseAnimCtrlJson(alloc: std.mem.Allocator, source: []const u8) !assets_mod.AnimationControllerAsset {
+fn resolveClipRef(obj: std.json.ObjectMap, svc: ?*const AnimationService) !u64 {
+    if (obj.get("clip_id")) |cv| {
+        return switch (cv) {
+            .integer => try jsonAsU64(cv),
+            .string => |s| if (svc) |service|
+                service.findClipByName(s) orelse error.InvalidAnimCtrlJson
+            else
+                error.InvalidAnimCtrlJson,
+            else => error.InvalidAnimCtrlJson,
+        };
+    }
+    if (obj.get("clip_uri")) |uv| {
+        const uri = try jsonAsString(uv);
+        if (svc) |service| {
+            return service.findClipByName(uri) orelse error.InvalidAnimCtrlJson;
+        }
+        return error.InvalidAnimCtrlJson;
+    }
+    return error.InvalidAnimCtrlJson;
+}
+
+fn parseAnimCtrlJson(alloc: std.mem.Allocator, source: []const u8, svc: ?*const AnimationService) !assets_mod.AnimationControllerAsset {
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, source, .{});
     if (parsed.value != .object) return error.InvalidAnimCtrlJson;
     const root = parsed.value.object;
@@ -578,7 +613,7 @@ fn parseAnimCtrlJson(alloc: std.mem.Allocator, source: []const u8) !assets_mod.A
                     const sobj = sitem.object;
                     samples[si] = .{
                         .position = try jsonAsF32(sobj.get("position") orelse return error.InvalidAnimCtrlJson),
-                        .clip_id = try jsonAsU64(sobj.get("clip_id") orelse return error.InvalidAnimCtrlJson),
+                        .clip_id = try resolveClipRef(sobj, svc),
                     };
                 }
             }
@@ -607,7 +642,7 @@ fn parseAnimCtrlJson(alloc: std.mem.Allocator, source: []const u8) !assets_mod.A
                     samples[si] = .{
                         .x = try jsonAsF32(sobj.get("x") orelse return error.InvalidAnimCtrlJson),
                         .y = try jsonAsF32(sobj.get("y") orelse return error.InvalidAnimCtrlJson),
-                        .clip_id = try jsonAsU64(sobj.get("clip_id") orelse return error.InvalidAnimCtrlJson),
+                        .clip_id = try resolveClipRef(sobj, svc),
                     };
                 }
             }
@@ -636,8 +671,8 @@ fn parseAnimCtrlJson(alloc: std.mem.Allocator, source: []const u8) !assets_mod.A
                     const looping = if (sobj.get("looping")) |lv| try jsonAsBool(lv) else true;
                     const speed = if (sobj.get("speed")) |spv| try jsonAsF32(spv) else 1.0;
 
-                    const kind: state_machine_mod.StateKind = if (sobj.get("clip_id")) |cv|
-                        .{ .clip = try jsonAsU64(cv) }
+                    const kind: state_machine_mod.StateKind = if (sobj.get("clip_id") != null or sobj.get("clip_uri") != null)
+                        .{ .clip = try resolveClipRef(sobj, svc) }
                     else if (sobj.get("blend_space_1d")) |bsv|
                         .{ .blend_space_1d = try jsonAsU32(bsv) }
                     else if (sobj.get("blend_space_2d")) |bsv2|
@@ -784,7 +819,7 @@ pub fn registerWithAssetService(
             var arena = std.heap.ArenaAllocator.init(load_ctx.allocator);
             errdefer arena.deinit();
 
-            const asset = try parseAnimCtrlJson(arena.allocator(), source);
+            const asset = try parseAnimCtrlJson(arena.allocator(), source, svc);
             try asset.validate();
 
             try load_ctx.setPrimaryTyped(LoadedControllerAsset, "animation.controller", .{
@@ -799,16 +834,12 @@ pub fn registerWithAssetService(
             user_data: ?*anyopaque,
             primary_typed_value: ?*anyopaque,
             _: AssetsMod.loader.HandleRemapTable,
-        ) void {
-            const svc: *AnimationService = @ptrCast(@alignCast(user_data orelse return));
-            const payload: *LoadedControllerAsset = @ptrCast(@alignCast(primary_typed_value orelse return));
-            if (svc.registerController(payload.asset)) |ctrl_id| {
-                payload.controller_id = ctrl_id;
-                payload.registered = true;
-            } else |_| {
-                payload.controller_id = 0;
-                payload.registered = false;
-            }
+        ) anyerror!void {
+            const svc: *AnimationService = @ptrCast(@alignCast(user_data orelse return error.MissingAnimationService));
+            const payload: *LoadedControllerAsset = @ptrCast(@alignCast(primary_typed_value orelse return error.MissingControllerPayload));
+            const ctrl_id = try svc.registerController(payload.asset);
+            payload.controller_id = ctrl_id;
+            payload.registered = true;
         }
     };
     try asset_svc.registerLoader(.{
@@ -1489,10 +1520,12 @@ fn syncRuntimeBones(
     rt: *AnimationService.AnimatorRuntime,
     targets: []const TargetGatherEntry,
 ) !void {
-    var changed = (targets.len != rt.binding.entities.items.len);
+    var changed = (targets.len != rt.binding.entities.items.len or
+        targets.len != rt.binding.parent_entities.items.len);
     if (!changed) {
-        for (targets, rt.binding.entities.items, rt.binding.target_ids.items) |entry, ent, tid| {
-            if (!std.meta.eql(entry.entity, ent) or entry.target_id != tid) {
+        for (targets, rt.binding.entities.items, rt.binding.target_ids.items, rt.binding.parent_entities.items) |entry, ent, tid, prev_parent| {
+            const cur_parent: ?engine.EntityHandle = if (world.getConst(ent, scene.Parent)) |p| p.entity else null;
+            if (!std.meta.eql(entry.entity, ent) or entry.target_id != tid or !std.meta.eql(cur_parent, prev_parent)) {
                 changed = true;
                 break;
             }
@@ -1524,21 +1557,26 @@ fn syncRuntimeBones(
         new_rests.appendAssumeCapacity(rest);
     }
 
-    rt.binding.entities.clearRetainingCapacity();
-    rt.binding.target_ids.clearRetainingCapacity();
     try rt.binding.entities.ensureTotalCapacity(allocator, targets.len);
     try rt.binding.target_ids.ensureTotalCapacity(allocator, targets.len);
+    try rt.binding.rest_poses.ensureTotalCapacity(allocator, targets.len);
+    try rt.binding.target_map.ensureTotalCapacity(allocator, @intCast(targets.len));
+    try rt.binding.parent_entities.ensureTotalCapacity(allocator, targets.len);
 
+    rt.binding.entities.clearRetainingCapacity();
+    rt.binding.target_ids.clearRetainingCapacity();
+    rt.binding.parent_entities.clearRetainingCapacity();
     for (targets) |entry| {
         rt.binding.entities.appendAssumeCapacity(entry.entity);
         rt.binding.target_ids.appendAssumeCapacity(entry.target_id);
+        const cur_parent: ?engine.EntityHandle = if (world.getConst(entry.entity, scene.Parent)) |p| p.entity else null;
+        rt.binding.parent_entities.appendAssumeCapacity(cur_parent);
     }
 
     rt.binding.rest_poses.clearRetainingCapacity();
-    try rt.binding.rest_poses.appendSlice(allocator, new_rests.items);
+    rt.binding.rest_poses.appendSliceAssumeCapacity(new_rests.items);
 
     rt.binding.target_map.clearRetainingCapacity();
-    try rt.binding.target_map.ensureTotalCapacity(allocator, @intCast(targets.len));
     for (targets, 0..) |entry, idx| {
         rt.binding.target_map.putAssumeCapacity(entry.target_id, idx);
     }
@@ -1737,6 +1775,10 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
                     var clip_end = rt.layer_pose.rest_poses[root_idx];
                     var dur: f32 = 0.0;
                     var looping: bool = false;
+                    // Note: Exact wraparound (dur, clip_start, clip_end) is only available for
+                    // single `.clip` states. For `.blend_space_1d`, `.blend_space_2d`, and
+                    // crossfades, root motion is extracted from the blended root pose directly
+                    // without single-clip wraparound.
                     if (sm.findState(sm_rt.current_state)) |st| {
                         looping = st.looping;
                         if (st.kind == .clip) {
@@ -1894,4 +1936,80 @@ pub fn animatorApplySystem(ctx: *engine.SystemContext) !void {
 
     // Pass 2: Propagate GlobalTransform3D in persistent topological order.
     try propagateSkeletonGlobals(ctx);
+}
+
+test "syncRuntimeBones detects parent hierarchy changes" {
+    const alloc = std.testing.allocator;
+    var world = engine.World.init(alloc);
+    defer world.deinit();
+
+    const bone_a = try world.spawn();
+    const bone_b = try world.spawn();
+    try world.insert(bone_b, scene.Parent{ .entity = bone_a });
+
+    var rt = AnimationService.AnimatorRuntime.init(alloc);
+    defer rt.deinit();
+
+    const targets = [_]TargetGatherEntry{
+        .{ .entity = bone_a, .target_id = 1, .rest_pose = pose_mod.BonePose.identity },
+        .{ .entity = bone_b, .target_id = 2, .rest_pose = pose_mod.BonePose.identity },
+    };
+
+    try syncRuntimeBones(&world, alloc, &rt, &targets);
+    try std.testing.expectEqual(@as(usize, 2), rt.binding.topo_order.items.len);
+    // bone_a (idx 0) must precede bone_b (idx 1)
+    try std.testing.expectEqual(@as(usize, 0), rt.binding.topo_order.items[0]);
+    try std.testing.expectEqual(@as(usize, 1), rt.binding.topo_order.items[1]);
+
+    // Reparent: bone_a is now child of bone_b
+    try world.remove(bone_b, scene.Parent);
+    try world.insert(bone_a, scene.Parent{ .entity = bone_b });
+
+    try syncRuntimeBones(&world, alloc, &rt, &targets);
+    // bone_b (idx 1) must now precede bone_a (idx 0)
+    try std.testing.expectEqual(@as(usize, 1), rt.binding.topo_order.items[0]);
+    try std.testing.expectEqual(@as(usize, 0), rt.binding.topo_order.items[1]);
+}
+
+test "parseAnimCtrlJson resolves clip_uri and string clip_id via AnimationService" {
+    const alloc = std.testing.allocator;
+    var svc = AnimationService.init(alloc);
+    defer svc.deinit();
+
+    const walk_clip = try clip_mod.AnimationClip.init(alloc, 1.0, "anim://walk");
+    const walk_id = try svc.registerClip(walk_clip);
+    const run_clip = try clip_mod.AnimationClip.init(alloc, 0.8, "anim://run");
+    const run_id = try svc.registerClip(run_clip);
+
+    const json_src =
+        \\{
+        \\  "name": "locomotion",
+        \\  "blend_spaces_1d": [
+        \\    {
+        \\      "id": 1,
+        \\      "samples": [
+        \\        { "position": 0.0, "clip_uri": "anim://walk" },
+        \\        { "position": 1.0, "clip_id": "anim://run" }
+        \\      ]
+        \\    }
+        \\  ],
+        \\  "state_machines": [
+        \\    {
+        \\      "initial_state_id": 1,
+        \\      "states": [
+        \\        { "id": 1, "name": "Walk", "clip_uri": "anim://walk" },
+        \\        { "id": 2, "name": "Run", "clip_id": "anim://run" }
+        \\      ]
+        \\    }
+        \\  ]
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const asset = try parseAnimCtrlJson(arena.allocator(), json_src, &svc);
+    try std.testing.expectEqual(walk_id, asset.blend_spaces_1d[0].samples[0].clip_id);
+    try std.testing.expectEqual(run_id, asset.blend_spaces_1d[0].samples[1].clip_id);
+    try std.testing.expectEqual(walk_id, asset.state_machines[0].states[0].kind.clip);
+    try std.testing.expectEqual(run_id, asset.state_machines[0].states[1].kind.clip);
 }

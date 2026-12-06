@@ -112,23 +112,26 @@ pub const TransitionManager = struct {
         while (i > 0) {
             i -= 1;
             const tr = &self.items.items[i];
-            if (tree.resolveId(tr.node) == null) {
+            const idx = tree.resolveId(tr.node) orelse {
                 _ = self.items.swapRemove(i);
                 continue;
-            }
+            };
             tr.elapsed_s += @max(@as(f32, 0.0), dt);
+            const node_style = &tree.nodes.items[idx].style;
+            node_style.opacity = tr.currentAlpha();
+            node_style.transform.translate_x = tr.currentOffsetX();
+            node_style.transform.translate_y = tr.currentOffsetY();
             if (tr.to_color) |tc| {
-                const idx = tree.resolveId(tr.node).?;
                 const fc = tr.from_color orelse tc;
                 const u = tr.easing.eval(tr.progress());
-                tree.nodes.items[idx].style.bg_color = .{
+                node_style.bg_color = .{
                     .r = fc.r + (tc.r - fc.r) * u,
                     .g = fc.g + (tc.g - fc.g) * u,
                     .b = fc.b + (tc.b - fc.b) * u,
                     .a = (fc.a + (tc.a - fc.a) * u) * tr.currentAlpha(),
                 };
-                tree.markPaintDirty();
             }
+            tree.markPaintDirty();
             if (tr.elapsed_s >= tr.duration_s) {
                 _ = self.items.swapRemove(i);
             }

@@ -33,6 +33,8 @@ pub const UiRouter = struct {
 
     /// Pushes `screen_id` onto the stack, hiding the previous top screen and showing `screen_id`.
     pub fn push(self: *UiRouter, tree: *ui_core.UiTree, screen_id: ui_core.UiNodeId) !void {
+        if (tree.resolveId(screen_id) == null) return error.InvalidNode;
+        try self.stack.ensureUnusedCapacity(self.allocator, 1);
         const prev_focus = if (tree.focused_node) |fi| tree.idOf(fi) else null;
         if (self.stack.items.len > 0) {
             const top = &self.stack.items[self.stack.items.len - 1];
@@ -41,7 +43,7 @@ pub const UiRouter = struct {
                 tree.nodes.items[idx].style.visible = false;
             }
         }
-        try self.stack.append(self.allocator, .{ .root_id = screen_id });
+        self.stack.appendAssumeCapacity(.{ .root_id = screen_id });
         if (tree.resolveId(screen_id)) |idx| {
             tree.nodes.items[idx].style.visible = true;
             tree.markLayoutDirty();
@@ -72,6 +74,8 @@ pub const UiRouter = struct {
 
     /// Replaces the current top screen with `screen_id`.
     pub fn replace(self: *UiRouter, tree: *ui_core.UiTree, screen_id: ui_core.UiNodeId) !void {
+        if (tree.resolveId(screen_id) == null) return error.InvalidNode;
+        try self.stack.ensureUnusedCapacity(self.allocator, 1);
         _ = self.pop(tree);
         try self.push(tree, screen_id);
     }

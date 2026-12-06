@@ -38,7 +38,7 @@ pub fn main() !void {
         if (event.action == .Interact and event.trigger == .pressed) std.debug.print("Interact\n", .{});
     }
 
-    try actions.setContext(inventory, .{ .priority = 10, .active = true, .consume = true });
+    try actions.setContext(inventory, .{ .priority = 10, .active = true, .policy = .consume_controls });
     device.beginFrame();
     device.injectMouseButton(.left, true);
     frame = input.advanced.Snapshot.capture(&device, &pads, true);
