@@ -41,6 +41,12 @@ pub const material = @import("material.zig");
 pub const canvas = @import("canvas.zig");
 /// Generational font handle registry and metric scaling helpers (`FontRegistry`).
 pub const fonts = @import("fonts.zig");
+/// UI surface handles, modes, generational surface registry, and planar UV mapping.
+pub const surface = @import("surface.zig");
+/// Headless semantic accessibility snapshot builder for `UiTree`.
+pub const accessibility = @import("accessibility.zig");
+/// Unified UI runtime coordinating tree, events, behaviors, bindings, transitions, router, and toasts.
+pub const runtime = @import("runtime.zig");
 
 fn measureTextSimple(txt: []const u8, scale: f32) struct { width: f32, height: f32 } {
     const s = if (scale > 0.0) scale else 1.0;

@@ -1567,3 +1567,174 @@ test "UiCanvas save/restore, transforms, drawArc, and drawBezierQuadratic" {
     try cv.drawBezierQuadratic(0.0, 0.0, 50.0, 100.0, 100.0, 0.0, 8, 2.0, .{ .r = 0.0, .g = 0.0, .b = 1.0, .a = 1.0 });
     try std.testing.expect(cmds.items.len > before_bezier);
 }
+
+test "BindingStore: subscribe, setAndNotify, notifyAll, and unsubscribeNode" {
+    var store = ui_core.binding.BindingStore.init(std.testing.allocator);
+    defer store.deinit();
+
+    const CounterCtx = struct {
+        calls: usize = 0,
+        last_int: i64 = 0,
+        fn onChanged(ctx: ?*anyopaque, _: []const u8, value: ui_core.binding.BindingValue) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            if (value == .int_) self.last_int = value.int_;
+        }
+    };
+
+    var ctx_a = CounterCtx{};
+    var ctx_b = CounterCtx{};
+    const node_a: ui_core.UiNodeId = @bitCast(@as(u64, 1));
+    const node_b: ui_core.UiNodeId = @bitCast(@as(u64, 2));
+    try store.subscribe("hp", node_a, CounterCtx.onChanged, &ctx_a);
+    try store.subscribe("hp", node_b, CounterCtx.onChanged, &ctx_b);
+
+    try store.setAndNotify("hp", .{ .int_ = 42 });
+    try std.testing.expectEqual(@as(usize, 1), ctx_a.calls);
+    try std.testing.expectEqual(@as(i64, 42), ctx_a.last_int);
+    try std.testing.expectEqual(@as(usize, 1), ctx_b.calls);
+    try std.testing.expectEqual(@as(i64, 42), ctx_b.last_int);
+
+    // Unchanged value should not notify
+    try store.setAndNotify("hp", .{ .int_ = 42 });
+    try std.testing.expectEqual(@as(usize, 1), ctx_a.calls);
+
+    // Unsubscribe node 1, then notifyAll
+    store.unsubscribeNode(node_a);
+    store.notifyAll();
+    try std.testing.expectEqual(@as(usize, 1), ctx_a.calls);
+    try std.testing.expectEqual(@as(usize, 2), ctx_b.calls);
+}
+
+test "VirtualGridWindow: ensureVisible scrolls up, down, or stays put" {
+    const ensureVisible = ui_core.binding.VirtualGridWindow.ensureVisible;
+    // 2 columns, row_height = 20, viewport_height = 100, current_scroll_y = 40 (visible rows 2..6, items 4..13)
+    // Item 6 is on row 3 (y=60..80), already visible -> unchanged
+    try std.testing.expectApproxEqAbs(@as(f32, 40.0), ensureVisible(6, 2, 20.0, 40.0, 100.0), 1e-5);
+    // Item 2 is on row 1 (y=20..40), above scroll_y=40 -> scrolls up to 20
+    try std.testing.expectApproxEqAbs(@as(f32, 20.0), ensureVisible(2, 2, 20.0, 40.0, 100.0), 1e-5);
+    // Item 15 is on row 7 (y=140..160), below 40+100=140 -> scrolls down to 60
+    try std.testing.expectApproxEqAbs(@as(f32, 60.0), ensureVisible(15, 2, 20.0, 40.0, 100.0), 1e-5);
+}
+
+test "DragDropState: drag_threshold_px and threshold_met tracking" {
+    var dd = ui_core.drag_drop.DragDropState{};
+    dd.beginDrag(@bitCast(@as(u64, 10)), .{ .item_id = 99 }, 100.0, 200.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 100.0), dd.start_x, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 200.0), dd.start_y, 1e-5);
+    try std.testing.expect(!dd.threshold_met);
+
+    // Move less than 4.0px
+    dd.updateDrag(102.0, 201.0, null);
+    try std.testing.expect(!dd.threshold_met);
+
+    // Move >= 4.0px
+    dd.updateDrag(104.0, 200.0, null);
+    try std.testing.expect(dd.threshold_met);
+
+    dd.cancelDrag();
+    try std.testing.expect(!dd.threshold_met);
+}
+
+test "UiRuntime init, step, and paint" {
+    var rt = ui_core.runtime.UiRuntime.init(std.testing.allocator);
+    defer rt.deinit();
+
+    const panel = try rt.tree.createNode(null, .{
+        .id = "rt_panel",
+        .kind = .panel,
+        .style = .{
+            .width_spec = .{ .px = 160 },
+            .height_spec = .{ .px = 80 },
+            .min_height = 80,
+            .bg_color = .{ .r = 0.2, .g = 0.3, .b = 0.4, .a = 1.0 },
+        },
+    });
+
+    rt.step(0.016, 0.016, 800, 600, 1.0);
+    try std.testing.expect(!rt.tree.dirty.layout);
+    try std.testing.expectApproxEqAbs(@as(f32, 160.0), rt.tree.nodes.items[panel].layout.width, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 80.0), rt.tree.nodes.items[panel].layout.height, 0.5);
+
+    var cmds: std.ArrayList(graphics.DrawCommand) = .empty;
+    defer cmds.deinit(std.testing.allocator);
+    try rt.paint(std.testing.allocator, &cmds);
+    try std.testing.expect(cmds.items.len > 0);
+}
+
+
+test "UiSurfaceRegistry lifecycle, resize, and mapPlanarUvToLocal" {
+    var reg = ui_core.surface.UiSurfaceRegistry.init(std.testing.allocator);
+    defer reg.deinit();
+
+    const s0 = try reg.create(.screen, 1280.0, 720.0, 1.0);
+    const s1 = try reg.create(.world_planar, 512.0, 256.0, 2.0);
+
+    const resolved0 = reg.resolve(s0).?;
+    try std.testing.expectEqual(ui_core.surface.UiSurfaceMode.screen, resolved0.mode);
+    try std.testing.expectApproxEqAbs(@as(f32, 1280.0), resolved0.width, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 720.0), resolved0.height, 1e-6);
+    try std.testing.expect(resolved0.active);
+
+    try std.testing.expect(reg.resize(s1, 1024.0, 512.0, 1.5));
+    const resolved1 = reg.resolve(s1).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 1024.0), resolved1.width, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 512.0), resolved1.height, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.5), resolved1.dpi_scale, 1e-6);
+
+    reg.destroy(s0);
+    try std.testing.expect(reg.resolve(s0) == null);
+    try std.testing.expect(!reg.resize(s0, 100.0, 100.0, 1.0));
+
+    // Reusing destroyed slot bumps generation so stale handle stays invalid.
+    const s0_reused = try reg.create(.offscreen, 64.0, 64.0, 1.0);
+    try std.testing.expectEqual(s0.index, s0_reused.index);
+    try std.testing.expect(s0_reused.generation != s0.generation);
+    try std.testing.expect(reg.resolve(s0) == null);
+    try std.testing.expect(reg.resolve(s0_reused) != null);
+
+    const pt_mid = ui_core.surface.mapPlanarUvToLocal(0.5, 0.25, 800.0, 400.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 400.0), pt_mid.x, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 100.0), pt_mid.y, 1e-6);
+
+    const pt_clamped = ui_core.surface.mapPlanarUvToLocal(-0.5, 2.0, 800.0, 400.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), pt_clamped.x, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 400.0), pt_clamped.y, 1e-6);
+}
+
+test "buildSemanticSnapshot captures live nodes, roles, and states" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    const root = try tree.createNode(null, .{ .id = "root_panel", .kind = .panel });
+    const btn = try tree.createNode(root, .{ .id = "play_btn", .kind = .button, .text = "Play", .focusable = true });
+    const chk = try tree.createNode(root, .{ .id = "mute_chk", .kind = .custom, .text = "Mute" });
+    const dead = try tree.createNode(root, .{ .id = "dead_lbl", .kind = .label, .text = "Gone" });
+
+    tree.nodes.items[btn].focused = true;
+    tree.nodes.items[chk].checked = true;
+    tree.nodes.items[chk].selected = true;
+    tree.nodes.items[chk].disabled = true;
+    tree.nodes.items[dead].alive = false;
+    defer tree.nodes.items[dead].alive = true;
+
+    var snapshot: std.ArrayList(ui_core.accessibility.SemanticNode) = .empty;
+    defer snapshot.deinit(std.testing.allocator);
+
+    try ui_core.accessibility.buildSemanticSnapshot(std.testing.allocator, &tree, &snapshot);
+    try std.testing.expectEqual(@as(usize, 3), snapshot.items.len);
+
+    try std.testing.expectEqual(ui_core.accessibility.SemanticRole.panel, snapshot.items[0].role);
+    try std.testing.expectEqualStrings("root_panel", snapshot.items[0].label);
+
+    try std.testing.expectEqual(ui_core.accessibility.SemanticRole.button, snapshot.items[1].role);
+    try std.testing.expectEqualStrings("Play", snapshot.items[1].label);
+    try std.testing.expect(snapshot.items[1].focused);
+    try std.testing.expect(!snapshot.items[1].disabled);
+
+    try std.testing.expectEqual(ui_core.accessibility.SemanticRole.custom, snapshot.items[2].role);
+    try std.testing.expectEqualStrings("Mute", snapshot.items[2].label);
+    try std.testing.expect(snapshot.items[2].checked);
+    try std.testing.expect(snapshot.items[2].selected);
+    try std.testing.expect(snapshot.items[2].disabled);
+}
