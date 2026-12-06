@@ -1,7 +1,8 @@
 {
   "id": "transitions_router",
   "title": "07: UiRouter, Springs & Transitions",
-  "subtitle": "Screen Stack (push/pop/replace), Focus Restore, delay_s, scale, ping_pong & SpringSpec",
+  "subtitle": "Demonstrates UiRouter screen stack (push/pop) with focus restoration, TransitionManager (ping_pong/scale), and SpringSpec physics.",
+  "how_to_test": "Click Push Screen B / Pop Screen to switch routes; click Animate (PingPong + Scale) or Trigger Spring to test motion (Esc -> Reduced Motion).",
   "theme": "dark",
   "nodes": [
     {

@@ -75,6 +75,7 @@ pub const JsonScene = struct {
     id: []const u8,
     title: []const u8,
     subtitle: []const u8 = "",
+    how_to_test: []const u8 = "",
     theme: []const u8 = "dark",
     nodes: []const JsonNode = &.{},
 };
@@ -245,6 +246,7 @@ fn spawnNodeRecursive(
 pub const LoadedSceneMeta = struct {
     title: []const u8,
     subtitle: []const u8,
+    how_to_test: []const u8,
 };
 
 /// Parses embedded JSON scene `scene_index` and spawns its nodes under `stage_root`.
@@ -256,6 +258,7 @@ pub fn loadSceneIntoStage(
     hooks: Hooks,
     title_buf: []u8,
     subtitle_buf: []u8,
+    how_to_test_buf: []u8,
 ) !LoadedSceneMeta {
     const src = scene_sources[scene_index % SCENE_COUNT];
     var parsed = try std.json.parseFromSlice(JsonScene, allocator, src, .{ .ignore_unknown_fields = true });
@@ -270,9 +273,12 @@ pub fn loadSceneIntoStage(
     @memcpy(title_buf[0..t_len], parsed.value.title[0..t_len]);
     const s_len = @min(subtitle_buf.len, parsed.value.subtitle.len);
     @memcpy(subtitle_buf[0..s_len], parsed.value.subtitle[0..s_len]);
+    const h_len = @min(how_to_test_buf.len, parsed.value.how_to_test.len);
+    @memcpy(how_to_test_buf[0..h_len], parsed.value.how_to_test[0..h_len]);
 
     return .{
         .title = title_buf[0..t_len],
         .subtitle = subtitle_buf[0..s_len],
+        .how_to_test = how_to_test_buf[0..h_len],
     };
 }

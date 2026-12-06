@@ -1,7 +1,8 @@
 {
   "id": "themes_states",
   "title": "05: UiTheme, Materials & NineSlice",
-  "subtitle": "Runtime Theme Presets, Hover/Pressed/Disabled States, ShadowSpec & ImageFit",
+  "subtitle": "Demonstrates runtime UiTheme presets (Dark / Light / High Contrast), hover/pressed/disabled state styles, and ShadowSpec.",
+  "how_to_test": "Click Dark, Light, or High Contrast to restyle the preview card live; hover/click Interactive Button vs Disabled Button.",
   "theme": "dark",
   "nodes": [
     {

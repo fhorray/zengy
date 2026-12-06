@@ -1,7 +1,8 @@
 {
   "id": "behaviors_custom",
   "title": "04: BehaviorDescriptor & EventRouter",
-  "subtitle": "External BehaviorHost Components & Ordered Capture -> Target -> Bubble Dispatch",
+  "subtitle": "Demonstrates external BehaviorDescriptor(KnobState) components and 3-phase EventRouter dispatch (Capture -> Target -> Bubble).",
+  "how_to_test": "Click Knob A/B to increment their independent state; toggle stopPropagation ON/OFF and click 'Dispatch Click Event' to trace phases.",
   "theme": "dark",
   "nodes": [
     {

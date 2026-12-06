@@ -26,6 +26,7 @@ const zengy = @import("zengy");
 const window = @import("window");
 const window_sdl3 = @import("window_sdl3");
 const graphics = @import("graphics");
+const draw_2d = @import("draw_2d");
 const ui_core = @import("ui_core");
 const ui_markup = @import("ui_markup");
 const png_loader = @import("png_loader.zig");
@@ -87,6 +88,7 @@ const UiShowcaseState = struct {
     active_scene: usize = 0,
     scene_title_buf: [128]u8 = undefined,
     scene_subtitle_buf: [256]u8 = undefined,
+    scene_how_to_test_buf: [256]u8 = undefined,
     elapsed_s: f32 = 0.0,
     spring: ui_core.transitions.SpringSpec = .{ .value = 0.0, .target = 0.0, .stiffness = 180.0, .damping = 14.0 },
     s4_stop_prop: bool = false,
@@ -96,6 +98,8 @@ const UiShowcaseState = struct {
     // Persistent shell indices
     scene_tab_btns: [scene_loader.SCENE_COUNT]usize = undefined,
     scene_header_lbl_idx: usize = 0,
+    scene_guide_desc_idx: usize = 0,
+    scene_guide_test_idx: usize = 0,
     stage_root_idx: usize = 0,
     tooltip_idx: usize = 0,
     drag_badge_idx: usize = 0,
@@ -317,8 +321,15 @@ const UiShowcaseState = struct {
             },
             &self.scene_title_buf,
             &self.scene_subtitle_buf,
+            &self.scene_how_to_test_buf,
         );
         try self.rt_ui.tree.setText(self.scene_header_lbl_idx, meta.title);
+        var desc_buf: [320]u8 = undefined;
+        const desc_txt = try std.fmt.bufPrint(&desc_buf, "About: {s}", .{meta.subtitle});
+        try self.rt_ui.tree.setText(self.scene_guide_desc_idx, desc_txt);
+        var test_buf: [320]u8 = undefined;
+        const test_txt = try std.fmt.bufPrint(&test_buf, "How to Test: {s}", .{meta.how_to_test});
+        try self.rt_ui.tree.setText(self.scene_guide_test_idx, test_txt);
 
         if (self.active_scene == 0) {
             try self.buildScene01Inventory();
@@ -676,13 +687,13 @@ const UiShowcaseState = struct {
             .style = .{
                 .position = .absolute,
                 .left = 20,
-                .top = 552,
+                .top = 548,
                 .direction = .row,
                 .align_items = .center,
                 .gap = 14,
                 .width_spec = .{ .px = 1240 },
-                .height_spec = .{ .px = 150 },
-                .padding = 14,
+                .height_spec = .{ .px = 76 },
+                .padding = 12,
                 .bg_color = c_surface,
                 .border_color = c_surface_border,
                 .border_widths = .{ 1, 1, 1, 1 },
@@ -1292,6 +1303,10 @@ pub fn main() !void {
     try loc.put("en-compact", "msg.hint", "Tab: scenes | F1: inspector | I: add | L: preset.");
 
     var rt_ui = ui_core.runtime.UiRuntime.init(allocator);
+    if (draw_2d.rendererOf(&app)) |r2d| {
+        rt_ui.tree.measure_text_fn = draw_2d.measureTextWidth;
+        rt_ui.tree.measure_text_ctx = r2d;
+    }
 
     // Persistent Top Scene Switcher Bar
     const scene_bar = try rt_ui.tree.createNode(null, .{
@@ -1359,6 +1374,41 @@ pub fn main() !void {
         .kind = .panel,
         .pickable = false,
         .style = .{ .position = .absolute, .left = 0, .top = 0, .width_spec = .{ .px = 1280 }, .height_spec = .{ .px = 720 }, .padding = 0, .bg_color = c_clear, .pointer_events = .children_only },
+    });
+
+    // Persistent Bottom Scene Guide Banner (Description + How to Test)
+    const scene_guide_bar = try rt_ui.tree.createNode(null, .{
+        .id = "scene_guide_bar",
+        .kind = .panel,
+        .pickable = false,
+        .style = .{
+            .position = .absolute,
+            .left = 20,
+            .top = 634,
+            .direction = .column,
+            .justify_content = .center,
+            .gap = 4,
+            .padding_edges = ui_core.Edges.xy(16, 10),
+            .width_spec = .{ .px = 1240 },
+            .height_spec = .{ .px = 74 },
+            .min_height = 74,
+            .bg_color = c_sidebar,
+            .border_color = c_surface_border,
+            .border_widths = .{ 1, 1, 1, 1 },
+            .corner_radii = .{ 10, 10, 10, 10 },
+        },
+    });
+    const scene_guide_desc_idx = try rt_ui.tree.createNode(scene_guide_bar, .{
+        .id = "scene_guide_desc",
+        .kind = .label,
+        .pickable = false,
+        .style = .{ .width_spec = .{ .px = 1208 }, .height_spec = .{ .px = 24 }, .min_height = 24, .padding = 0, .bg_color = c_clear, .font_scale = 1.45, .text_color = c_emerald_bright },
+    });
+    const scene_guide_test_idx = try rt_ui.tree.createNode(scene_guide_bar, .{
+        .id = "scene_guide_test",
+        .kind = .label,
+        .pickable = false,
+        .style = .{ .width_spec = .{ .px = 1208 }, .height_spec = .{ .px = 24 }, .min_height = 24, .padding = 0, .bg_color = c_clear, .font_scale = 1.38, .text_color = c_text_primary },
     });
 
     // Modal Backdrop + Pause Modal
@@ -1465,6 +1515,8 @@ pub fn main() !void {
         .icons = icons,
         .scene_tab_btns = scene_tab_btns,
         .scene_header_lbl_idx = scene_header_lbl_idx,
+        .scene_guide_desc_idx = scene_guide_desc_idx,
+        .scene_guide_test_idx = scene_guide_test_idx,
         .stage_root_idx = stage_root_idx,
         .tooltip_idx = tooltip_idx,
         .drag_badge_idx = drag_badge_idx,

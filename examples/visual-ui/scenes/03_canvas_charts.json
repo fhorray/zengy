@@ -1,7 +1,8 @@
 {
   "id": "canvas_charts",
   "title": "03: UiCanvas Vector Primitives",
-  "subtitle": "Custom on_render using UiCanvas: save/restore, drawLine, drawCircle, drawArc & Bezier curves",
+  "subtitle": "Demonstrates immediate-mode vector drawing inside a retained UI node via UiCanvas (circles, arcs, Beziers, and bars).",
+  "how_to_test": "Watch the real-time animated arc gauge, quadratic Bezier curve, and bar chart; press F1 to inspect the UiCanvas node bounds.",
   "theme": "dark",
   "nodes": [
     {

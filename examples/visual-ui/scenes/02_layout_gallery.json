@@ -1,7 +1,8 @@
 {
   "id": "layout_gallery",
   "title": "02: Universal Layout Sandbox",
-  "subtitle": "FlexWrap.wrap, align_self, Grid col_span + row_span, 9-Point Anchors & Radial Wheel",
+  "subtitle": "Demonstrates FlexWrap.wrap with align_self, Grid col_span/row_span, 9-point anchors, and LayoutMode.radial.",
+  "how_to_test": "Click 'Width: 320px' vs 'Width: 560px' to watch the FlexWrap chips reflow; inspect the 2x2 Grid span and the centered radial ring.",
   "theme": "dark",
   "nodes": [
     {

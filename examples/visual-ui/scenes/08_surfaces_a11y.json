@@ -1,7 +1,8 @@
 {
   "id": "surfaces_a11y",
   "title": "08: Surfaces, World Anchors & A11y",
-  "subtitle": "UiSurfaceRegistry, Clamped World Anchors, PointerEvents & SemanticTreeSnapshot",
+  "subtitle": "Demonstrates clamped 3D-to-2D world anchors, PointerEvents hit-testing (.none vs .auto), and live SemanticTreeSnapshot accessibility.",
+  "how_to_test": "Watch the live WorldAnchor coordinates & SemanticTreeSnapshot list; hover/click the PointerEvents.none overlay vs the button behind it.",
   "theme": "dark",
   "nodes": [
     {

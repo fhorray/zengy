@@ -1,7 +1,8 @@
 {
   "id": "typography_markup",
   "title": "06: Typography, Rich Text & Markup",
-  "subtitle": "FontRegistry, TextOverflow (clip/ellipsis/shrink_to_fit), text_shadow, rich_text & mask_char",
+  "subtitle": "Demonstrates rich_text ([color]/[icon]), TextOverflow (ellipsis & shrink_to_fit), masked textbox input, and inline ui_markup.",
+  "how_to_test": "Compare ellipsis vs shrink_to_fit labels; click the masked textbox and type/backspace to test password masking and caret alignment.",
   "theme": "dark",
   "nodes": [
     {
