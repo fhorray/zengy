@@ -238,6 +238,201 @@ pub const WidgetManager = struct {
         return self.event_queue.items.items;
     }
 
+    /// Context passed from `processFrameWithRuntime` to `handleRoutedEvent`.
+    pub const RuntimeDispatchCtx = struct {
+        input: *window.InputService,
+        win_svc: ?*window.WindowService = null,
+    };
+
+    /// Converts a `window.InputService` state into a backend-neutral `UiInputSnapshot`.
+    pub fn snapshotFromInput(input: *const window.InputService) ui_core.runtime.UiRuntime.UiInputSnapshot {
+        var mods: u8 = 0;
+        if (input.modifiers.shift) mods |= 1;
+        if (input.modifiers.ctrl) mods |= 2;
+        if (input.modifiers.alt) mods |= 4;
+        return .{
+            .mouse_x = input.mouse_x,
+            .mouse_y = input.mouse_y,
+            .left_down = input.isMouseDown(.left),
+            .left_clicked = input.wasMouseClicked(.left),
+            .left_released = input.wasMouseReleased(.left),
+            .right_down = input.isMouseDown(.right),
+            .right_clicked = input.wasMouseClicked(.right),
+            .right_released = input.wasMouseReleased(.right),
+            .middle_down = input.isMouseDown(.middle),
+            .middle_clicked = input.wasMouseClicked(.middle),
+            .middle_released = input.wasMouseReleased(.middle),
+            .wheel_dy = input.scroll_y,
+            .tab_pressed = input.wasKeyPressed(window.KeyCode.tab),
+            .escape_pressed = input.wasKeyPressed(window.KeyCode.escape),
+            .shift = input.modifiers.shift,
+            .ctrl = input.modifiers.ctrl,
+            .alt = input.modifiers.alt,
+            .modifiers = mods,
+            .text = if (!input.modifiers.ctrl and input.last_text_len > 0) input.last_text[0..input.last_text_len] else "",
+        };
+    }
+
+    /// Handles a routed `UiEvent` after `EventRouter` and `BehaviorHost`, respecting `ev.default_prevented`.
+    pub fn handleRoutedEvent(
+        self: *WidgetManager,
+        tree: *ui_core.UiTree,
+        target_idx: usize,
+        ev: *ui_core.event_router.UiEvent,
+        input: ?*window.InputService,
+        win_svc: ?*window.WindowService,
+    ) bool {
+        if (ev.default_prevented) return false;
+        const target_id = tree.idOf(target_idx) orelse return false;
+
+        switch (ev.kind) {
+            .pointer_down => {
+                if (ev.button == 0) {
+                    self.handlePopoverDismiss(tree, target_idx, false) catch {};
+                    const prev_focus = tree.focused_node;
+                    if (!tree.nodes.items[target_idx].disabled) {
+                        tree.setFocus(self.focusTargetFor(tree, target_idx), false);
+                    }
+                    if (prev_focus != null and prev_focus != target_idx) {
+                        self.clearFocusedEditState(tree, prev_focus.?) catch {};
+                    }
+                    if (input) |inp| {
+                        self.onPointerDown(tree, target_id, inp) catch {};
+                    }
+                    return true;
+                } else if (ev.button == 1) {
+                    self.handleContextMenuOpen(tree, target_idx, ev.pointer_x, ev.pointer_y);
+                    return true;
+                }
+                return false;
+            },
+            .pointer_move => {
+                if (tree.pointer_capture_node) |cap_idx| {
+                    if (input) |inp| {
+                        if (inp.isMouseDown(.left)) {
+                            if (tree.idOf(cap_idx)) |cid| {
+                                self.onPointerDrag(tree, cid, inp) catch {};
+                                return true;
+                            }
+                        }
+                    }
+                }
+                self.handleMenubarHover(tree, target_idx);
+                return true;
+            },
+            .pointer_up => {
+                if (ev.button == 0) {
+                    const hit_opt = tree.hitTest(ev.pointer_x, ev.pointer_y);
+                    self.onPointerRelease(tree, target_id, hit_opt == target_idx) catch {};
+                    return true;
+                }
+                return false;
+            },
+            .key_down, .text_input => {
+                if (tree.focused_node) |f_idx| {
+                    if (f_idx == target_idx) {
+                        if (input) |inp| {
+                            self.onFocusedInput(tree, target_id, inp, win_svc) catch {};
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            },
+            .cancel => {
+                self.handlePopoverDismiss(tree, null, true) catch {};
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    /// Runs one interaction and runtime frame pass through `UiRuntime.stepWithInput` so
+    /// `EventRouter` (`preventDefault()`), `BehaviorHost`, and `WidgetManager` share one pipeline.
+    pub fn processFrameWithRuntime(
+        self: *WidgetManager,
+        rt: *ui_core.runtime.UiRuntime,
+        input: *window.InputService,
+        win_svc: ?*window.WindowService,
+        dt_ms: f32,
+        vw: f32,
+        vh: f32,
+        dpi: f32,
+    ) !bool {
+        self.event_queue.clear();
+        self.pruneDeadBindings(&rt.tree);
+        if (rt.tree.focused_node) |pf| {
+            const before = pf;
+            rt.tree.sanitizeFocus();
+            if (rt.tree.focused_node == null) try self.clearFocusedEditState(&rt.tree, before);
+        }
+
+        const dt_s = if (std.math.isFinite(dt_ms)) std.math.clamp(dt_ms / 1000.0, 0.0, 0.25) else 0.0;
+        rt.tree.frame_dt_s = dt_s;
+        self.last_edit_consumed_undo = false;
+
+        const clicked = input.wasMouseClicked(.left);
+        const down = input.isMouseDown(.left);
+        const released = input.wasMouseReleased(.left);
+        const hit_opt = rt.tree.hitTest(input.mouse_x, input.mouse_y);
+
+        if (clicked and hit_opt == null) {
+            try self.handlePopoverDismiss(&rt.tree, null, false);
+            if (rt.tree.focused_node) |pf| {
+                try self.clearFocusedEditState(&rt.tree, pf);
+                rt.tree.setFocus(null, false);
+            }
+        }
+
+        const snap = snapshotFromInput(input);
+        var dctx = RuntimeDispatchCtx{ .input = input, .win_svc = win_svc };
+        const adapter = struct {
+            fn call(
+                raw_mgr: ?*anyopaque,
+                tree: *ui_core.UiTree,
+                target_idx: usize,
+                ev: *ui_core.event_router.UiEvent,
+                user_data: ?*anyopaque,
+            ) bool {
+                const mgr: *WidgetManager = @ptrCast(@alignCast(raw_mgr orelse return false));
+                const ctx_ptr: *RuntimeDispatchCtx = @ptrCast(@alignCast(user_data orelse return false));
+                return mgr.handleRoutedEvent(tree, target_idx, ev, ctx_ptr.input, ctx_ptr.win_svc);
+            }
+        }.call;
+
+        const consumed = try rt.stepWithInput(snap, self, adapter, &dctx, dt_s, vw, vh, dpi);
+        _ = rt.tree.updatePointer(input.mouse_x, input.mouse_y, down, clicked, released);
+
+        const cursor_idx = rt.tree.pointer_capture_node orelse rt.tree.hovered_node;
+        if (cursor_idx) |ci| {
+            if (ci < rt.tree.nodes.items.len and rt.tree.nodes.items[ci].alive) {
+                const hint = rt.tree.nodes.items[ci].cursor;
+                input.setRequestedCursor(switch (hint) {
+                    .default => .default,
+                    .pointer => .pointer,
+                    .text => .text,
+                    .ew_resize => .ew_resize,
+                    .ns_resize => .ns_resize,
+                    .grab => .grab,
+                    .crosshair => .crosshair,
+                });
+            }
+        }
+
+        if (!self.last_edit_consumed_undo and input.modifiers.ctrl) {
+            if (!input.modifiers.shift and input.wasKeyPressed(window.KeyCode.z)) {
+                try self.applyGlobalUndo(&rt.tree);
+            } else if (input.wasKeyPressed(window.KeyCode.y) or (input.modifiers.shift and input.wasKeyPressed(window.KeyCode.z))) {
+                try self.applyGlobalRedo(&rt.tree);
+            }
+        }
+
+        self.syncTooltips(&rt.tree, dt_ms, down, vw, vh);
+        self.syncPopovers(&rt.tree, vw, vh);
+        self.syncScrollbars(&rt.tree);
+        return consumed;
+    }
+
     /// Runs one headless interaction & layout-sync pass over `tree` using a default ~60fps frame delta.
     pub fn processFrame(
         self: *WidgetManager,

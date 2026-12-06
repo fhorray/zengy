@@ -68,6 +68,112 @@ pub fn syncAll(tree: *ui_core.UiTree, mgr: *ui_widgets.WidgetManager, th: *const
     }
 }
 
+/// Optional explicit Plume widget kind for behavior-driven styling.
+pub const PlumeWidgetKind = enum {
+    auto,
+    menu_item,
+    list_item,
+    number_input,
+    text_input,
+    disclosure,
+};
+
+/// Behavior state attached to a node so `UiRuntime.step` automatically syncs its Plume theme.
+pub const PlumeBehaviorState = struct {
+    theme: *const UiTheme,
+    mgr: ?*ui_widgets.WidgetManager = null,
+    kind: PlumeWidgetKind = .auto,
+
+    fn syncNode(self: *const PlumeBehaviorState, tree: *ui_core.UiTree, node_id: ui_core.UiNodeId) void {
+        const resolved_kind: PlumeWidgetKind = if (self.kind != .auto) self.kind else blk: {
+            const m = self.mgr orelse break :blk .auto;
+            const b = m.findByNode(node_id) orelse break :blk .auto;
+            break :blk switch (b.behavior) {
+                .menu_item => .menu_item,
+                .list_item => .list_item,
+                .number_input => .number_input,
+                .text_input => .text_input,
+                .disclosure => .disclosure,
+                else => .auto,
+            };
+        };
+
+        switch (resolved_kind) {
+            .menu_item => controls.overlays.syncMenuItem(tree, self.theme, node_id),
+            .list_item => controls.overlays.syncListRow(tree, self.theme, node_id),
+            .number_input => if (self.mgr) |m| controls.inputs.syncNumberInput(tree, m, node_id),
+            .text_input => controls.inputs.syncTextInput(tree, self.theme, node_id),
+            .disclosure => if (self.mgr) |m| controls.tooling.syncTreeRow(tree, m, self.theme, node_id),
+            .auto => {},
+        }
+    }
+
+    fn onUpdate(self: *PlumeBehaviorState, tree: *ui_core.UiTree, node_id: ui_core.UiNodeId, _: f32) void {
+        self.syncNode(tree, node_id);
+    }
+
+    pub const desc = ui_core.behavior.BehaviorDescriptor(@This()){
+        .update = onUpdate,
+    };
+};
+
+/// Callback signature for custom per-node Plume synchronization registered via `registerCustomSync`.
+pub const CustomSyncFn = *const fn (ctx: ?*anyopaque, tree: *ui_core.UiTree, node_id: ui_core.UiNodeId, dt: f32) void;
+
+/// Behavior state wrapping a user-provided `CustomSyncFn` for extensible Plume widgets.
+pub const CustomSyncBehavior = struct {
+    func: CustomSyncFn,
+    ctx: ?*anyopaque = null,
+
+    fn onUpdate(self: *CustomSyncBehavior, tree: *ui_core.UiTree, node_id: ui_core.UiNodeId, dt: f32) void {
+        self.func(self.ctx, tree, node_id, dt);
+    }
+
+    pub const desc = ui_core.behavior.BehaviorDescriptor(@This()){
+        .update = onUpdate,
+    };
+};
+
+/// Attaches a `PlumeBehaviorState` to `node_id` on `rt.behaviors` so `UiRuntime.step`
+/// keeps the node's Plume styling synchronized without manual per-frame `syncAll` calls.
+pub fn attachPlumeBehavior(
+    rt: *ui_core.runtime.UiRuntime,
+    node_id: ui_core.UiNodeId,
+    mgr: ?*ui_widgets.WidgetManager,
+    th: *const UiTheme,
+    kind: PlumeWidgetKind,
+) !*PlumeBehaviorState {
+    const state = try rt.behaviors.attach(PlumeBehaviorState, node_id, PlumeBehaviorState.desc, PlumeBehaviorState{
+        .theme = th,
+        .mgr = mgr,
+        .kind = kind,
+    });
+    state.syncNode(&rt.tree, node_id);
+    return state;
+}
+
+/// Registers a custom per-node synchronization callback on `rt.behaviors` using the same
+/// `BehaviorHost` contract available to external packages.
+pub fn registerCustomSync(
+    rt: *ui_core.runtime.UiRuntime,
+    node_id: ui_core.UiNodeId,
+    func: CustomSyncFn,
+    ctx: ?*anyopaque,
+) !*CustomSyncBehavior {
+    return rt.behaviors.attach(CustomSyncBehavior, node_id, CustomSyncBehavior.desc, CustomSyncBehavior{
+        .func = func,
+        .ctx = ctx,
+    });
+}
+
+/// Synchronizes all `WidgetManager` bindings (when provided) and updates Plume behaviors on `rt`.
+pub fn syncRuntime(rt: *ui_core.runtime.UiRuntime, mgr: ?*ui_widgets.WidgetManager, th: *const UiTheme) void {
+    if (mgr) |m| {
+        syncAll(&rt.tree, m, th);
+    }
+    rt.behaviors.updateAll(&rt.tree, 0.0);
+}
+
 /// Returns the `official.ui.plume` module descriptor.
 pub fn module() engine.Module {
     return .{

@@ -17,8 +17,24 @@ pub const Quad = tess.TexturedQuad;
 pub const TextureSlot = union(enum) {
     white,
     font,
+    font_id: u64,
     icons,
     user: u64,
+};
+
+pub const BatchMaterial = struct {
+    id: u64 = 0,
+    params: [4]f32 = .{ 0, 0, 0, 0 },
+    tint: graphics.Color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
+
+    pub fn eql(a: BatchMaterial, b: BatchMaterial) bool {
+        return a.id == b.id and
+            std.mem.eql(f32, &a.params, &b.params) and
+            a.tint.r == b.tint.r and
+            a.tint.g == b.tint.g and
+            a.tint.b == b.tint.b and
+            a.tint.a == b.tint.a;
+    }
 };
 
 pub const Batch = struct {
@@ -26,12 +42,33 @@ pub const Batch = struct {
     vertex_count: u32,
     texture: TextureSlot,
     scissor: ?ScissorRect,
+    material_id: u64 = 0,
+    material_params: [4]f32 = .{ 0, 0, 0, 0 },
+    material_tint: graphics.Color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
+};
+
+/// Optional callback used by `Batcher` to resolve extra registered TTF atlases by `font_id`.
+pub const FontLookup = struct {
+    ctx: *const anyopaque,
+    get_atlas: *const fn (ctx: *const anyopaque, font_id: u64) ?*const text.TtfAtlas,
 };
 
 /// Baked CPU atlases the batcher needs for text measurement and glyph placement.
 pub const Atlases = struct {
     font: *const text.TtfAtlas,
     icons: *const text.IconAtlas,
+    extra_fonts: ?FontLookup = null,
+
+    pub fn fontFor(self: Atlases, font_id: u64) struct { atlas: *const text.TtfAtlas, slot: TextureSlot } {
+        if (font_id != 0) {
+            if (self.extra_fonts) |lookup| {
+                if (lookup.get_atlas(lookup.ctx, font_id)) |atlas| {
+                    return .{ .atlas = atlas, .slot = .{ .font_id = font_id } };
+                }
+            }
+        }
+        return .{ .atlas = self.font, .slot = .font };
+    }
 };
 
 /// Maximum nested clip rectangles; deeper pushes are ignored (same limit as the legacy backend).
@@ -59,16 +96,29 @@ pub const Batcher = struct {
         self.batches.clearRetainingCapacity();
     }
 
-    fn flush(self: *Batcher, slot: TextureSlot, scissor: ?ScissorRect, first: u32, count: u32) !void {
+    fn flush(self: *Batcher, slot: TextureSlot, scissor: ?ScissorRect, mat: BatchMaterial, first: u32, count: u32) !void {
         if (count == 0) return;
         if (self.batches.items.len > 0) {
             const last = &self.batches.items[self.batches.items.len - 1];
-            if (std.meta.eql(last.texture, slot) and ScissorRect.eql(last.scissor, scissor)) {
+            const last_mat: BatchMaterial = .{
+                .id = last.material_id,
+                .params = last.material_params,
+                .tint = last.material_tint,
+            };
+            if (std.meta.eql(last.texture, slot) and ScissorRect.eql(last.scissor, scissor) and BatchMaterial.eql(last_mat, mat)) {
                 last.vertex_count += count;
                 return;
             }
         }
-        try self.batches.append(self.allocator, .{ .first_vertex = first, .vertex_count = count, .texture = slot, .scissor = scissor });
+        try self.batches.append(self.allocator, .{
+            .first_vertex = first,
+            .vertex_count = count,
+            .texture = slot,
+            .scissor = scissor,
+            .material_id = mat.id,
+            .material_params = mat.params,
+            .material_tint = mat.tint,
+        });
     }
 
     fn mark(self: *const Batcher) u32 {
@@ -99,14 +149,14 @@ pub const Batcher = struct {
         if (triangles.len >= 3) {
             const first = self.mark();
             try self.vertices.appendSlice(self.allocator, triangles[0 .. triangles.len / 3 * 3]);
-            try self.flush(.white, null, first, self.added(first));
+            try self.flush(.white, null, .{}, first, self.added(first));
         }
 
         for (queued) |q| {
             const first = self.mark();
             try tess.appendTexturedQuadVertices(&self.vertices, self.allocator, q);
             const slot: TextureSlot = if (q.texture == 0) .white else .{ .user = q.texture };
-            try self.flush(slot, q.scissor, first, 6);
+            try self.flush(slot, q.scissor, .{}, first, 6);
         }
 
         for (commands) |cmd| switch (cmd) {
@@ -143,7 +193,7 @@ pub const Batcher = struct {
                     .color = r.color,
                     .scissor = active,
                 });
-                try self.flush(.white, active, first, 6);
+                try self.flush(.white, active, .{ .id = r.material_id, .params = r.material_params, .tint = r.material_tint }, first, 6);
             },
             .image => |im| {
                 const first = self.mark();
@@ -161,7 +211,33 @@ pub const Batcher = struct {
                     .scissor = active,
                 });
                 const slot: TextureSlot = if (im.texture_id == 0) .white else .{ .user = im.texture_id };
-                try self.flush(slot, active, first, 6);
+                try self.flush(slot, active, .{ .id = im.material_id, .params = im.material_params, .tint = im.material_tint }, first, 6);
+            },
+            .mesh_2d => |m| {
+                const first = self.mark();
+                const tri_count = m.indices.len / 3;
+                var ti: usize = 0;
+                while (ti < tri_count) : (ti += 1) {
+                    const idx0 = m.indices[ti * 3 + 0];
+                    const idx1 = m.indices[ti * 3 + 1];
+                    const idx2 = m.indices[ti * 3 + 2];
+                    if (idx0 >= m.vertices.len or idx1 >= m.vertices.len or idx2 >= m.vertices.len) continue;
+                    inline for (.{ idx0, idx1, idx2 }) |idx| {
+                        const v = m.vertices[idx];
+                        try self.vertices.append(self.allocator, .{
+                            .x = v.x * dpi,
+                            .y = v.y * dpi,
+                            .u = v.u,
+                            .v = v.v,
+                            .r = v.r,
+                            .g = v.g,
+                            .b = v.b,
+                            .a = v.a,
+                        });
+                    }
+                }
+                const slot: TextureSlot = if (m.texture_id == 0) .white else .{ .user = m.texture_id };
+                try self.flush(slot, active, .{ .id = m.material_id, .params = m.material_params, .tint = m.material_tint }, first, self.added(first));
             },
             .rounded_rect => |rr| {
                 const first = self.mark();
@@ -177,7 +253,7 @@ pub const Batcher = struct {
                     scale4(rr.border_widths, dpi),
                     scale4(rr.corner_radii, dpi),
                 );
-                try self.flush(.white, active, first, self.added(first));
+                try self.flush(.white, active, .{ .id = rr.material_id, .params = rr.material_params, .tint = rr.material_tint }, first, self.added(first));
             },
             .gradient_rect => |gr| {
                 const first = self.mark();
@@ -192,12 +268,12 @@ pub const Batcher = struct {
                     gr.stops,
                     scale4(gr.corner_radii, dpi),
                 );
-                try self.flush(.white, active, first, self.added(first));
+                try self.flush(.white, active, .{}, first, self.added(first));
             },
             .color_wheel => |cw| {
                 const first = self.mark();
                 try tess.appendColorWheelVertices(&self.vertices, self.allocator, cw.x * dpi, cw.y * dpi, cw.size * dpi, cw.hue_deg, cw.ring_width * dpi);
-                try self.flush(.white, active, first, self.added(first));
+                try self.flush(.white, active, .{}, first, self.added(first));
             },
             .icon => |ic| {
                 const first = self.mark();
@@ -213,19 +289,20 @@ pub const Batcher = struct {
                         .v1 = iq.v1,
                         .color = iq.color,
                     });
-                    try self.flush(.icons, active, first, self.added(first));
+                    try self.flush(.icons, active, .{}, first, self.added(first));
                 } else {
                     // No baked glyph for this icon: fall back to the geometric vector icon.
                     try tess.appendIconVertices(&self.vertices, self.allocator, ic.x * dpi, ic.y * dpi, ic.size * dpi, ic.kind, ic.color);
-                    try self.flush(.white, active, first, self.added(first));
+                    try self.flush(.white, active, .{}, first, self.added(first));
                 }
             },
             .text => |tx| {
+                const font_res = atlases.fontFor(tx.font_id);
                 self.text_scratch.clearRetainingCapacity();
                 const target_px = (if (tx.scale > 0.0) tx.scale else 2.0) * 8.0 * dpi;
                 var draw_x = tx.x * dpi;
                 if (tx.box_width > 0.0 and tx.align_mode != .left) {
-                    const measured = atlases.font.measureText(tx.content, target_px);
+                    const measured = font_res.atlas.measureText(tx.content, target_px);
                     const box_px = tx.box_width * dpi;
                     switch (tx.align_mode) {
                         .center => draw_x += @max(@as(f32, 0.0), (box_px - measured.width) * 0.5),
@@ -233,7 +310,7 @@ pub const Batcher = struct {
                         .left => {},
                     }
                 }
-                try atlases.font.emitTextQuads(self.allocator, &self.text_scratch, draw_x, tx.y * dpi, tx.content, target_px, tx.color);
+                try font_res.atlas.emitTextQuads(self.allocator, &self.text_scratch, draw_x, tx.y * dpi, tx.content, target_px, tx.color);
                 for (self.text_scratch.items) |tq| {
                     const first = self.mark();
                     try tess.appendTexturedQuadVertices(&self.vertices, self.allocator, .{
@@ -247,7 +324,7 @@ pub const Batcher = struct {
                         .v1 = tq.v1,
                         .color = tq.color,
                     });
-                    try self.flush(.font, active, first, 6);
+                    try self.flush(font_res.slot, active, .{}, first, 6);
                 }
             },
         };
@@ -391,4 +468,77 @@ test "queued triangles draw first as a white batch" {
     // The stray 4th vertex is dropped: only whole triangles are accepted.
     try testing.expectEqual(@as(usize, 9), b.vertices.items.len);
     try testing.expectEqual(@as(u32, 9), b.batches.items[0].vertex_count); // white triangle + white rect merge
+}
+
+test "mesh_2d expands indexed triangles with dpi scaling and material batching" {
+    var font: text.TtfAtlas = undefined;
+    var icons: text.IconAtlas = undefined;
+    const atlases = try testAtlases(&font, &icons);
+    defer font.deinit();
+    defer icons.deinit();
+    var b = Batcher.init(testing.allocator);
+    defer b.deinit();
+
+    const verts = [_]graphics.MeshVertex2D{
+        .{ .x = 0, .y = 0, .u = 0, .v = 0, .r = 1, .g = 0, .b = 0, .a = 1 },
+        .{ .x = 10, .y = 0, .u = 1, .v = 0, .r = 0, .g = 1, .b = 0, .a = 1 },
+        .{ .x = 10, .y = 10, .u = 1, .v = 1, .r = 0, .g = 0, .b = 1, .a = 1 },
+        .{ .x = 0, .y = 10, .u = 0, .v = 1, .r = 1, .g = 1, .b = 1, .a = 1 },
+    };
+    const indices = [_]u32{ 0, 1, 2, 0, 2, 3 };
+
+    try b.build(&.{
+        .{ .mesh_2d = .{
+            .vertices = &verts,
+            .indices = &indices,
+            .texture_id = 99,
+            .material_id = 7,
+            .material_params = .{ 0.5, 1.0, 0.0, 0.0 },
+            .material_tint = .{ .r = 0.8, .g = 0.9, .b = 1.0, .a = 1.0 },
+        } },
+        .{ .rect = .{ .x = 0, .y = 0, .width = 5, .height = 5, .color = .{ .r = 1, .g = 1, .b = 1 }, .material_id = 7, .material_params = .{ 0.5, 1.0, 0.0, 0.0 } } },
+        .{ .rect = .{ .x = 5, .y = 0, .width = 5, .height = 5, .color = .{ .r = 1, .g = 1, .b = 1 } } },
+    }, &.{}, &.{}, 2.0, atlases);
+
+    try testing.expectEqual(@as(usize, 18), b.vertices.items.len);
+    try testing.expectEqual(@as(usize, 3), b.batches.items.len);
+    try testing.expectEqual(TextureSlot{ .user = 99 }, b.batches.items[0].texture);
+    try testing.expectEqual(@as(u64, 7), b.batches.items[0].material_id);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), b.batches.items[0].material_params[0], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 20.0), b.vertices.items[1].x, 1e-6);
+    try testing.expectEqual(@as(u64, 7), b.batches.items[1].material_id);
+    try testing.expectEqual(@as(u64, 0), b.batches.items[2].material_id);
+}
+
+test "text font_id selects extra registered font atlas when present" {
+    var font: text.TtfAtlas = undefined;
+    var icons: text.IconAtlas = undefined;
+    var atlases = try testAtlases(&font, &icons);
+    defer font.deinit();
+    defer icons.deinit();
+
+    var extra = try text.TtfAtlas.bake(testing.allocator, text.FIRA_SANS_REGULAR, 24.0);
+    defer extra.deinit();
+
+    const Lookup = struct {
+        fn get(ctx: *const anyopaque, id: u64) ?*const text.TtfAtlas {
+            const ptr: *const text.TtfAtlas = @ptrCast(@alignCast(ctx));
+            return if (id == 42) ptr else null;
+        }
+    };
+    atlases.extra_fonts = .{ .ctx = &extra, .get_atlas = Lookup.get };
+
+    var b = Batcher.init(testing.allocator);
+    defer b.deinit();
+    const white: graphics.Color = .{ .r = 1, .g = 1, .b = 1 };
+    try b.build(&.{
+        .{ .text = .{ .x = 0, .y = 0, .content = "A", .color = white, .font_id = 0 } },
+        .{ .text = .{ .x = 0, .y = 20, .content = "B", .color = white, .font_id = 42 } },
+        .{ .text = .{ .x = 0, .y = 40, .content = "C", .color = white, .font_id = 999 } },
+    }, &.{}, &.{}, 1.0, atlases);
+
+    try testing.expectEqual(@as(usize, 3), b.batches.items.len);
+    try testing.expectEqual(TextureSlot.font, b.batches.items[0].texture);
+    try testing.expectEqual(TextureSlot{ .font_id = 42 }, b.batches.items[1].texture);
+    try testing.expectEqual(TextureSlot.font, b.batches.items[2].texture);
 }

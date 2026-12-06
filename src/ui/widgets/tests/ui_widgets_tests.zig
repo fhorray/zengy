@@ -305,3 +305,50 @@ test "WidgetManager prunes dead bindings and restores focus on popover Escape" {
     try testing.expect(mgr.findByNode(doomed_id) == null);
     try testing.expectEqual(@as(?usize, anchor), tree.focused_node);
 }
+
+test "WidgetManager.processFrameWithRuntime routes through EventRouter and respects preventDefault" {
+    var rt = ui_core.runtime.UiRuntime.init(testing.allocator);
+    defer rt.deinit();
+
+    var mgr = ui_widgets.WidgetManager.init(testing.allocator);
+    defer mgr.deinit();
+
+    var input = window.InputService{};
+
+    const btn = try rt.tree.createNode(null, .{
+        .id = "rt_btn",
+        .kind = .button,
+        .focusable = true,
+        .style = .{ .width = 120, .height = 36 },
+    });
+    const bid = rt.tree.idOf(btn).?;
+    _ = try mgr.attach(bid, "rt_btn", .{ .button = .{ .activate_on_press = true } });
+
+    rt.step(0.016, 0.016, 400, 300, 1.0);
+
+    var block_click = false;
+    try rt.events.on(bid, .pointer_down, false, struct {
+        fn call(raw: ?*anyopaque, ev: *ui_core.event_router.UiEvent) void {
+            const flag: *bool = @ptrCast(@alignCast(raw.?));
+            if (flag.*) ev.preventDefault();
+        }
+    }.call, &block_click);
+
+    // Click without preventDefault -> button activates.
+    input.beginFrame();
+    input.injectMouseMove(30, 15);
+    input.injectMouseButton(.left, true);
+    const consumed1 = try mgr.processFrameWithRuntime(&rt, &input, null, 16.0, 400, 300, 1.0);
+    try testing.expect(consumed1);
+    try testing.expectEqual(@as(usize, 1), mgr.event_queue.items.items.len);
+
+    // Click with preventDefault -> button activation is suppressed.
+    block_click = true;
+    input.beginFrame();
+    input.injectMouseButton(.left, false);
+    _ = try mgr.processFrameWithRuntime(&rt, &input, null, 16.0, 400, 300, 1.0);
+    input.beginFrame();
+    input.injectMouseButton(.left, true);
+    _ = try mgr.processFrameWithRuntime(&rt, &input, null, 16.0, 400, 300, 1.0);
+    try testing.expectEqual(@as(usize, 0), mgr.event_queue.items.items.len);
+}

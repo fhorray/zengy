@@ -9,6 +9,7 @@ pub const Result = struct {
     install_c_physics_plugins: *std.Build.Step,
     capture_check_step: *std.Build.Step,
     plugin_example_test_steps: [3]*std.Build.Step,
+    ui_examples_test_step: *std.Build.Step,
 };
 
 /// Adds all examples. Returns the pieces the test suite depends on.
@@ -1182,11 +1183,58 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const capture_update_step = b.step("capture-update", "Re-render the visual-pbr scenarios and overwrite the golden images");
     capture_update_step.dependOn(&capture_update.step);
 
+    const ui_examples_mod = b.createModule(.{
+        .root_source_file = b.path("examples/ui/runner.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    ui_examples_mod.addImport("engine", engine_mod);
+    ui_examples_mod.addImport("graphics", graphics_mod);
+    ui_examples_mod.addImport("ui_core", ui_core_mod);
+    ui_examples_mod.addImport("ui_widgets", ui_widgets_mod);
+    ui_examples_mod.addImport("ui_plume", ui_plume_mod);
+    ui_examples_mod.addImport("ui_markup", ui_markup_mod);
+
+    const ui_examples_exe = b.addExecutable(.{
+        .name = "ui-examples",
+        .root_module = ui_examples_mod,
+    });
+    b.installArtifact(ui_examples_exe);
+
+    const run_ui_examples_all = b.addRunArtifact(ui_examples_exe);
+    run_ui_examples_all.addArg("--all");
+    b.step("run-ui-examples", "Run all 53 headless UI examples").dependOn(&run_ui_examples_all.step);
+
+    const run_ui_example_single = b.addRunArtifact(ui_examples_exe);
+    if (b.option([]const u8, "example", "UI example name or 1-based index for run-ui-example")) |ex| {
+        run_ui_example_single.addArg(ex);
+    } else {
+        run_ui_example_single.addArg("--all");
+    }
+    b.step("run-ui-example", "Run a single UI example (-Dexample=<name|index>) or --all").dependOn(&run_ui_example_single.step);
+
+    const ui_examples_test_mod = b.createModule(.{
+        .root_source_file = b.path("examples/ui/runner.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    ui_examples_test_mod.addImport("engine", engine_mod);
+    ui_examples_test_mod.addImport("graphics", graphics_mod);
+    ui_examples_test_mod.addImport("ui_core", ui_core_mod);
+    ui_examples_test_mod.addImport("ui_widgets", ui_widgets_mod);
+    ui_examples_test_mod.addImport("ui_plume", ui_plume_mod);
+    ui_examples_test_mod.addImport("ui_markup", ui_markup_mod);
+    const ui_examples_tests = b.addTest(.{ .root_module = ui_examples_test_mod });
+    const run_ui_examples_tests = b.addRunArtifact(ui_examples_tests);
+    const ui_examples_test_step = b.step("test-ui-examples", "Test all 53 headless UI examples");
+    ui_examples_test_step.dependOn(&run_ui_examples_tests.step);
+
     return .{
         .install_c_plugin = install_c_plugin,
         .install_c_physics_plugins = install_c_physics_plugins,
         .capture_check_step = capture_check_step,
         .plugin_example_test_steps = .{ advanced_navigation_tests, occlusion_fade_tests, procedural_world_tests },
+        .ui_examples_test_step = &run_ui_examples_tests.step,
     };
 }
 

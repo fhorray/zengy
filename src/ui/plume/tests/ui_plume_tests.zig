@@ -396,3 +396,42 @@ test "Feedback, Navigation, Data, and Advanced Input Widgets" {
     ui_plume.controls.toggles.syncToggleGroup(tree, mgr, th, &tg);
     ui_plume.controls.data.syncTable(tree, mgr, th, &tbl);
 }
+
+test "ui_plume attachPlumeBehavior, registerCustomSync, and syncRuntime drive Plume via UiRuntime" {
+    var rt = ui_core.runtime.UiRuntime.init(testing.allocator);
+    defer rt.deinit();
+
+    var mgr = ui_widgets.WidgetManager.init(testing.allocator);
+    defer mgr.deinit();
+
+    const th = ui_plume.UiTheme.initDark();
+
+    const item = try rt.tree.createNode(null, .{
+        .id = "plume_item",
+        .kind = .button,
+        .style = .{ .width = 120, .height = 28 },
+    });
+    const item_id = rt.tree.idOf(item).?;
+    _ = try mgr.attach(item_id, "plume_item", .{ .menu_item = .{ .popup_node = item_id } });
+    _ = try ui_plume.attachPlumeBehavior(&rt, item_id, &mgr, &th, .auto);
+
+    const custom_node = try rt.tree.createNode(null, .{
+        .id = "custom_plume",
+        .kind = .panel,
+        .style = .{ .width = 64, .height = 24 },
+    });
+    const custom_id = rt.tree.idOf(custom_node).?;
+    var custom_sync_calls: usize = 0;
+    _ = try ui_plume.registerCustomSync(&rt, custom_id, struct {
+        fn call(ctx: ?*anyopaque, _: *ui_core.UiTree, _: ui_core.UiNodeId, _: f32) void {
+            const counter: *usize = @ptrCast(@alignCast(ctx.?));
+            counter.* += 1;
+        }
+    }.call, &custom_sync_calls);
+
+    ui_plume.syncRuntime(&rt, &mgr, &th);
+    try testing.expectEqual(@as(usize, 1), custom_sync_calls);
+
+    rt.step(0.016, 0.016, 400, 300, 1.0);
+    try testing.expectEqual(@as(usize, 2), custom_sync_calls);
+}

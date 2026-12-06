@@ -126,7 +126,7 @@ pub const CaptureService = struct {
 
         for (cmds) |cmd| {
             switch (cmd) {
-                .image => {},
+                .image, .mesh_2d => {},
                 .clear => |col| {
                     const r = floatToU8(col.r);
                     const g = floatToU8(col.g);

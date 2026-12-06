@@ -50,6 +50,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     // Per-module test suites
     const test_step = b.step("test", "Run all per-module unit, integration, and C ABI tests");
     for (examples.plugin_example_test_steps) |example_tests| test_step.dependOn(example_tests);
+    test_step.dependOn(examples.ui_examples_test_step);
 
     const sdk_tests = b.addTest(.{ .root_module = zengy_mod });
     test_step.dependOn(&b.addRunArtifact(sdk_tests).step);
@@ -212,6 +213,9 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "ui_core", .mod = ui_core_mod },
     }, null);
     addModuleTest(b, test_step, "src/ui/tests/ui_integration_tests.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+        .{ .name = "window", .mod = window_mod },
+        .{ .name = "graphics", .mod = graphics_mod },
         .{ .name = "ui_core", .mod = ui_core_mod },
     }, null);
 

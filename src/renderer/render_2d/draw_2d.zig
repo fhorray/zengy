@@ -82,3 +82,56 @@ test {
     _ = batcher;
     _ = tessellate;
 }
+
+test "Renderer2D: two distinct TTF fonts (font_id = 0 and 1) produce distinct TextureSlot batches" {
+    const text_mod = @import("text");
+    var r2d = try Renderer2D.init(std.testing.allocator);
+    defer r2d.deinit();
+
+    try r2d.registerFont(1, text_mod.FIRA_SANS_REGULAR);
+    try r2d.batcher.build(&.{
+        .{ .text = .{ .x = 0, .y = 0, .content = "Default", .color = .{ .r = 1, .g = 1, .b = 1 }, .font_id = 0 } },
+        .{ .text = .{ .x = 0, .y = 24, .content = "Custom", .color = .{ .r = 1, .g = 1, .b = 1 }, .font_id = 1 } },
+    }, &.{}, &.{}, 1.0, r2d.atlases());
+
+    try std.testing.expectEqual(@as(usize, 2), r2d.batcher.batches.items.len);
+    try std.testing.expectEqual(batcher.TextureSlot.font, r2d.batcher.batches.items[0].texture);
+    try std.testing.expectEqual(batcher.TextureSlot{ .font_id = 1 }, r2d.batcher.batches.items[1].texture);
+}
+
+test "Renderer2D: custom WGSL material_id != 0 produces distinct material Batch with params and tint" {
+    var r2d = try Renderer2D.init(std.testing.allocator);
+    defer r2d.deinit();
+
+    const custom_wgsl =
+        \\@fragment fn fs_main() -> @location(0) vec4<f32> {
+        \\    return vec4<f32>(1.0, 0.0, 1.0, 1.0);
+        \\}
+    ;
+    try r2d.registerMaterial(5, custom_wgsl, .alpha);
+    try std.testing.expect(r2d.materials.contains(5));
+
+    const custom_tint = graphics.Color{ .r = 0.25, .g = 0.5, .b = 0.75, .a = 0.9 };
+    try r2d.batcher.build(&.{
+        .{ .rect = .{ .x = 0, .y = 0, .width = 10, .height = 10, .color = .{ .r = 1, .g = 1, .b = 1 } } },
+        .{ .rect = .{
+            .x = 12,
+            .y = 0,
+            .width = 10,
+            .height = 10,
+            .color = .{ .r = 1, .g = 1, .b = 1 },
+            .material_id = 5,
+            .material_params = .{ 0.1, 0.2, 0.3, 0.4 },
+            .material_tint = custom_tint,
+        } },
+    }, &.{}, &.{}, 1.0, r2d.atlases());
+
+    try std.testing.expectEqual(@as(usize, 2), r2d.batcher.batches.items.len);
+    try std.testing.expectEqual(@as(u64, 0), r2d.batcher.batches.items[0].material_id);
+    const mat_batch = r2d.batcher.batches.items[1];
+    try std.testing.expectEqual(@as(u64, 5), mat_batch.material_id);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.1), mat_batch.material_params[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.4), mat_batch.material_params[3], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), mat_batch.material_tint.r, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.9), mat_batch.material_tint.a, 1e-6);
+}

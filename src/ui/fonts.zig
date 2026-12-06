@@ -18,6 +18,12 @@ pub const FontDescriptor = struct {
     base_px: f32 = 16.0,
     /// Default line-height multiplier relative to `base_px`.
     line_height: f32 = 1.25,
+    /// Optional raw TTF/OTF font bytes for renderer registration.
+    ttf_bytes: ?[]const u8 = null,
+    /// When true and `ttf_bytes` is non-null, `FontRegistry` duplicates and owns the byte slice.
+    copy_ttf_bytes: bool = false,
+    /// Monotonic font identifier (0 = built-in default font; >= 1 assigned on registration).
+    font_id: u64 = 0,
 };
 
 const FontEntry = struct {
@@ -25,22 +31,27 @@ const FontEntry = struct {
     base_px: f32,
     line_height: f32,
     generation: u32,
+    font_id: u64,
+    ttf_bytes: ?[]const u8,
+    owned_bytes: ?[]u8,
 };
 
 /// Registry mapping `FontHandle` values to `FontDescriptor` metadata.
 pub const FontRegistry = struct {
     allocator: std.mem.Allocator,
     entries: std.ArrayList(FontEntry) = .empty,
+    next_font_id: u64 = 1,
 
     /// Initializes an empty `FontRegistry`.
     pub fn init(allocator: std.mem.Allocator) FontRegistry {
         return .{ .allocator = allocator };
     }
 
-    /// Releases all owned font names and registry storage.
+    /// Releases all owned font names, owned TTF buffers, and registry storage.
     pub fn deinit(self: *FontRegistry) void {
         for (self.entries.items) |entry| {
             self.allocator.free(entry.name_owned);
+            if (entry.owned_bytes) |bytes| self.allocator.free(bytes);
         }
         self.entries.deinit(self.allocator);
     }
@@ -50,6 +61,25 @@ pub const FontRegistry = struct {
         const name_owned = try self.allocator.dupe(u8, desc.name);
         errdefer self.allocator.free(name_owned);
 
+        var owned_bytes: ?[]u8 = null;
+        var ttf_bytes: ?[]const u8 = desc.ttf_bytes;
+        if (desc.ttf_bytes) |bytes| {
+            if (desc.copy_ttf_bytes) {
+                owned_bytes = try self.allocator.dupe(u8, bytes);
+                ttf_bytes = owned_bytes;
+            }
+        }
+        errdefer if (owned_bytes) |bytes| self.allocator.free(bytes);
+
+        const font_id: u64 = if (desc.font_id != 0) desc.font_id else blk: {
+            const id = self.next_font_id;
+            self.next_font_id += 1;
+            break :blk id;
+        };
+        if (font_id >= self.next_font_id) {
+            self.next_font_id = font_id + 1;
+        }
+
         const idx: u32 = @intCast(self.entries.items.len);
         const gen: u32 = 1;
         try self.entries.append(self.allocator, .{
@@ -57,6 +87,9 @@ pub const FontRegistry = struct {
             .base_px = if (desc.base_px > 0.0) desc.base_px else 16.0,
             .line_height = if (desc.line_height > 0.0) desc.line_height else 1.25,
             .generation = gen,
+            .font_id = font_id,
+            .ttf_bytes = ttf_bytes,
+            .owned_bytes = owned_bytes,
         });
         return .{ .index = idx, .generation = gen };
     }
@@ -70,6 +103,9 @@ pub const FontRegistry = struct {
             .name = entry.name_owned,
             .base_px = entry.base_px,
             .line_height = entry.line_height,
+            .ttf_bytes = entry.ttf_bytes,
+            .copy_ttf_bytes = entry.owned_bytes != null,
+            .font_id = entry.font_id,
         };
     }
 
@@ -81,7 +117,25 @@ pub const FontRegistry = struct {
             .name = entry.name_owned,
             .base_px = entry.base_px,
             .line_height = entry.line_height,
+            .ttf_bytes = entry.ttf_bytes,
+            .copy_ttf_bytes = entry.owned_bytes != null,
+            .font_id = entry.font_id,
         };
+    }
+
+    /// Returns the renderer `font_id` for `handle`, or `0` (built-in default) if invalid or stale.
+    pub fn fontIdFor(self: *const FontRegistry, handle: FontHandle) u64 {
+        const desc = self.resolve(handle) orelse return 0;
+        return desc.font_id;
+    }
+
+    /// Looks up raw TTF bytes by assigned `font_id`.
+    pub fn ttfBytesFor(self: *const FontRegistry, font_id: u64) ?[]const u8 {
+        if (font_id == 0) return null;
+        for (self.entries.items) |entry| {
+            if (entry.font_id == font_id) return entry.ttf_bytes;
+        }
+        return null;
     }
 
     /// Computes the scale factor for `font_size_px` relative to the font's `base_px`,

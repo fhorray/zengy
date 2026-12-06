@@ -37,6 +37,12 @@ pub const UiMaterialDescriptor = struct {
     tint: graphics.Color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
     /// Custom 4-float material parameters.
     params: [4]f32 = .{ 0, 0, 0, 0 },
+    /// Optional custom WGSL shader source for this material.
+    wgsl_source: ?[]const u8 = null,
+    /// Optional bound texture identifier (`0` = none/white).
+    texture_id: u64 = 0,
+    /// Monotonic revision incremented when parameters or WGSL source change.
+    revision: u64 = 1,
     /// Whether this descriptor represents a valid material state.
     valid: bool = true,
 };
@@ -46,6 +52,8 @@ pub const MaterialRegistry = struct {
     const Slot = struct {
         generation: u32 = 1,
         alive: bool = false,
+        name_owned: []u8 = &.{},
+        wgsl_owned: ?[]u8 = null,
         descriptor: UiMaterialDescriptor,
     };
 
@@ -58,8 +66,14 @@ pub const MaterialRegistry = struct {
         return .{ .allocator = allocator };
     }
 
-    /// Releases all registry storage.
+    /// Releases all owned material names, WGSL sources, and registry storage.
     pub fn deinit(self: *MaterialRegistry) void {
+        for (self.slots.items) |slot| {
+            if (slot.alive) {
+                self.allocator.free(slot.name_owned);
+                if (slot.wgsl_owned) |w| self.allocator.free(w);
+            }
+        }
         self.slots.deinit(self.allocator);
         self.free_indices.deinit(self.allocator);
     }
@@ -68,18 +82,37 @@ pub const MaterialRegistry = struct {
     pub fn create(self: *MaterialRegistry, desc: UiMaterialDescriptor) !UiMaterialHandle {
         // Reserve capacity in free_indices so destroy() can never fail to record a freed slot.
         try self.free_indices.ensureTotalCapacity(self.allocator, self.slots.items.len + 1);
+
+        const name_owned = try self.allocator.dupe(u8, desc.name);
+        errdefer self.allocator.free(name_owned);
+
+        const wgsl_owned: ?[]u8 = if (desc.wgsl_source) |src|
+            try self.allocator.dupe(u8, src)
+        else
+            null;
+        errdefer if (wgsl_owned) |w| self.allocator.free(w);
+
+        var stored = desc;
+        stored.name = name_owned;
+        stored.wgsl_source = wgsl_owned;
+        if (stored.revision == 0) stored.revision = 1;
+
         if (self.free_indices.items.len > 0) {
             const idx = self.free_indices.pop().?;
             var slot = &self.slots.items[idx];
             slot.alive = true;
-            slot.descriptor = desc;
+            slot.name_owned = name_owned;
+            slot.wgsl_owned = wgsl_owned;
+            slot.descriptor = stored;
             return .{ .index = idx, .generation = slot.generation };
         }
         const idx: u32 = @intCast(self.slots.items.len);
         try self.slots.append(self.allocator, .{
             .generation = 1,
             .alive = true,
-            .descriptor = desc,
+            .name_owned = name_owned,
+            .wgsl_owned = wgsl_owned,
+            .descriptor = stored,
         });
         return .{ .index = idx, .generation = 1 };
     }
@@ -90,6 +123,27 @@ pub const MaterialRegistry = struct {
         if (!valid) return false;
         self.slots.items[handle.index].descriptor.params = params;
         self.slots.items[handle.index].descriptor.valid = true;
+        self.slots.items[handle.index].descriptor.revision += 1;
+        return true;
+    }
+
+    /// Unconditionally updates material parameters and bumps the material revision.
+    pub fn setParams(self: *MaterialRegistry, handle: UiMaterialHandle, params: [4]f32) bool {
+        return self.updateParams(handle, params, true);
+    }
+
+    /// Replaces the custom WGSL source for a live material and bumps its revision.
+    pub fn setWgsl(self: *MaterialRegistry, handle: UiMaterialHandle, wgsl_source: ?[]const u8) !bool {
+        if (!self.isValidHandle(handle)) return false;
+        var slot = &self.slots.items[handle.index];
+        const next_wgsl: ?[]u8 = if (wgsl_source) |src|
+            try self.allocator.dupe(u8, src)
+        else
+            null;
+        if (slot.wgsl_owned) |old| self.allocator.free(old);
+        slot.wgsl_owned = next_wgsl;
+        slot.descriptor.wgsl_source = next_wgsl;
+        slot.descriptor.revision += 1;
         return true;
     }
 
@@ -99,10 +153,19 @@ pub const MaterialRegistry = struct {
         return self.slots.items[handle.index].descriptor;
     }
 
+    /// Alias for `resolve`.
+    pub fn get(self: *const MaterialRegistry, handle: UiMaterialHandle) ?UiMaterialDescriptor {
+        return self.resolve(handle);
+    }
+
     /// Destroys a registered material, invalidating existing handles via generation bump.
     pub fn destroy(self: *MaterialRegistry, handle: UiMaterialHandle) bool {
         if (!self.isValidHandle(handle)) return false;
         var slot = &self.slots.items[handle.index];
+        self.allocator.free(slot.name_owned);
+        if (slot.wgsl_owned) |w| self.allocator.free(w);
+        slot.name_owned = &.{};
+        slot.wgsl_owned = null;
         slot.alive = false;
         slot.generation +%= 1;
         if (slot.generation == 0) slot.generation = 1;
