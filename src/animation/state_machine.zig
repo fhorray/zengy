@@ -2,7 +2,6 @@
 
 const std = @import("std");
 const parameters = @import("parameters.zig");
-const pose = @import("pose.zig");
 const ParamValue = parameters.ParamValue;
 const ParameterSet = parameters.ParameterSet;
 
@@ -81,6 +80,12 @@ fn compareValues(a: ParamValue, b: ParamValue) ?std.math.Order {
     };
 }
 
+/// Outgoing state playback behavior during a transition.
+pub const TransitionMode = enum {
+    crossfade,
+    frozen_pose,
+};
+
 /// Directed transition between animation states.
 pub const StateTransition = struct {
     from_state: u32 = 0,
@@ -93,6 +98,8 @@ pub const StateTransition = struct {
     duration_s: f32 = 0.0,
     /// Whether this transition may interrupt an already-active transition.
     can_interrupt: bool = true,
+    /// How the outgoing state's pose and events behave during the transition.
+    mode: TransitionMode = .crossfade,
     conditions: []const TransitionCondition = &.{},
 };
 
@@ -170,7 +177,7 @@ pub const AnimationStateMachine = struct {
     }
 };
 
-/// Mutable runtime execution state for an `AnimationStateMachine`.
+/// Mutable runtime execution state for an `AnimationStateMachine` (pure value type, zero heap allocations).
 pub const StateMachineRuntime = struct {
     current_state: u32 = 0,
     state_time: f32 = 0.0,
@@ -180,44 +187,18 @@ pub const StateMachineRuntime = struct {
     active_transition: ?usize = null,
     /// Preserved playback time of the exited state when a transition starts or interrupts.
     exit_pose_time: f32 = 0.0,
+    /// Current playback time of the outgoing state during `.crossfade` transitions.
+    prev_state_time: f32 = 0.0,
+    /// Previous frame playback time of the outgoing state for exact event interval emission.
+    prev_state_prev_time: f32 = 0.0,
+    /// Outgoing playback mode of the active transition.
+    transition_mode: TransitionMode = .crossfade,
     /// Preserved blend alpha at the moment an active transition was interrupted.
     interrupted_blend_alpha: f32 = 0.0,
-    /// Optional snapshotted composite pose captured when an active transition is interrupted.
-    interrupted_pose: ?pose.PoseBuffer = null,
 
     /// Initializes a runtime at `sm.initial_state_id`.
     pub fn init(sm: *const AnimationStateMachine) StateMachineRuntime {
         return .{ .current_state = sm.initial_state_id };
-    }
-
-    /// Releases any snapshotted interrupted pose buffer owned by this runtime.
-    pub fn deinit(self: *StateMachineRuntime) void {
-        self.clearInterruptedPose();
-    }
-
-    /// Frees and clears `interrupted_pose` if present.
-    pub fn clearInterruptedPose(self: *StateMachineRuntime) void {
-        if (self.interrupted_pose) |*buf| {
-            buf.deinit();
-            self.interrupted_pose = null;
-        }
-    }
-
-    /// Snapshots `composite_pose` into `interrupted_pose` so an interrupting transition
-    /// blends from the composite pose rather than jumping to `prev_state`.
-    pub fn snapshotInterruptedPose(
-        self: *StateMachineRuntime,
-        allocator: std.mem.Allocator,
-        composite_pose: *const pose.PoseBuffer,
-    ) !void {
-        if (self.interrupted_pose) |*existing| {
-            try existing.copyFrom(composite_pose);
-        } else {
-            var buf = try pose.PoseBuffer.init(allocator, composite_pose.bone_count);
-            errdefer buf.deinit();
-            try buf.copyFrom(composite_pose);
-            self.interrupted_pose = buf;
-        }
     }
 
     /// Returns the normalized transition blend factor in `[0, 1]` (`1.0` when no transition is active).
@@ -236,6 +217,20 @@ pub const StateMachineRuntime = struct {
     ) void {
         if (!std.math.isFinite(dt) or dt < 0.0) return;
 
+        if (self.active_transition != null) {
+            self.prev_state_prev_time = self.prev_state_time;
+            if (self.transition_mode == .crossfade) {
+                const prev_speed: f32 = if (self.prev_state) |ps|
+                    (if (sm.findState(ps)) |pst|
+                        (if (std.math.isFinite(pst.speed)) pst.speed else 1.0)
+                    else
+                        1.0)
+                else
+                    1.0;
+                self.prev_state_time += dt * prev_speed;
+            }
+        }
+
         const speed: f32 = if (sm.findState(self.current_state)) |st|
             (if (std.math.isFinite(st.speed)) st.speed else 1.0)
         else
@@ -250,7 +245,9 @@ pub const StateMachineRuntime = struct {
                 self.transition_elapsed = 0.0;
                 self.transition_duration = 0.0;
                 self.interrupted_blend_alpha = 0.0;
-                self.clearInterruptedPose();
+                self.exit_pose_time = 0.0;
+                self.prev_state_time = 0.0;
+                self.prev_state_prev_time = 0.0;
             }
         }
 
@@ -292,6 +289,9 @@ pub const StateMachineRuntime = struct {
             // Preserve exit pose timing and blend factor if interrupting an active transition.
             self.interrupted_blend_alpha = if (self.active_transition != null) self.transitionAlpha() else 0.0;
             self.exit_pose_time = self.state_time;
+            self.prev_state_time = self.state_time;
+            self.prev_state_prev_time = self.state_time;
+            self.transition_mode = tr.mode;
 
             const dur = if (std.math.isFinite(tr.duration_s) and tr.duration_s > 0.0) tr.duration_s else 0.0;
             if (dur > 0.0) {
@@ -304,7 +304,6 @@ pub const StateMachineRuntime = struct {
                 self.active_transition = null;
                 self.transition_elapsed = 0.0;
                 self.transition_duration = 0.0;
-                self.clearInterruptedPose();
             }
 
             self.current_state = tr.to_state;

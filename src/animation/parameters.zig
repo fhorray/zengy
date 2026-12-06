@@ -34,12 +34,25 @@ pub const ParameterDef = struct {
 pub const ParameterSet = struct {
     /// Maximum number of parameters stored in a single `ParameterSet`.
     pub const MAX_PARAMS: usize = 64;
+    /// Maximum inline byte length for a parameter name.
+    pub const MAX_NAME_LEN: usize = 32;
 
     const Entry = struct {
         id: u32 = 0,
-        name: []const u8 = "",
+        name_buf: [MAX_NAME_LEN]u8 = @splat(0),
+        name_len: u8 = 0,
         default_value: ParamValue = .{ .bool_ = false },
         value: ParamValue = .{ .bool_ = false },
+
+        fn name(self: *const Entry) []const u8 {
+            return self.name_buf[0..self.name_len];
+        }
+
+        fn setName(self: *Entry, src: []const u8) void {
+            const len: usize = @min(src.len, MAX_NAME_LEN);
+            @memcpy(self.name_buf[0..len], src[0..len]);
+            self.name_len = @intCast(len);
+        }
     };
 
     entries: [MAX_PARAMS]Entry = @splat(.{}),
@@ -58,26 +71,35 @@ pub const ParameterSet = struct {
     pub fn register(self: *ParameterSet, def: ParameterDef) !void {
         for (self.entries[0..self.count]) |*e| {
             if (e.id == def.id) {
-                e.name = def.name;
+                e.setName(def.name);
                 e.default_value = def.default_value;
                 e.value = def.default_value;
                 return;
             }
         }
         if (self.count >= MAX_PARAMS) return error.ParameterCapacityExceeded;
-        self.entries[self.count] = .{
+        var entry = Entry{
             .id = def.id,
-            .name = def.name,
             .default_value = def.default_value,
             .value = def.default_value,
         };
+        entry.setName(def.name);
+        self.entries[self.count] = entry;
         self.count += 1;
     }
 
     /// Finds the parameter ID matching `name`, or `null` if not registered.
     pub fn findByName(self: *const ParameterSet, name: []const u8) ?u32 {
-        for (self.entries[0..self.count]) |e| {
-            if (std.mem.eql(u8, e.name, name)) return e.id;
+        for (self.entries[0..self.count]) |*e| {
+            if (std.mem.eql(u8, e.name(), name)) return e.id;
+        }
+        return null;
+    }
+
+    /// Returns the stored name slice for parameter `id`, or `null` if not registered.
+    pub fn getName(self: *const ParameterSet, id: u32) ?[]const u8 {
+        for (self.entries[0..self.count]) |*e| {
+            if (e.id == id) return e.name();
         }
         return null;
     }

@@ -13,9 +13,14 @@ const MovementIntent = components.MovementIntent;
 const CharacterService = service_mod.CharacterService;
 const GlobalTransform3D = scene.incremental.GlobalTransform3D;
 const LocalTransform3D = scene.incremental.LocalTransform3D;
+const PresentationTransform3D = scene.incremental.PresentationTransform3D;
 
 /// Owner ID used when registering character services, components, and systems.
-pub const MODULE_OWNER_ID: u64 = 2014;
+pub const MODULE_OWNER_ID: u64 = systems.CHARACTER_PRESENTATION_OWNER_ID;
+
+const CharacterModuleOwnership = struct {
+    owns_service: bool,
+};
 
 fn accessPair(comptime comps: anytype, comptime ress: anytype) []const []const u8 {
     return comptime blk: {
@@ -36,12 +41,23 @@ fn buildModule(raw_app: *anyopaque) !void {
     _ = try app.registerComponent(MovementIntent);
     _ = try app.registerComponent(CharacterMovementState);
     _ = try app.registerComponent(CharacterTeleportRequest);
+    _ = try app.registerComponent(PresentationTransform3D);
     try app.world.enableChangeTracking(CharacterController);
 
-    if (app.resources.get(CharacterService) == null) {
-        try app.resources.insert(CharacterService, CharacterService.init(app.allocator));
+    const owns_service = !app.resources.contains(CharacterService);
+    if (owns_service) {
+        var service = CharacterService.init(app.allocator);
+        var transferred = false;
+        errdefer if (!transferred) service.deinit();
+        try app.resources.insert(CharacterService, service);
+        transferred = true;
     }
-    errdefer _ = app.resources.remove(CharacterService);
+    var ownership_transferred = false;
+    errdefer {
+        if (owns_service and !ownership_transferred) _ = app.resources.remove(CharacterService);
+    }
+    try app.resources.insert(CharacterModuleOwnership, .{ .owns_service = owns_service });
+    ownership_transferred = true;
 
     const svc = app.resources.get(CharacterService).?;
     try app.services.register(.{
@@ -92,8 +108,8 @@ fn buildModule(raw_app: *anyopaque) !void {
         .sets = &.{systems.SetInterpolate},
         .stage = .update,
         .after_sets = if (has_physics) &.{"physics.interpolate"} else &.{},
-        .reads = accessPair(.{ CharacterController, scene.Parent, GlobalTransform3D }, .{CharacterService}),
-        .writes = engine.access.components(.{LocalTransform3D}),
+        .reads = accessPair(.{ CharacterController, LocalTransform3D }, .{CharacterService}),
+        .writes = engine.access.components(.{PresentationTransform3D}),
         .run = systems.interpolateCharactersSystem,
     });
 }
@@ -101,10 +117,16 @@ fn buildModule(raw_app: *anyopaque) !void {
 fn stopModule(raw_app: *anyopaque) void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
     _ = app.services.unregisterByOwner(MODULE_OWNER_ID);
-    if (app.resources.get(CharacterService)) |svc| {
-        svc.clearBackend();
+    if (app.resources.get(CharacterModuleOwnership)) |ownership| {
+        const owns_service = ownership.owns_service;
+        _ = app.resources.remove(CharacterModuleOwnership);
+        if (owns_service) {
+            if (app.resources.get(CharacterService)) |svc| {
+                svc.clearBackend();
+            }
+            _ = app.resources.remove(CharacterService);
+        }
     }
-    _ = app.resources.remove(CharacterService);
 }
 
 /// Returns the `engine.Module` descriptor for `official.character`.

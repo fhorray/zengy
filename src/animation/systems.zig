@@ -4,6 +4,7 @@ const std = @import("std");
 const engine = @import("engine");
 const scene = @import("scene");
 const LocalTransform3D = scene.incremental.LocalTransform3D;
+const GlobalTransform3D = scene.incremental.GlobalTransform3D;
 const clip_mod = @import("clip.zig");
 const player_mod = @import("player.zig");
 const pose_mod = @import("pose.zig");
@@ -24,6 +25,31 @@ pub const AnimationEventPayload = struct {
     weight: f32,
 };
 
+const TargetGatherEntry = struct {
+    entity: engine.EntityHandle,
+    target_id: clip_mod.TargetId,
+    rest_pose: pose_mod.BonePose,
+};
+
+/// Persistent O(1) skeleton target binding table stored per `AnimatorRuntime`.
+pub const SkeletonBinding = struct {
+    target_map: std.AutoHashMapUnmanaged(clip_mod.TargetId, usize) = .empty,
+    entities: std.ArrayList(engine.EntityHandle) = .empty,
+    target_ids: std.ArrayList(clip_mod.TargetId) = .empty,
+    rest_poses: std.ArrayList(pose_mod.BonePose) = .empty,
+
+    pub fn deinit(self: *SkeletonBinding, allocator: std.mem.Allocator) void {
+        self.target_map.deinit(allocator);
+        self.entities.deinit(allocator);
+        self.target_ids.deinit(allocator);
+        self.rest_poses.deinit(allocator);
+    }
+
+    pub fn findBone(self: *const SkeletonBinding, target_id: clip_mod.TargetId) ?usize {
+        return self.target_map.get(target_id);
+    }
+};
+
 /// Host-facing animation registry (`engine.animation/1`) owning registered `AnimationClip`s,
 /// `AnimationControllerAsset`s, and per-entity `AnimatorRuntime` evaluation state.
 pub const AnimationService = struct {
@@ -35,6 +61,7 @@ pub const AnimationService = struct {
     const ControllerEntry = struct {
         arena: *std.heap.ArenaAllocator,
         asset: assets_mod.AnimationControllerAsset,
+        retained_clips: []u64,
         ref_count: u32 = 1,
     };
 
@@ -45,6 +72,9 @@ pub const AnimationService = struct {
         to_pose: pose_mod.PoseBuffer,
         blend_pose_a: pose_mod.PoseBuffer,
         blend_pose_b: pose_mod.PoseBuffer,
+        interrupted_poses: [assets_mod.Animator.MAX_LAYERS]?pose_mod.PoseBuffer = @splat(null),
+        has_interrupted_pose: [assets_mod.Animator.MAX_LAYERS]bool = @splat(false),
+        binding: SkeletonBinding = .{},
         initialized_controller_id: u64 = 0,
         root_extractors: [assets_mod.Animator.MAX_LAYERS]root_motion_mod.RootMotionExtractor = @splat(.{}),
 
@@ -59,13 +89,20 @@ pub const AnimationService = struct {
             };
         }
 
-        pub fn deinit(self: *AnimatorRuntime) void {
+        pub fn deinit(self: *AnimatorRuntime, allocator: std.mem.Allocator) void {
             self.pose_buffer.deinit();
             self.layer_pose.deinit();
             self.from_pose.deinit();
             self.to_pose.deinit();
             self.blend_pose_a.deinit();
             self.blend_pose_b.deinit();
+            for (&self.interrupted_poses) |*ip| {
+                if (ip.*) |*buf| {
+                    buf.deinit();
+                    ip.* = null;
+                }
+            }
+            self.binding.deinit(allocator);
         }
 
         pub fn ensureBoneCount(self: *AnimatorRuntime, count: usize) !void {
@@ -76,6 +113,24 @@ pub const AnimationService = struct {
             try self.blend_pose_a.resize(count);
             try self.blend_pose_b.resize(count);
         }
+
+        pub fn snapshotInterruptedPose(
+            self: *AnimatorRuntime,
+            allocator: std.mem.Allocator,
+            layer_idx: usize,
+            composite_pose: *const pose_mod.PoseBuffer,
+        ) !void {
+            if (layer_idx >= assets_mod.Animator.MAX_LAYERS) return;
+            if (self.interrupted_poses[layer_idx]) |*existing| {
+                try existing.copyFrom(composite_pose);
+            } else {
+                var buf = try pose_mod.PoseBuffer.init(allocator, composite_pose.bone_count);
+                errdefer buf.deinit();
+                try buf.copyFrom(composite_pose);
+                self.interrupted_poses[layer_idx] = buf;
+            }
+            self.has_interrupted_pose[layer_idx] = true;
+        }
     };
 
     allocator: std.mem.Allocator,
@@ -84,26 +139,32 @@ pub const AnimationService = struct {
     controllers: std.AutoHashMapUnmanaged(u64, ControllerEntry) = .empty,
     next_controller_id: u64 = 1,
     animator_runtimes: std.AutoHashMapUnmanaged(u64, AnimatorRuntime) = .empty,
+    scratch_gather: std.AutoHashMapUnmanaged(u64, std.ArrayList(TargetGatherEntry)) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) AnimationService {
         return .{ .allocator = allocator };
     }
 
     pub fn deinit(self: *AnimationService) void {
-        var it = self.clips.valueIterator();
-        while (it.next()) |e| e.clip.deinit();
-        self.clips.deinit(self.allocator);
+        var rit = self.animator_runtimes.valueIterator();
+        while (rit.next()) |rt| rt.deinit(self.allocator);
+        self.animator_runtimes.deinit(self.allocator);
 
         var cit = self.controllers.valueIterator();
         while (cit.next()) |ce| {
+            for (ce.retained_clips) |cid| _ = self.releaseClip(cid);
             ce.arena.deinit();
             self.allocator.destroy(ce.arena);
         }
         self.controllers.deinit(self.allocator);
 
-        var rit = self.animator_runtimes.valueIterator();
-        while (rit.next()) |rt| rt.deinit();
-        self.animator_runtimes.deinit(self.allocator);
+        var it = self.clips.valueIterator();
+        while (it.next()) |e| e.clip.deinit();
+        self.clips.deinit(self.allocator);
+
+        var sit = self.scratch_gather.valueIterator();
+        while (sit.next()) |list| list.deinit(self.allocator);
+        self.scratch_gather.deinit(self.allocator);
     }
 
     /// Transfers ownership of `clip` into the registry with ref_count = 1 and returns its `clip_id`.
@@ -147,9 +208,14 @@ pub const AnimationService = struct {
         return self.destroyClipEntry(clip_id);
     }
 
-    /// Releases one reference to `clip_id` (respecting `ref_count`).
-    pub fn removeClip(self: *AnimationService, clip_id: u64) bool {
-        return self.releaseClip(clip_id);
+    /// Removes `clip_id` if no other owner (e.g. a controller) holds a reference; returns `error.ClipInUse` if `ref_count > 1`.
+    pub fn removeClip(self: *AnimationService, clip_id: u64) error{ClipInUse}!bool {
+        if (self.clips.getPtr(clip_id)) |e| {
+            if (e.ref_count > 1) return error.ClipInUse;
+        } else {
+            return false;
+        }
+        return self.destroyClipEntry(clip_id);
     }
 
     fn destroyClipEntry(self: *AnimationService, clip_id: u64) bool {
@@ -161,8 +227,11 @@ pub const AnimationService = struct {
         return false;
     }
 
-    /// Deep-clones `asset` into an owned arena with `ref_count = 1` and returns its `controller_id`.
+    /// Validates and deep-clones `asset` into an owned arena with `ref_count = 1`, retaining all
+    /// referenced clips, and returns its `controller_id`.
     pub fn registerController(self: *AnimationService, asset: assets_mod.AnimationControllerAsset) !u64 {
+        try asset.validate();
+
         const arena = try self.allocator.create(std.heap.ArenaAllocator);
         errdefer self.allocator.destroy(arena);
         arena.* = std.heap.ArenaAllocator.init(self.allocator);
@@ -200,6 +269,7 @@ pub const AnimationService = struct {
                     .exit_time = tr.exit_time,
                     .duration_s = tr.duration_s,
                     .can_interrupt = tr.can_interrupt,
+                    .mode = tr.mode,
                     .conditions = try a.dupe(state_machine_mod.TransitionCondition, tr.conditions),
                 };
             }
@@ -231,6 +301,31 @@ pub const AnimationService = struct {
             };
         }
 
+        // Retain all registered clips referenced by states and blend spaces.
+        var retained_list: std.ArrayList(u64) = .empty;
+        errdefer {
+            for (retained_list.items) |cid| _ = self.releaseClip(cid);
+            retained_list.deinit(a);
+        }
+        for (cloned_sms) |sm| {
+            for (sm.states) |st| {
+                if (st.kind == .clip) {
+                    const cid = st.kind.clip;
+                    if (self.retainClip(cid)) try retained_list.append(a, cid);
+                }
+            }
+        }
+        for (cloned_bs1) |bs| {
+            for (bs.samples) |s| {
+                if (self.retainClip(s.clip_id)) try retained_list.append(a, s.clip_id);
+            }
+        }
+        for (cloned_bs2) |bs| {
+            for (bs.samples) |s| {
+                if (self.retainClip(s.clip_id)) try retained_list.append(a, s.clip_id);
+            }
+        }
+
         const id = self.next_controller_id;
         self.next_controller_id += 1;
         try self.controllers.put(self.allocator, id, .{
@@ -243,6 +338,7 @@ pub const AnimationService = struct {
                 .blend_spaces_1d = cloned_bs1,
                 .blend_spaces_2d = cloned_bs2,
             },
+            .retained_clips = retained_list.items,
             .ref_count = 1,
         });
         return id;
@@ -263,7 +359,7 @@ pub const AnimationService = struct {
         return false;
     }
 
-    /// Decrements the reference count for `id`, destroying the controller when it reaches `0`.
+    /// Decrements the reference count for `id`, destroying the controller and releasing its retained clips when it reaches `0`.
     pub fn releaseController(self: *AnimationService, id: u64) bool {
         if (self.controllers.getPtr(id)) |ce| {
             if (ce.ref_count > 1) {
@@ -274,6 +370,7 @@ pub const AnimationService = struct {
             return false;
         }
         if (self.controllers.fetchRemove(id)) |kv| {
+            for (kv.value.retained_clips) |cid| _ = self.releaseClip(cid);
             kv.value.arena.deinit();
             self.allocator.destroy(kv.value.arena);
             return true;
@@ -295,6 +392,17 @@ pub const AnimationService = struct {
         return gop.value_ptr;
     }
 
+    pub fn getAnimatorRuntime(self: *const AnimationService, entity: engine.EntityHandle) ?*const AnimatorRuntime {
+        const key: u64 = @bitCast(entity);
+        return self.animator_runtimes.getPtr(key);
+    }
+
+    pub fn hasInterruptedPose(self: *const AnimationService, entity: engine.EntityHandle, layer_idx: usize) bool {
+        if (layer_idx >= assets_mod.Animator.MAX_LAYERS) return false;
+        const rt = self.getAnimatorRuntime(entity) orelse return false;
+        return rt.has_interrupted_pose[layer_idx];
+    }
+
     pub fn getAnimatorPose(self: *const AnimationService, entity: engine.EntityHandle) ?*const pose_mod.PoseBuffer {
         const key: u64 = @bitCast(entity);
         if (self.animator_runtimes.getPtr(key)) |rt| return &rt.pose_buffer;
@@ -305,12 +413,297 @@ pub const AnimationService = struct {
         const key: u64 = @bitCast(entity);
         if (self.animator_runtimes.fetchRemove(key)) |kv| {
             var rt = kv.value;
-            rt.deinit();
+            if (rt.initialized_controller_id != 0) {
+                _ = self.releaseController(rt.initialized_controller_id);
+            }
+            rt.deinit(self.allocator);
         }
     }
 };
 
-/// Registers an `AssetLoaderVTable` for `.animctrl` controller assets with `AssetsMod.AssetService`
+fn jsonAsU32(val: std.json.Value) !u32 {
+    return switch (val) {
+        .integer => |i| if (i >= 0 and i <= std.math.maxInt(u32)) @intCast(i) else error.InvalidAnimCtrlJson,
+        else => error.InvalidAnimCtrlJson,
+    };
+}
+
+fn jsonAsI32(val: std.json.Value) !i32 {
+    return switch (val) {
+        .integer => |i| if (i >= std.math.minInt(i32) and i <= std.math.maxInt(i32)) @intCast(i) else error.InvalidAnimCtrlJson,
+        else => error.InvalidAnimCtrlJson,
+    };
+}
+
+fn jsonAsU64(val: std.json.Value) !u64 {
+    return switch (val) {
+        .integer => |i| if (i >= 0) @intCast(i) else error.InvalidAnimCtrlJson,
+        else => error.InvalidAnimCtrlJson,
+    };
+}
+
+fn jsonAsF32(val: std.json.Value) !f32 {
+    return switch (val) {
+        .float => |f| @floatCast(f),
+        .integer => |i| @floatFromInt(i),
+        else => error.InvalidAnimCtrlJson,
+    };
+}
+
+fn jsonAsBool(val: std.json.Value) !bool {
+    return switch (val) {
+        .bool => |b| b,
+        else => error.InvalidAnimCtrlJson,
+    };
+}
+
+fn jsonAsString(val: std.json.Value) ![]const u8 {
+    return switch (val) {
+        .string => |s| s,
+        else => error.InvalidAnimCtrlJson,
+    };
+}
+
+fn parseConditionOp(s: []const u8) !state_machine_mod.ConditionOp {
+    if (std.mem.eql(u8, s, "eq")) return .eq;
+    if (std.mem.eql(u8, s, "neq")) return .neq;
+    if (std.mem.eql(u8, s, "gt")) return .gt;
+    if (std.mem.eql(u8, s, "gte")) return .gte;
+    if (std.mem.eql(u8, s, "lt")) return .lt;
+    if (std.mem.eql(u8, s, "lte")) return .lte;
+    if (std.mem.eql(u8, s, "is_true")) return .is_true;
+    if (std.mem.eql(u8, s, "is_false")) return .is_false;
+    if (std.mem.eql(u8, s, "triggered")) return .triggered;
+    return error.InvalidAnimCtrlJson;
+}
+
+fn parseAnimCtrlJson(alloc: std.mem.Allocator, source: []const u8) !assets_mod.AnimationControllerAsset {
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, source, .{});
+    if (parsed.value != .object) return error.InvalidAnimCtrlJson;
+    const root = parsed.value.object;
+
+    const name = if (root.get("name")) |v| try jsonAsString(v) else return error.InvalidAnimCtrlJson;
+    const version: u32 = if (root.get("version")) |v| try jsonAsU32(v) else 1;
+
+    var params: []parameters_mod.ParameterDef = &.{};
+    if (root.get("parameters")) |pv| {
+        if (pv != .array) return error.InvalidAnimCtrlJson;
+        params = try alloc.alloc(parameters_mod.ParameterDef, pv.array.items.len);
+        for (pv.array.items, 0..) |item, i| {
+            if (item != .object) return error.InvalidAnimCtrlJson;
+            const obj = item.object;
+            const pid = try jsonAsU32(obj.get("id") orelse return error.InvalidAnimCtrlJson);
+            const pname = try jsonAsString(obj.get("name") orelse return error.InvalidAnimCtrlJson);
+            const ptype_str = try jsonAsString(obj.get("type") orelse return error.InvalidAnimCtrlJson);
+            const def_val_opt = obj.get("default");
+            const default_value: parameters_mod.ParamValue = if (std.mem.eql(u8, ptype_str, "bool") or std.mem.eql(u8, ptype_str, "bool_"))
+                .{ .bool_ = if (def_val_opt) |dv| try jsonAsBool(dv) else false }
+            else if (std.mem.eql(u8, ptype_str, "float"))
+                .{ .float = if (def_val_opt) |dv| try jsonAsF32(dv) else 0.0 }
+            else if (std.mem.eql(u8, ptype_str, "int"))
+                .{ .int = if (def_val_opt) |dv| try jsonAsI32(dv) else 0 }
+            else if (std.mem.eql(u8, ptype_str, "trigger"))
+                .{ .trigger = if (def_val_opt) |dv| try jsonAsBool(dv) else false }
+            else
+                return error.InvalidAnimCtrlJson;
+
+            params[i] = .{
+                .id = pid,
+                .name = pname,
+                .default_value = default_value,
+            };
+        }
+    }
+
+    var bs1_list: []blend_space_mod.BlendSpace1D = &.{};
+    if (root.get("blend_spaces_1d")) |bv| {
+        if (bv != .array) return error.InvalidAnimCtrlJson;
+        bs1_list = try alloc.alloc(blend_space_mod.BlendSpace1D, bv.array.items.len);
+        for (bv.array.items, 0..) |item, i| {
+            if (item != .object) return error.InvalidAnimCtrlJson;
+            const obj = item.object;
+            const id = try jsonAsU32(obj.get("id") orelse return error.InvalidAnimCtrlJson);
+            const bname = if (obj.get("name")) |nv| try jsonAsString(nv) else "";
+            const px = if (obj.get("param_x_id")) |pxv| try jsonAsU32(pxv) else 0;
+            var samples: []blend_space_mod.Sample1D = &.{};
+            if (obj.get("samples")) |sv| {
+                if (sv != .array) return error.InvalidAnimCtrlJson;
+                samples = try alloc.alloc(blend_space_mod.Sample1D, sv.array.items.len);
+                for (sv.array.items, 0..) |sitem, si| {
+                    if (sitem != .object) return error.InvalidAnimCtrlJson;
+                    const sobj = sitem.object;
+                    samples[si] = .{
+                        .position = try jsonAsF32(sobj.get("position") orelse return error.InvalidAnimCtrlJson),
+                        .clip_id = try jsonAsU64(sobj.get("clip_id") orelse return error.InvalidAnimCtrlJson),
+                    };
+                }
+            }
+            bs1_list[i] = .{ .id = id, .name = bname, .param_x_id = px, .samples = samples };
+        }
+    }
+
+    var bs2_list: []blend_space_mod.BlendSpace2D = &.{};
+    if (root.get("blend_spaces_2d")) |bv| {
+        if (bv != .array) return error.InvalidAnimCtrlJson;
+        bs2_list = try alloc.alloc(blend_space_mod.BlendSpace2D, bv.array.items.len);
+        for (bv.array.items, 0..) |item, i| {
+            if (item != .object) return error.InvalidAnimCtrlJson;
+            const obj = item.object;
+            const id = try jsonAsU32(obj.get("id") orelse return error.InvalidAnimCtrlJson);
+            const bname = if (obj.get("name")) |nv| try jsonAsString(nv) else "";
+            const px = if (obj.get("param_x_id")) |pxv| try jsonAsU32(pxv) else 0;
+            const py = if (obj.get("param_y_id")) |pyv| try jsonAsU32(pyv) else 0;
+            var samples: []blend_space_mod.Sample2D = &.{};
+            if (obj.get("samples")) |sv| {
+                if (sv != .array) return error.InvalidAnimCtrlJson;
+                samples = try alloc.alloc(blend_space_mod.Sample2D, sv.array.items.len);
+                for (sv.array.items, 0..) |sitem, si| {
+                    if (sitem != .object) return error.InvalidAnimCtrlJson;
+                    const sobj = sitem.object;
+                    samples[si] = .{
+                        .x = try jsonAsF32(sobj.get("x") orelse return error.InvalidAnimCtrlJson),
+                        .y = try jsonAsF32(sobj.get("y") orelse return error.InvalidAnimCtrlJson),
+                        .clip_id = try jsonAsU64(sobj.get("clip_id") orelse return error.InvalidAnimCtrlJson),
+                    };
+                }
+            }
+            bs2_list[i] = .{ .id = id, .name = bname, .param_x_id = px, .param_y_id = py, .samples = samples };
+        }
+    }
+
+    var sm_list: []state_machine_mod.AnimationStateMachine = &.{};
+    if (root.get("state_machines")) |smv| {
+        if (smv != .array) return error.InvalidAnimCtrlJson;
+        sm_list = try alloc.alloc(state_machine_mod.AnimationStateMachine, smv.array.items.len);
+        for (smv.array.items, 0..) |item, i| {
+            if (item != .object) return error.InvalidAnimCtrlJson;
+            const obj = item.object;
+            const initial_id = try jsonAsU32(obj.get("initial_state_id") orelse return error.InvalidAnimCtrlJson);
+
+            var states: []state_machine_mod.AnimationState = &.{};
+            if (obj.get("states")) |stv| {
+                if (stv != .array) return error.InvalidAnimCtrlJson;
+                states = try alloc.alloc(state_machine_mod.AnimationState, stv.array.items.len);
+                for (stv.array.items, 0..) |sitem, si| {
+                    if (sitem != .object) return error.InvalidAnimCtrlJson;
+                    const sobj = sitem.object;
+                    const sid = try jsonAsU32(sobj.get("id") orelse return error.InvalidAnimCtrlJson);
+                    const sname = try jsonAsString(sobj.get("name") orelse return error.InvalidAnimCtrlJson);
+                    const looping = if (sobj.get("looping")) |lv| try jsonAsBool(lv) else true;
+                    const speed = if (sobj.get("speed")) |spv| try jsonAsF32(spv) else 1.0;
+
+                    const kind: state_machine_mod.StateKind = if (sobj.get("clip_id")) |cv|
+                        .{ .clip = try jsonAsU64(cv) }
+                    else if (sobj.get("blend_space_1d")) |bsv|
+                        .{ .blend_space_1d = try jsonAsU32(bsv) }
+                    else if (sobj.get("blend_space_2d")) |bsv2|
+                        .{ .blend_space_2d = try jsonAsU32(bsv2) }
+                    else
+                        return error.InvalidAnimCtrlJson;
+
+                    states[si] = .{
+                        .id = sid,
+                        .name = sname,
+                        .kind = kind,
+                        .looping = looping,
+                        .speed = speed,
+                    };
+                }
+            }
+
+            var transitions: []state_machine_mod.StateTransition = &.{};
+            if (obj.get("transitions")) |trv| {
+                if (trv != .array) return error.InvalidAnimCtrlJson;
+                transitions = try alloc.alloc(state_machine_mod.StateTransition, trv.array.items.len);
+                for (trv.array.items, 0..) |titem, ti| {
+                    if (titem != .object) return error.InvalidAnimCtrlJson;
+                    const tobj = titem.object;
+                    const from_state = if (tobj.get("from_state")) |fv| try jsonAsU32(fv) else 0;
+                    const to_state = try jsonAsU32(tobj.get("to_state") orelse return error.InvalidAnimCtrlJson);
+                    const any_state = if (tobj.get("any_state")) |av| try jsonAsBool(av) else false;
+                    const priority = if (tobj.get("priority")) |prv| try jsonAsI32(prv) else 0;
+                    const exit_time: ?f32 = if (tobj.get("exit_time")) |etv| (if (etv == .null) null else try jsonAsF32(etv)) else null;
+                    const duration_s = if (tobj.get("duration_s")) |dv| try jsonAsF32(dv) else 0.0;
+                    const can_interrupt = if (tobj.get("can_interrupt")) |civ| try jsonAsBool(civ) else true;
+                    const mode: state_machine_mod.TransitionMode = if (tobj.get("mode")) |mv| blk: {
+                        const ms = try jsonAsString(mv);
+                        if (std.mem.eql(u8, ms, "crossfade")) break :blk .crossfade;
+                        if (std.mem.eql(u8, ms, "frozen_pose")) break :blk .frozen_pose;
+                        return error.InvalidAnimCtrlJson;
+                    } else .crossfade;
+
+                    var conds: []state_machine_mod.TransitionCondition = &.{};
+                    if (tobj.get("conditions")) |cv| {
+                        if (cv != .array) return error.InvalidAnimCtrlJson;
+                        conds = try alloc.alloc(state_machine_mod.TransitionCondition, cv.array.items.len);
+                        for (cv.array.items, 0..) |citem, ci| {
+                            if (citem != .object) return error.InvalidAnimCtrlJson;
+                            const cobj = citem.object;
+                            const param_id = try jsonAsU32(cobj.get("param_id") orelse return error.InvalidAnimCtrlJson);
+                            const op = try parseConditionOp(try jsonAsString(cobj.get("op") orelse return error.InvalidAnimCtrlJson));
+                            var threshold: parameters_mod.ParamValue = .{ .bool_ = false };
+                            if (cobj.get("threshold")) |tv| {
+                                // Match parameter type if known so integer JSON literals coerce cleanly to float.
+                                var param_type: ?parameters_mod.ParamType = null;
+                                for (params) |p| {
+                                    if (p.id == param_id) {
+                                        param_type = p.default_value.paramType();
+                                        break;
+                                    }
+                                }
+                                threshold = switch (tv) {
+                                    .bool => |b| .{ .bool_ = b },
+                                    .float => |f| .{ .float = @floatCast(f) },
+                                    .integer => |iv| if (param_type == .float)
+                                        .{ .float = @floatFromInt(iv) }
+                                    else if (iv >= std.math.minInt(i32) and iv <= std.math.maxInt(i32))
+                                        .{ .int = @intCast(iv) }
+                                    else
+                                        return error.InvalidAnimCtrlJson,
+                                    else => return error.InvalidAnimCtrlJson,
+                                };
+                            }
+                            conds[ci] = .{
+                                .param_id = param_id,
+                                .op = op,
+                                .threshold = threshold,
+                            };
+                        }
+                    }
+
+                    transitions[ti] = .{
+                        .from_state = from_state,
+                        .to_state = to_state,
+                        .any_state = any_state,
+                        .priority = priority,
+                        .exit_time = exit_time,
+                        .duration_s = duration_s,
+                        .can_interrupt = can_interrupt,
+                        .mode = mode,
+                        .conditions = conds,
+                    };
+                }
+            }
+
+            sm_list[i] = .{
+                .states = states,
+                .transitions = transitions,
+                .initial_state_id = initial_id,
+            };
+        }
+    }
+
+    return .{
+        .name = name,
+        .version = version,
+        .parameters = params,
+        .state_machines = sm_list,
+        .blend_spaces_1d = bs1_list,
+        .blend_spaces_2d = bs2_list,
+    };
+}
+
+/// Registers an `AssetLoaderVTable` for `.animctrl` JSON controller assets with `AssetsMod.AssetService`
 /// without introducing a compile-time dependency from `animation` on `assets`.
 pub fn registerWithAssetService(
     comptime AssetsMod: type,
@@ -324,8 +717,10 @@ pub fn registerWithAssetService(
         };
 
         fn loadFn(load_ctx: *AssetsMod.AssetLoadContext, source: []const u8) anyerror!void {
-            _ = load_ctx;
-            _ = source;
+            const svc: *AnimationService = @ptrCast(@alignCast(load_ctx.loader_context orelse return error.MissingLoaderContext));
+            const asset = try parseAnimCtrlJson(load_ctx.temp_allocator, source);
+            const ctrl_id = try svc.registerController(asset);
+            try load_ctx.setPrimaryTyped(u64, "animation.controller", ctrl_id);
         }
     };
     try asset_svc.registerLoader(.{
@@ -836,6 +1231,7 @@ fn evaluateRuntimePose(
     sm: *const state_machine_mod.AnimationStateMachine,
     sm_rt: *const state_machine_mod.StateMachineRuntime,
     params: *const parameters_mod.ParameterSet,
+    interrupted_pose: ?*const pose_mod.PoseBuffer,
     out_pose: *pose_mod.PoseBuffer,
     from_pose: *pose_mod.PoseBuffer,
     to_pose: *pose_mod.PoseBuffer,
@@ -843,10 +1239,11 @@ fn evaluateRuntimePose(
 ) !void {
     sampleStateIntoPose(svc, controller, sm, params, sm_rt.current_state, sm_rt.state_time, to_pose, scratch);
     if (sm_rt.active_transition != null) {
-        if (sm_rt.interrupted_pose) |*ip| {
+        if (interrupted_pose) |ip| {
             try from_pose.copyFrom(ip);
         } else if (sm_rt.prev_state) |ps| {
-            sampleStateIntoPose(svc, controller, sm, params, ps, sm_rt.exit_pose_time, from_pose, scratch);
+            const prev_t = if (sm_rt.transition_mode == .crossfade) sm_rt.prev_state_time else sm_rt.exit_pose_time;
+            sampleStateIntoPose(svc, controller, sm, params, ps, prev_t, from_pose, scratch);
         } else {
             try from_pose.copyFrom(to_pose);
         }
@@ -918,44 +1315,65 @@ fn emitStateClipEvents(
 }
 
 fn syncRuntimeBones(
+    allocator: std.mem.Allocator,
     rt: *AnimationService.AnimatorRuntime,
-    targets: []const TargetRestEntry,
+    targets: []const TargetGatherEntry,
 ) !void {
-    if (targets.len == 0) return;
-    if (rt.pose_buffer.bone_count != targets.len) {
-        try rt.ensureBoneCount(targets.len);
-        for (targets, 0..) |entry, idx| {
-            rt.pose_buffer.setTargetId(idx, entry.target_id);
-            rt.pose_buffer.setRestPose(idx, entry.rest_pose);
-            rt.layer_pose.setTargetId(idx, entry.target_id);
-            rt.layer_pose.setRestPose(idx, entry.rest_pose);
-            rt.from_pose.setTargetId(idx, entry.target_id);
-            rt.from_pose.setRestPose(idx, entry.rest_pose);
-            rt.to_pose.setTargetId(idx, entry.target_id);
-            rt.to_pose.setRestPose(idx, entry.rest_pose);
-            rt.blend_pose_a.setTargetId(idx, entry.target_id);
-            rt.blend_pose_a.setRestPose(idx, entry.rest_pose);
-            rt.blend_pose_b.setTargetId(idx, entry.target_id);
-            rt.blend_pose_b.setRestPose(idx, entry.rest_pose);
-        }
-    } else {
-        // Ensure target IDs match if targets were reordered, without clobbering existing rest poses.
-        for (targets, 0..) |entry, idx| {
-            if (rt.pose_buffer.target_ids[idx] != entry.target_id) {
-                rt.pose_buffer.setTargetId(idx, entry.target_id);
-                rt.pose_buffer.setRestPose(idx, entry.rest_pose);
-                rt.layer_pose.setTargetId(idx, entry.target_id);
-                rt.layer_pose.setRestPose(idx, entry.rest_pose);
-                rt.from_pose.setTargetId(idx, entry.target_id);
-                rt.from_pose.setRestPose(idx, entry.rest_pose);
-                rt.to_pose.setTargetId(idx, entry.target_id);
-                rt.to_pose.setRestPose(idx, entry.rest_pose);
-                rt.blend_pose_a.setTargetId(idx, entry.target_id);
-                rt.blend_pose_a.setRestPose(idx, entry.rest_pose);
-                rt.blend_pose_b.setTargetId(idx, entry.target_id);
-                rt.blend_pose_b.setRestPose(idx, entry.rest_pose);
+    var changed = (targets.len != rt.binding.entities.items.len);
+    if (!changed) {
+        for (targets, rt.binding.entities.items, rt.binding.target_ids.items) |entry, ent, tid| {
+            if (!std.meta.eql(entry.entity, ent) or entry.target_id != tid) {
+                changed = true;
+                break;
             }
         }
+    }
+    if (!changed) return;
+
+    // Preserve previously captured rest poses so animated LocalTransform3D values never
+    // overwrite an existing target's rest pose when other targets are added or removed.
+    rt.binding.entities.clearRetainingCapacity();
+    rt.binding.target_ids.clearRetainingCapacity();
+    var new_rests: std.ArrayList(pose_mod.BonePose) = .empty;
+    defer new_rests.deinit(allocator);
+    try new_rests.ensureTotalCapacity(allocator, targets.len);
+    try rt.binding.entities.ensureTotalCapacity(allocator, targets.len);
+    try rt.binding.target_ids.ensureTotalCapacity(allocator, targets.len);
+
+    for (targets) |entry| {
+        const rest = if (rt.binding.target_map.get(entry.target_id)) |old_idx|
+            rt.binding.rest_poses.items[old_idx]
+        else
+            entry.rest_pose;
+        rt.binding.entities.appendAssumeCapacity(entry.entity);
+        rt.binding.target_ids.appendAssumeCapacity(entry.target_id);
+        new_rests.appendAssumeCapacity(rest);
+    }
+
+    rt.binding.rest_poses.clearRetainingCapacity();
+    try rt.binding.rest_poses.appendSlice(allocator, new_rests.items);
+
+    rt.binding.target_map.clearRetainingCapacity();
+    try rt.binding.target_map.ensureTotalCapacity(allocator, @intCast(targets.len));
+    for (targets, 0..) |entry, idx| {
+        rt.binding.target_map.putAssumeCapacity(entry.target_id, idx);
+    }
+
+    try rt.ensureBoneCount(targets.len);
+    for (targets, 0..) |entry, idx| {
+        const rest = rt.binding.rest_poses.items[idx];
+        rt.pose_buffer.setTargetId(idx, entry.target_id);
+        rt.pose_buffer.setRestPose(idx, rest);
+        rt.layer_pose.setTargetId(idx, entry.target_id);
+        rt.layer_pose.setRestPose(idx, rest);
+        rt.from_pose.setTargetId(idx, entry.target_id);
+        rt.from_pose.setRestPose(idx, rest);
+        rt.to_pose.setTargetId(idx, entry.target_id);
+        rt.to_pose.setRestPose(idx, rest);
+        rt.blend_pose_a.setTargetId(idx, entry.target_id);
+        rt.blend_pose_a.setRestPose(idx, rest);
+        rt.blend_pose_b.setTargetId(idx, entry.target_id);
+        rt.blend_pose_b.setRestPose(idx, rest);
     }
 }
 
@@ -971,13 +1389,9 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
         svc.removeAnimatorRuntime(entity);
     }
 
-    // Gather AnimationTarget rest poses grouped by their owning Animator entity.
-    var target_map: std.AutoHashMapUnmanaged(u64, std.ArrayList(TargetRestEntry)) = .empty;
-    defer {
-        var mit = target_map.valueIterator();
-        while (mit.next()) |list| list.deinit(svc.allocator);
-        target_map.deinit(svc.allocator);
-    }
+    // Reuse scratch_gather across frames for zero steady-state allocations.
+    var sit = svc.scratch_gather.valueIterator();
+    while (sit.next()) |list| list.clearRetainingCapacity();
     {
         var tq = try ctx.query(.{
             .read = .{player_mod.AnimationTarget},
@@ -987,7 +1401,7 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
         while (tq.next()) |trow| {
             const target = trow.read(player_mod.AnimationTarget);
             const owner_key: u64 = @bitCast(target.player);
-            const gop = try target_map.getOrPut(svc.allocator, owner_key);
+            const gop = try svc.scratch_gather.getOrPut(svc.allocator, owner_key);
             if (!gop.found_existing) gop.value_ptr.* = .empty;
             const rest: pose_mod.BonePose = if (ctx.world.getConst(trow.entity, LocalTransform3D)) |lxf|
                 .{
@@ -998,6 +1412,7 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
             else
                 pose_mod.BonePose.identity;
             try gop.value_ptr.append(svc.allocator, .{
+                .entity = trow.entity,
                 .target_id = target.id,
                 .rest_pose = rest,
             });
@@ -1018,11 +1433,19 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
         const rt = try svc.getOrCreateAnimatorRuntime(row.entity);
 
         const entity_key: u64 = @bitCast(row.entity);
-        if (target_map.get(entity_key)) |list| {
-            try syncRuntimeBones(rt, list.items);
+        if (svc.scratch_gather.get(entity_key)) |list| {
+            try syncRuntimeBones(svc.allocator, rt, list.items);
         }
 
         if (rt.initialized_controller_id != anim.controller_id) {
+            if (rt.initialized_controller_id != 0) {
+                _ = svc.releaseController(rt.initialized_controller_id);
+                anim.layer_count = 0;
+                anim.params = .{};
+                rt.has_interrupted_pose = @splat(false);
+                rt.root_extractors = @splat(.{});
+            }
+            _ = svc.retainController(anim.controller_id);
             for (controller.parameters) |pdef| {
                 if (anim.params.getValue(pdef.id) == null) {
                     anim.params.register(pdef) catch {};
@@ -1037,6 +1460,7 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
             rt.initialized_controller_id = anim.controller_id;
         }
 
+        const eff_dt = if (anim.paused) 0.0 else dt;
         rt.pose_buffer.resetToRest();
         anim.root_motion = root_motion_mod.RootMotionDelta.zero;
 
@@ -1051,12 +1475,17 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
             const prev_state_time = sm_rt.state_time;
 
             if (was_in_transition) {
+                const ip_ptr: ?*const pose_mod.PoseBuffer = if (rt.has_interrupted_pose[li])
+                    if (rt.interrupted_poses[li]) |*buf| buf else null
+                else
+                    null;
                 try evaluateRuntimePose(
                     svc,
                     controller,
                     sm,
                     sm_rt,
                     &anim.params,
+                    ip_ptr,
                     &rt.blend_pose_a,
                     &rt.from_pose,
                     &rt.to_pose,
@@ -1064,35 +1493,47 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
                 );
             }
 
-            sm_rt.step(sm, &anim.params, dt);
+            if (eff_dt > 0.0 or !anim.paused) {
+                sm_rt.step(sm, &anim.params, eff_dt);
+            }
 
-            if (was_in_transition and sm_rt.active_transition != null and
+            if (sm_rt.active_transition == null) {
+                rt.has_interrupted_pose[li] = false;
+            } else if (was_in_transition and
                 sm_rt.prev_state == prev_state_id and sm_rt.interrupted_blend_alpha > 0.0)
             {
-                try sm_rt.snapshotInterruptedPose(svc.allocator, &rt.blend_pose_a);
+                try rt.snapshotInterruptedPose(svc.allocator, li, &rt.blend_pose_a);
             }
 
             if (sm_rt.current_state != prev_state_id) {
                 rt.root_extractors[li].reset();
             }
 
-            // Emit clip events for the active state (and outgoing state during crossfades).
-            const ev_t0 = if (sm_rt.current_state == prev_state_id) prev_state_time else 0.0;
-            const alpha = sm_rt.transitionAlpha();
-            try emitStateClipEvents(ctx, svc, controller, sm, &anim.params, row.entity, sm_rt.current_state, ev_t0, sm_rt.state_time, alpha);
-            if (sm_rt.active_transition != null) {
-                if (sm_rt.prev_state) |ps| {
-                    const prev_exit_end = sm_rt.exit_pose_time + dt;
-                    try emitStateClipEvents(ctx, svc, controller, sm, &anim.params, row.entity, ps, sm_rt.exit_pose_time, prev_exit_end, 1.0 - alpha);
+            // Emit clip events for the active state (and outgoing state during .crossfade transitions).
+            if (eff_dt > 0.0) {
+                const ev_t0 = if (sm_rt.current_state == prev_state_id) prev_state_time else 0.0;
+                const alpha = sm_rt.transitionAlpha();
+                try emitStateClipEvents(ctx, svc, controller, sm, &anim.params, row.entity, sm_rt.current_state, ev_t0, sm_rt.state_time, alpha);
+                if (sm_rt.active_transition != null and sm_rt.transition_mode == .crossfade and !rt.has_interrupted_pose[li]) {
+                    if (sm_rt.prev_state) |ps| {
+                        if (sm_rt.prev_state_time > sm_rt.prev_state_prev_time) {
+                            try emitStateClipEvents(ctx, svc, controller, sm, &anim.params, row.entity, ps, sm_rt.prev_state_prev_time, sm_rt.prev_state_time, 1.0 - alpha);
+                        }
+                    }
                 }
             }
 
+            const ip_ptr: ?*const pose_mod.PoseBuffer = if (rt.has_interrupted_pose[li])
+                if (rt.interrupted_poses[li]) |*buf| buf else null
+            else
+                null;
             try evaluateRuntimePose(
                 svc,
                 controller,
                 sm,
                 sm_rt,
                 &anim.params,
+                ip_ptr,
                 &rt.layer_pose,
                 &rt.from_pose,
                 &rt.to_pose,
@@ -1164,7 +1605,26 @@ pub fn animatorAdvanceSystem(ctx: *engine.SystemContext) !void {
     }
 }
 
-/// Applies evaluated `Animator` `PoseBuffer`s onto `AnimationTarget` entities' `LocalTransform3D`.
+fn computeAndUpdateGlobal(world: *engine.World, entity: engine.EntityHandle, depth: usize) ?[16]f32 {
+    if (depth >= 64 or !world.isAlive(entity)) return null;
+    const local = world.getConst(entity, LocalTransform3D) orelse {
+        if (world.getConst(entity, GlobalTransform3D)) |g| return g.m;
+        return null;
+    };
+    const lm = scene.incremental.trs4(local.*);
+    if (world.getConst(entity, scene.Parent)) |p| {
+        if (computeAndUpdateGlobal(world, p.entity, depth + 1)) |pm| {
+            const m = scene.incremental.mul4(pm, lm);
+            if (world.get(entity, GlobalTransform3D)) |g| g.m = m;
+            return m;
+        }
+    }
+    if (world.get(entity, GlobalTransform3D)) |g| g.m = lm;
+    return lm;
+}
+
+/// Applies evaluated `Animator` `PoseBuffer`s onto `AnimationTarget` entities' `LocalTransform3D`
+/// and propagates `GlobalTransform3D` so downstream IK and attachment systems observe current-frame transforms.
 pub fn animatorApplySystem(ctx: *engine.SystemContext) !void {
     const svc = ctx.resources.get(AnimationService) orelse return;
 
@@ -1176,12 +1636,16 @@ pub fn animatorApplySystem(ctx: *engine.SystemContext) !void {
 
     while (q.next()) |row| {
         const target = row.read(player_mod.AnimationTarget);
-        const pose_buf = svc.getAnimatorPose(target.player) orelse continue;
-        const bone_idx = pose_buf.findBoneByTargetId(target.id) orelse continue;
-        const bp = pose_buf.getPose(bone_idx);
+        const anim = ctx.world.getConst(target.player, assets_mod.Animator) orelse continue;
+        if (!anim.enabled) continue;
+        if (svc.getController(anim.controller_id) == null) continue;
+        const rt = svc.getAnimatorRuntime(target.player) orelse continue;
+        const bone_idx = rt.binding.findBone(target.id) orelse continue;
+        const bp = rt.pose_buffer.getPose(bone_idx);
         const lxf = row.write(LocalTransform3D);
         lxf.translation = bp.translation;
         lxf.rotation = bp.rotation;
         lxf.scale = bp.scale;
+        _ = computeAndUpdateGlobal(ctx.world, row.entity, 0);
     }
 }

@@ -186,6 +186,119 @@ pub const TwoBoneIKConstraint = struct {
     enabled: bool = true,
 };
 
+fn extractQuatFromMat4(m: [16]f32) [4]f32 {
+    const c0_len = @sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+    const c1_len = @sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6]);
+    const c2_len = @sqrt(m[8] * m[8] + m[9] * m[9] + m[10] * m[10]);
+    if (c0_len <= 1e-6 or c1_len <= 1e-6 or c2_len <= 1e-6) return .{ 0.0, 0.0, 0.0, 1.0 };
+
+    const m00 = m[0] / c0_len;
+    const m10 = m[1] / c0_len;
+    const m20 = m[2] / c0_len;
+    const m01 = m[4] / c1_len;
+    const m11 = m[5] / c1_len;
+    const m21 = m[6] / c1_len;
+    const m02 = m[8] / c2_len;
+    const m12 = m[9] / c2_len;
+    const m22 = m[10] / c2_len;
+
+    const trace = m00 + m11 + m22;
+    if (trace > 0.0) {
+        const s = @sqrt(trace + 1.0) * 2.0;
+        return pose.normalizeQuat(.{
+            (m21 - m12) / s,
+            (m02 - m20) / s,
+            (m10 - m01) / s,
+            0.25 * s,
+        });
+    } else if (m00 > m11 and m00 > m22) {
+        const s = @sqrt(1.0 + m00 - m11 - m22) * 2.0;
+        return pose.normalizeQuat(.{
+            0.25 * s,
+            (m01 + m10) / s,
+            (m02 + m20) / s,
+            (m21 - m12) / s,
+        });
+    } else if (m11 > m22) {
+        const s = @sqrt(1.0 + m11 - m00 - m22) * 2.0;
+        return pose.normalizeQuat(.{
+            (m01 + m10) / s,
+            0.25 * s,
+            (m12 + m21) / s,
+            (m02 - m20) / s,
+        });
+    } else {
+        const s = @sqrt(1.0 + m22 - m00 - m11) * 2.0;
+        return pose.normalizeQuat(.{
+            (m02 + m20) / s,
+            (m12 + m21) / s,
+            0.25 * s,
+            (m10 - m01) / s,
+        });
+    }
+}
+
+fn rotateVecByQuat(q_in: [4]f32, v: [3]f32) [3]f32 {
+    const q = pose.normalizeQuat(q_in);
+    const u = [3]f32{ q[0], q[1], q[2] };
+    const t_raw = vecCross(u, v);
+    const t = [3]f32{ t_raw[0] * 2.0, t_raw[1] * 2.0, t_raw[2] * 2.0 };
+    const c = vecCross(u, t);
+    return .{
+        v[0] + q[3] * t[0] + c[0],
+        v[1] + q[3] * t[1] + c[1],
+        v[2] + q[3] * t[2] + c[2],
+    };
+}
+
+fn entityWorldRot(world: *const engine.World, entity: engine.EntityHandle, depth: usize) [4]f32 {
+    if (depth >= 64 or !world.isAlive(entity)) return .{ 0.0, 0.0, 0.0, 1.0 };
+    if (world.getConst(entity, GlobalTransform3D)) |gxf| {
+        return extractQuatFromMat4(gxf.m);
+    }
+    var local_rot: [4]f32 = .{ 0.0, 0.0, 0.0, 1.0 };
+    if (world.getConst(entity, LocalTransform3D)) |lxf| {
+        local_rot = pose.normalizeQuat(lxf.rotation);
+    }
+    if (world.getConst(entity, scene.Parent)) |p| {
+        const parent_rot = entityWorldRot(world, p.entity, depth + 1);
+        return pose.normalizeQuat(pose.quatMul(parent_rot, local_rot));
+    }
+    return local_rot;
+}
+
+fn computeAndUpdateGlobal(world: *engine.World, entity: engine.EntityHandle, depth: usize) ?[16]f32 {
+    if (depth >= 64 or !world.isAlive(entity)) return null;
+    const local = world.getConst(entity, LocalTransform3D) orelse {
+        if (world.getConst(entity, GlobalTransform3D)) |g| return g.m;
+        return null;
+    };
+    const lm = scene.incremental.trs4(local.*);
+    if (world.getConst(entity, scene.Parent)) |p| {
+        if (computeAndUpdateGlobal(world, p.entity, depth + 1)) |pm| {
+            const m = scene.incremental.mul4(pm, lm);
+            if (world.get(entity, GlobalTransform3D)) |g| g.m = m;
+            return m;
+        }
+    }
+    if (world.get(entity, GlobalTransform3D)) |g| g.m = lm;
+    return lm;
+}
+
+fn propagateDescendants(world: *engine.World, entity: engine.EntityHandle, depth: usize) void {
+    if (depth >= 64 or !world.isAlive(entity)) return;
+    const parent_mat = if (world.getConst(entity, GlobalTransform3D)) |g| g.m else return;
+    var kids = scene.graph.children(world, entity);
+    while (kids.next()) |kid| {
+        const m = if (world.getConst(kid, LocalTransform3D)) |lxf|
+            scene.incremental.mul4(parent_mat, scene.incremental.trs4(lxf.*))
+        else
+            parent_mat;
+        if (world.get(kid, GlobalTransform3D)) |g| g.m = m;
+        propagateDescendants(world, kid, depth + 1);
+    }
+}
+
 fn entityWorldOrLocalPos(world: *const engine.World, entity: engine.EntityHandle) ?[3]f32 {
     if (!world.isAlive(entity)) return null;
     if (world.getConst(entity, GlobalTransform3D)) |gxf| {
@@ -198,11 +311,13 @@ fn entityWorldOrLocalPos(world: *const engine.World, entity: engine.EntityHandle
 }
 
 /// Evaluates `LookAtConstraintComponent` and `TwoBoneIKConstraint` ECS components after pose application.
+/// Converts solved world-space rotations into parent-local space and updates `GlobalTransform3D`
+/// for downstream attachment synchronization with zero 1-frame lag.
 pub fn applyIKSystem(ctx: *engine.SystemContext) !void {
     var look_q = try ctx.query(.{
         .read = .{LookAtConstraintComponent},
         .write = .{LocalTransform3D},
-        .optional = .{ GlobalTransform3D, IKRig },
+        .optional = .{ GlobalTransform3D, IKRig, scene.Parent },
     });
     defer look_q.deinit();
 
@@ -224,12 +339,23 @@ pub fn applyIKSystem(ctx: *engine.SystemContext) !void {
         else
             comp.target_position;
 
-        const delta_q = solveLookAt(origin, comp.forward, target, .{
+        const parent_rot: [4]f32 = if (ctx.world.getConst(row.entity, scene.Parent)) |p|
+            entityWorldRot(ctx.world, p.entity, 0)
+        else
+            .{ 0.0, 0.0, 0.0, 1.0 };
+        const current_world_rot = pose.normalizeQuat(pose.quatMul(parent_rot, lxf.rotation));
+        const world_forward = rotateVecByQuat(current_world_rot, comp.forward);
+
+        const delta_world_q = solveLookAt(origin, world_forward, target, .{
             .max_yaw_rad = comp.constraint.max_yaw_rad,
             .max_pitch_rad = comp.constraint.max_pitch_rad,
             .weight = eff_w,
         });
-        lxf.rotation = pose.normalizeQuat(pose.quatMul(delta_q, lxf.rotation));
+        const desired_world_rot = pose.normalizeQuat(pose.quatMul(delta_world_q, current_world_rot));
+        lxf.rotation = pose.normalizeQuat(pose.quatMul(pose.quatInverse(parent_rot), desired_world_rot));
+
+        _ = computeAndUpdateGlobal(ctx.world, row.entity, 0);
+        propagateDescendants(ctx.world, row.entity, 0);
     }
 
     var two_q = try ctx.query(.{
@@ -261,12 +387,28 @@ pub fn applyIKSystem(ctx: *engine.SystemContext) !void {
         const res = TwoBoneIK.solveTwoBone(root_pos, mid_pos, end_pos, target, comp.pole_position);
 
         if (ctx.world.get(comp.root_entity, LocalTransform3D)) |rlxf| {
+            const root_parent_rot: [4]f32 = if (ctx.world.getConst(comp.root_entity, scene.Parent)) |p|
+                entityWorldRot(ctx.world, p.entity, 0)
+            else
+                .{ 0.0, 0.0, 0.0, 1.0 };
+            const root_world_rot = pose.normalizeQuat(pose.quatMul(root_parent_rot, rlxf.rotation));
             const blended_root = pose.slerpShortestPath(.{ 0.0, 0.0, 0.0, 1.0 }, res.root_rotation, eff_w);
-            rlxf.rotation = pose.normalizeQuat(pose.quatMul(blended_root, rlxf.rotation));
+            const desired_root_world = pose.normalizeQuat(pose.quatMul(blended_root, root_world_rot));
+            rlxf.rotation = pose.normalizeQuat(pose.quatMul(pose.quatInverse(root_parent_rot), desired_root_world));
+            _ = computeAndUpdateGlobal(ctx.world, comp.root_entity, 0);
         }
         if (ctx.world.get(comp.mid_entity, LocalTransform3D)) |mlxf| {
+            const mid_parent_rot: [4]f32 = if (ctx.world.getConst(comp.mid_entity, scene.Parent)) |p|
+                entityWorldRot(ctx.world, p.entity, 0)
+            else
+                .{ 0.0, 0.0, 0.0, 1.0 };
+            const mid_world_rot = pose.normalizeQuat(pose.quatMul(mid_parent_rot, mlxf.rotation));
             const blended_mid = pose.slerpShortestPath(.{ 0.0, 0.0, 0.0, 1.0 }, res.mid_rotation, eff_w);
-            mlxf.rotation = pose.normalizeQuat(pose.quatMul(blended_mid, mlxf.rotation));
+            const desired_mid_world = pose.normalizeQuat(pose.quatMul(blended_mid, mid_world_rot));
+            mlxf.rotation = pose.normalizeQuat(pose.quatMul(pose.quatInverse(mid_parent_rot), desired_mid_world));
+            _ = computeAndUpdateGlobal(ctx.world, comp.mid_entity, 0);
         }
+        _ = computeAndUpdateGlobal(ctx.world, comp.end_entity, 0);
+        propagateDescendants(ctx.world, comp.root_entity, 0);
     }
 }

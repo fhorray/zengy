@@ -112,14 +112,23 @@ pub const MovementIntent = struct {
     jump_requested: bool = false,
     /// Level-triggered crouch request; true while the character wants to crouch.
     crouch_requested: bool = false,
-    /// Optional per-tick root-motion world displacement delta; cleared after consumption.
+    /// Optional per-tick local-space root-motion displacement delta; accumulated and cleared once per fixed tick.
     root_motion_delta: [3]f32 = .{ 0, 0, 0 },
     /// Desired horizontal facing target direction when `facing_mode == .target_direction`.
     facing_target: [3]f32 = .{ 0, 0, -1 },
-    /// Optional per-tick root-motion yaw delta in radians; cleared after consumption.
+    /// Optional per-tick root-motion yaw delta in radians; accumulated and cleared once per fixed tick.
     root_motion_yaw: f32 = 0.0,
     /// Authority/priority channel (e.g. 0 = player, 1 = AI, 2 = cutscene).
     authority: u8 = 0,
+
+    /// Accumulates per-frame local-space root-motion displacement and yaw delta for consumption
+    /// on the next fixed-timestep simulation tick. Non-finite values are ignored.
+    pub fn accumulateRootMotion(self: *MovementIntent, delta: [3]f32, yaw: f32) void {
+        if (std.math.isFinite(delta[0])) self.root_motion_delta[0] += delta[0];
+        if (std.math.isFinite(delta[1])) self.root_motion_delta[1] += delta[1];
+        if (std.math.isFinite(delta[2])) self.root_motion_delta[2] += delta[2];
+        if (std.math.isFinite(yaw)) self.root_motion_yaw += yaw;
+    }
 };
 
 /// Arbitrates between `current` and `candidate` movement intents so higher `authority` wins.

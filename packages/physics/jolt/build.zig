@@ -17,6 +17,7 @@ pub fn build(b: *std.Build) void {
     const engine_mod = zengy.module("engine");
     const zengy_mod = zengy.module("zengy");
     const physics_mod = zengy.module("physics");
+    const animation_mod = zengy.module("animation");
     const character_mod = zengy.module("character");
 
     const jolt_dep = b.dependency("jolt", .{});
@@ -226,8 +227,11 @@ pub fn build(b: *std.Build) void {
             .link_libcpp = true,
             .imports = &.{
                 .{ .name = "engine", .module = engine_mod },
+                .{ .name = "zengy", .module = zengy_mod },
                 .{ .name = "physics", .module = physics_mod },
                 .{ .name = "physics_jolt", .module = physics_jolt_mod },
+                .{ .name = "character", .module = character_mod },
+                .{ .name = "animation", .module = animation_mod },
                 .{ .name = "build_options", .module = test_options.createModule() },
             },
         }),

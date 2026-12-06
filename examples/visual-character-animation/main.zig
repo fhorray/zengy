@@ -36,6 +36,7 @@ const camera = @import("camera");
 const render_3d = @import("render_3d");
 const shapes = zengy.renderer.geometry;
 const scene = @import("scene");
+const physics = zengy.physics;
 const animation = @import("animation");
 const character = @import("character");
 
@@ -645,12 +646,30 @@ pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const glb_path: []const u8 = DEFAULT_GLB;
 
+    var jolt_plugin_path: ?[]u8 = null;
+    defer if (jolt_plugin_path) |p| allocator.free(p);
+    {
+        var args_it = try init.minimal.args.iterateAllocator(allocator);
+        defer args_it.deinit();
+        _ = args_it.next(); // skip executable name
+        while (args_it.next()) |arg| {
+            if (std.mem.eql(u8, arg, "--jolt-plugin")) {
+                const next_arg = args_it.next() orelse return error.MissingJoltPluginPath;
+                if (jolt_plugin_path) |old| allocator.free(old);
+                jolt_plugin_path = try allocator.dupe(u8, next_arg);
+            }
+        }
+    }
+
     var app = engine.App.init(allocator, .{ .fixed_dt = 1.0 / 60.0 });
     var char_backend = SceneCharacterBackend.init(allocator);
     defer char_backend.deinit();
     defer app.deinit();
 
     try zengy.bootstrap.registerModules(&app, .{ .profile = .desktop });
+    if (app.modules.getState("official.physics") == null) {
+        try app.modules.register(physics.module());
+    }
     try app.modules.register(animation.module());
     try app.modules.register(character.module());
 
@@ -693,6 +712,20 @@ pub fn main(init: std.process.Init) !void {
     });
 
     try app.initialize();
+
+    var jolt_plugin_handle: ?engine.abi.PluginHandle = null;
+    if (jolt_plugin_path) |plugin_path| {
+        const host = try app.ensurePluginHost();
+        const handle = try host.loadSharedLibrary(plugin_path);
+        errdefer _ = host.unloadPlugin(handle);
+        if (host.startPlugin(handle) != .ok) return error.JoltPluginStartFailed;
+        jolt_plugin_handle = handle;
+    }
+    defer if (jolt_plugin_handle) |handle| {
+        if (app.plugin_host) |host| {
+            _ = host.unloadPlugin(handle);
+        }
+    };
 
     const char_svc = app.resources.get(character.CharacterService).?;
     char_svc.setBackend(&char_backend, SceneCharacterBackend.vtable());
@@ -737,6 +770,11 @@ pub fn main(init: std.process.Init) !void {
     try app.world.set(ground_ent, scene.incremental.LocalTransform3D, .{});
     try app.world.set(ground_ent, scene.incremental.GlobalTransform3D, .{});
     try app.world.set(ground_ent, render_3d.MeshRef, .{ .mesh_asset = @bitCast(plane_mesh), .material_handle = ground_mat });
+    try app.world.set(ground_ent, physics.RigidBody, .{ .body_type = .static });
+    try app.world.set(ground_ent, physics.Collider, .{
+        .shape = .{ .box = .{ .half_x = 14.0, .half_y = 0.05, .half_z = 14.0 } },
+        .local_translation = .{ 0.0, -0.05, 0.0 },
+    });
 
     // Training dummy placed directly ahead of the player start.
     const dummy_ent = try app.world.spawn();
@@ -754,6 +792,10 @@ pub fn main(init: std.process.Init) !void {
     });
     try app.world.set(ramp_ent, scene.incremental.GlobalTransform3D, .{});
     try app.world.set(ramp_ent, render_3d.MeshRef, .{ .mesh_asset = @bitCast(box_mesh), .material_handle = ramp_mat });
+    try app.world.set(ramp_ent, physics.RigidBody, .{ .body_type = .static });
+    try app.world.set(ramp_ent, physics.Collider, .{
+        .shape = .{ .box = .{ .half_x = 2.1, .half_y = 0.06, .half_z = 2.0 } },
+    });
 
     // Stairs (4 steps)
     for (0..4) |si| {
@@ -765,6 +807,10 @@ pub fn main(init: std.process.Init) !void {
         });
         try app.world.set(step_ent, scene.incremental.GlobalTransform3D, .{});
         try app.world.set(step_ent, render_3d.MeshRef, .{ .mesh_asset = @bitCast(box_mesh), .material_handle = ramp_mat });
+        try app.world.set(step_ent, physics.RigidBody, .{ .body_type = .static });
+        try app.world.set(step_ent, physics.Collider, .{
+            .shape = .{ .box = .{ .half_x = 0.5, .half_y = (fs + 1.0) * 0.11, .half_z = 2.0 } },
+        });
     }
 
     // Low ceiling tunnel (bottom at y = 1.45m)
@@ -775,6 +821,10 @@ pub fn main(init: std.process.Init) !void {
     });
     try app.world.set(ceil_ent, scene.incremental.GlobalTransform3D, .{});
     try app.world.set(ceil_ent, render_3d.MeshRef, .{ .mesh_asset = @bitCast(box_mesh), .material_handle = ramp_mat });
+    try app.world.set(ceil_ent, physics.RigidBody, .{ .body_type = .static });
+    try app.world.set(ceil_ent, physics.Collider, .{
+        .shape = .{ .box = .{ .half_x = 2.0, .half_y = 0.20, .half_z = 1.5 } },
+    });
 
     // Moving platform
     const plat_ent = try app.world.spawn();
@@ -784,6 +834,10 @@ pub fn main(init: std.process.Init) !void {
     });
     try app.world.set(plat_ent, scene.incremental.GlobalTransform3D, .{});
     try app.world.set(plat_ent, render_3d.MeshRef, .{ .mesh_asset = @bitCast(box_mesh), .material_handle = plat_mat });
+    try app.world.set(plat_ent, physics.RigidBody, .{ .body_type = .kinematic });
+    try app.world.set(plat_ent, physics.Collider, .{
+        .shape = .{ .box = .{ .half_x = 1.5, .half_y = 0.2, .half_z = 1.5 } },
+    });
 
     // Sun & camera
     const sun = try app.world.spawn();

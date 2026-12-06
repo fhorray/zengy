@@ -7,6 +7,7 @@ const movement = @import("movement.zig");
 
 const CharacterEvent = components.CharacterEvent;
 const CharacterProfile = components.CharacterProfile;
+const CharacterStance = components.CharacterStance;
 const GroundState = components.GroundState;
 
 /// Creation descriptor passed to `CharacterBackendVTable.create`.
@@ -110,6 +111,8 @@ pub const MockCharacterBackend = struct {
     ground_velocity: [3]f32 = .{ 0, 0, 0 },
     /// Optional vertical wall plane at `x = wall_x` blocking +X movement.
     wall_x: ?f32 = null,
+    /// When true, `create()` returns `error.BackendFailed` to test creation/rebuild rollback.
+    fail_creates: bool = false,
     /// When true, `update()` returns `error.BackendFailed` to test error propagation.
     fail_updates: bool = false,
 
@@ -153,6 +156,7 @@ pub const MockCharacterBackend = struct {
 
     fn createImpl(ctx: *anyopaque, desc: CharacterCreateDesc) anyerror!u64 {
         const self = fromCtx(ctx);
+        if (self.fail_creates) return error.BackendFailed;
         const handle = self.next_handle;
         self.next_handle += 1;
 
@@ -374,6 +378,52 @@ pub const CharacterService = struct {
         errdefer _ = self.entity_to_handle.remove(key);
         try self.profile_snapshots.put(self.allocator, key, ProfileSnapshot.fromProfile(desc.profile));
         return handle;
+    }
+
+    /// Transactionally rebuilds the backend controller for `entity` with `profile` and `stance`.
+    /// Creates the new backend handle before destroying the old one, preserving pose, velocity,
+    /// stance, and `PoseHistory`. If creation or stance restoration fails, the previous controller
+    /// remains intact and registered.
+    pub fn rebuildController(
+        self: *CharacterService,
+        entity: engine.EntityHandle,
+        profile: CharacterProfile,
+        stance: CharacterStance,
+    ) !u64 {
+        const ctx = self.backend_ctx orelse return error.MissingCharacterBackend;
+        const vt = self.backend_vtable orelse return error.MissingCharacterBackend;
+
+        const key: u64 = @bitCast(entity);
+        const handle_ptr = self.entity_to_handle.getPtr(key) orelse return error.ControllerNotFound;
+        const snap_ptr = self.profile_snapshots.getPtr(key) orelse return error.ControllerNotFound;
+        const old_handle = handle_ptr.*;
+
+        const cur_pos = vt.getPosition(ctx, old_handle);
+        const cur_vel = vt.getVelocity(ctx, old_handle);
+
+        const new_handle = try vt.create(ctx, .{
+            .entity = entity,
+            .profile = profile,
+            .position = cur_pos,
+        });
+        errdefer vt.destroy(ctx, new_handle);
+
+        if (stance == .crouching) {
+            const accepted = vt.setShape(ctx, new_handle, .{
+                .radius = profile.capsule_radius,
+                .half_height = profile.crouch_half_height,
+                .prev_half_height = profile.capsule_half_height,
+            });
+            if (!accepted) return error.StanceRestoreFailed;
+            vt.setPosition(ctx, new_handle, cur_pos);
+        }
+
+        vt.setVelocity(ctx, new_handle, cur_vel);
+
+        handle_ptr.* = new_handle;
+        snap_ptr.* = ProfileSnapshot.fromProfile(profile);
+        vt.destroy(ctx, old_handle);
+        return new_handle;
     }
 
     /// Destroys the runtime controller associated with `entity`, if any.

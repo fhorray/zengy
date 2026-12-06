@@ -6,6 +6,7 @@ const scene = @import("scene");
 const character = @import("character");
 
 const LocalTransform3D = scene.incremental.LocalTransform3D;
+const PresentationTransform3D = scene.incremental.PresentationTransform3D;
 
 fn setupApp(allocator: std.mem.Allocator, mock: *character.MockCharacterBackend) !engine.App {
     var app = engine.App.init(allocator, .{ .fixed_dt = 1.0 / 60.0 });
@@ -290,9 +291,16 @@ test "visual interpolation across mismatched render and physics steps" {
 
     // Step 3: half-step render tick (1/60s) does NOT run fixed_update, only update with alpha ~ 0.5.
     try app.tick(1.0 / 60.0);
-    const interp_x = app.world.getConst(e, LocalTransform3D).?.translation[0];
+    // Authoritative physics pose in LocalTransform3D must remain at hist2.curr_pos[0].
+    const auth_x = app.world.getConst(e, LocalTransform3D).?.translation[0];
+    try std.testing.expectApproxEqAbs(hist2.curr_pos[0], auth_x, 1e-4);
+
+    // PresentationTransform3D must hold the visually interpolated pose.
+    const pt = app.world.getConst(e, PresentationTransform3D).?;
+    try std.testing.expect(pt.active);
+    try std.testing.expectEqual(character.plugin.MODULE_OWNER_ID, pt.owner_id);
     const expected_mid = (hist2.prev_pos[0] + hist2.curr_pos[0]) * 0.5;
-    try std.testing.expectApproxEqAbs(expected_mid, interp_x, 0.02);
+    try std.testing.expectApproxEqAbs(expected_mid, pt.m[12], 0.02);
 }
 
 test "setBackend replacement destroys old handles and recreates on new backend" {
@@ -414,4 +422,134 @@ test "backend update error propagation" {
     _ = try spawnCharacter(&app, .{ 0, 0.9, 0 }, .{});
     mock.fail_updates = true;
     try std.testing.expectError(error.BackendFailed, app.tick(1.0 / 60.0));
+}
+
+test "root motion fixed timestep consumption across mismatched frame rates with rotated facing" {
+    const allocator = std.testing.allocator;
+    var mock = character.MockCharacterBackend.init(allocator);
+    defer mock.deinit();
+
+    // Physics runs at 60 Hz, render/frame ticks run at 120 Hz.
+    var app = engine.App.init(allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    try app.registerModule(character.module());
+    try app.initialize();
+
+    const svc = app.resources.get(character.CharacterService).?;
+    svc.setBackend(&mock, character.MockCharacterBackend.vtable());
+
+    const profile = character.CharacterProfile{
+        .facing_mode = .manual,
+        .root_motion_mode = .override_horizontal,
+    };
+    const e = try spawnCharacter(&app, .{ 0, 0.9, 0 }, profile);
+    // Face +X (90 degrees rotated from default -Z).
+    app.world.get(e, character.CharacterMovementState).?.facing = .{ 1, 0, 0 };
+
+    // Frame 1 at 120 Hz (1/120s): fixed_update does NOT run yet; delta must remain accumulated.
+    app.world.get(e, character.MovementIntent).?.accumulateRootMotion(.{ 0, 0, -0.1 }, 0.0);
+    try app.tick(1.0 / 120.0);
+    try std.testing.expectApproxEqAbs(@as(f32, -0.1), app.world.getConst(e, character.MovementIntent).?.root_motion_delta[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), app.world.getConst(e, LocalTransform3D).?.translation[0], 1e-5);
+
+    // Frame 2 at 120 Hz (1/120s): accumulates another 0.1m, then 1 fixed_update tick consumes 0.2m total!
+    app.world.get(e, character.MovementIntent).?.accumulateRootMotion(.{ 0, 0, -0.1 }, 0.0);
+    try app.tick(1.0 / 120.0);
+
+    // Consumed exactly once: delta and yaw must be cleared.
+    const post_intent = app.world.getConst(e, character.MovementIntent).?.*;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), post_intent.root_motion_delta[2], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), post_intent.root_motion_yaw, 1e-6);
+
+    // Local forward (-Z) rotated by facing (+X) -> displaced +0.2m along world +X, ~0 along Z.
+    const t1 = app.world.getConst(e, LocalTransform3D).?.*;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.2), t1.translation[0], 0.02);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), t1.translation[2], 0.02);
+
+    // Next fixed tick with no new root motion must not re-apply previous delta.
+    try app.tick(1.0 / 60.0);
+    const t2 = app.world.getConst(e, LocalTransform3D).?.*;
+    try std.testing.expectApproxEqAbs(t1.translation[0], t2.translation[0], 1e-4);
+}
+
+test "profile rebuild rollback preserves old controller, stance, and PoseHistory on failure" {
+    const allocator = std.testing.allocator;
+    var mock = character.MockCharacterBackend.init(allocator);
+    defer mock.deinit();
+
+    var app = try setupApp(allocator, &mock);
+    defer app.deinit();
+
+    const profile = character.CharacterProfile{
+        .capsule_radius = 0.35,
+        .capsule_half_height = 0.55,
+        .crouch_half_height = 0.25,
+    };
+    const e = try spawnCharacter(&app, .{ 1.5, 0.9, -2.0 }, profile);
+    try app.tick(1.0 / 60.0);
+
+    // Crouch and verify stance.
+    app.world.get(e, character.MovementIntent).?.crouch_requested = true;
+    try app.tick(1.0 / 60.0);
+    try std.testing.expectEqual(character.CharacterStance.crouching, app.world.getConst(e, character.CharacterMovementState).?.stance);
+
+    const svc = app.resources.get(character.CharacterService).?;
+    const old_handle = svc.getHandle(e).?;
+    const old_hist = svc.getPoseHistory(e).?;
+    try std.testing.expectEqual(@as(f32, 0.25), mock.bodies.get(old_handle).?.half_height);
+
+    // Trigger profile rebuild while backend creation fails.
+    mock.fail_creates = true;
+    app.world.get(e, character.CharacterController).?.profile.capsule_radius = 0.45;
+    try app.tick(1.0 / 60.0);
+
+    // Old controller, handle, crouch stance, and PoseHistory must all be preserved.
+    try std.testing.expectEqual(old_handle, svc.getHandle(e).?);
+    try std.testing.expectEqual(old_handle, app.world.getConst(e, character.CharacterController).?.runtime_handle.?);
+    try std.testing.expectEqual(@as(usize, 1), mock.activeCount());
+    try std.testing.expectEqual(@as(f32, 0.25), mock.bodies.get(old_handle).?.half_height);
+    try std.testing.expectEqual(character.CharacterStance.crouching, app.world.getConst(e, character.CharacterMovementState).?.stance);
+    const preserved_hist = svc.getPoseHistory(e).?;
+    try std.testing.expect(preserved_hist.initialized);
+    try std.testing.expectApproxEqAbs(old_hist.curr_pos[0], preserved_hist.curr_pos[0], 1e-4);
+
+    // Now allow creation to succeed -> rebuilds to new handle and preserves crouch stance!
+    mock.fail_creates = false;
+    try app.tick(1.0 / 60.0);
+    const new_handle = svc.getHandle(e).?;
+    try std.testing.expect(new_handle != old_handle);
+    try std.testing.expectEqual(@as(usize, 1), mock.activeCount());
+    try std.testing.expectEqual(@as(f32, 0.45), mock.bodies.get(new_handle).?.radius);
+    try std.testing.expectEqual(@as(f32, 0.25), mock.bodies.get(new_handle).?.half_height);
+    try std.testing.expectEqual(character.CharacterStance.crouching, app.world.getConst(e, character.CharacterMovementState).?.stance);
+}
+
+test "external CharacterService is preserved when owns_service is false" {
+    const allocator = std.testing.allocator;
+    var mock = character.MockCharacterBackend.init(allocator);
+    defer mock.deinit();
+
+    var app = engine.App.init(allocator, .{ .fixed_dt = 1.0 / 60.0 });
+    defer app.deinit();
+
+    var ext_svc = character.CharacterService.init(allocator);
+    ext_svc.setBackend(&mock, character.MockCharacterBackend.vtable());
+    try app.resources.insert(character.CharacterService, ext_svc);
+
+    try app.registerModule(scene.module());
+    try app.registerModule(character.module());
+    try app.initialize();
+
+    _ = try spawnCharacter(&app, .{ 0, 0.9, 0 }, .{});
+    try app.tick(1.0 / 60.0);
+    try std.testing.expectEqual(@as(usize, 1), mock.activeCount());
+
+    // Shutdown stops modules (stopModule), which must NOT clear or remove the external CharacterService.
+    app.shutdown();
+    const preserved = app.resources.get(character.CharacterService);
+    try std.testing.expect(preserved != null);
+    try std.testing.expect(preserved.?.hasBackend());
+    try std.testing.expectEqual(@as(usize, 1), mock.activeCount());
+    try std.testing.expect((app.services.getService("engine.character.controller", 1) catch null) == null);
 }

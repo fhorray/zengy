@@ -187,20 +187,5 @@ pub const Animator = struct {
     /// Optional `TargetId` of the root bone for root-motion extraction and visual root zeroing.
     root_bone_target: clip.TargetId = 0,
     enabled: bool = true,
-
-    /// Releases any heap-allocated per-layer runtime buffers (such as `interrupted_pose`).
-    pub fn deinit(self: *Animator) void {
-        for (&self.layers) |*layer| {
-            layer.state_machine.deinit();
-        }
-    }
-
-    /// ECS component removal hook freeing any owned `interrupted_pose` buffers.
-    pub fn onRemove(ctx: *engine.world.ComponentHookContext) void {
-        if (ctx.value.len == @sizeOf(Animator)) {
-            var copy: Animator = undefined;
-            @memcpy(std.mem.asBytes(&copy), ctx.value);
-            copy.deinit();
-        }
-    }
+    paused: bool = false,
 };

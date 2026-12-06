@@ -179,6 +179,21 @@ pub fn applyRootMotion(velocity: [3]f32, root_motion_delta: [3]f32, dt: f32) [3]
     return applyRootMotionWithMode(velocity, root_motion_delta, dt, .additive);
 }
 
+/// Rotates a local-space root-motion displacement `delta` by the character's horizontal `facing`
+/// vector (where `-Z` is local forward at yaw = 0) into world-space displacement.
+pub fn localToWorldRootMotion(delta: [3]f32, facing: [3]f32) [3]f32 {
+    const d = sanitizeVec3(delta);
+    const f = updateFacing(.{ 0, 0, -1 }, facing, 0.0, 0.0);
+    // Facing is (-sin(yaw), 0, -cos(yaw)), so cos(yaw) = -f[2] and sin(yaw) = -f[0].
+    const cos_y = -f[2];
+    const sin_y = -f[0];
+    return .{
+        d[0] * cos_y + d[2] * sin_y,
+        d[1],
+        -d[0] * sin_y + d[2] * cos_y,
+    };
+}
+
 /// Updates the normalized horizontal facing vector toward `target` with angular rate limiting.
 /// When `turn_speed_rad_s <= 0`, snaps immediately to `target`.
 /// Returns `current` unchanged if `target` is degenerate.

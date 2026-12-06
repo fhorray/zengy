@@ -1,7 +1,10 @@
 const std = @import("std");
 const engine = @import("engine");
+const zengy = @import("zengy");
 const physics = @import("physics");
 const physics_jolt = @import("physics_jolt");
+const character = @import("character");
+const animation = @import("animation");
 const build_options = @import("build_options");
 
 test "JoltBackend simulates gravity and floor collision" {
@@ -1544,6 +1547,189 @@ test "P1-01/P0-04: Repeated dynamic zengy_physics_jolt load/unload cycles with a
         try std.testing.expect(!svc.hasBackend());
     }
 }
+
+test "end-to-end Jolt + Character + Animation pipeline with BoneAttachment and PresentationTransform3D" {
+    const allocator = std.testing.allocator;
+    const scene = zengy.scene.graph;
+    const LocalTransform3D = scene.incremental.LocalTransform3D;
+    const GlobalTransform3D = scene.incremental.GlobalTransform3D;
+    const PresentationTransform3D = scene.incremental.PresentationTransform3D;
+    const Adapter = character.JoltCharacterAdapter(physics_jolt);
+
+    var jolt = try physics_jolt.JoltBackend.init();
+    defer jolt.deinit();
+
+    var app = engine.App.init(allocator, .{ .fixed_dt = 1.0 / 60.0 });
+
+    try app.registerModule(scene.module());
+    try app.registerModule(physics.module());
+    try app.registerModule(animation.module());
+    try app.registerModule(character.module());
+    try app.initialize();
+
+    const phys_svc = app.resources.get(physics.PhysicsService).?;
+    try jolt.attachTo(phys_svc);
+
+    const ext = phys_svc.getExtension(
+        physics_jolt.CharacterExtension,
+        physics_jolt.CHARACTER_EXTENSION_NAME,
+        physics_jolt.CHARACTER_EXTENSION_VERSION,
+    ) orelse return error.MissingPhysicsBackend;
+
+    var adapter = try Adapter.init(allocator, ext);
+    defer adapter.deinit();
+
+    const char_svc = app.resources.get(character.CharacterService).?;
+    char_svc.setBackend(&adapter, Adapter.vtable());
+    defer {
+        if (app.resources.get(character.CharacterService)) |svc| {
+            svc.clearBackend();
+        }
+        app.deinit();
+    }
+
+    // Register a simple looping animation clip and controller for the character.
+    const anim_svc = app.resources.get(animation.AnimationService).?;
+    const hand_tid = animation.targetIdFromName("RightHand");
+    var clip = try animation.AnimationClip.init(allocator, 1.0, "e2e_hand_wave");
+    errdefer clip.deinit();
+    try clip.addVec3Track(hand_tid, .translation, &.{ 0.0, 1.0 }, &.{ .{ 0.0, 1.0, 0.0 }, .{ 0.0, 2.0, 0.0 } }, .linear);
+    const clip_id = try anim_svc.registerClip(clip);
+
+    const states = [_]animation.AnimationState{
+        .{ .id = 1, .name = "idle_wave", .kind = .{ .clip = clip_id }, .looping = true },
+    };
+    const sms = [_]animation.AnimationStateMachine{
+        .{ .states = &states, .initial_state_id = 1 },
+    };
+    const ctrl_id = try anim_svc.registerController(.{
+        .name = "e2e_ctrl",
+        .state_machines = &sms,
+    });
+
+    // 1. Static Jolt floor (top surface at y = 0.0).
+    const floor_ent = try app.world.spawn();
+    try app.world.set(floor_ent, LocalTransform3D, .{ .translation = .{ 0.0, -0.5, 0.0 } });
+    try app.world.set(floor_ent, physics.RigidBody, .{ .body_type = .static });
+    try app.world.set(floor_ent, physics.Collider, .{
+        .shape = .{ .box = .{ .half_x = 30.0, .half_y = 0.5, .half_z = 30.0 } },
+    });
+
+    // 2. Moving kinematic platform.
+    const plat_ent = try app.world.spawn();
+    try app.world.set(plat_ent, LocalTransform3D, .{ .translation = .{ 0.0, -0.20, 4.0 } });
+    try app.world.set(plat_ent, physics.RigidBody, .{ .body_type = .kinematic });
+    try app.world.set(plat_ent, physics.Collider, .{
+        .shape = .{ .box = .{ .half_x = 2.0, .half_y = 0.25, .half_z = 2.0 } },
+    });
+
+    // 3. Character entity with CharacterController, MovementIntent, and Animator.
+    const char_ent = try app.world.spawn();
+    try app.world.set(char_ent, LocalTransform3D, .{ .translation = .{ 0.0, 1.5, 0.0 } });
+    try app.world.set(char_ent, GlobalTransform3D, .{});
+    try app.world.set(char_ent, character.CharacterController, .{
+        .profile = .{
+            .max_walk_speed = 4.0,
+            .acceleration = 50.0,
+        },
+    });
+    try app.world.set(char_ent, character.MovementIntent, .{});
+    try app.world.set(char_ent, character.CharacterMovementState, .{});
+    try app.world.set(char_ent, animation.Animator, .{ .controller_id = ctrl_id });
+
+    // 4. Animated hand bone + BoneAttachment child entity.
+    const hand_bone = try app.world.spawn();
+    try app.world.set(hand_bone, scene.Parent, .{ .entity = char_ent });
+    try app.world.set(hand_bone, LocalTransform3D, .{});
+    try app.world.set(hand_bone, GlobalTransform3D, .{});
+    try app.world.set(hand_bone, animation.AnimationTarget, .{ .id = hand_tid, .player = char_ent });
+
+    const weapon_ent = try app.world.spawn();
+    try app.world.set(weapon_ent, scene.Parent, .{ .entity = char_ent });
+    try app.world.set(weapon_ent, LocalTransform3D, .{});
+    try app.world.set(weapon_ent, GlobalTransform3D, .{});
+    try app.world.set(weapon_ent, animation.BoneAttachment, .{
+        .skeleton_entity = char_ent,
+        .bone_entity = hand_bone,
+        .offset_pos = .{ 0.0, 0.5, 0.0 },
+    });
+    try scene.graph.rebuildLinks(&app.world);
+
+    const fixed_dt: f64 = 1.0 / 60.0;
+
+    // Step until grounded on the static Jolt floor.
+    var landed = false;
+    for (0..90) |_| {
+        app.world.get(plat_ent, LocalTransform3D).?.translation[0] += 0.02;
+        try app.tick(fixed_dt);
+        const st = app.world.getConst(char_ent, character.CharacterMovementState).?.*;
+        if (st.ground_state == .on_ground and st.grounded) {
+            landed = true;
+            break;
+        }
+    }
+    try std.testing.expect(landed);
+
+    // Move with directional intent + root motion for 20 fixed ticks.
+    for (0..20) |_| {
+        app.world.get(plat_ent, LocalTransform3D).?.translation[0] += 0.02;
+        const intent = app.world.get(char_ent, character.MovementIntent).?;
+        intent.direction = .{ 1.0, 0.0, 0.0 };
+        intent.accumulateRootMotion(.{ 0.0, 0.0, -0.02 }, 0.0);
+        try app.tick(fixed_dt);
+    }
+
+    const post_move_x = app.world.getConst(char_ent, LocalTransform3D).?.translation[0];
+    try std.testing.expect(post_move_x > 0.5);
+    const post_move_state = app.world.getConst(char_ent, character.CharacterMovementState).?.*;
+    try std.testing.expectEqual(character.GroundState.on_ground, post_move_state.ground_state);
+
+    // Verify Animator advanced and BoneAttachment child tracked the animated bone + offset.
+    const anim_comp = app.world.getConst(char_ent, animation.Animator).?;
+    try std.testing.expect(anim_comp.layer_count > 0);
+    try std.testing.expect(anim_comp.layers[0].state_machine.state_time > 0.2);
+    const weapon_gxf = app.world.getConst(weapon_ent, GlobalTransform3D).?;
+    try std.testing.expect(weapon_gxf.m[13] > 1.5);
+
+    // Half-step render tick (accumulator alpha ~ 0.5) must populate PresentationTransform3D interpolation.
+    const hist = char_svc.getPoseHistory(char_ent).?;
+    try std.testing.expect(hist.curr_pos[0] > hist.prev_pos[0]);
+    try app.tick(fixed_dt * 0.5);
+    const pt = app.world.getConst(char_ent, PresentationTransform3D).?;
+    try std.testing.expect(pt.active);
+    try std.testing.expectEqual(character.systems.CHARACTER_PRESENTATION_OWNER_ID, pt.owner_id);
+    try std.testing.expect(pt.m[12] >= hist.prev_pos[0] - 1e-4 and pt.m[12] <= hist.curr_pos[0] + 1e-4);
+
+    // Jump: verify airborne state then landing back on ground.
+    app.world.get(char_ent, character.MovementIntent).?.direction = .{ 0.0, 0.0, 0.0 };
+    app.world.get(char_ent, character.MovementIntent).?.jump_requested = true;
+    try app.tick(fixed_dt);
+    const jump_state = app.world.getConst(char_ent, character.CharacterMovementState).?.*;
+    try std.testing.expectEqual(character.GroundState.in_air, jump_state.ground_state);
+    try std.testing.expect(jump_state.velocity[1] > 0.0);
+
+    var relanded = false;
+    for (0..90) |_| {
+        try app.tick(fixed_dt);
+        if (app.world.getConst(char_ent, character.CharacterMovementState).?.ground_state == .on_ground) {
+            relanded = true;
+            break;
+        }
+    }
+    try std.testing.expect(relanded);
+
+    // Crouch and stand back up.
+    app.world.get(char_ent, character.MovementIntent).?.crouch_requested = true;
+    try app.tick(fixed_dt);
+    try app.tick(fixed_dt);
+    try std.testing.expectEqual(character.CharacterStance.crouching, app.world.getConst(char_ent, character.CharacterMovementState).?.stance);
+
+    app.world.get(char_ent, character.MovementIntent).?.crouch_requested = false;
+    try app.tick(fixed_dt);
+    try app.tick(fixed_dt);
+    try std.testing.expectEqual(character.CharacterStance.standing, app.world.getConst(char_ent, character.CharacterMovementState).?.stance);
+}
+
 
 
 

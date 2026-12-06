@@ -17,6 +17,10 @@ const MovementIntent = components.MovementIntent;
 const CharacterService = service_mod.CharacterService;
 const GlobalTransform3D = scene.incremental.GlobalTransform3D;
 const LocalTransform3D = scene.incremental.LocalTransform3D;
+const PresentationTransform3D = scene.incremental.PresentationTransform3D;
+
+/// Owner ID stamped onto `PresentationTransform3D` when driven by `official.character`.
+pub const CHARACTER_PRESENTATION_OWNER_ID: u64 = 2014;
 
 /// System ordering anchor for intent ingestion (input/AI/cutscene writers run before simulation).
 pub const SetIntent: []const u8 = "character.set_intent";
@@ -168,8 +172,6 @@ fn worldToLocalPose(
 pub fn reconcileControllersSystem(ctx: *engine.SystemContext) !void {
     const svc = ctx.resources.get(CharacterService) orelse return;
     if (!svc.hasBackend()) return;
-    const backend_ctx = svc.backend_ctx orelse return;
-    const vt = svc.backend_vtable orelse return;
 
     var removed = ctx.removedSince(CharacterController);
     while (removed.next()) |entity| {
@@ -192,23 +194,15 @@ pub fn reconcileControllersSystem(ctx: *engine.SystemContext) !void {
         }
 
         if (svc.hasController(row.entity) and svc.needsProfileRebuild(row.entity, cc.profile)) {
-            const old_handle = svc.getHandle(row.entity).?;
-            const cur_pos = vt.getPosition(backend_ctx, old_handle);
-            const cur_vel = vt.getVelocity(backend_ctx, old_handle);
-            svc.destroyController(row.entity);
-
-            const new_handle = try svc.createController(.{
-                .entity = row.entity,
-                .profile = cc.profile,
-                .position = cur_pos,
-            });
-            vt.setVelocity(backend_ctx, new_handle, cur_vel);
-            cc.runtime_handle = new_handle;
-            const facing = if (ctx.world.getConst(row.entity, CharacterMovementState)) |s|
-                s.facing
+            const stance: CharacterStance = if (ctx.world.getConst(row.entity, CharacterMovementState)) |s|
+                s.stance
             else
-                .{ 0, 0, -1 };
-            try svc.recordPose(row.entity, cur_pos, movement.facingToQuat(facing), true);
+                .standing;
+            if (svc.rebuildController(row.entity, cc.profile, stance)) |new_handle| {
+                cc.runtime_handle = new_handle;
+            } else |_| {
+                // Keep the previous functional controller intact if rebuilding fails.
+            }
             continue;
         }
 
@@ -312,7 +306,8 @@ pub fn simulateCharactersSystem(ctx: *engine.SystemContext) !void {
         rel_vel = movement.integrateHorizontalVelocity(rel_vel, intent.direction, target_speed, cc.profile, cur_grounded, dt);
         rel_vel[1] = movement.integrateVerticalVelocity(rel_vel[1], cur_ground_state, intent.jump_requested, cc.profile, dt);
         rel_vel = movement.applySlopeSlide(rel_vel, cur_ground_normal, cur_ground_state);
-        rel_vel = movement.applyRootMotionWithMode(rel_vel, intent.root_motion_delta, dt, cc.profile.root_motion_mode);
+        const world_rm_delta = movement.localToWorldRootMotion(intent.root_motion_delta, prev_state.facing);
+        rel_vel = movement.applyRootMotionWithMode(rel_vel, world_rm_delta, dt, cc.profile.root_motion_mode);
 
         // 6. Re-apply platform velocity only if still grounded (not jumping off).
         const apply_platform = cur_grounded and !(intent.jump_requested and rel_vel[1] > 0.0);
@@ -416,17 +411,39 @@ pub fn syncTransformsSystem(ctx: *engine.SystemContext) !void {
 }
 
 /// Presentation-frame hook (`SetInterpolate`) for smooth fixed-alpha visual interpolation.
+/// Writes the interpolated world-space pose to `PresentationTransform3D`, leaving `LocalTransform3D`
+/// as the authoritative physics pose.
 pub fn interpolateCharactersSystem(ctx: *engine.SystemContext) !void {
     const svc = ctx.resources.get(CharacterService) orelse return;
-    if (!svc.hasBackend()) return;
+    if (!svc.hasBackend()) {
+        var pq = try ctx.query(.{ .write = .{PresentationTransform3D} });
+        defer pq.deinit();
+        while (pq.next()) |prow| {
+            const pt = prow.write(PresentationTransform3D);
+            if (pt.owner_id == CHARACTER_PRESENTATION_OWNER_ID) pt.active = false;
+        }
+        return;
+    }
+
+    var removed = ctx.removedSince(CharacterController);
+    while (removed.next()) |entity| {
+        if (ctx.world.get(entity, PresentationTransform3D)) |pt| {
+            if (pt.owner_id == CHARACTER_PRESENTATION_OWNER_ID) pt.active = false;
+        }
+    }
 
     const alpha = std.math.clamp(ctx.fixedAlpha(), 0.0, 1.0);
-    var q = try ctx.query(.{ .read = .{CharacterController}, .write = .{LocalTransform3D} });
+    var q = try ctx.query(.{ .read = .{CharacterController} });
     defer q.deinit();
 
     while (q.next()) |row| {
         const cc = row.read(CharacterController);
-        if (!cc.active) continue;
+        if (!cc.active) {
+            if (ctx.world.get(row.entity, PresentationTransform3D)) |pt| {
+                if (pt.owner_id == CHARACTER_PRESENTATION_OWNER_ID) pt.active = false;
+            }
+            continue;
+        }
         const hist = svc.getPoseHistory(row.entity) orelse continue;
         if (!hist.initialized) continue;
 
@@ -436,10 +453,18 @@ pub fn interpolateCharactersSystem(ctx: *engine.SystemContext) !void {
             hist.prev_pos[2] + (hist.curr_pos[2] - hist.prev_pos[2]) * alpha,
         };
         const interp_rot = nlerpQuat(hist.prev_rot, hist.curr_rot, alpha);
+        const scale = if (ctx.world.getConst(row.entity, LocalTransform3D)) |lxf| lxf.scale else [3]f32{ 1, 1, 1 };
 
-        const local = worldToLocalPose(ctx.world, row.entity, interp_pos, interp_rot);
-        const t = row.write(LocalTransform3D);
-        t.translation = local.pos;
-        t.rotation = local.rot;
+        if (ctx.world.get(row.entity, PresentationTransform3D)) |pt| {
+            if (pt.owner_id != 0 and pt.owner_id != CHARACTER_PRESENTATION_OWNER_ID) continue;
+            pt.* = PresentationTransform3D.fromPosRotScale(interp_pos, interp_rot, scale);
+            pt.owner_id = CHARACTER_PRESENTATION_OWNER_ID;
+            pt.active = true;
+        } else {
+            var pt = PresentationTransform3D.fromPosRotScale(interp_pos, interp_rot, scale);
+            pt.owner_id = CHARACTER_PRESENTATION_OWNER_ID;
+            pt.active = true;
+            try ctx.commands.set(row.entity, PresentationTransform3D, pt);
+        }
     }
 }

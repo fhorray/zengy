@@ -187,6 +187,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     });
     animation_mod.addImport("engine", engine_mod);
     animation_mod.addImport("scene", scene_mod);
+    animation_mod.addImport("assets", assets_mod);
 
     const character_mod = b.addModule("character", .{
         .root_source_file = b.path("packages/character/src/root.zig"),

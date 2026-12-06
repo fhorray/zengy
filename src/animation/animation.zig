@@ -16,6 +16,7 @@ pub const root_motion = @import("root_motion.zig");
 pub const attachments = @import("attachments.zig");
 pub const ik = @import("ik.zig");
 pub const assets = @import("assets.zig");
+pub const assets_pkg = @import("assets");
 
 pub const MODULE_OWNER_ID = mod.MODULE_OWNER_ID;
 pub const module = mod.module;
@@ -71,6 +72,7 @@ pub const BlendSpace2D = blend_space.BlendSpace2D;
 
 pub const ConditionOp = state_machine.ConditionOp;
 pub const TransitionCondition = state_machine.TransitionCondition;
+pub const TransitionMode = state_machine.TransitionMode;
 pub const StateTransition = state_machine.StateTransition;
 pub const StateKind = state_machine.StateKind;
 pub const AnimationState = state_machine.AnimationState;
