@@ -1610,7 +1610,7 @@ pub const AssetService = struct {
         payload.primary_typed_destroy = null;
 
         if (payload.on_commit_remap) |remap_fn| {
-            remap_fn(payload.on_commit_user_data, primary_typed_val, .{ .entries = remap_entries orelse &.{} });
+            try remap_fn(payload.on_commit_user_data, primary_typed_val, .{ .entries = remap_entries orelse &.{} });
         }
 
         // Phase 4: Notify
@@ -2577,7 +2577,7 @@ pub const AssetService = struct {
         mut_slot.sub_assets = new_sub_handles;
 
         if (ctx.on_commit_remap) |remap_fn| {
-            remap_fn(ctx.on_commit_user_data, mut_slot.typed_value, .{ .entries = remap_entries orelse &.{} });
+            try remap_fn(ctx.on_commit_user_data, mut_slot.typed_value, .{ .entries = remap_entries orelse &.{} });
         }
 
         mut_slot.version += 1;

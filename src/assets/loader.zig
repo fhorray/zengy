@@ -129,7 +129,7 @@ pub const OnCommitRemapFn = *const fn (
     user_data: ?*anyopaque,
     primary_typed_value: ?*anyopaque,
     remap_table: HandleRemapTable,
-) void;
+) anyerror!void;
 
 /// Context passed to `AssetLoaderVTable.load`, providing dependency loading, sub-asset
 /// staging, import settings lookup, diagnostics, and transactional rollback on failure.

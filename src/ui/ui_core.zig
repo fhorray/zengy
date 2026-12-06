@@ -274,6 +274,18 @@ pub const UiNodeId = packed struct(u64) {
     generation: u32,
 };
 
+/// Controls how a node and its subtree participate in pointer hit-testing.
+pub const PointerEvents = enum {
+    /// Normal hit-testing for both children and self (if `pickable`).
+    auto,
+    /// Skip this node and its entire subtree during hit-testing.
+    none,
+    /// Test children, but never return this container node itself.
+    children_only,
+    /// Hit-test children and block pointer events on this node even if not `pickable`.
+    block,
+};
+
 /// Styling and layout configuration for a `UiNode`.
 pub const UiStyle = struct {
     direction: FlexDirection = .column,
@@ -321,6 +333,8 @@ pub const UiStyle = struct {
     shadow: ?ShadowSpec = null,
     /// Vertical pixel offset applied when the node is pressed and enabled.
     pressed_offset_y: f32 = 0.0,
+    /// Controls how this node and its subtree participate in pointer hit-testing.
+    pointer_events: PointerEvents = .auto,
     /// Local 2D transform applied during painting and hit-testing.
     transform: UiTransform2D = .{},
     border_widths: [4]f32 = .{ 0, 0, 0, 0 },
@@ -703,6 +717,7 @@ pub const UiTree = struct {
         if (id_copy.len > 0) {
             self.id_index.putAssumeCapacity(id_copy, idx);
         }
+        self.markLayoutDirty();
         return idx;
     }
 
@@ -744,6 +759,7 @@ pub const UiTree = struct {
             }
         }
         self.destroySubtreeRecursive(idx);
+        self.markLayoutDirty();
     }
 
     fn destroySubtreeRecursive(self: *UiTree, idx: usize) void {
@@ -774,6 +790,7 @@ pub const UiTree = struct {
             self.destroySubtreeRecursive(c_idx);
         }
         self.nodes.items[parent_idx].children.clearRetainingCapacity();
+        self.markLayoutDirty();
     }
 
     /// Looks up a node index by string ID.
@@ -1202,7 +1219,7 @@ pub const UiTree = struct {
 
     fn hitTestNode(self: *const UiTree, idx: usize, px_raw: f32, py_raw: f32) ?usize {
         const node = &self.nodes.items[idx];
-        if (!node.alive or !node.style.visible) return null;
+        if (!node.alive or !node.style.visible or node.style.opacity <= 0.0 or node.style.pointer_events == .none) return null;
         const tr = node.style.transform;
         const sx = if (@abs(tr.scale_x) > 1e-5) tr.scale_x else 1.0;
         const sy = if (@abs(tr.scale_y) > 1e-5) tr.scale_y else 1.0;
@@ -1219,6 +1236,8 @@ pub const UiTree = struct {
                 return child_hit;
             }
         }
+        if (node.style.pointer_events == .children_only) return null;
+        if (node.style.pointer_events == .block) return idx;
         if (!node.pickable) return null;
         return idx;
     }
@@ -1439,6 +1458,7 @@ pub const UiTree = struct {
             if (n.scrollable and n.content_height > n.layout.height) {
                 const max_sy = @max(@as(f32, 0.0), n.content_height - n.layout.height);
                 n.scroll_y = std.math.clamp(n.scroll_y - delta_y * 24.0, 0.0, max_sy);
+                self.markPaintDirty();
                 return true;
             }
             cur = n.parent;
@@ -1452,6 +1472,7 @@ pub const UiTree = struct {
         const copy = try self.allocator.dupe(u8, new_text);
         self.allocator.free(self.nodes.items[idx].text);
         self.nodes.items[idx].text = copy;
+        self.markLayoutDirty();
         if (self.focused_node == idx) {
             self.text_cursor = @min(self.text_cursor, new_text.len);
         }
@@ -1625,7 +1646,7 @@ pub const UiTree = struct {
             for (self.roots.items) |root_idx| {
                 const root = &self.nodes.items[root_idx];
                 if (!root.alive or !root.style.visible or root.style.layer != layer) continue;
-                try self.paintNode(allocator, root_idx, 1.0, out_cmds);
+                try self.paintNode(allocator, root_idx, 1.0, .{}, out_cmds);
             }
         }
     }
@@ -1650,8 +1671,17 @@ pub const UiTree = struct {
         const v_t = reg.v0 + v_span * (ns.top / ns.tex_h);
         const v_b = reg.v1 - v_span * (ns.bottom / ns.tex_h);
 
-        const xs = [4]f32{ rect.x, rect.x + ns.left, rect.x + @max(ns.left, rect.width - ns.right), rect.x + rect.width };
-        const ys = [4]f32{ rect.y, rect.y + ns.top, rect.y + @max(ns.top, rect.height - ns.bottom), rect.y + rect.height };
+        const sum_x = ns.left + ns.right;
+        const scale_x = if (sum_x > 0 and rect.width < sum_x) @max(@as(f32, 0.0), rect.width) / sum_x else 1.0;
+        const l = ns.left * scale_x;
+        const r = ns.right * scale_x;
+        const sum_y = ns.top + ns.bottom;
+        const scale_y = if (sum_y > 0 and rect.height < sum_y) @max(@as(f32, 0.0), rect.height) / sum_y else 1.0;
+        const t = ns.top * scale_y;
+        const b = ns.bottom * scale_y;
+
+        const xs = [4]f32{ rect.x, rect.x + l, rect.x + @max(l, rect.width - r), rect.x + rect.width };
+        const ys = [4]f32{ rect.y, rect.y + t, rect.y + @max(t, rect.height - b), rect.y + rect.height };
         const us = [4]f32{ reg.u0, u_l, u_r, reg.u1 };
         const vs = [4]f32{ reg.v0, v_t, v_b, reg.v1 };
 
@@ -1679,7 +1709,7 @@ pub const UiTree = struct {
         }
     }
 
-    fn paintNode(self: *const UiTree, allocator: std.mem.Allocator, idx: usize, parent_opacity: f32, out_cmds: *std.ArrayList(graphics.DrawCommand)) !void {
+    fn paintNode(self: *const UiTree, allocator: std.mem.Allocator, idx: usize, parent_opacity: f32, parent_transform: UiTransform2D, out_cmds: *std.ArrayList(graphics.DrawCommand)) !void {
         const node = &self.nodes.items[idx];
         if (!node.alive or !node.style.visible) return;
 
@@ -1687,12 +1717,16 @@ pub const UiTree = struct {
         if (eff_opacity <= 0.0) return;
 
         const tr = node.style.transform;
+        const eff_sx = parent_transform.scale_x * tr.scale_x;
+        const eff_sy = parent_transform.scale_y * tr.scale_y;
+        const eff_tx = parent_transform.translate_x + tr.translate_x * parent_transform.scale_x;
+        const eff_ty = parent_transform.translate_y + tr.translate_y * parent_transform.scale_y;
         const press_dy: f32 = if (node.pressed and !node.disabled) node.style.pressed_offset_y else 0.0;
-        const scaled_w = node.layout.width * tr.scale_x;
-        const scaled_h = node.layout.height * tr.scale_y;
+        const scaled_w = node.layout.width * eff_sx;
+        const scaled_h = node.layout.height * eff_sy;
         const draw_rect = Rect{
-            .x = node.layout.x + (node.layout.width - scaled_w) * 0.5 + tr.translate_x,
-            .y = node.layout.y + (node.layout.height - scaled_h) * 0.5 + tr.translate_y + press_dy,
+            .x = node.layout.x + (node.layout.width - scaled_w) * 0.5 + eff_tx,
+            .y = node.layout.y + (node.layout.height - scaled_h) * 0.5 + eff_ty + press_dy,
             .width = scaled_w,
             .height = scaled_h,
         };
@@ -1924,13 +1958,33 @@ pub const UiTree = struct {
                         });
                         rx += self.measureTextWidth(t.slice, s_txt);
                     },
-                    .icon => {
+                    .icon => |name| {
+                        const icon_kind: graphics.IconKind = if (std.mem.eql(u8, name, "settings"))
+                            .settings
+                        else if (std.mem.eql(u8, name, "search"))
+                            .search
+                        else if (std.mem.eql(u8, name, "check"))
+                            .check
+                        else if (std.mem.eql(u8, name, "plus"))
+                            .plus
+                        else
+                            .info;
+                        try out_cmds.append(allocator, .{
+                            .icon = .{
+                                .x = rx,
+                                .y = ry,
+                                .size = line_h_txt,
+                                .kind = icon_kind,
+                                .color = effective_text,
+                            },
+                        });
                         rx += line_h_txt;
                     },
                 };
             } else {
                 const raw_text = if (node.mask_char) |mc| blk: {
-                    const m_buf = try allocator.alloc(u8, node.text.len);
+                    const cp_count = std.unicode.utf8CountCodepoints(node.text) catch node.text.len;
+                    const m_buf = try allocator.alloc(u8, cp_count);
                     @memset(m_buf, mc);
                     break :blk m_buf;
                 } else node.text;
@@ -1948,7 +2002,7 @@ pub const UiTree = struct {
                                 const ell_w = self.measureTextWidth("...", eff_scale);
                                 var cut = raw_text.len;
                                 while (cut > 0 and self.measureTextWidth(raw_text[0..cut], eff_scale) + ell_w > inner_w_txt) {
-                                    cut -= 1;
+                                    cut = utf8Floor(raw_text, cut - 1);
                                 }
                                 display_text = try std.fmt.allocPrint(allocator, "{s}...", .{raw_text[0..cut]});
                             },
@@ -2077,8 +2131,14 @@ pub const UiTree = struct {
                 },
             });
         }
+        const child_transform = UiTransform2D{
+            .translate_x = eff_tx,
+            .translate_y = eff_ty,
+            .scale_x = eff_sx,
+            .scale_y = eff_sy,
+        };
         for (node.children.items) |c_idx| {
-            try self.paintNode(allocator, c_idx, eff_opacity, out_cmds);
+            try self.paintNode(allocator, c_idx, eff_opacity, child_transform, out_cmds);
         }
         if (clips) {
             try out_cmds.append(allocator, .{ .clip_pop = {} });

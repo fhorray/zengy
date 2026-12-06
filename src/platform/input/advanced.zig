@@ -20,16 +20,41 @@ pub const Control = union(enum) {
     gamepad_button: struct { slot: u8 = 0, button: raw.GamepadButton },
     gamepad_axis: struct { slot: u8 = 0, axis: raw.GamepadAxis },
 
-    fn index(self: Control) usize {
-        return switch (self) {
-            .key => |v| @backingInt(v),
-            .mouse => |v| 256 + @as(usize, @backingInt(v)),
-            .wheel_x => 259,
-            .wheel_y => 260,
-            .gamepad_button => |v| 261 + @as(usize, v.slot) * 24 + @as(usize, @backingInt(v.button)),
-            .gamepad_axis => |v| 279 + @as(usize, v.slot) * 24 + @as(usize, @backingInt(v.axis)),
-        };
-    }
+        fn index(self: Control) usize {
+            return switch (self) {
+                .key => |v| @backingInt(v),
+                .mouse => |v| 256 + @as(usize, @backingInt(v)),
+                .wheel_x => 259,
+                .wheel_y => 260,
+                .gamepad_button => |v| 261 + @as(usize, v.slot) * 24 + @as(usize, @backingInt(v.button)),
+                .gamepad_axis => |v| 279 + @as(usize, v.slot) * 24 + @as(usize, @backingInt(v.axis)),
+            };
+        }
+
+        fn fromIndex(idx: usize) ?Control {
+            if (idx < 256) {
+                const key = std.enums.fromInt(raw.KeyCode, idx) orelse return null;
+                return .{ .key = key };
+            }
+            if (idx < 259) {
+                const button = std.enums.fromInt(raw.MouseButton, idx - 256) orelse return null;
+                return .{ .mouse = button };
+            }
+            if (idx == 259) return .wheel_x;
+            if (idx == 260) return .wheel_y;
+            if (idx < control_count) {
+                const slot = (idx - 261) / 24;
+                const rem = (idx - 261) % 24;
+                if (rem < 18) {
+                    const button = std.enums.fromInt(raw.GamepadButton, rem) orelse return null;
+                    return .{ .gamepad_button = .{ .slot = @intCast(slot), .button = button } };
+                } else {
+                    const axis = std.enums.fromInt(raw.GamepadAxis, rem - 18) orelse return null;
+                    return .{ .gamepad_axis = .{ .slot = @intCast(slot), .axis = axis } };
+                }
+            }
+            return null;
+        }
 };
 const control_count = 261 + raw.MAX_GAMEPADS * 24;
 
@@ -53,6 +78,17 @@ pub const Snapshot = struct {
             if (!focused or !pad.connected) continue;
             for (pad.buttons.down, 0..) |down, b| result.values[261 + slot * 24 + b] = if (down) 1 else 0;
             for (pad.axes, 0..) |value, a| result.values[279 + slot * 24 + a] = if (std.math.isFinite(value)) std.math.clamp(value, -1, 1) else 0;
+            for (pad.buttons.just_pressed, 0..) |jp, b| {
+                const idx = 261 + slot * 24 + b;
+                if (jp and result.transition_count < result.transitions.len) {
+                    result.transitions[result.transition_count] = .{ .index = idx, .down = true };
+                    result.transition_count += 1;
+                }
+                if (pad.buttons.just_released[b] and result.transition_count < result.transitions.len) {
+                    result.transitions[result.transition_count] = .{ .index = idx, .down = false };
+                    result.transition_count += 1;
+                }
+            }
         }
         if (!focused) return result;
         for (input.keys_down, 0..) |down, i| result.values[i] = if (down) 1 else 0;
@@ -78,13 +114,25 @@ pub const Snapshot = struct {
     }
 };
 
-/// Priority ties use context registration order. Consuming contexts reserve their
-/// bound controls even while neutral; pass-through contexts share them.
-pub const Context = struct { priority: i32 = 0, active: bool = true, consume: bool = true };
+/// Controls whether a newly activated context accepts already-held inputs
+/// immediately or waits until those controls are released first.
+pub const ActivationPolicy = enum { immediate, require_release };
+/// Controls how an active context interacts with lower-priority contexts.
+pub const ContextPolicy = enum { pass_through, consume_controls, exclusive };
+/// Controls how Mapper handles event queue overflow when max_events is reached.
+pub const OverflowPolicy = enum { error_on_full, drop_oldest };
+/// Priority ties use context registration order.
+pub const Context = struct {
+    priority: i32 = 0,
+    active: bool = true,
+    policy: ContextPolicy = .consume_controls,
+    activation: ActivationPolicy = .immediate,
+};
 /// Per-action analog policy and deterministic held/repeat timing in seconds.
 pub const ActionSpec = struct {
     kind: Kind = .button,
     normalize: bool = false,
+    radial_dead_zone: f32 = 0,
     held_delay: f32 = 0.4,
     repeat_interval: f32 = 0.1,
 };
@@ -135,6 +183,8 @@ pub fn Mapper(comptime Action: type) type {
         specs: [count]ActionSpec,
         contexts: [max_contexts]Context = @splat(.{ .active = false }),
         context_count: usize = 0,
+        just_activated: [max_contexts]bool = @splat(false),
+        suppressed: [max_contexts][control_count]bool = @splat(@splat(false)),
         bindings: [max_bindings]Binding = undefined,
         binding_count: usize = 0,
         defaults: [max_bindings]Binding = undefined,
@@ -143,7 +193,11 @@ pub fn Mapper(comptime Action: type) type {
         durations: [count]f32 = @splat(0),
         repeat_at: [count]f32 = @splat(0),
         events: [max_events]Event = undefined,
+        event_head: usize = 0,
         event_count: usize = 0,
+        overflow_policy: OverflowPolicy = .error_on_full,
+        dropped_events: usize = 0,
+        rebind_state: union(enum) { idle, waiting_press, waiting_release: Control, completed: Control } = .idle,
         active_device: Device = .keyboard_mouse,
         /// Reset every sample; true when prompt device family or slot changes.
         device_changed: bool = false,
@@ -156,6 +210,7 @@ pub fn Mapper(comptime Action: type) type {
             var self: Self = .{ .specs = specs };
             for (specs, 0..) |spec, i| {
                 if (!std.math.isFinite(spec.held_delay) or spec.held_delay < 0 or !std.math.isFinite(spec.repeat_interval) or spec.repeat_interval <= 0) return error.InvalidTiming;
+                if (!std.math.isFinite(spec.radial_dead_zone) or spec.radial_dead_zone < 0 or spec.radial_dead_zone >= 1) return error.InvalidModifier;
                 self.states[i] = .{ .value = neutral(spec.kind) };
             }
             return self;
@@ -166,16 +221,28 @@ pub fn Mapper(comptime Action: type) type {
             if (self.context_count == max_contexts) return error.ContextCapacity;
             const id = self.context_count;
             self.contexts[id] = context;
+            if (context.active and context.activation == .require_release) {
+                self.just_activated[id] = true;
+            }
             self.context_count += 1;
             return @intCast(id);
         }
 
-        /// Changes context policy. Pending events are discarded so a modal opened
+        /// Changes context policy. Idempotent if the context is unchanged.
+        /// Pending events are discarded when a context changes so a modal opened
         /// before the next fixed tick cannot leak a previously queued tool press.
         /// Resample after changes before reading frame values.
         pub fn setContext(self: *Self, id: u8, context: Context) !void {
             if (id >= self.context_count) return error.InvalidContext;
+            if (std.meta.eql(self.contexts[id], context)) return;
+            const was_active = self.contexts[id].active;
             self.contexts[id] = context;
+            if (!was_active and context.active and context.activation == .require_release) {
+                self.just_activated[id] = true;
+            } else if (!context.active) {
+                self.just_activated[id] = false;
+                self.suppressed[id] = @splat(false);
+            }
             self.event_count = 0;
         }
 
@@ -275,14 +342,37 @@ pub fn Mapper(comptime Action: type) type {
             return self.states[@backingInt(action)];
         }
 
-        /// Pops the oldest event. Drain once at a fixed-tick boundary; subsequent
-        /// ticks see held values but cannot observe these notifications again.
+        /// Pops the oldest event in O(1) time. Drain once at a fixed-tick boundary;
+        /// subsequent ticks see held values but cannot observe these notifications again.
         pub fn nextEvent(self: *Self) ?Event {
             if (self.event_count == 0) return null;
-            const result = self.events[0];
-            std.mem.copyForwards(Event, self.events[0 .. self.event_count - 1], self.events[1..self.event_count]);
+            const result = self.events[self.event_head];
+            self.event_head = (self.event_head + 1) % max_events;
             self.event_count -= 1;
             return result;
+        }
+
+        /// Begins an explicit rebind capture flow, suspending normal action firing
+        /// until a new control is pressed and released, or cancelled.
+        pub fn beginRebindCapture(self: *Self) void {
+            self.rebind_state = .waiting_press;
+        }
+
+        /// Polls the rebind capture flow. Returns the captured Control once it has
+        /// been pressed and released, and resets the capture state to idle.
+        pub fn pollRebindCapture(self: *Self) ?Control {
+            switch (self.rebind_state) {
+                .completed => |ctrl| {
+                    self.rebind_state = .idle;
+                    return ctrl;
+                },
+                else => return null,
+            }
+        }
+
+        /// Cancels an active rebind capture flow and resumes normal action firing.
+        pub fn cancelRebindCapture(self: *Self) void {
+            self.rebind_state = .idle;
         }
 
         /// Evaluates exactly one canonical/injected frame. dt is unscaled frame
@@ -296,8 +386,18 @@ pub fn Mapper(comptime Action: type) type {
         }
 
         fn emit(self: *Self, i: usize, trigger: Trigger) !void {
-            if (self.event_count == max_events) return error.EventCapacity;
-            self.events[self.event_count] = .{ .action = @fromBackingInt(@intCast(i)), .trigger = trigger };
+            if (self.event_count == max_events) {
+                switch (self.overflow_policy) {
+                    .error_on_full => return error.EventCapacity,
+                    .drop_oldest => {
+                        self.event_head = (self.event_head + 1) % max_events;
+                        self.event_count -= 1;
+                        self.dropped_events += 1;
+                    },
+                }
+            }
+            const tail = (self.event_head + self.event_count) % max_events;
+            self.events[tail] = .{ .action = @fromBackingInt(@intCast(i)), .trigger = trigger };
             self.event_count += 1;
             switch (trigger) {
                 .pressed => self.states[i].pressed = true,
@@ -312,12 +412,64 @@ pub fn Mapper(comptime Action: type) type {
             self.connections_changed = 0;
             for (snapshot.connected, 0..) |connected, i| {
                 if (connected != self.previous.connected[i] or snapshot.instances[i] != self.previous.instances[i]) self.connections_changed |= @as(u8, 1) << @intCast(i);
+                if (connected and snapshot.instances[i] != self.previous.instances[i] and (self.previous.connected[i] or self.previous.instances[i] != 0)) {
+                    for (self.bindings[0..self.binding_count]) |binding| {
+                        if (controlSlot(binding.control) == i or (binding.chord != null and controlSlot(binding.chord.?) == i)) {
+                            const a = @backingInt(binding.action);
+                            self.states[a].value = neutral(self.specs[a].kind);
+                            self.durations[a] = 0;
+                            self.repeat_at[a] = 0;
+                        }
+                    }
+                }
             }
             for (&self.states) |*s| {
                 s.pressed = false;
                 s.released = false;
                 s.held = false;
                 s.repeated = false;
+            }
+            if (self.rebind_state != .idle) {
+                if (snapshot.focused) {
+                    switch (self.rebind_state) {
+                        .waiting_press => {
+                            var captured: ?Control = null;
+                            for (snapshot.transitions[0..snapshot.transition_count]) |edge| {
+                                if (edge.down) {
+                                    if (Control.fromIndex(edge.index)) |ctrl| {
+                                        captured = ctrl;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (captured == null) {
+                                for (snapshot.values, 0..) |val, idx| {
+                                    if (@abs(val) > 0.5 and @abs(self.previous.values[idx]) <= 0.5) {
+                                        if (Control.fromIndex(idx)) |ctrl| {
+                                            captured = ctrl;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (captured) |ctrl| {
+                                if (@abs(snapshot.values[ctrl.index()]) <= 0.5) {
+                                    self.rebind_state = .{ .completed = ctrl };
+                                } else {
+                                    self.rebind_state = .{ .waiting_release = ctrl };
+                                }
+                            }
+                        },
+                        .waiting_release => |ctrl| {
+                            if (@abs(snapshot.values[ctrl.index()]) <= 0.5) {
+                                self.rebind_state = .{ .completed = ctrl };
+                            }
+                        },
+                        .completed, .idle => {},
+                    }
+                }
+                self.previous = snapshot.*;
+                return;
             }
             var values = snapshot.values;
             if (!snapshot.focused) @memset(&values, 0);
@@ -328,6 +480,19 @@ pub fn Mapper(comptime Action: type) type {
                 t -= 1;
                 const edge = snapshot.transitions[t];
                 if (snapshot.focused) values[edge.index] = if (edge.down) 0 else 1;
+            }
+            for (0..self.context_count) |c| {
+                if (!self.just_activated[c]) continue;
+                self.just_activated[c] = false;
+                for (self.bindings[0..self.binding_count]) |binding| {
+                    if (binding.context != c) continue;
+                    const idx = binding.control.index();
+                    if (@abs(values[idx]) > binding.dead_zone) self.suppressed[c][idx] = true;
+                    if (binding.chord) |chord| {
+                        const cidx = chord.index();
+                        if (values[cidx] != 0) self.suppressed[c][cidx] = true;
+                    }
+                }
             }
             try self.evaluate(&values);
             if (snapshot.focused) for (snapshot.transitions[0..snapshot.transition_count]) |edge| {
@@ -347,18 +512,35 @@ pub fn Mapper(comptime Action: type) type {
             }
             // Ignore neutralization/disconnection as activity. Analog noise below
             // the configured binding dead zone cannot switch prompt devices.
-            for (self.bindings[0..self.binding_count]) |binding| {
-                const idx = binding.control.index();
-                if (@abs(values[idx]) <= binding.dead_zone or values[idx] == self.previous.values[idx]) continue;
-                const device: Device = switch (binding.control) {
-                    .gamepad_axis => |v| .{ .gamepad = v.slot },
-                    .gamepad_button => |v| .{ .gamepad = v.slot },
-                    else => .keyboard_mouse,
-                };
-                if (!std.meta.eql(device, self.active_device)) {
-                    self.active_device = device;
-                    self.device_changed = true;
+            // Only consider bindings in active, unblocked contexts.
+            var blocked_dev: [control_count]bool = @splat(false);
+            var visited_dev: [max_contexts]bool = @splat(false);
+            for (0..self.context_count) |_| {
+                var selected: ?usize = null;
+                for (self.contexts[0..self.context_count], 0..) |context, i| {
+                    if (!context.active or visited_dev[i]) continue;
+                    if (selected == null or context.priority > self.contexts[selected.?].priority) selected = i;
                 }
+                const ctx = selected orelse break;
+                visited_dev[ctx] = true;
+                for (self.bindings[0..self.binding_count]) |binding| {
+                    if (binding.context != ctx) continue;
+                    const idx = binding.control.index();
+                    if (blocked_dev[idx]) continue;
+                    if (@abs(values[idx]) > binding.dead_zone and values[idx] != self.previous.values[idx]) {
+                        const device: Device = switch (binding.control) {
+                            .gamepad_axis => |v| .{ .gamepad = v.slot },
+                            .gamepad_button => |v| .{ .gamepad = v.slot },
+                            else => .keyboard_mouse,
+                        };
+                        if (!std.meta.eql(device, self.active_device)) {
+                            self.active_device = device;
+                            self.device_changed = true;
+                        }
+                    }
+                    if (self.contexts[ctx].policy == .consume_controls) blocked_dev[idx] = true;
+                }
+                if (self.contexts[ctx].policy == .exclusive) break;
             }
             if (self.active_device == .gamepad and !snapshot.connected[self.active_device.gamepad]) {
                 self.active_device = .keyboard_mouse;
@@ -382,26 +564,59 @@ pub fn Mapper(comptime Action: type) type {
                 const ctx = selected orelse break;
                 visited[ctx] = true;
                 var reserved = blocked;
+                const policy = self.contexts[ctx].policy;
                 for (self.bindings[0..self.binding_count]) |binding| {
                     if (binding.context != ctx) continue;
                     const idx = binding.control.index();
-                    if (self.contexts[ctx].consume) {
+                    if (policy != .pass_through) {
                         reserved[idx] = true;
                         if (binding.chord) |chord| reserved[chord.index()] = true;
                     }
+                    if (self.suppressed[ctx][idx]) {
+                        if (@abs(values[idx]) <= binding.dead_zone) {
+                            self.suppressed[ctx][idx] = false;
+                        } else {
+                            continue;
+                        }
+                    }
                     if (blocked[idx]) continue;
                     if (binding.chord) |chord| {
-                        if (blocked[chord.index()] or values[chord.index()] == 0) continue;
+                        const cidx = chord.index();
+                        if (self.suppressed[ctx][cidx]) {
+                            if (values[cidx] == 0) {
+                                self.suppressed[ctx][cidx] = false;
+                            } else {
+                                continue;
+                            }
+                        }
+                        if (blocked[cidx] or values[cidx] == 0) continue;
                     }
                     var v = values[idx];
                     if (@abs(v) <= binding.dead_zone) v = 0;
                     v *= binding.scale * @as(f32, if (binding.invert) -1 else 1);
-                    sums[@backingInt(binding.action)][if (binding.component == .x) 0 else 1] += v;
+                    const action_idx = @backingInt(binding.action);
+                    if (self.specs[action_idx].kind == .button) {
+                        if (v != 0) sums[action_idx][0] = 1;
+                    } else {
+                        sums[action_idx][if (binding.component == .x) 0 else 1] += v;
+                    }
                 }
                 blocked = reserved;
+                if (policy == .exclusive) break;
             }
             for (self.specs, 0..) |spec, i| {
                 var xy = sums[i];
+                if (spec.kind == .vector2 and spec.radial_dead_zone > 0) {
+                    const len = @sqrt(xy[0] * xy[0] + xy[1] * xy[1]);
+                    if (len <= spec.radial_dead_zone) {
+                        xy = .{ 0, 0 };
+                    } else {
+                        const rescaled = (len - spec.radial_dead_zone) / (1.0 - spec.radial_dead_zone);
+                        const scale_factor = rescaled / len;
+                        xy[0] *= scale_factor;
+                        xy[1] *= scale_factor;
+                    }
+                }
                 if (spec.normalize) {
                     const len = @sqrt(xy[0] * xy[0] + xy[1] * xy[1]);
                     if (len > 1) {
@@ -444,4 +659,12 @@ fn active(value: Value) bool {
 
 fn overlapsControl(a: Control, b: Control) bool {
     return a.index() == b.index();
+}
+
+fn controlSlot(control: Control) ?usize {
+    return switch (control) {
+        .gamepad_button => |v| v.slot,
+        .gamepad_axis => |v| v.slot,
+        else => null,
+    };
 }

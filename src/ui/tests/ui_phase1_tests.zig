@@ -685,3 +685,359 @@ test "UiTree: TextOverflow ellipsis/shrink_to_fit, text_shadow, viewport, and se
     try std.testing.expect(saw_ellipsis);
     try std.testing.expect(saw_vp);
 }
+
+test "Phase 1 hardening: BindingStore.set OOM safety (P0-02)" {
+    const TestImpl = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var store = ui_core.binding.BindingStore.init(allocator);
+            defer store.deinit();
+            _ = try store.set("title", .{ .text_ = "initial" });
+            _ = try store.set("title", .{ .text_ = "updated-longer-string" });
+            _ = try store.set("count", .{ .int_ = 42 });
+            try std.testing.expectEqualStrings("updated-longer-string", store.get("title").?.text_);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, TestImpl.run, .{});
+}
+
+test "Phase 1 hardening: VirtualGridWindow partial last row and NaN/Inf guards (P1-16)" {
+    // scroll_y = 5, viewport = 20, row_height = 10 -> rows 0, 1, 2 are visible (y=0..30 overlaps 5..25)
+    const win = ui_core.binding.VirtualGridWindow.compute(10, 1, 10.0, 5.0, 20.0, 0);
+    try std.testing.expectEqual(@as(usize, 0), win.start_index);
+    try std.testing.expectEqual(@as(usize, 3), win.end_index);
+
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    const safe_nan = ui_core.binding.VirtualGridWindow.compute(10, 1, nan, nan, 20.0, 0);
+    try std.testing.expectEqual(@as(usize, 0), safe_nan.start_index);
+    const safe_inf = ui_core.binding.VirtualGridWindow.compute(10, 1, 10.0, inf, inf, 0);
+    try std.testing.expectEqual(@as(usize, 0), safe_inf.end_index);
+}
+
+test "Phase 1 hardening: dirty flags on tree mutations and scroll (P1-09)" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    const root = try tree.createNode(null, .{
+        .id = "root",
+        .kind = .panel,
+        .scrollable = true,
+        .style = .{ .width_spec = .{ .px = 100 }, .height_spec = .{ .px = 50 } },
+    });
+    try std.testing.expect(tree.dirty.layout);
+    tree.layoutTree(200, 200);
+    tree.clearDirtyFlags();
+    try std.testing.expect(!tree.dirty.layout);
+    try std.testing.expect(!tree.dirty.paint);
+
+    const child = try tree.createNode(root, .{
+        .id = "child",
+        .kind = .label,
+        .text = "hi",
+        .style = .{ .width_spec = .{ .px = 80 }, .height_spec = .{ .px = 120 } },
+    });
+    try std.testing.expect(tree.dirty.layout);
+    tree.layoutTree(200, 200);
+    tree.clearDirtyFlags();
+
+    try tree.setNodeText(child, "hello");
+    try std.testing.expect(tree.dirty.layout);
+    tree.layoutTree(200, 200);
+    tree.clearDirtyFlags();
+
+    try std.testing.expect(tree.handleScroll(10, 10, -1.0));
+    try std.testing.expect(tree.dirty.paint);
+    tree.clearDirtyFlags();
+
+    tree.clearChildren(root);
+    try std.testing.expect(tree.dirty.layout);
+    tree.clearDirtyFlags();
+
+    tree.removeSubtree(root);
+    try std.testing.expect(tree.dirty.layout);
+}
+
+test "Phase 1 hardening: TransitionManager applies opacity and transform offsets (P1-10)" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+    const n = try tree.createNode(null, .{ .id = "n", .kind = .panel });
+    const nid = tree.idOf(n).?;
+
+    var tm = ui_core.transitions.TransitionManager.init(std.testing.allocator);
+    defer tm.deinit();
+    try tm.start(.{
+        .node = nid,
+        .duration_s = 1.0,
+        .easing = .linear,
+        .from_alpha = 0.0,
+        .to_alpha = 1.0,
+        .from_offset_x = 0.0,
+        .to_offset_x = 20.0,
+        .from_offset_y = 0.0,
+        .to_offset_y = 10.0,
+    });
+    tm.step(&tree, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), tree.nodes.items[n].style.opacity, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 10.0), tree.nodes.items[n].style.transform.translate_x, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), tree.nodes.items[n].style.transform.translate_y, 0.01);
+}
+
+test "Phase 1 hardening: navigateDirectional ignores hidden ancestor children (P1-13)" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+    const a = try tree.createNode(null, .{
+        .id = "a",
+        .kind = .button,
+        .focusable = true,
+        .style = .{ .position = .absolute, .left = 0, .top = 0, .width_spec = .{ .px = 40 }, .height_spec = .{ .px = 20 } },
+    });
+    const hidden_parent = try tree.createNode(null, .{
+        .id = "hp",
+        .kind = .panel,
+        .style = .{ .visible = false, .position = .absolute, .left = 100, .top = 0, .width_spec = .{ .px = 40 }, .height_spec = .{ .px = 20 } },
+    });
+    _ = try tree.createNode(hidden_parent, .{
+        .id = "hb",
+        .kind = .button,
+        .focusable = true,
+        .style = .{ .width_spec = .{ .px = 40 }, .height_spec = .{ .px = 20 } },
+    });
+    tree.layoutTree(400, 200);
+    try std.testing.expectEqual(@as(?usize, null), ui_core.focus.navigateDirectional(&tree, a, .right));
+}
+
+test "Phase 1 hardening: UTF-8 mask/ellipsis and NineSlice clamping (P1-19, P1-20)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    // "éé" is 4 bytes, 2 codepoints
+    _ = try tree.createNode(null, .{
+        .id = "m",
+        .kind = .label,
+        .text = "éé",
+        .mask_char = '*',
+        .style = .{ .width_spec = .{ .px = 100 }, .height_spec = .{ .px = 20 } },
+    });
+    // UTF-8 ellipsis
+    _ = try tree.createNode(null, .{
+        .id = "e",
+        .kind = .label,
+        .text = "héllo wörld",
+        .style = .{ .width_spec = .{ .px = 36 }, .height_spec = .{ .px = 20 }, .text_overflow = .ellipsis },
+    });
+    // NineSlice with rect smaller than left+right
+    _ = try tree.createNode(null, .{
+        .id = "ns",
+        .kind = .panel,
+        .style = .{
+            .width_spec = .{ .px = 10 },
+            .height_spec = .{ .px = 10 },
+            .nine_slice = .{ .left = 8, .right = 8, .top = 8, .bottom = 8, .tex_w = 32, .tex_h = 32 },
+            .texture_region = .{ .texture_id = 1, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1 },
+        },
+    });
+    tree.layoutTree(200, 200);
+    var cmds: std.ArrayList(graphics.DrawCommand) = .empty;
+    try tree.paint(alloc, &cmds);
+
+    var saw_mask = false;
+    var saw_ell = false;
+    for (cmds.items) |cmd| {
+        if (cmd == .text) {
+            if (std.mem.eql(u8, cmd.text.content, "**")) saw_mask = true;
+            if (std.mem.endsWith(u8, cmd.text.content, "...")) {
+                try std.testing.expect(std.unicode.utf8ValidateSlice(cmd.text.content));
+                saw_ell = true;
+            }
+        }
+    }
+    try std.testing.expect(saw_mask);
+    try std.testing.expect(saw_ell);
+}
+
+test "Phase 1 hardening: UiRouter push/replace transactionality (P1-21)" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+    const s1 = try tree.createNode(null, .{ .id = "s1", .kind = .panel });
+    const s1_id = tree.idOf(s1).?;
+
+    var router = ui_core.router.UiRouter.init(std.testing.allocator);
+    defer router.deinit();
+    try router.push(&tree, s1_id);
+    try std.testing.expect(tree.nodes.items[s1].style.visible);
+
+    // Invalid screen ID must fail without hiding s1
+    const bad_id: ui_core.UiNodeId = .{ .index = 9999, .generation = 1 };
+    try std.testing.expectError(error.InvalidNode, router.push(&tree, bad_id));
+    try std.testing.expect(tree.nodes.items[s1].style.visible);
+    try std.testing.expectError(error.InvalidNode, router.replace(&tree, bad_id));
+    try std.testing.expect(tree.nodes.items[s1].style.visible);
+}
+
+test "P1-12: PointerEvents and zero-opacity hitTestNode behavior" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    const none_panel = try tree.createNode(null, .{
+        .id = "none_panel",
+        .kind = .panel,
+        .pickable = true,
+        .style = .{ .position = .absolute, .left = 0, .top = 0, .width_spec = .{ .px = 100 }, .height_spec = .{ .px = 100 }, .pointer_events = .none },
+    });
+    _ = try tree.createNode(none_panel, .{
+        .id = "none_child",
+        .kind = .button,
+        .pickable = true,
+        .style = .{ .width_spec = .{ .px = 50 }, .height_spec = .{ .px = 50 } },
+    });
+
+    const zero_op = try tree.createNode(null, .{
+        .id = "zero_op",
+        .kind = .button,
+        .pickable = true,
+        .style = .{ .position = .absolute, .left = 120, .top = 0, .width_spec = .{ .px = 100 }, .height_spec = .{ .px = 100 }, .opacity = 0.0 },
+    });
+    _ = zero_op;
+
+    const children_only = try tree.createNode(null, .{
+        .id = "children_only",
+        .kind = .panel,
+        .pickable = true,
+        .style = .{ .position = .absolute, .left = 240, .top = 0, .width_spec = .{ .px = 100 }, .height_spec = .{ .px = 100 }, .pointer_events = .children_only },
+    });
+    const co_child = try tree.createNode(children_only, .{
+        .id = "co_child",
+        .kind = .button,
+        .pickable = true,
+        .style = .{ .width_spec = .{ .px = 40 }, .height_spec = .{ .px = 40 } },
+    });
+
+    const block_panel = try tree.createNode(null, .{
+        .id = "block_panel",
+        .kind = .panel,
+        .pickable = false,
+        .style = .{ .position = .absolute, .left = 360, .top = 0, .width_spec = .{ .px = 100 }, .height_spec = .{ .px = 100 }, .pointer_events = .block },
+    });
+
+    tree.layoutTree(800, 600);
+
+    try std.testing.expectEqual(@as(?usize, null), tree.hitTest(20, 20));
+    try std.testing.expectEqual(@as(?usize, null), tree.hitTest(150, 50));
+    try std.testing.expectEqual(@as(?usize, co_child), tree.hitTest(250, 15));
+    try std.testing.expectEqual(@as(?usize, null), tree.hitTest(320, 80));
+    try std.testing.expectEqual(@as(?usize, block_panel), tree.hitTest(400, 50));
+}
+
+test "P1-11: paintNode propagates accumulated parent 2D transform to children" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    const parent = try tree.createNode(null, .{
+        .id = "parent",
+        .kind = .panel,
+        .style = .{
+            .position = .absolute,
+            .left = 0,
+            .top = 0,
+            .padding = 0,
+            .width_spec = .{ .px = 100 },
+            .height_spec = .{ .px = 100 },
+            .transform = .{ .translate_x = 40, .translate_y = 20, .scale_x = 1.0, .scale_y = 1.0 },
+        },
+    });
+    _ = try tree.createNode(parent, .{
+        .id = "child",
+        .kind = .panel,
+        .style = .{
+            .width_spec = .{ .px = 20 },
+            .height_spec = .{ .px = 20 },
+            .min_height = 20,
+            .transform = .{ .translate_x = 5, .translate_y = 10, .scale_x = 1.0, .scale_y = 1.0 },
+        },
+    });
+
+    tree.layoutTree(400, 300);
+
+    var cmds: std.ArrayList(@import("graphics").DrawCommand) = .empty;
+    defer cmds.deinit(std.testing.allocator);
+    try tree.paint(std.testing.allocator, &cmds);
+
+    // Second rect command corresponds to child: parent (40,20) + child (5,10) = (45,30)
+    try std.testing.expect(cmds.items.len >= 2);
+    const child_rect = cmds.items[1].rect;
+    try std.testing.expectApproxEqAbs(@as(f32, 45.0), child_rect.x, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 30.0), child_rect.y, 0.01);
+}
+
+test "P1-18: rich_text emits DrawCommand.icon for icon spans" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    _ = try tree.createNode(null, .{
+        .id = "rt",
+        .kind = .label,
+        .rich_text = true,
+        .text = "[icon=settings] Settings [icon=check]",
+        .style = .{ .position = .absolute, .left = 0, .top = 0, .width_spec = .{ .px = 240 }, .height_spec = .{ .px = 40 } },
+    });
+
+    tree.layoutTree(400, 300);
+
+    var cmds: std.ArrayList(@import("graphics").DrawCommand) = .empty;
+    defer cmds.deinit(std.testing.allocator);
+    try tree.paint(std.testing.allocator, &cmds);
+
+    var icon_count: usize = 0;
+    var saw_settings = false;
+    var saw_check = false;
+    for (cmds.items) |cmd| {
+        if (cmd == .icon) {
+            icon_count += 1;
+            if (cmd.icon.kind == .settings) saw_settings = true;
+            if (cmd.icon.kind == .check) saw_check = true;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), icon_count);
+    try std.testing.expect(saw_settings);
+    try std.testing.expect(saw_check);
+}
+
+test "P0-04: inputConsumed reflects pointer_capture_node, modal, and textbox focus" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    const btn = try tree.createNode(null, .{
+        .id = "btn",
+        .kind = .button,
+        .pickable = true,
+        .focusable = true,
+        .style = .{ .position = .absolute, .left = 0, .top = 0, .width_spec = .{ .px = 100 }, .height_spec = .{ .px = 40 } },
+    });
+    const tb = try tree.createNode(null, .{
+        .id = "tb",
+        .kind = .textbox,
+        .focusable = true,
+        .style = .{ .position = .absolute, .left = 0, .top = 50, .width_spec = .{ .px = 100 }, .height_spec = .{ .px = 40 } },
+    });
+
+    tree.layoutTree(400, 300);
+
+    try std.testing.expect(!ui_core.focus.inputConsumed(&tree));
+
+    // Pointer capture active
+    _ = tree.updatePointer(10, 10, true, true, false);
+    try std.testing.expectEqual(@as(?usize, btn), tree.pointer_capture_node);
+    try std.testing.expect(ui_core.focus.inputConsumed(&tree));
+
+    // Release pointer capture
+    _ = tree.updatePointer(10, 10, false, false, true);
+    try std.testing.expect(!ui_core.focus.inputConsumed(&tree));
+
+    // Textbox focused
+    tree.setFocus(tb, false);
+    try std.testing.expect(ui_core.focus.inputConsumed(&tree));
+}

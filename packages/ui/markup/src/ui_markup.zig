@@ -49,7 +49,11 @@ fn extractAttr(attrs: []const u8, key: []const u8) []const u8 {
 
 /// Parses a minimal HTML-like markup document into a UiTree IR.
 pub fn parseIntoTree(allocator: std.mem.Allocator, source: []const u8, tree: *ui_core.UiTree) !void {
-    var stack: std.ArrayList(usize) = .empty;
+    const StackEntry = struct {
+        idx: usize,
+        tag_name: []const u8,
+    };
+    var stack: std.ArrayList(StackEntry) = .empty;
     defer stack.deinit(allocator);
 
     var i: usize = 0;
@@ -62,9 +66,13 @@ pub fn parseIntoTree(allocator: std.mem.Allocator, source: []const u8, tree: *ui
         if (tag_body.len == 0) continue;
 
         if (tag_body[0] == '/') {
-            if (stack.items.len > 0) {
-                _ = stack.pop();
+            const close_name = std.mem.trim(u8, tag_body[1..], " \t\r\n");
+            if (std.mem.eql(u8, close_name, "ui-document")) {
+                continue;
             }
+            if (stack.items.len == 0) return error.UnexpectedClosingTag;
+            const top = stack.pop().?;
+            if (!std.mem.eql(u8, top.tag_name, close_name)) return error.MismatchedClosingTag;
             continue;
         }
 
@@ -136,7 +144,7 @@ pub fn parseIntoTree(allocator: std.mem.Allocator, source: []const u8, tree: *ui
             const dir_str = extractAttr(attrs, "direction");
             if (std.mem.eql(u8, dir_str, "row")) style.direction = .row else if (std.mem.eql(u8, dir_str, "column")) style.direction = .column;
 
-            const parent = if (stack.items.len > 0) stack.items[stack.items.len - 1] else null;
+            const parent = if (stack.items.len > 0) stack.items[stack.items.len - 1].idx else null;
             const node_idx = try tree.createNode(parent, .{
                 .id = id,
                 .kind = k,
@@ -148,7 +156,7 @@ pub fn parseIntoTree(allocator: std.mem.Allocator, source: []const u8, tree: *ui
                 .rich_text = std.mem.eql(u8, extractAttr(attrs, "rich-text"), "true"),
             });
             if (!self_closing) {
-                try stack.append(allocator, node_idx);
+                try stack.append(allocator, .{ .idx = node_idx, .tag_name = tag_name });
             }
         }
     }

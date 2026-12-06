@@ -51,8 +51,9 @@ pub const FocusStack = struct {
     }
 };
 
-/// Returns true when UI currently consumes gameplay input (visible `.modal` layer or active focus).
+/// Returns true when UI currently consumes gameplay input (visible `.modal` layer, focused `.textbox`, or active pointer capture).
 pub fn inputConsumed(tree: *const ui_core.UiTree) bool {
+    if (tree.pointer_capture_node != null) return true;
     for (tree.roots.items) |r_idx| {
         const r = &tree.nodes.items[r_idx];
         if (r.alive and r.style.visible and r.style.layer == .modal) return true;
@@ -83,7 +84,7 @@ pub fn navigateDirectional(tree: *const ui_core.UiTree, from_idx: ?usize, dir: F
     defer candidates.deinit(tree.allocator);
 
     for (tree.nodes.items, 0..) |n, idx| {
-        if (!n.alive or !n.focusable or n.disabled or !n.style.visible) continue;
+        if (!n.alive or !n.focusable or n.disabled or !tree.isEffectivelyVisible(idx)) continue;
         if (modal_root) |mr| {
             if (!isDescendantOf(tree, idx, mr)) continue;
         }

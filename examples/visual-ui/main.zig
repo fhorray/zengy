@@ -78,6 +78,7 @@ const UiShowcaseState = struct {
     tree: *ui_core.UiTree,
     rt: graphics.RenderTargetHandle,
     cmds: std.ArrayList(graphics.DrawCommand),
+    frame_arena: std.heap.ArenaAllocator,
     focus_stack: ui_core.focus.FocusStack = .{},
     drag_drop: ui_core.drag_drop.DragDropState = .{},
     tooltip: ui_core.focus.TooltipState = .{ .delay_s = 0.25 },
@@ -285,9 +286,7 @@ const UiShowcaseState = struct {
             const prev_focus = if (self.tree.focused_node) |fi| self.tree.idOf(fi) else null;
             try self.focus_stack.pushModal(self.allocator, self.tree.idOf(self.modal_root_idx).?, prev_focus);
             self.tree.nodes.items[self.modal_root_idx].style.visible = true;
-            if (self.tree.focused_node) |old| self.tree.nodes.items[old].focused = false;
-            self.tree.focused_node = self.modal_resume_idx;
-            self.tree.nodes.items[self.modal_resume_idx].focused = true;
+            self.tree.setFocus(self.modal_resume_idx, false);
 
             try self.transitions.start(.{
                 .node = self.tree.idOf(self.modal_backdrop_idx).?,
@@ -309,8 +308,7 @@ const UiShowcaseState = struct {
             self.tree.nodes.items[self.modal_root_idx].style.visible = false;
             if (self.focus_stack.popModal()) |prev_id| {
                 if (self.tree.resolveId(prev_id)) |idx| {
-                    self.tree.focused_node = idx;
-                    self.tree.nodes.items[idx].focused = true;
+                    self.tree.setFocus(idx, false);
                 }
             }
         }
@@ -424,9 +422,7 @@ fn uiUpdateSystem(ctx: *engine.SystemContext) !void {
         null;
     if (dir_opt) |dir| {
         if (ui_core.focus.navigateDirectional(st.tree, st.tree.focused_node, dir)) |next_idx| {
-            if (st.tree.focused_node) |old| st.tree.nodes.items[old].focused = false;
-            st.tree.focused_node = next_idx;
-            st.tree.nodes.items[next_idx].focused = true;
+            st.tree.setFocus(next_idx, true);
             st.tree.markPaintDirty();
         }
     }
@@ -563,17 +559,19 @@ fn uiUpdateSystem(ctx: *engine.SystemContext) !void {
 
 fn uiRenderSystem(ctx: *engine.SystemContext) !void {
     const st = ctx.resources.get(UiShowcaseState) orelse return;
-    st.cmds.clearRetainingCapacity();
+    const frame_alloc = st.frame_arena.allocator();
+    defer _ = st.frame_arena.reset(.retain_capacity);
 
-    try st.cmds.append(st.app.allocator, .{ .clear = c_canvas });
-    try st.tree.paint(st.app.allocator, &st.cmds);
+    var cmds: std.ArrayList(graphics.DrawCommand) = .empty;
+    try cmds.append(frame_alloc, .{ .clear = c_canvas });
+    try st.tree.paint(frame_alloc, &cmds);
     if (st.show_inspector) {
-        try st.tree.paintInspector(st.app.allocator, &st.cmds);
+        try st.tree.paintInspector(frame_alloc, &cmds);
     }
     st.tree.clearDirtyFlags();
 
     try st.gfx.beginFrame(st.rt);
-    try st.gfx.submitDrawCommands(st.rt, st.cmds.items);
+    try st.gfx.submitDrawCommands(st.rt, cmds.items);
     _ = try st.gfx.present(st.rt);
 }
 
@@ -1395,6 +1393,7 @@ pub fn main() !void {
         .tree = tree,
         .rt = rt,
         .cmds = .empty,
+        .frame_arena = std.heap.ArenaAllocator.init(allocator),
         .loc = loc,
         .bindings = ui_core.binding.BindingStore.init(allocator),
         .transitions = ui_core.transitions.TransitionManager.init(allocator),
@@ -1436,6 +1435,7 @@ pub fn main() !void {
     loc_transferred = true;
     const st_ptr = app.resources.get(UiShowcaseState).?;
     defer {
+        st_ptr.frame_arena.deinit();
         st_ptr.cmds.deinit(allocator);
         st_ptr.focus_stack.deinit(allocator);
         st_ptr.bindings.deinit();

@@ -224,7 +224,10 @@ pub fn syncAnimatorRootMotionSystem(ctx: *engine.SystemContext) !void {
     while (q.next()) |row| {
         const cc = row.read(CharacterController);
         if (!cc.active) continue;
-        const anim = findAnimatorInSubtree(ctx.world, row.entity) orelse continue;
+        const anim = (if (cc.animator_entity) |ae|
+            ctx.world.get(ae, animation.Animator)
+        else
+            null) orelse findAnimatorInSubtree(ctx.world, row.entity) orelse continue;
         if (!anim.enabled) continue;
 
         const rm = anim.root_motion;
