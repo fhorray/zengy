@@ -35,6 +35,12 @@ pub const test_harness = @import("test_harness.zig");
 pub const event_router = @import("event_router.zig");
 /// Extensible custom component and behavior contract (`BehaviorDescriptor`, `BehaviorHost`).
 pub const behavior = @import("behavior.zig");
+/// UI material handles, blend modes, image-fit geometry, and generational material registry.
+pub const material = @import("material.zig");
+/// General 2D retained-command canvas (`UiCanvas`).
+pub const canvas = @import("canvas.zig");
+/// Generational font handle registry and metric scaling helpers (`FontRegistry`).
+pub const fonts = @import("fonts.zig");
 
 fn measureTextSimple(txt: []const u8, scale: f32) struct { width: f32, height: f32 } {
     const s = if (scale > 0.0) scale else 1.0;

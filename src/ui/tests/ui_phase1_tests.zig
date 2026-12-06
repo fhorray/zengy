@@ -1371,3 +1371,199 @@ test "grid row_span reserves cells in subsequent rows" {
     try std.testing.expectApproxEqAbs(@as(f32, 60), tree.nodes.items[c].layout.x, 0.1);
     try std.testing.expectApproxEqAbs(@as(f32, 40), tree.nodes.items[c].layout.y, 0.1);
 }
+
+test "MaterialRegistry generational handles and updateParams last-good fallback" {
+    var reg = ui_core.material.MaterialRegistry.init(std.testing.allocator);
+    defer reg.deinit();
+
+    const h1 = try reg.create(.{
+        .name = "hud_glow",
+        .blend = .additive,
+        .params = .{ 1.0, 2.0, 3.0, 4.0 },
+    });
+    try std.testing.expect(reg.resolve(h1) != null);
+    try std.testing.expectEqual(ui_core.material.UiBlendMode.additive, reg.resolve(h1).?.blend);
+
+    // Valid update succeeds.
+    try std.testing.expect(reg.updateParams(h1, .{ 5.0, 6.0, 7.0, 8.0 }, true));
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), reg.resolve(h1).?.params[0], 1e-6);
+
+    // Invalid update preserves last-good params.
+    try std.testing.expect(!reg.updateParams(h1, .{ 99.0, 99.0, 99.0, 99.0 }, false));
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), reg.resolve(h1).?.params[0], 1e-6);
+
+    // Destroy invalidates h1; recreating reuses slot with bumped generation.
+    try std.testing.expect(reg.destroy(h1));
+    try std.testing.expect(reg.resolve(h1) == null);
+    try std.testing.expect(!reg.updateParams(h1, .{ 1.0, 1.0, 1.0, 1.0 }, true));
+
+    const h2 = try reg.create(.{ .name = "reused" });
+    try std.testing.expectEqual(h1.index, h2.index);
+    try std.testing.expect(h2.generation != h1.generation);
+    try std.testing.expect(reg.resolve(h1) == null);
+    try std.testing.expect(reg.resolve(h2) != null);
+}
+
+test "computeImageFitRect handles stretch, contain, cover, and center" {
+    const box = ui_core.Rect{ .x = 10, .y = 20, .width = 200, .height = 100 };
+
+    const stretch = ui_core.material.computeImageFitRect(box, 100, 100, .stretch);
+    try std.testing.expectApproxEqAbs(@as(f32, 10), stretch.x, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 200), stretch.width, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 100), stretch.height, 1e-4);
+
+    // 100x100 in 200x100 -> contain fits 100x100 centered at x=60, y=20.
+    const contain = ui_core.material.computeImageFitRect(box, 100, 100, .contain);
+    try std.testing.expectApproxEqAbs(@as(f32, 60), contain.x, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 20), contain.y, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 100), contain.width, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 100), contain.height, 1e-4);
+
+    // 100x100 in 200x100 -> cover scales to 200x200 centered at x=10, y=-30.
+    const cover = ui_core.material.computeImageFitRect(box, 100, 100, .cover);
+    try std.testing.expectApproxEqAbs(@as(f32, 10), cover.x, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, -30), cover.y, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 200), cover.width, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 200), cover.height, 1e-4);
+
+    // 40x20 in 200x100 -> center at x=90, y=60.
+    const center = ui_core.material.computeImageFitRect(box, 40, 20, .center);
+    try std.testing.expectApproxEqAbs(@as(f32, 90), center.x, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 60), center.y, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 40), center.width, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 20), center.height, 1e-4);
+}
+
+test "UiTheme.resolveStyle applies state precedence and focus ring" {
+    const t = ui_core.theme.UiTheme.dark();
+    const base = ui_core.UiStyle{};
+
+    const hovered = t.resolveStyle(base, .{ .hovered = true });
+    try std.testing.expectApproxEqAbs(t.accent_hover.r, hovered.bg_color.r, 1e-5);
+
+    const pressed = t.resolveStyle(base, .{ .hovered = true, .pressed = true });
+    try std.testing.expectApproxEqAbs(t.accent.r, pressed.bg_color.r, 1e-5);
+
+    const focused = t.resolveStyle(base, .{ .focused = true });
+    try std.testing.expectApproxEqAbs(base.focus_ring_color.r, focused.border_color.r, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), focused.border_widths[0], 1e-5);
+
+    const disabled = t.resolveStyle(base, .{ .hovered = true, .pressed = true, .disabled = true });
+    try std.testing.expectApproxEqAbs(t.bg_inset.r, disabled.bg_color.r, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.6), disabled.opacity, 1e-5);
+}
+
+test "TransitionManager delay_s, scale, ping_pong repeat, and game_time clock" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    const box = try tree.createNode(null, .{
+        .id = "box",
+        .kind = .panel,
+        .style = .{ .width_spec = .{ .px = 50 }, .height_spec = .{ .px = 50 } },
+    });
+    const box_id = tree.idOf(box).?;
+
+    var mgr = ui_core.transitions.TransitionManager.init(std.testing.allocator);
+    defer mgr.deinit();
+
+    try mgr.start(.{
+        .node = box_id,
+        .duration_s = 1.0,
+        .delay_s = 0.5,
+        .repeat_count = 1,
+        .ping_pong = true,
+        .clock = .game_time,
+        .easing = .linear,
+        .from_scale = 1.0,
+        .to_scale = 2.0,
+    });
+
+    // Realtime dt should not advance a game_time transition.
+    mgr.stepWithClocks(&tree, 1.0, 0.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), tree.nodes.items[box].style.transform.scale_x, 1e-4);
+
+    // First 0.5s game_time consumes delay_s without advancing progress.
+    mgr.stepWithClocks(&tree, 0.0, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), tree.nodes.items[box].style.transform.scale_x, 1e-4);
+
+    // Advance 0.5s into forward cycle -> scale 1.5.
+    mgr.stepWithClocks(&tree, 0.0, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.5), tree.nodes.items[box].style.transform.scale_x, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.5), tree.nodes.items[box].style.transform.scale_y, 1e-4);
+
+    // Advance 1.0s: finishes forward cycle, enters ping_pong reverse cycle at 0.5s -> scale 1.5.
+    mgr.stepWithClocks(&tree, 0.0, 1.0);
+    try std.testing.expectEqual(@as(usize, 1), mgr.items.items.len);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.5), tree.nodes.items[box].style.transform.scale_x, 1e-4);
+
+    // Finish reverse cycle -> scale returns to 1.0 and transition is removed.
+    mgr.stepWithClocks(&tree, 0.0, 0.5);
+    try std.testing.expectEqual(@as(usize, 0), mgr.items.items.len);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), tree.nodes.items[box].style.transform.scale_x, 1e-4);
+}
+
+test "FontRegistry register, resolve, and scaleFor" {
+    var reg = ui_core.fonts.FontRegistry.init(std.testing.allocator);
+    defer reg.deinit();
+
+    const handle = try reg.register(.{
+        .name = "Inter",
+        .base_px = 16.0,
+        .line_height = 1.4,
+    });
+
+    const desc = reg.resolve(handle).?;
+    try std.testing.expectEqualStrings("Inter", desc.name);
+    try std.testing.expectApproxEqAbs(@as(f32, 16.0), desc.base_px, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.4), desc.line_height, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), reg.scaleFor(handle, 32.0), 1e-6);
+
+    const stale: ui_core.fonts.FontHandle = .{ .index = handle.index, .generation = 99 };
+    try std.testing.expect(reg.resolve(stale) == null);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.5), reg.scaleFor(stale, 24.0), 1e-6);
+}
+
+test "UiCanvas save/restore, transforms, drawArc, and drawBezierQuadratic" {
+    var cmds: std.ArrayList(graphics.DrawCommand) = .empty;
+    defer cmds.deinit(std.testing.allocator);
+
+    var cv = ui_core.canvas.UiCanvas.init(std.testing.allocator, &cmds);
+
+    // Underflow on empty stack
+    try std.testing.expectError(error.StateStackUnderflow, cv.restore());
+
+    try cv.save();
+    cv.translate(10.0, 20.0);
+    cv.scale(2.0, 3.0);
+    cv.setOpacity(0.5);
+    try cv.pushClip(5.0, 5.0, 50.0, 40.0);
+    try cv.fillRect(1.0, 2.0, 10.0, 10.0, .{ .r = 1.0, .g = 0.0, .b = 0.0, .a = 1.0 });
+    try cv.restore();
+
+    // State should be restored and clip_pop automatically emitted
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), cv.state.translate_x, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), cv.state.scale_x, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), cv.state.opacity, 1e-6);
+    try std.testing.expectEqual(@as(usize, 0), cv.state.clip_depth);
+
+    // Verify transformed rect coordinates: x = 10 + 1*2 = 12, y = 20 + 2*3 = 26, w = 20, h = 30
+    try std.testing.expectEqual(@as(usize, 3), cmds.items.len);
+    try std.testing.expect(cmds.items[0] == .clip_push);
+    try std.testing.expect(cmds.items[1] == .rect);
+    try std.testing.expectApproxEqAbs(@as(f32, 12.0), cmds.items[1].rect.x, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 26.0), cmds.items[1].rect.y, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 20.0), cmds.items[1].rect.width, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 30.0), cmds.items[1].rect.height, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), cmds.items[1].rect.color.a, 1e-5);
+    try std.testing.expect(cmds.items[2] == .clip_pop);
+
+    // drawArc and drawBezierQuadratic emit rect segments
+    const before_arc = cmds.items.len;
+    try cv.drawArc(100.0, 100.0, 20.0, 0.0, std.math.pi * 0.5, 8, 2.0, .{ .r = 0.0, .g = 1.0, .b = 0.0, .a = 1.0 });
+    try std.testing.expect(cmds.items.len > before_arc);
+
+    const before_bezier = cmds.items.len;
+    try cv.drawBezierQuadratic(0.0, 0.0, 50.0, 100.0, 100.0, 0.0, 8, 2.0, .{ .r = 0.0, .g = 0.0, .b = 1.0, .a = 1.0 });
+    try std.testing.expect(cmds.items.len > before_bezier);
+}

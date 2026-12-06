@@ -70,7 +70,10 @@ pub const CURATED_ROOTS = [_]RootSpec{
     .{ .domain = "ui", .module_id = "ui_core.theme", .import_path = "ui_core.theme", .file_path = "src/ui/theme.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
     .{ .domain = "ui", .module_id = "ui_core.test_harness", .import_path = "ui_core.test_harness", .file_path = "src/ui/test_harness.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
     .{ .domain = "ui", .module_id = "ui_core.behavior", .import_path = "ui_core.behavior", .file_path = "src/ui/behavior.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
+    .{ .domain = "ui", .module_id = "ui_core.material", .import_path = "ui_core.material", .file_path = "src/ui/material.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
     .{ .domain = "ui", .module_id = "ui_core.event_router", .import_path = "ui_core.event_router", .file_path = "src/ui/event_router.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
+    .{ .domain = "ui", .module_id = "ui_core.canvas", .import_path = "ui_core.canvas", .file_path = "src/ui/canvas.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
+    .{ .domain = "ui", .module_id = "ui_core.fonts", .import_path = "ui_core.fonts", .file_path = "src/ui/fonts.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
     .{ .domain = "audio", .module_id = "audio", .import_path = "audio", .file_path = "src/audio/audio.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
     // Packages
     .{ .domain = "packages/character", .module_id = "character", .import_path = "character", .file_path = "packages/character/src/root.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
