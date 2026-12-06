@@ -181,6 +181,8 @@ typedef struct JoltCharacterDesc {
     float shape_offset[3];
     bool create_inner_body;
     uint64_t entity_u64;
+    uint32_t layer_memberships;
+    uint32_t layer_filters;
 } JoltCharacterDesc;
 
 typedef struct JoltCharacterUpdateSettings {

@@ -1,6 +1,10 @@
 //! Analytical inverse kinematics helpers: clamped Look-At and 2-bone IK solvers.
 
 const std = @import("std");
+const engine = @import("engine");
+const scene = @import("scene");
+const LocalTransform3D = scene.incremental.LocalTransform3D;
+const GlobalTransform3D = scene.incremental.GlobalTransform3D;
 const pose = @import("pose.zig");
 
 /// Angular limits and blend weight for `solveLookAt`.
@@ -154,3 +158,115 @@ pub const TwoBoneIK = struct {
 
 /// Top-level convenience alias for `TwoBoneIK.solveTwoBone`.
 pub const solveTwoBone = TwoBoneIK.solveTwoBone;
+
+/// Optional ECS rig controller component gating IK weight and enablement on an entity.
+pub const IKRig = struct {
+    enabled: bool = true,
+    weight: f32 = 1.0,
+};
+
+/// ECS component applying a clamped `solveLookAt` delta rotation to the entity's `LocalTransform3D`.
+pub const LookAtConstraintComponent = struct {
+    target_position: [3]f32 = .{ 0.0, 0.0, 0.0 },
+    target_entity: ?engine.EntityHandle = null,
+    forward: [3]f32 = .{ 0.0, 0.0, 1.0 },
+    constraint: LookAtConstraint = .{},
+    enabled: bool = true,
+};
+
+/// ECS component applying an analytical 2-bone IK solve to `root_entity` and `mid_entity`.
+pub const TwoBoneIKConstraint = struct {
+    root_entity: engine.EntityHandle = engine.EntityHandle.invalid,
+    mid_entity: engine.EntityHandle = engine.EntityHandle.invalid,
+    end_entity: engine.EntityHandle = engine.EntityHandle.invalid,
+    target_position: [3]f32 = .{ 0.0, 0.0, 0.0 },
+    target_entity: ?engine.EntityHandle = null,
+    pole_position: [3]f32 = .{ 0.0, 1.0, 1.0 },
+    weight: f32 = 1.0,
+    enabled: bool = true,
+};
+
+fn entityWorldOrLocalPos(world: *const engine.World, entity: engine.EntityHandle) ?[3]f32 {
+    if (!world.isAlive(entity)) return null;
+    if (world.getConst(entity, GlobalTransform3D)) |gxf| {
+        return .{ gxf.m[12], gxf.m[13], gxf.m[14] };
+    }
+    if (world.getConst(entity, LocalTransform3D)) |lxf| {
+        return lxf.translation;
+    }
+    return null;
+}
+
+/// Evaluates `LookAtConstraintComponent` and `TwoBoneIKConstraint` ECS components after pose application.
+pub fn applyIKSystem(ctx: *engine.SystemContext) !void {
+    var look_q = try ctx.query(.{
+        .read = .{LookAtConstraintComponent},
+        .write = .{LocalTransform3D},
+        .optional = .{ GlobalTransform3D, IKRig },
+    });
+    defer look_q.deinit();
+
+    while (look_q.next()) |row| {
+        const comp = row.read(LookAtConstraintComponent);
+        if (!comp.enabled) continue;
+        var rig_w: f32 = 1.0;
+        if (ctx.world.getConst(row.entity, IKRig)) |rig| {
+            if (!rig.enabled) continue;
+            rig_w = if (std.math.isFinite(rig.weight)) std.math.clamp(rig.weight, 0.0, 1.0) else 0.0;
+        }
+        const eff_w = std.math.clamp(comp.constraint.weight * rig_w, 0.0, 1.0);
+        if (eff_w <= 0.0) continue;
+
+        const lxf = row.write(LocalTransform3D);
+        const origin = entityWorldOrLocalPos(ctx.world, row.entity) orelse lxf.translation;
+        const target = if (comp.target_entity) |te|
+            (entityWorldOrLocalPos(ctx.world, te) orelse comp.target_position)
+        else
+            comp.target_position;
+
+        const delta_q = solveLookAt(origin, comp.forward, target, .{
+            .max_yaw_rad = comp.constraint.max_yaw_rad,
+            .max_pitch_rad = comp.constraint.max_pitch_rad,
+            .weight = eff_w,
+        });
+        lxf.rotation = pose.normalizeQuat(pose.quatMul(delta_q, lxf.rotation));
+    }
+
+    var two_q = try ctx.query(.{
+        .read = .{TwoBoneIKConstraint},
+        .optional = .{IKRig},
+    });
+    defer two_q.deinit();
+
+    while (two_q.next()) |row| {
+        const comp = row.read(TwoBoneIKConstraint);
+        if (!comp.enabled) continue;
+        var rig_w: f32 = 1.0;
+        if (ctx.world.getConst(row.entity, IKRig)) |rig| {
+            if (!rig.enabled) continue;
+            rig_w = if (std.math.isFinite(rig.weight)) std.math.clamp(rig.weight, 0.0, 1.0) else 0.0;
+        }
+        const raw_w = if (std.math.isFinite(comp.weight)) std.math.clamp(comp.weight, 0.0, 1.0) else 0.0;
+        const eff_w = std.math.clamp(raw_w * rig_w, 0.0, 1.0);
+        if (eff_w <= 0.0) continue;
+
+        const root_pos = entityWorldOrLocalPos(ctx.world, comp.root_entity) orelse continue;
+        const mid_pos = entityWorldOrLocalPos(ctx.world, comp.mid_entity) orelse continue;
+        const end_pos = entityWorldOrLocalPos(ctx.world, comp.end_entity) orelse continue;
+        const target = if (comp.target_entity) |te|
+            (entityWorldOrLocalPos(ctx.world, te) orelse comp.target_position)
+        else
+            comp.target_position;
+
+        const res = TwoBoneIK.solveTwoBone(root_pos, mid_pos, end_pos, target, comp.pole_position);
+
+        if (ctx.world.get(comp.root_entity, LocalTransform3D)) |rlxf| {
+            const blended_root = pose.slerpShortestPath(.{ 0.0, 0.0, 0.0, 1.0 }, res.root_rotation, eff_w);
+            rlxf.rotation = pose.normalizeQuat(pose.quatMul(blended_root, rlxf.rotation));
+        }
+        if (ctx.world.get(comp.mid_entity, LocalTransform3D)) |mlxf| {
+            const blended_mid = pose.slerpShortestPath(.{ 0.0, 0.0, 0.0, 1.0 }, res.mid_rotation, eff_w);
+            mlxf.rotation = pose.normalizeQuat(pose.quatMul(blended_mid, mlxf.rotation));
+        }
+    }
+}

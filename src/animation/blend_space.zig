@@ -21,6 +21,8 @@ pub const BlendResult1D = struct {
 pub const BlendSpace1D = struct {
     id: u32 = 0,
     name: []const u8 = "",
+    /// Optional float parameter ID driving the 1D axis (`0` = unbound).
+    param_x_id: u32 = 0,
     /// Sample points ordered by ascending `position`.
     samples: []const Sample1D = &.{},
 
@@ -86,6 +88,9 @@ pub const BlendResult2D = struct {
 pub const BlendSpace2D = struct {
     id: u32 = 0,
     name: []const u8 = "",
+    /// Optional float parameter IDs driving the X and Y axes (`0` = unbound).
+    param_x_id: u32 = 0,
+    param_y_id: u32 = 0,
     samples: []const Sample2D = &.{},
 
     /// Evaluates the 2D blend space at `(x, y)`, returning up to 4 normalized clip weights.

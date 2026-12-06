@@ -44,6 +44,9 @@ pub const AnimationGraph = player.AnimationGraph;
 pub const AnimationService = systems.AnimationService;
 pub const AnimationEventPayload = systems.AnimationEventPayload;
 pub const evaluateGraphNode = systems.evaluateGraphNode;
+pub const registerWithAssetService = systems.registerWithAssetService;
+pub const animatorAdvanceSystem = systems.animatorAdvanceSystem;
+pub const animatorApplySystem = systems.animatorApplySystem;
 pub const SetAdvance = systems.SetAdvance;
 pub const SetApply = systems.SetApply;
 
@@ -88,6 +91,11 @@ pub const solveLookAt = ik.solveLookAt;
 pub const TwoBoneIKResult = ik.TwoBoneIKResult;
 pub const TwoBoneIK = ik.TwoBoneIK;
 pub const solveTwoBone = ik.solveTwoBone;
+pub const IKRig = ik.IKRig;
+pub const LookAtConstraintComponent = ik.LookAtConstraintComponent;
+pub const TwoBoneIKConstraint = ik.TwoBoneIKConstraint;
+pub const applyIKSystem = ik.applyIKSystem;
 
+pub const ControllerValidationError = assets.ControllerValidationError;
 pub const AnimationControllerAsset = assets.AnimationControllerAsset;
 pub const Animator = assets.Animator;

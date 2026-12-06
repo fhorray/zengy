@@ -8,6 +8,7 @@ const player = @import("player.zig");
 const systems = @import("systems.zig");
 const assets = @import("assets.zig");
 const attachments = @import("attachments.zig");
+const ik = @import("ik.zig");
 
 /// Owner ID used when registering animation services, components, and systems.
 pub const MODULE_OWNER_ID: u64 = 2018;
@@ -28,6 +29,7 @@ fn buildModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
 
     _ = try app.registerComponent(scene.Name);
+    _ = try app.registerComponent(scene.Parent);
     _ = try app.registerComponent(LocalTransform3D);
     _ = try app.registerComponent(GlobalTransform3D);
     _ = try app.registerComponent(player.AnimationPlayer);
@@ -37,6 +39,9 @@ fn buildModule(raw_app: *anyopaque) !void {
     _ = try app.registerComponent(player.AnimationGraph);
     _ = try app.registerComponent(assets.Animator);
     _ = try app.registerComponent(attachments.BoneAttachment);
+    _ = try app.registerComponent(ik.IKRig);
+    _ = try app.registerComponent(ik.LookAtConstraintComponent);
+    _ = try app.registerComponent(ik.TwoBoneIKConstraint);
 
     try app.resources.insert(systems.AnimationService, systems.AnimationService.init(app.allocator));
     errdefer _ = app.resources.remove(systems.AnimationService);
@@ -84,6 +89,41 @@ fn buildModule(raw_app: *anyopaque) !void {
         .reads = accessPair(.{ player.AnimationTarget, player.AnimationPlayer, player.AnimationGraph }, .{systems.AnimationService}),
         .writes = engine.access.components(.{LocalTransform3D}),
         .run = systems.animationApplyFixedSystem,
+    });
+    try app.addSystem(.{
+        .name = "animation.animator_advance",
+        .sets = &.{systems.SetAdvance.name},
+        .before_sets = &.{systems.SetApply.name},
+        .stage = .update,
+        .reads = accessPair(.{ player.AnimationTarget, LocalTransform3D }, .{systems.AnimationService}),
+        .writes = engine.access.components(.{assets.Animator}),
+        .run = systems.animatorAdvanceSystem,
+    });
+    try app.addSystem(.{
+        .name = "animation.animator_apply",
+        .sets = &.{systems.SetApply.name},
+        .stage = .update,
+        .after = &.{"animation.apply_frame"},
+        .reads = accessPair(.{player.AnimationTarget}, .{systems.AnimationService}),
+        .writes = engine.access.components(.{LocalTransform3D}),
+        .run = systems.animatorApplySystem,
+    });
+    try app.addSystem(.{
+        .name = "animation.apply_ik",
+        .stage = .update,
+        .after_sets = &.{systems.SetApply.name},
+        .before = &.{"animation.sync_attachments"},
+        .reads = engine.access.components(.{ ik.LookAtConstraintComponent, ik.TwoBoneIKConstraint, ik.IKRig, GlobalTransform3D }),
+        .writes = engine.access.components(.{LocalTransform3D}),
+        .run = ik.applyIKSystem,
+    });
+    try app.addSystem(.{
+        .name = "animation.sync_attachments",
+        .stage = .update,
+        .after_sets = &.{systems.SetApply.name},
+        .reads = engine.access.components(.{ attachments.BoneAttachment, scene.Parent }),
+        .writes = engine.access.components(.{ LocalTransform3D, GlobalTransform3D }),
+        .run = attachments.syncBoneAttachmentsSystem,
     });
 }
 

@@ -126,19 +126,121 @@ pub fn addPose(base: BonePose, additive: BonePose, ref_pose: BonePose, weight_in
     };
 }
 
-/// Compact runtime pose buffer with per-bone rest-pose fallback.
+/// Dynamic runtime pose buffer with per-bone rest-pose fallback and `TargetId` mapping.
 pub const PoseBuffer = struct {
-    /// Maximum number of bones stored in a `PoseBuffer`.
-    pub const MAX_BONES: usize = 128;
-
-    poses: [MAX_BONES]BonePose = @splat(BonePose.identity),
-    rest_poses: [MAX_BONES]BonePose = @splat(BonePose.identity),
-    written: [MAX_BONES]bool = @splat(false),
+    poses: []BonePose = &.{},
+    rest_poses: []BonePose = &.{},
+    target_ids: []u64 = &.{},
+    written: []bool = &.{},
     bone_count: usize = 0,
+    allocator: ?std.mem.Allocator = null,
 
-    /// Initializes a `PoseBuffer` with `count` bones (clamped to `MAX_BONES`) and identity rest poses.
-    pub fn init(count: usize) PoseBuffer {
-        return .{ .bone_count = @min(count, MAX_BONES) };
+    /// Initializes a `PoseBuffer` with `count` bones and identity rest poses.
+    pub fn init(allocator: std.mem.Allocator, count: usize) !PoseBuffer {
+        var buf = PoseBuffer{ .allocator = allocator };
+        if (count > 0) {
+            try buf.resize(count);
+        }
+        return buf;
+    }
+
+    /// Initializes a `PoseBuffer` with `rest_poses.len` bones, copying `rest_poses` into both
+    /// `rest_poses` and initial `poses`.
+    pub fn initWithRest(allocator: std.mem.Allocator, rest_poses: []const BonePose) !PoseBuffer {
+        const buf = try PoseBuffer.init(allocator, rest_poses.len);
+        @memcpy(buf.rest_poses, rest_poses);
+        @memcpy(buf.poses, rest_poses);
+        return buf;
+    }
+
+    /// Releases all allocated slices and resets the buffer to empty.
+    pub fn deinit(self: *PoseBuffer) void {
+        if (self.allocator) |alloc| {
+            if (self.poses.len > 0) alloc.free(self.poses);
+            if (self.rest_poses.len > 0) alloc.free(self.rest_poses);
+            if (self.target_ids.len > 0) alloc.free(self.target_ids);
+            if (self.written.len > 0) alloc.free(self.written);
+        }
+        self.poses = &.{};
+        self.rest_poses = &.{};
+        self.target_ids = &.{};
+        self.written = &.{};
+        self.bone_count = 0;
+    }
+
+    /// Resizes the buffer to `count` bones, preserving existing entries up to `min(old, new)`
+    /// and initializing new entries to identity rest pose.
+    pub fn resize(self: *PoseBuffer, count: usize) !void {
+        if (count == self.bone_count and self.poses.len == count) return;
+        const alloc = self.allocator orelse return error.MissingAllocator;
+
+        if (count == 0) {
+            self.deinit();
+            self.allocator = alloc;
+            return;
+        }
+
+        const new_poses = try alloc.alloc(BonePose, count);
+        errdefer alloc.free(new_poses);
+        const new_rest = try alloc.alloc(BonePose, count);
+        errdefer alloc.free(new_rest);
+        const new_targets = try alloc.alloc(u64, count);
+        errdefer alloc.free(new_targets);
+        const new_written = try alloc.alloc(bool, count);
+        errdefer alloc.free(new_written);
+
+        const keep = @min(self.bone_count, count);
+        if (keep > 0) {
+            @memcpy(new_poses[0..keep], self.poses[0..keep]);
+            @memcpy(new_rest[0..keep], self.rest_poses[0..keep]);
+            @memcpy(new_targets[0..keep], self.target_ids[0..keep]);
+            @memcpy(new_written[0..keep], self.written[0..keep]);
+        }
+        for (keep..count) |i| {
+            new_poses[i] = BonePose.identity;
+            new_rest[i] = BonePose.identity;
+            new_targets[i] = 0;
+            new_written[i] = false;
+        }
+
+        if (self.poses.len > 0) alloc.free(self.poses);
+        if (self.rest_poses.len > 0) alloc.free(self.rest_poses);
+        if (self.target_ids.len > 0) alloc.free(self.target_ids);
+        if (self.written.len > 0) alloc.free(self.written);
+
+        self.poses = new_poses;
+        self.rest_poses = new_rest;
+        self.target_ids = new_targets;
+        self.written = new_written;
+        self.bone_count = count;
+    }
+
+    /// Copies all bone poses, rest poses, target IDs, and written flags from `other`,
+    /// resizing `self` if needed.
+    pub fn copyFrom(self: *PoseBuffer, other: *const PoseBuffer) !void {
+        if (self.bone_count != other.bone_count) {
+            try self.resize(other.bone_count);
+        }
+        if (other.bone_count > 0) {
+            @memcpy(self.poses[0..other.bone_count], other.poses[0..other.bone_count]);
+            @memcpy(self.rest_poses[0..other.bone_count], other.rest_poses[0..other.bone_count]);
+            @memcpy(self.target_ids[0..other.bone_count], other.target_ids[0..other.bone_count]);
+            @memcpy(self.written[0..other.bone_count], other.written[0..other.bone_count]);
+        }
+    }
+
+    /// Associates `target_id` with `bone_idx`.
+    pub fn setTargetId(self: *PoseBuffer, bone_idx: usize, target_id: u64) void {
+        if (bone_idx >= self.bone_count) return;
+        self.target_ids[bone_idx] = target_id;
+    }
+
+    /// Returns the bone index matching `target_id`, or `null` if not found.
+    pub fn findBoneByTargetId(self: *const PoseBuffer, target_id: u64) ?usize {
+        for (self.target_ids[0..self.bone_count], 0..) |tid, i| {
+            if (tid == target_id) return i;
+        }
+        return null;
     }
 
     /// Sets the rest pose for `bone_idx` and initializes its current pose if unwritten.

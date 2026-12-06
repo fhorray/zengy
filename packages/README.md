@@ -18,6 +18,7 @@ This table is consumed by `tools/ci/check_architecture.py`. Keep it synchronized
 | Module | Class | Catalog name |
 |---|---|---|
 | `animation` | sdk | |
+| `character` | sdk | |
 | `engine` | sdk | |
 | `physics` | sdk | |
 | `zengy` | sdk | |

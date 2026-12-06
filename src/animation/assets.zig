@@ -1,5 +1,8 @@
 //! Animation controller asset schema, validation, and `Animator` ECS component.
 
+const std = @import("std");
+const engine = @import("engine");
+const clip = @import("clip.zig");
 const parameters = @import("parameters.zig");
 const state_machine = @import("state_machine.zig");
 const blend_space = @import("blend_space.zig");
@@ -11,7 +14,15 @@ pub const ControllerValidationError = error{
     EmptyControllerName,
     EmptyParameterName,
     DuplicateParameterId,
+    InvalidParameterReference,
+    IncompatibleParameterType,
+    ParameterCapacityExceeded,
+    LayerCapacityExceeded,
     InvalidBlendSpaceReference,
+    DuplicateBlendSpaceId,
+    EmptyBlendSpace,
+    UnsortedBlendSpaceSamples,
+    InvalidClipReference,
 } || state_machine.ValidationError;
 
 /// Authorable animation controller asset bundling parameters, state machines, and blend spaces.
@@ -22,6 +33,13 @@ pub const AnimationControllerAsset = struct {
     state_machines: []const state_machine.AnimationStateMachine = &.{},
     blend_spaces_1d: []const blend_space.BlendSpace1D = &.{},
     blend_spaces_2d: []const blend_space.BlendSpace2D = &.{},
+
+    fn findParameter(self: *const AnimationControllerAsset, id: u32) ?parameters.ParameterDef {
+        for (self.parameters) |p| {
+            if (p.id == id) return p;
+        }
+        return null;
+    }
 
     fn hasBlendSpace1D(self: *const AnimationControllerAsset, id: u32) bool {
         for (self.blend_spaces_1d) |bs| {
@@ -37,14 +55,98 @@ pub const AnimationControllerAsset = struct {
         return false;
     }
 
-    /// Validates the controller name, parameter definitions, state machines, and blend space references.
+    fn isClipValid(clip_id: u64, valid_clip_ids: ?[]const u64) bool {
+        if (clip_id == 0) return false;
+        const list = valid_clip_ids orelse return true;
+        for (list) |cid| {
+            if (cid == clip_id) return true;
+        }
+        return false;
+    }
+
+    fn validateCondition(self: *const AnimationControllerAsset, cond: state_machine.TransitionCondition) ControllerValidationError!void {
+        const param = self.findParameter(cond.param_id) orelse return error.InvalidParameterReference;
+        const ptype = param.default_value.paramType();
+        const ttype = cond.threshold.paramType();
+
+        switch (cond.op) {
+            .is_true, .is_false => {
+                if (ptype != .bool_) return error.IncompatibleParameterType;
+            },
+            .triggered => {
+                if (ptype != .trigger) return error.IncompatibleParameterType;
+            },
+            .eq, .neq => {
+                if (ptype != ttype) return error.IncompatibleParameterType;
+                if (ttype == .float and !std.math.isFinite(cond.threshold.float)) return error.NonFiniteValue;
+            },
+            .gt, .gte, .lt, .lte => {
+                if (ptype != .float and ptype != .int) return error.IncompatibleParameterType;
+                if (ptype != ttype) return error.IncompatibleParameterType;
+                if (ttype == .float and !std.math.isFinite(cond.threshold.float)) return error.NonFiniteValue;
+            },
+        }
+    }
+
+    /// Validates the controller schema without an external clip ID whitelist (requires non-zero clip IDs).
     pub fn validate(self: *const AnimationControllerAsset) ControllerValidationError!void {
+        return self.validateWithClips(null);
+    }
+
+    /// Validates the controller name, parameter definitions/bounds, blend spaces, clip references,
+    /// condition parameter types, and state machines.
+    pub fn validateWithClips(
+        self: *const AnimationControllerAsset,
+        valid_clip_ids: ?[]const u64,
+    ) ControllerValidationError!void {
         if (self.name.len == 0) return error.EmptyControllerName;
+        if (self.parameters.len > parameters.ParameterSet.MAX_PARAMS) return error.ParameterCapacityExceeded;
+        if (self.state_machines.len > Animator.MAX_LAYERS) return error.LayerCapacityExceeded;
 
         for (self.parameters, 0..) |p, i| {
             if (p.name.len == 0) return error.EmptyParameterName;
+            if (p.default_value == .float and !std.math.isFinite(p.default_value.float)) {
+                return error.NonFiniteValue;
+            }
             for (self.parameters[i + 1 ..]) |other| {
                 if (other.id == p.id) return error.DuplicateParameterId;
+            }
+        }
+
+        for (self.blend_spaces_1d, 0..) |bs, i| {
+            for (self.blend_spaces_1d[i + 1 ..]) |other| {
+                if (other.id == bs.id) return error.DuplicateBlendSpaceId;
+            }
+            if (bs.samples.len == 0) return error.EmptyBlendSpace;
+            if (bs.param_x_id != 0) {
+                const p = self.findParameter(bs.param_x_id) orelse return error.InvalidParameterReference;
+                if (p.default_value.paramType() != .float) return error.IncompatibleParameterType;
+            }
+            for (bs.samples, 0..) |s, si| {
+                if (!std.math.isFinite(s.position)) return error.NonFiniteValue;
+                if (!isClipValid(s.clip_id, valid_clip_ids)) return error.InvalidClipReference;
+                if (si > 0 and s.position < bs.samples[si - 1].position) {
+                    return error.UnsortedBlendSpaceSamples;
+                }
+            }
+        }
+
+        for (self.blend_spaces_2d, 0..) |bs, i| {
+            for (self.blend_spaces_2d[i + 1 ..]) |other| {
+                if (other.id == bs.id) return error.DuplicateBlendSpaceId;
+            }
+            if (bs.samples.len == 0) return error.EmptyBlendSpace;
+            if (bs.param_x_id != 0) {
+                const px = self.findParameter(bs.param_x_id) orelse return error.InvalidParameterReference;
+                if (px.default_value.paramType() != .float) return error.IncompatibleParameterType;
+            }
+            if (bs.param_y_id != 0) {
+                const py = self.findParameter(bs.param_y_id) orelse return error.InvalidParameterReference;
+                if (py.default_value.paramType() != .float) return error.IncompatibleParameterType;
+            }
+            for (bs.samples) |s| {
+                if (!std.math.isFinite(s.x) or !std.math.isFinite(s.y)) return error.NonFiniteValue;
+                if (!isClipValid(s.clip_id, valid_clip_ids)) return error.InvalidClipReference;
             }
         }
 
@@ -52,13 +154,20 @@ pub const AnimationControllerAsset = struct {
             try sm.validate();
             for (sm.states) |st| {
                 switch (st.kind) {
-                    .clip => {},
+                    .clip => |cid| {
+                        if (!isClipValid(cid, valid_clip_ids)) return error.InvalidClipReference;
+                    },
                     .blend_space_1d => |bs_id| {
                         if (!self.hasBlendSpace1D(bs_id)) return error.InvalidBlendSpaceReference;
                     },
                     .blend_space_2d => |bs_id| {
                         if (!self.hasBlendSpace2D(bs_id)) return error.InvalidBlendSpaceReference;
                     },
+                }
+            }
+            for (sm.transitions) |tr| {
+                for (tr.conditions) |cond| {
+                    try self.validateCondition(cond);
                 }
             }
         }
@@ -75,5 +184,23 @@ pub const Animator = struct {
     layers: [MAX_LAYERS]layers.AnimationLayer = @splat(.{}),
     layer_count: usize = 0,
     root_motion: root_motion.RootMotionDelta = .{},
+    /// Optional `TargetId` of the root bone for root-motion extraction and visual root zeroing.
+    root_bone_target: clip.TargetId = 0,
     enabled: bool = true,
+
+    /// Releases any heap-allocated per-layer runtime buffers (such as `interrupted_pose`).
+    pub fn deinit(self: *Animator) void {
+        for (&self.layers) |*layer| {
+            layer.state_machine.deinit();
+        }
+    }
+
+    /// ECS component removal hook freeing any owned `interrupted_pose` buffers.
+    pub fn onRemove(ctx: *engine.world.ComponentHookContext) void {
+        if (ctx.value.len == @sizeOf(Animator)) {
+            var copy: Animator = undefined;
+            @memcpy(std.mem.asBytes(&copy), ctx.value);
+            copy.deinit();
+        }
+    }
 };

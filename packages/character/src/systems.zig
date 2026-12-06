@@ -15,6 +15,7 @@ const CharacterStance = components.CharacterStance;
 const CharacterTeleportRequest = components.CharacterTeleportRequest;
 const MovementIntent = components.MovementIntent;
 const CharacterService = service_mod.CharacterService;
+const GlobalTransform3D = scene.incremental.GlobalTransform3D;
 const LocalTransform3D = scene.incremental.LocalTransform3D;
 
 /// System ordering anchor for intent ingestion (input/AI/cutscene writers run before simulation).
@@ -26,13 +27,156 @@ pub const SetSync: []const u8 = "character.set_sync";
 /// System ordering anchor for render-frame interpolation / presentation updates.
 pub const SetInterpolate: []const u8 = "character.set_interpolate";
 
+fn transformPoint4(m: [16]f32, p: [3]f32) [3]f32 {
+    return .{
+        m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
+        m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
+        m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
+    };
+}
+
+fn invertMat4(m: [16]f32) ?[16]f32 {
+    var inv: [16]f32 = undefined;
+    inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10];
+    inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10];
+    inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] + m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9];
+    inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] - m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9];
+
+    inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] - m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10];
+    inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] + m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10];
+    inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] - m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9];
+    inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] + m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9];
+
+    inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] + m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6];
+    inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] - m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6];
+    inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] + m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5];
+    inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] - m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5];
+
+    inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] - m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6];
+    inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] + m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6];
+    inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] - m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5];
+    inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5];
+
+    const det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+    if (@abs(det) <= 1e-8 or !std.math.isFinite(det)) return null;
+    const inv_det = 1.0 / det;
+    for (&inv) |*v| v.* *= inv_det;
+    return inv;
+}
+
+fn quatFromMat4(m: [16]f32) [4]f32 {
+    const sx = @sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+    const sy = @sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6]);
+    const sz = @sqrt(m[8] * m[8] + m[9] * m[9] + m[10] * m[10]);
+    if (sx <= 1e-6 or sy <= 1e-6 or sz <= 1e-6) return .{ 0, 0, 0, 1 };
+
+    const m00 = m[0] / sx;
+    const m10 = m[1] / sx;
+    const m20 = m[2] / sx;
+    const m01 = m[4] / sy;
+    const m11 = m[5] / sy;
+    const m21 = m[6] / sy;
+    const m02 = m[8] / sz;
+    const m12 = m[9] / sz;
+    const m22 = m[10] / sz;
+
+    const trace = m00 + m11 + m22;
+    var q: [4]f32 = undefined;
+    if (trace > 0.0) {
+        const s = @sqrt(trace + 1.0) * 2.0;
+        q = .{ (m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s };
+    } else if (m00 > m11 and m00 > m22) {
+        const s = @sqrt(1.0 + m00 - m11 - m22) * 2.0;
+        q = .{ 0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s };
+    } else if (m11 > m22) {
+        const s = @sqrt(1.0 + m11 - m00 - m22) * 2.0;
+        q = .{ (m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s };
+    } else {
+        const s = @sqrt(1.0 + m22 - m00 - m11) * 2.0;
+        q = .{ (m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s };
+    }
+    const len = @sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    if (len > 1e-6 and std.math.isFinite(len)) {
+        return .{ q[0] / len, q[1] / len, q[2] / len, q[3] / len };
+    }
+    return .{ 0, 0, 0, 1 };
+}
+
+fn quatConjugate(q: [4]f32) [4]f32 {
+    return .{ -q[0], -q[1], -q[2], q[3] };
+}
+
+fn quatMul(a: [4]f32, b: [4]f32) [4]f32 {
+    return .{
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    };
+}
+
+fn nlerpQuat(a: [4]f32, b: [4]f32, alpha: f32) [4]f32 {
+    const dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    const sign: f32 = if (dot < 0.0) -1.0 else 1.0;
+    const inv_a = 1.0 - alpha;
+    const q = [4]f32{
+        a[0] * inv_a + b[0] * sign * alpha,
+        a[1] * inv_a + b[1] * sign * alpha,
+        a[2] * inv_a + b[2] * sign * alpha,
+        a[3] * inv_a + b[3] * sign * alpha,
+    };
+    const len = @sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    if (len > 1e-6 and std.math.isFinite(len)) {
+        return .{ q[0] / len, q[1] / len, q[2] / len, q[3] / len };
+    }
+    return .{ 0, 0, 0, 1 };
+}
+
+fn parentMatrix(world: *const engine.World, entity: engine.EntityHandle) ?[16]f32 {
+    const p = world.getConst(entity, scene.Parent) orelse return null;
+    if (!world.isAlive(p.entity)) return null;
+    if (world.getConst(p.entity, GlobalTransform3D)) |gt| {
+        return gt.m;
+    }
+    if (world.getConst(p.entity, LocalTransform3D)) |lt| {
+        return scene.incremental.trs4(lt.*);
+    }
+    return null;
+}
+
+fn localToWorldPos(world: *const engine.World, entity: engine.EntityHandle, local_pos: [3]f32) [3]f32 {
+    const pm = parentMatrix(world, entity) orelse return local_pos;
+    return transformPoint4(pm, local_pos);
+}
+
+fn worldToLocalPose(
+    world: *const engine.World,
+    entity: engine.EntityHandle,
+    world_pos: [3]f32,
+    world_rot: [4]f32,
+) struct { pos: [3]f32, rot: [4]f32 } {
+    const pm = parentMatrix(world, entity) orelse return .{ .pos = world_pos, .rot = world_rot };
+    const inv_pm = invertMat4(pm) orelse return .{ .pos = world_pos, .rot = world_rot };
+    const local_pos = transformPoint4(inv_pm, world_pos);
+    const parent_rot = quatFromMat4(pm);
+    const local_rot = quatMul(quatConjugate(parent_rot), world_rot);
+    return .{ .pos = local_pos, .rot = local_rot };
+}
+
 /// Ensures every active `CharacterController` has a live backend handle and reaps handles
-/// for despawned or deactivated entities.
+/// for despawned, removed, or deactivated entities, as well as profile-changed rebuilds.
 pub fn reconcileControllersSystem(ctx: *engine.SystemContext) !void {
     const svc = ctx.resources.get(CharacterService) orelse return;
     if (!svc.hasBackend()) return;
+    const backend_ctx = svc.backend_ctx orelse return;
+    const vt = svc.backend_vtable orelse return;
 
-    svc.reapDespawned(ctx.world);
+    var removed = ctx.removedSince(CharacterController);
+    while (removed.next()) |entity| {
+        if (!ctx.world.isAlive(entity) or !ctx.world.has(entity, CharacterController)) {
+            svc.destroyController(entity);
+        }
+    }
 
     var q = try ctx.query(.{ .write = .{CharacterController} });
     defer q.deinit();
@@ -40,18 +184,40 @@ pub fn reconcileControllersSystem(ctx: *engine.SystemContext) !void {
     while (q.next()) |row| {
         const cc = row.write(CharacterController);
         if (!cc.active) {
-            if (cc.runtime_handle != null) {
+            if (cc.runtime_handle != null or svc.hasController(row.entity)) {
                 svc.destroyController(row.entity);
                 cc.runtime_handle = null;
             }
             continue;
         }
 
-        if (cc.runtime_handle == null) {
-            const initial_pos: [3]f32 = if (ctx.world.getConst(row.entity, LocalTransform3D)) |t|
+        if (svc.hasController(row.entity) and svc.needsProfileRebuild(row.entity, cc.profile)) {
+            const old_handle = svc.getHandle(row.entity).?;
+            const cur_pos = vt.getPosition(backend_ctx, old_handle);
+            const cur_vel = vt.getVelocity(backend_ctx, old_handle);
+            svc.destroyController(row.entity);
+
+            const new_handle = try svc.createController(.{
+                .entity = row.entity,
+                .profile = cc.profile,
+                .position = cur_pos,
+            });
+            vt.setVelocity(backend_ctx, new_handle, cur_vel);
+            cc.runtime_handle = new_handle;
+            const facing = if (ctx.world.getConst(row.entity, CharacterMovementState)) |s|
+                s.facing
+            else
+                .{ 0, 0, -1 };
+            try svc.recordPose(row.entity, cur_pos, movement.facingToQuat(facing), true);
+            continue;
+        }
+
+        if (cc.runtime_handle == null or !svc.hasController(row.entity)) {
+            const local_pos: [3]f32 = if (ctx.world.getConst(row.entity, LocalTransform3D)) |t|
                 t.translation
             else
                 .{ 0, 0, 0 };
+            const initial_pos = localToWorldPos(ctx.world, row.entity, local_pos);
 
             const handle = try svc.createController(.{
                 .entity = row.entity,
@@ -59,6 +225,11 @@ pub fn reconcileControllersSystem(ctx: *engine.SystemContext) !void {
                 .position = initial_pos,
             });
             cc.runtime_handle = handle;
+            const facing = if (ctx.world.getConst(row.entity, CharacterMovementState)) |s|
+                s.facing
+            else
+                .{ 0, 0, -1 };
+            try svc.recordPose(row.entity, initial_pos, movement.facingToQuat(facing), true);
         }
     }
 }
@@ -79,7 +250,7 @@ pub fn simulateCharactersSystem(ctx: *engine.SystemContext) !void {
     while (q.next()) |row| {
         const cc = row.read(CharacterController);
         if (!cc.active) continue;
-        const handle = cc.runtime_handle orelse continue;
+        const handle = svc.getHandle(row.entity) orelse continue;
 
         const prev_state: CharacterMovementState = if (ctx.world.getConst(row.entity, CharacterMovementState)) |s|
             s.*
@@ -92,6 +263,7 @@ pub fn simulateCharactersSystem(ctx: *engine.SystemContext) !void {
             };
 
         // 1. Handle one-shot teleport requests before integrating movement.
+        var teleported = false;
         if (ctx.world.getConst(row.entity, CharacterTeleportRequest)) |tp| {
             const target_pos = movement.sanitizeVec3(tp.position);
             vt.setPosition(backend_ctx, handle, target_pos);
@@ -99,6 +271,7 @@ pub fn simulateCharactersSystem(ctx: *engine.SystemContext) !void {
                 vt.setVelocity(backend_ctx, handle, .{ 0, 0, 0 });
             }
             try ctx.commands.remove(row.entity, CharacterTeleportRequest);
+            teleported = true;
         }
 
         // 2. Read and consume edge-triggered fields from MovementIntent.
@@ -107,6 +280,7 @@ pub fn simulateCharactersSystem(ctx: *engine.SystemContext) !void {
             intent = intent_ptr.*;
             intent_ptr.jump_requested = false;
             intent_ptr.root_motion_delta = .{ 0, 0, 0 };
+            intent_ptr.root_motion_yaw = 0.0;
         }
 
         // 3. Handle stance / crouch shape transitions with backend clearance check.
@@ -116,6 +290,7 @@ pub fn simulateCharactersSystem(ctx: *engine.SystemContext) !void {
             const accepted = vt.setShape(backend_ctx, handle, .{
                 .radius = cc.profile.capsule_radius,
                 .half_height = cc.profile.halfHeightForStance(desired_stance),
+                .prev_half_height = cc.profile.halfHeightForStance(prev_state.stance),
             });
             if (accepted) {
                 next_stance = desired_stance;
@@ -137,14 +312,14 @@ pub fn simulateCharactersSystem(ctx: *engine.SystemContext) !void {
         rel_vel = movement.integrateHorizontalVelocity(rel_vel, intent.direction, target_speed, cc.profile, cur_grounded, dt);
         rel_vel[1] = movement.integrateVerticalVelocity(rel_vel[1], cur_ground_state, intent.jump_requested, cc.profile, dt);
         rel_vel = movement.applySlopeSlide(rel_vel, cur_ground_normal, cur_ground_state);
-        rel_vel = movement.applyRootMotion(rel_vel, intent.root_motion_delta, dt);
+        rel_vel = movement.applyRootMotionWithMode(rel_vel, intent.root_motion_delta, dt, cc.profile.root_motion_mode);
 
         // 6. Re-apply platform velocity only if still grounded (not jumping off).
         const apply_platform = cur_grounded and !(intent.jump_requested and rel_vel[1] > 0.0);
         const desired_world_vel = grounding.toWorldVelocity(rel_vel, apply_platform, cur_ground_vel);
 
         vt.setVelocity(backend_ctx, handle, desired_world_vel);
-        vt.update(backend_ctx, handle, dt, .{ 0, -cc.profile.gravity, 0 }, cc.profile.step_height);
+        try vt.update(backend_ctx, handle, dt, .{ 0, -cc.profile.gravity, 0 }, cc.profile.step_height);
 
         // 7. Read post-step state from backend.
         const post_pos = vt.getPosition(backend_ctx, handle);
@@ -164,7 +339,16 @@ pub fn simulateCharactersSystem(ctx: *engine.SystemContext) !void {
         const blocked = expected_dist > 1e-3 and actual_dist < expected_dist * 0.5;
 
         const post_rel_vel = grounding.toGroundRelativeVelocity(post_vel, post_grounded, post_ground_vel);
-        const next_facing = movement.updateFacing(prev_state.facing, intent.direction);
+        var next_facing = switch (cc.profile.facing_mode) {
+            .movement_direction => movement.updateFacing(prev_state.facing, intent.direction, cc.profile.turn_speed_rad_s, dt),
+            .target_direction => movement.updateFacing(prev_state.facing, intent.facing_target, cc.profile.turn_speed_rad_s, dt),
+            .manual => movement.updateFacing(.{ 0, 0, -1 }, prev_state.facing, 0.0, 0.0),
+        };
+        if (cc.profile.root_motion_mode != .disabled and @abs(intent.root_motion_yaw) > 1e-6) {
+            next_facing = movement.rotateFacingYaw(next_facing, intent.root_motion_yaw);
+        }
+
+        try svc.recordPose(row.entity, post_pos, movement.facingToQuat(next_facing), teleported);
 
         const next_state = CharacterMovementState{
             .velocity = post_vel,
@@ -216,17 +400,46 @@ pub fn syncTransformsSystem(ctx: *engine.SystemContext) !void {
     while (q.next()) |row| {
         const cc = row.read(CharacterController);
         if (!cc.active) continue;
-        const handle = cc.runtime_handle orelse continue;
+        const handle = svc.getHandle(row.entity) orelse continue;
 
+        const world_pos = vt.getPosition(backend_ctx, handle);
+        const world_rot = if (ctx.world.getConst(row.entity, CharacterMovementState)) |state|
+            movement.facingToQuat(state.facing)
+        else
+            [4]f32{ 0, 0, 0, 1 };
+
+        const local = worldToLocalPose(ctx.world, row.entity, world_pos, world_rot);
         const t = row.write(LocalTransform3D);
-        t.translation = vt.getPosition(backend_ctx, handle);
-        if (ctx.world.getConst(row.entity, CharacterMovementState)) |state| {
-            t.rotation = movement.facingToQuat(state.facing);
-        }
+        t.translation = local.pos;
+        t.rotation = local.rot;
     }
 }
 
-/// Presentation-frame hook (`SetInterpolate`) for smooth visual interpolation.
-pub fn interpolateCharactersSystem(_: *engine.SystemContext) !void {
-    // Reserved for fixed-alpha visual interpolation between previous and current poses.
+/// Presentation-frame hook (`SetInterpolate`) for smooth fixed-alpha visual interpolation.
+pub fn interpolateCharactersSystem(ctx: *engine.SystemContext) !void {
+    const svc = ctx.resources.get(CharacterService) orelse return;
+    if (!svc.hasBackend()) return;
+
+    const alpha = std.math.clamp(ctx.fixedAlpha(), 0.0, 1.0);
+    var q = try ctx.query(.{ .read = .{CharacterController}, .write = .{LocalTransform3D} });
+    defer q.deinit();
+
+    while (q.next()) |row| {
+        const cc = row.read(CharacterController);
+        if (!cc.active) continue;
+        const hist = svc.getPoseHistory(row.entity) orelse continue;
+        if (!hist.initialized) continue;
+
+        const interp_pos = [3]f32{
+            hist.prev_pos[0] + (hist.curr_pos[0] - hist.prev_pos[0]) * alpha,
+            hist.prev_pos[1] + (hist.curr_pos[1] - hist.prev_pos[1]) * alpha,
+            hist.prev_pos[2] + (hist.curr_pos[2] - hist.prev_pos[2]) * alpha,
+        };
+        const interp_rot = nlerpQuat(hist.prev_rot, hist.curr_rot, alpha);
+
+        const local = worldToLocalPose(ctx.world, row.entity, interp_pos, interp_rot);
+        const t = row.write(LocalTransform3D);
+        t.translation = local.pos;
+        t.rotation = local.rot;
+    }
 }

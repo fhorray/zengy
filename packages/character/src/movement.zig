@@ -10,6 +10,7 @@ const CharacterProfile = components.CharacterProfile;
 const CharacterStance = components.CharacterStance;
 const GroundState = components.GroundState;
 const MovementIntent = components.MovementIntent;
+const RootMotionMode = components.RootMotionMode;
 
 /// Returns true if all three components of `v` are finite (not NaN or Inf).
 pub fn isFinite3(v: [3]f32) bool {
@@ -142,43 +143,89 @@ pub fn applySlopeSlide(velocity: [3]f32, ground_normal: [3]f32, ground_state: Gr
 }
 
 /// Computes the vertical center offset needed to keep the character's feet planted
+/// when transitioning between two capsule half-heights.
+pub fn crouchCenterOffsetHalfHeight(from_half_height: f32, to_half_height: f32) f32 {
+    return to_half_height - from_half_height;
+}
+
+/// Computes the vertical center offset needed to keep the character's feet planted
 /// when transitioning between `from_stance` and `to_stance`.
 pub fn crouchCenterOffset(profile: CharacterProfile, from_stance: CharacterStance, to_stance: CharacterStance) f32 {
     if (from_stance == to_stance) return 0.0;
     const from_h = profile.halfHeightForStance(from_stance);
     const to_h = profile.halfHeightForStance(to_stance);
     // Capsule center sits at (feet_y + radius + half_height), so delta_y = to_h - from_h.
-    return to_h - from_h;
+    return crouchCenterOffsetHalfHeight(from_h, to_h);
+}
+
+/// Applies root-motion displacement delta (converted to velocity for `dt`) according to `mode`.
+pub fn applyRootMotionWithMode(velocity: [3]f32, root_motion_delta: [3]f32, dt: f32, mode: RootMotionMode) [3]f32 {
+    if (mode == .disabled) return velocity;
+    if (!std.math.isFinite(dt) or dt <= 1e-6) return velocity;
+    const delta = sanitizeVec3(root_motion_delta);
+    const vx = delta[0] / dt;
+    const vy = delta[1] / dt;
+    const vz = delta[2] / dt;
+    return switch (mode) {
+        .disabled => velocity,
+        .additive => .{ velocity[0] + vx, velocity[1] + vy, velocity[2] + vz },
+        .override_horizontal => .{ vx, velocity[1], vz },
+        .override_translation => .{ vx, vy, vz },
+    };
 }
 
 /// Adds root-motion displacement delta (converted to velocity for `dt`) onto `velocity`.
 pub fn applyRootMotion(velocity: [3]f32, root_motion_delta: [3]f32, dt: f32) [3]f32 {
-    if (!std.math.isFinite(dt) or dt <= 1e-6) return velocity;
-    const delta = sanitizeVec3(root_motion_delta);
-    return .{
-        velocity[0] + delta[0] / dt,
-        velocity[1] + delta[1] / dt,
-        velocity[2] + delta[2] / dt,
-    };
+    return applyRootMotionWithMode(velocity, root_motion_delta, dt, .additive);
 }
 
-/// Updates the normalized horizontal facing vector toward `desired_dir`.
-/// Returns `current_facing` unchanged if `desired_dir` is zero.
-pub fn updateFacing(current_facing: [3]f32, desired_dir: [3]f32) [3]f32 {
-    const dir = sanitizeHorizontalDir(desired_dir);
-    if (dir[0] * dir[0] + dir[2] * dir[2] > 1e-6) {
-        return dir;
-    }
-    const cur = sanitizeHorizontalDir(current_facing);
-    if (cur[0] * cur[0] + cur[2] * cur[2] > 1e-6) {
+/// Updates the normalized horizontal facing vector toward `target` with angular rate limiting.
+/// When `turn_speed_rad_s <= 0`, snaps immediately to `target`.
+/// Returns `current` unchanged if `target` is degenerate.
+pub fn updateFacing(current: [3]f32, target: [3]f32, turn_speed_rad_s: f32, dt: f32) [3]f32 {
+    const cur_raw = sanitizeHorizontalDir(current);
+    const cur: [3]f32 = if (cur_raw[0] * cur_raw[0] + cur_raw[2] * cur_raw[2] > 1e-6)
+        cur_raw
+    else
+        .{ 0, 0, -1 };
+
+    const tgt = sanitizeHorizontalDir(target);
+    if (tgt[0] * tgt[0] + tgt[2] * tgt[2] <= 1e-6) {
         return cur;
     }
-    return .{ 0, 0, -1 };
+
+    if (!std.math.isFinite(turn_speed_rad_s) or turn_speed_rad_s <= 0.0) {
+        return tgt;
+    }
+    if (!std.math.isFinite(dt) or dt <= 0.0) {
+        return cur;
+    }
+
+    const cur_yaw = std.math.atan2(-cur[0], -cur[2]);
+    const tgt_yaw = std.math.atan2(-tgt[0], -tgt[2]);
+    var diff = tgt_yaw - cur_yaw;
+    while (diff > std.math.pi) diff -= 2.0 * std.math.pi;
+    while (diff < -std.math.pi) diff += 2.0 * std.math.pi;
+
+    const max_step = turn_speed_rad_s * dt;
+    if (@abs(diff) <= max_step) {
+        return tgt;
+    }
+    const next_yaw = cur_yaw + (if (diff > 0.0) max_step else -max_step);
+    return .{ -@sin(next_yaw), 0.0, -@cos(next_yaw) };
+}
+
+/// Rotates a horizontal facing vector around +Y by `yaw_delta` radians.
+pub fn rotateFacingYaw(facing: [3]f32, yaw_delta: f32) [3]f32 {
+    const cur = updateFacing(.{ 0, 0, -1 }, facing, 0.0, 0.0);
+    if (!std.math.isFinite(yaw_delta) or @abs(yaw_delta) <= 1e-6) return cur;
+    const yaw = std.math.atan2(-cur[0], -cur[2]) + yaw_delta;
+    return .{ -@sin(yaw), 0.0, -@cos(yaw) };
 }
 
 /// Converts a normalized horizontal facing vector in XZ to a Y-axis unit quaternion `(x, y, z, w)`.
 pub fn facingToQuat(facing: [3]f32) [4]f32 {
-    const dir = updateFacing(.{ 0, 0, -1 }, facing);
+    const dir = updateFacing(.{ 0, 0, -1 }, facing, 0.0, 0.0);
     // Forward is -Z at yaw = 0; yaw rotates around +Y.
     const yaw = std.math.atan2(-dir[0], -dir[2]);
     const half = yaw * 0.5;

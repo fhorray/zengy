@@ -294,6 +294,8 @@ const DemoState = struct {
     attack_cooldown: f32 = 0.0,
     dummy_hits: u32 = 0,
     dummy_recovery: f32 = 0.0,
+    attack_pending: bool = false,
+    attack_elapsed: f32 = 0.0,
     prev_attack: bool = false,
 };
 
@@ -307,7 +309,21 @@ fn findClipByCandidates(anim_svc: *const animation.AnimationService, clips: []co
             }
         }
     }
-    return if (clips.len > 0) clips[0] else 0;
+    return 0;
+}
+
+fn onAttackImpact(raw: ?*anyopaque, event: engine.events.EventEnvelope) void {
+    const st: *DemoState = @ptrCast(@alignCast(raw orelse return));
+    if (event.entity_handle != @as(u64, @bitCast(st.player_anim))) return;
+    const player_pos = if (st.app.world.getConst(st.player_char, scene.incremental.LocalTransform3D)) |xf| xf.translation else return;
+    const dummy_pos = [_]f32{ 0.0, 0.0, -1.7 };
+    const dx = dummy_pos[0] - player_pos[0];
+    const dz = dummy_pos[2] - player_pos[2];
+    const facing = if (st.app.world.getConst(st.player_char, character.CharacterMovementState)) |state| state.facing else .{ 0.0, 0.0, -1.0 };
+    if (dx * dx + dz * dz <= 2.25 and dx * facing[0] + dz * facing[2] > 0.0 and st.dummy_recovery <= 0.0) {
+        st.dummy_hits += 1;
+        st.dummy_recovery = 0.8;
+    }
 }
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -336,12 +352,14 @@ fn buildLocomotionController(
     clips: []const u64,
 ) !u64 {
     const idle_clip = findClipByCandidates(anim_svc, clips, &.{ "Idle_Loop", "Idle" });
-    const walk_clip = findClipByCandidates(anim_svc, clips, &.{ "Walk_Loop", "Jog_Fwd_Loop", "Run_Loop" });
-    const run_clip = findClipByCandidates(anim_svc, clips, &.{ "Sprint_Loop", "Run_Loop", "Jog_Fwd_Loop", "Walk_Loop" });
+    const walk_clip = findClipByCandidates(anim_svc, clips, &.{ "Walk_Loop", "Jog_Fwd_Loop" });
+    const run_clip = findClipByCandidates(anim_svc, clips, &.{ "Sprint_Loop", "Run_Loop" });
     const jump_clip = findClipByCandidates(anim_svc, clips, &.{ "Jump_Loop", "Jump_Start", "Idle_Loop" });
     const crouch_clip = findClipByCandidates(anim_svc, clips, &.{ "Crouch_Idle_Loop", "Crouch_Fwd_Loop", "Idle_Loop" });
     const interact_clip = findClipByCandidates(anim_svc, clips, &.{ "Attack_01", "Interact", "Dance_Loop", "Idle_Loop" });
     const attack_clip = findClipByCandidates(anim_svc, clips, &.{ "Punch_Cross", "Punch_Jab", "Sword_Attack" });
+    if (idle_clip == 0 or walk_clip == 0 or run_clip == 0 or jump_clip == 0 or crouch_clip == 0 or interact_clip == 0 or attack_clip == 0) return error.RequiredAnimationClipMissing;
+    try anim_svc.addClipEvent(attack_clip, .{ .time_s = 0.24, .name = "attack_impact" });
 
     const params = [_]animation.ParameterDef{
         .{ .id = PARAM_SPEED, .name = "speed", .default_value = .{ .float = 0.0 } },
@@ -352,8 +370,9 @@ fn buildLocomotionController(
     };
 
     const bs_samples = [_]animation.Sample1D{
-        .{ .position = 0.0, .clip_id = walk_clip },
-        .{ .position = 1.0, .clip_id = run_clip },
+        .{ .position = 0.0, .clip_id = idle_clip },
+        .{ .position = 4.0, .clip_id = walk_clip },
+        .{ .position = 7.0, .clip_id = run_clip },
     };
     const bs_1d = [_]animation.BlendSpace1D{
         .{
@@ -499,18 +518,6 @@ fn demoInputAndAISystem(ctx: *engine.SystemContext) !void {
     if (attack_edge and st.attack_cooldown <= 0.0) {
         st.attack_cooldown = 0.55;
         if (ctx.world.get(st.player_anim, animation.Animator)) |anim| _ = anim.params.setTrigger(PARAM_ATTACK);
-
-        const player_pos = if (ctx.world.getConst(st.player_char, scene.incremental.LocalTransform3D)) |xf| xf.translation else .{ 0.0, 0.0, 0.0 };
-        const dummy_pos = [_]f32{ 0.0, 0.0, -1.7 };
-        const dx = dummy_pos[0] - player_pos[0];
-        const dz = dummy_pos[2] - player_pos[2];
-        const dist_sq = dx * dx + dz * dz;
-        const facing = if (ctx.world.getConst(st.player_char, character.CharacterMovementState)) |state| state.facing else .{ 0.0, 0.0, -1.0 };
-        const facing_dot = dx * facing[0] + dz * facing[2];
-        if (dist_sq <= 2.25 and facing_dot > 0.0 and st.dummy_recovery <= 0.0) {
-            st.dummy_hits += 1;
-            st.dummy_recovery = 0.8;
-        }
     }
 
     // Autonomous AI patrol NPC (independent of player input)
@@ -532,11 +539,13 @@ fn demoInputAndAISystem(ctx: *engine.SystemContext) !void {
         }
     }
 
-    // Step moving platform visual + backend state
+}
+
+fn stepPlatformSystem(ctx: *engine.SystemContext) !void {
+    const st = ctx.resources.get(DemoState) orelse return;
+    const dt: f32 = @floatCast(ctx.fixedDeltaSeconds());
     st.backend.stepPlatform(dt);
-    if (ctx.world.get(st.platform_entity, scene.incremental.LocalTransform3D)) |pt| {
-        pt.translation = .{ st.backend.platform_x, 0.2, 5.0 };
-    }
+    if (ctx.world.get(st.platform_entity, scene.incremental.LocalTransform3D)) |pt| pt.translation = .{ st.backend.platform_x, 0.2, 5.0 };
 }
 
 fn syncCharacterToAnimatorSystem(ctx: *engine.SystemContext) !void {
@@ -563,11 +572,7 @@ fn syncCharacterToAnimatorSystem(ctx: *engine.SystemContext) !void {
 
         // Drive Animator parameters solely from CharacterMovementState.
         if (ctx.world.get(pair.anim_ent, animation.Animator)) |anim| {
-            // Blend-space coordinates are normalized across walk/run, while world speed
-            // is measured in m/s. Dividing by walk speed avoids clamping every walk to run.
-            const walk_speed = @max(cc.profile.max_walk_speed, 0.1);
-            const normalized_speed = std.math.clamp(mstate.speed / walk_speed, 0.0, 1.5);
-            _ = anim.params.setFloat(PARAM_SPEED, normalized_speed);
+            _ = anim.params.setFloat(PARAM_SPEED, std.math.clamp(mstate.speed, 0.0, cc.profile.max_run_speed));
             _ = anim.params.setBool(PARAM_GROUNDED, mstate.grounded);
             _ = anim.params.setBool(PARAM_CROUCHING, mstate.stance == .crouching);
         }
@@ -602,10 +607,15 @@ fn demoRenderSystem(ctx: *engine.SystemContext) !void {
     const mstate = if (ctx.world.getConst(st.player_char, character.CharacterMovementState)) |s| s.* else character.CharacterMovementState{};
     const cc = if (ctx.world.getConst(st.player_char, character.CharacterController)) |c| c.* else character.CharacterController{};
     const loco = character.LocomotionState.deriveWithProfile(mstate, cc.profile);
+    const anim_state_id = if (st.app.world.getConst(st.player_anim, animation.Animator)) |anim|
+        (if (anim.layer_count > 0) anim.layers[0].state_machine.current_state else 0)
+    else
+        0;
 
-    var hud_buf: [320]u8 = undefined;
-    const hud_text = std.fmt.bufPrint(&hud_buf, "State: {s} | Stance: {s} | Speed: {d:.2} m/s | Grounded: {} | Dummy hits: {d}\nWASD Move | Shift Run | Space Jump | C Crouch | Left Click Attack | Right Click Aim | Scroll Zoom | Tab Cursor", .{
+    var hud_buf: [384]u8 = undefined;
+    const hud_text = std.fmt.bufPrint(&hud_buf, "Movement: {s} | Animator state id: {d} | Stance: {s} | Speed: {d:.2} m/s | Grounded: {} | Dummy hits: {d}\nWASD Move | Shift Run | Space Jump | C Crouch | Left Click Attack | Right Click Aim | Scroll Zoom | Tab Cursor", .{
         @tagName(loco),
+        anim_state_id,
         @tagName(mstate.stance),
         mstate.speed,
         mstate.grounded,
@@ -656,6 +666,12 @@ pub fn main(init: std.process.Init) !void {
         .stage = .update,
         .before_sets = &.{ character.SetInterpolate, animation.SetAdvance.name },
         .run = demoInputAndAISystem,
+    });
+    try app.scheduler.addSystem(.{
+        .name = "demo.char_anim_platform_fixed",
+        .stage = .fixed_update,
+        .after_sets = &.{character.SetSimulate},
+        .run = stepPlatformSystem,
     });
     try app.scheduler.addSystem(.{
         .name = "demo.char_anim_sync",
@@ -869,6 +885,7 @@ pub fn main(init: std.process.Init) !void {
         .npc_anim = npc_anim,
         .npc_scene = &npc_scene,
     });
+    _ = try app.events.subscribe(0x43484152, "attack_impact", onAttackImpact, app.resources.get(DemoState).?);
 
     window_sdl3.setRelativeMouseMode(&app, true);
     try window_sdl3.runVisualLoop(&app);

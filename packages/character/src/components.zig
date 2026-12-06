@@ -5,6 +5,29 @@
 const std = @import("std");
 const engine = @import("engine");
 
+/// Controls how per-tick root-motion displacement is combined with character velocity.
+pub const RootMotionMode = enum(u8) {
+    disabled = 0,
+    additive = 1,
+    override_horizontal = 2,
+    override_translation = 3,
+};
+
+/// Controls how the character's facing direction is updated each tick.
+pub const FacingMode = enum(u8) {
+    movement_direction = 0,
+    target_direction = 1,
+    manual = 2,
+};
+
+/// Standard authority priority levels for `MovementIntent` arbitration.
+pub const MovementAuthority = enum(u8) {
+    player = 0,
+    ai = 1,
+    cutscene = 2,
+    system = 3,
+};
+
 /// Tuning profile describing a character's physical dimensions and movement parameters.
 pub const CharacterProfile = struct {
     /// Capsule collider radius in meters.
@@ -33,6 +56,14 @@ pub const CharacterProfile = struct {
     jump_speed: f32 = 7.5,
     /// Collision layer bitmask used by the backend.
     collision_layer: u32 = 1,
+    /// Collision filter mask used by the backend to select colliding bodies.
+    collision_mask: u32 = 0xFFFF_FFFF,
+    /// Maximum angular turn rate in radians per second (`0` = instant).
+    turn_speed_rad_s: f32 = 12.0,
+    /// Controls how the character's facing direction is updated each tick.
+    facing_mode: FacingMode = .movement_direction,
+    /// Controls how per-tick root-motion displacement is applied.
+    root_motion_mode: RootMotionMode = .additive,
     /// Maximum force/strength used when pushing dynamic bodies.
     push_strength: f32 = 100.0,
 
@@ -83,9 +114,21 @@ pub const MovementIntent = struct {
     crouch_requested: bool = false,
     /// Optional per-tick root-motion world displacement delta; cleared after consumption.
     root_motion_delta: [3]f32 = .{ 0, 0, 0 },
+    /// Desired horizontal facing target direction when `facing_mode == .target_direction`.
+    facing_target: [3]f32 = .{ 0, 0, -1 },
+    /// Optional per-tick root-motion yaw delta in radians; cleared after consumption.
+    root_motion_yaw: f32 = 0.0,
     /// Authority/priority channel (e.g. 0 = player, 1 = AI, 2 = cutscene).
     authority: u8 = 0,
 };
+
+/// Arbitrates between `current` and `candidate` movement intents so higher `authority` wins.
+/// Replaces `current.*` and returns `true` when `candidate.authority >= current.authority`.
+pub fn arbitrateIntent(current: *MovementIntent, candidate: MovementIntent) bool {
+    if (candidate.authority < current.authority) return false;
+    current.* = candidate;
+    return true;
+}
 
 /// Component attaching a character controller instance to an entity.
 pub const CharacterController = struct {
@@ -130,6 +173,11 @@ pub const LocomotionState = enum(u8) {
 
     /// Derives a high-level locomotion state from the current `CharacterMovementState`.
     pub fn derive(state: CharacterMovementState) LocomotionState {
+        return deriveWithProfile(state, .{});
+    }
+
+    /// Derives a high-level locomotion state using `profile` walk/run speed thresholds.
+    pub fn deriveWithProfile(state: CharacterMovementState, profile: CharacterProfile) LocomotionState {
         if (!state.grounded) {
             return if (state.velocity[1] > 0.1) .jumping else .falling;
         }
@@ -139,8 +187,8 @@ pub const LocomotionState = enum(u8) {
         if (state.speed < 0.05) {
             return .idle;
         }
-        // Threshold between default walk (4.0) and run (7.0).
-        if (state.speed > 4.5) {
+        const run_threshold = (profile.max_walk_speed + profile.max_run_speed) * 0.5;
+        if (state.speed > run_threshold) {
             return .running;
         }
         return .walking;

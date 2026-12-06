@@ -70,11 +70,13 @@ fn extractQuatFromMat4(m: [16]f32) [4]f32 {
 }
 
 /// Synchronizes entities with `BoneAttachment` to their target bone's `GlobalTransform3D`
-/// plus local offset. Safely no-ops if either the skeleton or bone entity has been despawned.
+/// plus local offset. Converts to parent-local space when `scene.Parent` is present so
+/// parented attachments never double-transform. Safely no-ops if either the skeleton or
+/// bone entity has been despawned.
 pub fn syncBoneAttachmentsSystem(ctx: *engine.SystemContext) !void {
     var q = try ctx.query(.{
         .read = .{BoneAttachment},
-        .optional = .{ LocalTransform3D, GlobalTransform3D },
+        .optional = .{ scene.Parent, LocalTransform3D, GlobalTransform3D },
     });
     defer q.deinit();
 
@@ -94,8 +96,16 @@ pub fn syncBoneAttachmentsSystem(ctx: *engine.SystemContext) !void {
             gxf.m = world_mat;
         }
         if (ctx.world.get(row.entity, LocalTransform3D)) |lxf| {
-            lxf.translation = .{ world_mat[12], world_mat[13], world_mat[14] };
-            lxf.rotation = extractQuatFromMat4(world_mat);
+            var local_mat = world_mat;
+            if (ctx.world.getConst(row.entity, scene.Parent)) |parent| {
+                if (ctx.world.isAlive(parent.entity)) {
+                    if (ctx.world.getConst(parent.entity, GlobalTransform3D)) |parent_global| {
+                        local_mat = scene.incremental.mul4(scene.skin.invertMat4(parent_global.m), world_mat);
+                    }
+                }
+            }
+            lxf.translation = .{ local_mat[12], local_mat[13], local_mat[14] };
+            lxf.rotation = extractQuatFromMat4(local_mat);
         }
     }
 }

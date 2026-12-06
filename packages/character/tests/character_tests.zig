@@ -259,3 +259,159 @@ test "1000-controller deterministic stress test" {
     try std.testing.expectEqual(count, svc.activeControllerCount());
     try std.testing.expectEqual(count, mock.activeCount());
 }
+
+test "visual interpolation across mismatched render and physics steps" {
+    const allocator = std.testing.allocator;
+    var mock = character.MockCharacterBackend.init(allocator);
+    defer mock.deinit();
+
+    // Fixed step = 1/30s (33.3ms); render ticks at 1/60s (16.6ms).
+    var app = engine.App.init(allocator, .{ .fixed_dt = 1.0 / 30.0 });
+    defer app.deinit();
+    try app.registerModule(scene.module());
+    try app.registerModule(character.module());
+    try app.initialize();
+
+    const svc = app.resources.get(character.CharacterService).?;
+    svc.setBackend(&mock, character.MockCharacterBackend.vtable());
+
+    const e = try spawnCharacter(&app, .{ 0, 0.9, 0 }, .{ .max_walk_speed = 6.0, .acceleration = 1000.0 });
+    app.world.get(e, character.MovementIntent).?.direction = .{ 1, 0, 0 };
+
+    // Step 1: full fixed step advances 1/30s.
+    try app.tick(1.0 / 30.0);
+    const hist1 = svc.getPoseHistory(e).?;
+    try std.testing.expect(hist1.curr_pos[0] > 0.1);
+
+    // Step 2: another full fixed step advances curr_pos.x further.
+    try app.tick(1.0 / 30.0);
+    const hist2 = svc.getPoseHistory(e).?;
+    try std.testing.expect(hist2.curr_pos[0] > hist2.prev_pos[0] + 0.1);
+
+    // Step 3: half-step render tick (1/60s) does NOT run fixed_update, only update with alpha ~ 0.5.
+    try app.tick(1.0 / 60.0);
+    const interp_x = app.world.getConst(e, LocalTransform3D).?.translation[0];
+    const expected_mid = (hist2.prev_pos[0] + hist2.curr_pos[0]) * 0.5;
+    try std.testing.expectApproxEqAbs(expected_mid, interp_x, 0.02);
+}
+
+test "setBackend replacement destroys old handles and recreates on new backend" {
+    const allocator = std.testing.allocator;
+    var mock1 = character.MockCharacterBackend.init(allocator);
+    defer mock1.deinit();
+    var mock2 = character.MockCharacterBackend.init(allocator);
+    defer mock2.deinit();
+
+    var app = try setupApp(allocator, &mock1);
+    defer app.deinit();
+
+    const e = try spawnCharacter(&app, .{ 1.0, 0.9, 2.0 }, .{});
+    try app.tick(1.0 / 60.0);
+    try std.testing.expectEqual(@as(usize, 1), mock1.activeCount());
+    try std.testing.expectEqual(@as(usize, 0), mock2.activeCount());
+
+    const svc = app.resources.get(character.CharacterService).?;
+    svc.setBackend(&mock2, character.MockCharacterBackend.vtable());
+    try std.testing.expectEqual(@as(usize, 0), mock1.activeCount());
+    try std.testing.expectEqual(@as(usize, 0), svc.activeControllerCount());
+
+    // Next tick recreates the controller on mock2 at its current transform.
+    try app.tick(1.0 / 60.0);
+    try std.testing.expectEqual(@as(usize, 0), mock1.activeCount());
+    try std.testing.expectEqual(@as(usize, 1), mock2.activeCount());
+    try std.testing.expect(app.world.getConst(e, character.CharacterController).?.runtime_handle != null);
+}
+
+test "module shutdown and rollback cleans up backend controllers and service" {
+    const allocator = std.testing.allocator;
+    var mock = character.MockCharacterBackend.init(allocator);
+    defer mock.deinit();
+
+    {
+        var app = try setupApp(allocator, &mock);
+        _ = try spawnCharacter(&app, .{ 0, 0.9, 0 }, .{});
+        try app.tick(1.0 / 60.0);
+        try std.testing.expectEqual(@as(usize, 1), mock.activeCount());
+        try std.testing.expect((app.services.getService("engine.character.controller", 1) catch null) != null);
+        app.deinit();
+    }
+    try std.testing.expectEqual(@as(usize, 0), mock.activeCount());
+}
+
+test "parented character hierarchy converts between world and local transforms" {
+    const allocator = std.testing.allocator;
+    var mock = character.MockCharacterBackend.init(allocator);
+    defer mock.deinit();
+
+    var app = try setupApp(allocator, &mock);
+    defer app.deinit();
+
+    const parent = try app.world.spawn();
+    try app.world.set(parent, LocalTransform3D, .{ .translation = .{ 10.0, 0.0, 0.0 } });
+
+    const child = try spawnCharacter(&app, .{ 2.0, 0.9, 0.0 }, .{});
+    try scene.graph.reparent(&app.world, child, parent, .{});
+
+    try app.tick(1.0 / 60.0);
+
+    // Backend world X should be 10 + 2 = 12, while child LocalTransform3D.translation[0] stays ~2.0.
+    const handle = app.resources.get(character.CharacterService).?.getHandle(child).?;
+    const world_pos = character.MockCharacterBackend.vtable().getPosition(&mock, handle);
+    try std.testing.expectApproxEqAbs(@as(f32, 12.0), world_pos[0], 0.05);
+    const local_t = app.world.getConst(child, LocalTransform3D).?.*;
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), local_t.translation[0], 0.05);
+}
+
+test "smooth facing, FacingMode, RootMotionMode, LocomotionState.deriveWithProfile, and MovementAuthority" {
+    // Smooth facing vs instant facing.
+    const cur = [3]f32{ 0, 0, -1 };
+    const tgt = [3]f32{ 1, 0, 0 };
+    const instant = character.movement.updateFacing(cur, tgt, 0.0, 1.0 / 60.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), instant[0], 1e-4);
+
+    const smooth = character.movement.updateFacing(cur, tgt, 1.0, 0.5);
+    try std.testing.expect(smooth[0] > 0.1 and smooth[0] < 0.9);
+
+    // RootMotionMode variants.
+    const base_vel = [3]f32{ 2.0, -1.0, 0.0 };
+    const rm = [3]f32{ 0.1, 0.2, 0.0 };
+    const dt: f32 = 0.1;
+    const disabled = character.movement.applyRootMotionWithMode(base_vel, rm, dt, .disabled);
+    try std.testing.expectEqual(base_vel, disabled);
+    const additive = character.movement.applyRootMotionWithMode(base_vel, rm, dt, .additive);
+    try std.testing.expectApproxEqAbs(@as(f32, 3.0), additive[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), additive[1], 1e-4);
+    const ov_horiz = character.movement.applyRootMotionWithMode(base_vel, rm, dt, .override_horizontal);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), ov_horiz[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, -1.0), ov_horiz[1], 1e-4);
+    const ov_trans = character.movement.applyRootMotionWithMode(base_vel, rm, dt, .override_translation);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), ov_trans[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), ov_trans[1], 1e-4);
+
+    // LocomotionState.deriveWithProfile uses profile walk/run midpoint.
+    const custom_profile = character.CharacterProfile{ .max_walk_speed = 10.0, .max_run_speed = 20.0 };
+    const fast_walk = character.CharacterMovementState{ .grounded = true, .speed = 11.0 };
+    try std.testing.expectEqual(character.LocomotionState.walking, character.LocomotionState.deriveWithProfile(fast_walk, custom_profile));
+    const fast_run = character.CharacterMovementState{ .grounded = true, .speed = 16.0 };
+    try std.testing.expectEqual(character.LocomotionState.running, character.LocomotionState.deriveWithProfile(fast_run, custom_profile));
+
+    // MovementAuthority arbitration.
+    var intent = character.MovementIntent{ .direction = .{ 1, 0, 0 }, .authority = @intFromEnum(character.MovementAuthority.player) };
+    try std.testing.expect(character.arbitrateIntent(&intent, .{ .direction = .{ 0, 0, 1 }, .authority = @intFromEnum(character.MovementAuthority.cutscene) }));
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), intent.direction[2], 1e-4);
+    try std.testing.expect(!character.arbitrateIntent(&intent, .{ .direction = .{ -1, 0, 0 }, .authority = @intFromEnum(character.MovementAuthority.ai) }));
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), intent.direction[2], 1e-4);
+}
+
+test "backend update error propagation" {
+    const allocator = std.testing.allocator;
+    var mock = character.MockCharacterBackend.init(allocator);
+    defer mock.deinit();
+
+    var app = try setupApp(allocator, &mock);
+    defer app.deinit();
+
+    _ = try spawnCharacter(&app, .{ 0, 0.9, 0 }, .{});
+    mock.fail_updates = true;
+    try std.testing.expectError(error.BackendFailed, app.tick(1.0 / 60.0));
+}

@@ -20,13 +20,15 @@ pub const CharacterCreateDesc = struct {
 pub const CharacterShapeDesc = struct {
     radius: f32,
     half_height: f32,
+    /// Optional previous capsule half-height used to keep feet planted during stance transitions.
+    prev_half_height: ?f32 = null,
 };
 
 /// Backend-neutral vtable implemented by physics backends (e.g. Jolt or `MockCharacterBackend`).
 pub const CharacterBackendVTable = struct {
     create: *const fn (ctx: *anyopaque, desc: CharacterCreateDesc) anyerror!u64,
     destroy: *const fn (ctx: *anyopaque, handle: u64) void,
-    update: *const fn (ctx: *anyopaque, handle: u64, dt: f32, gravity: [3]f32, step_height: f32) void,
+    update: *const fn (ctx: *anyopaque, handle: u64, dt: f32, gravity: [3]f32, step_height: f32) anyerror!void,
     setPosition: *const fn (ctx: *anyopaque, handle: u64, pos: [3]f32) void,
     getPosition: *const fn (ctx: *anyopaque, handle: u64) [3]f32,
     setVelocity: *const fn (ctx: *anyopaque, handle: u64, vel: [3]f32) void,
@@ -35,6 +37,46 @@ pub const CharacterBackendVTable = struct {
     getGroundState: *const fn (ctx: *anyopaque, handle: u64) GroundState,
     getGroundNormal: *const fn (ctx: *anyopaque, handle: u64) [3]f32,
     getGroundVelocity: *const fn (ctx: *anyopaque, handle: u64) [3]f32,
+};
+
+/// Per-entity previous/current world-space pose history for fixed-timestep visual interpolation.
+pub const PoseHistory = struct {
+    prev_pos: [3]f32 = .{ 0, 0, 0 },
+    prev_rot: [4]f32 = .{ 0, 0, 0, 1 },
+    curr_pos: [3]f32 = .{ 0, 0, 0 },
+    curr_rot: [4]f32 = .{ 0, 0, 0, 1 },
+    initialized: bool = false,
+};
+
+/// Snapshot of backend-owned `CharacterProfile` fields used to detect when a controller
+/// must be rebuilt on the backend.
+pub const ProfileSnapshot = struct {
+    capsule_radius: f32,
+    capsule_half_height: f32,
+    max_slope_angle_rad: f32,
+    push_strength: f32,
+    collision_layer: u32,
+    collision_mask: u32,
+
+    pub fn fromProfile(p: CharacterProfile) ProfileSnapshot {
+        return .{
+            .capsule_radius = p.capsule_radius,
+            .capsule_half_height = p.capsule_half_height,
+            .max_slope_angle_rad = p.max_slope_angle_rad,
+            .push_strength = p.push_strength,
+            .collision_layer = p.collision_layer,
+            .collision_mask = p.collision_mask,
+        };
+    }
+
+    pub fn eql(a: ProfileSnapshot, b: ProfileSnapshot) bool {
+        return a.capsule_radius == b.capsule_radius and
+            a.capsule_half_height == b.capsule_half_height and
+            a.max_slope_angle_rad == b.max_slope_angle_rad and
+            a.push_strength == b.push_strength and
+            a.collision_layer == b.collision_layer and
+            a.collision_mask == b.collision_mask;
+    }
 };
 
 /// Deterministic headless character backend for unit tests and server/headless simulation.
@@ -47,6 +89,8 @@ pub const MockCharacterBackend = struct {
         radius: f32,
         half_height: f32,
         max_slope_angle_rad: f32,
+        collision_layer: u32 = 1,
+        collision_mask: u32 = 0xFFFF_FFFF,
         ground_state: GroundState = .in_air,
         ground_normal: [3]f32 = .{ 0, 1, 0 },
         ground_velocity: [3]f32 = .{ 0, 0, 0 },
@@ -66,6 +110,8 @@ pub const MockCharacterBackend = struct {
     ground_velocity: [3]f32 = .{ 0, 0, 0 },
     /// Optional vertical wall plane at `x = wall_x` blocking +X movement.
     wall_x: ?f32 = null,
+    /// When true, `update()` returns `error.BackendFailed` to test error propagation.
+    fail_updates: bool = false,
 
     /// Initializes a `MockCharacterBackend`.
     pub fn init(allocator: std.mem.Allocator) MockCharacterBackend {
@@ -116,6 +162,8 @@ pub const MockCharacterBackend = struct {
             .radius = desc.profile.capsule_radius,
             .half_height = desc.profile.capsule_half_height,
             .max_slope_angle_rad = desc.profile.max_slope_angle_rad,
+            .collision_layer = desc.profile.collision_layer,
+            .collision_mask = desc.profile.collision_mask,
         };
 
         const min_center_y = self.floor_height + body.radius + body.half_height;
@@ -135,8 +183,9 @@ pub const MockCharacterBackend = struct {
         _ = self.bodies.remove(handle);
     }
 
-    fn updateImpl(ctx: *anyopaque, handle: u64, dt: f32, _: [3]f32, _: f32) void {
+    fn updateImpl(ctx: *anyopaque, handle: u64, dt: f32, _: [3]f32, _: f32) anyerror!void {
         const self = fromCtx(ctx);
+        if (self.fail_updates) return error.BackendFailed;
         const body = self.bodies.getPtr(handle) orelse return;
         if (!std.math.isFinite(dt) or dt <= 0.0) return;
 
@@ -245,6 +294,8 @@ pub const CharacterService = struct {
     backend_ctx: ?*anyopaque = null,
     backend_vtable: ?*const CharacterBackendVTable = null,
     entity_to_handle: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    pose_history: std.AutoHashMapUnmanaged(u64, PoseHistory) = .empty,
+    profile_snapshots: std.AutoHashMapUnmanaged(u64, ProfileSnapshot) = .empty,
     events: std.ArrayList(CharacterEvent) = .empty,
 
     /// Initializes a `CharacterService` without a backend attached.
@@ -254,6 +305,16 @@ pub const CharacterService = struct {
 
     /// Destroys all live runtime handles on the attached backend and frees internal storage.
     pub fn deinit(self: *CharacterService) void {
+        self.clearBackend();
+        self.entity_to_handle.deinit(self.allocator);
+        self.pose_history.deinit(self.allocator);
+        self.profile_snapshots.deinit(self.allocator);
+        self.events.deinit(self.allocator);
+    }
+
+    /// Destroys all active controllers on the current backend, clears handle/pose/snapshot maps,
+    /// and detaches the backend.
+    pub fn clearBackend(self: *CharacterService) void {
         if (self.backend_ctx) |ctx| {
             if (self.backend_vtable) |vt| {
                 var it = self.entity_to_handle.valueIterator();
@@ -262,12 +323,22 @@ pub const CharacterService = struct {
                 }
             }
         }
+        // Release map storage as well as entries. This makes repeated shutdown calls safe
+        // and prevents retaining allocations after detaching a backend.
         self.entity_to_handle.deinit(self.allocator);
-        self.events.deinit(self.allocator);
+        self.entity_to_handle = .empty;
+        self.pose_history.deinit(self.allocator);
+        self.pose_history = .empty;
+        self.profile_snapshots.deinit(self.allocator);
+        self.profile_snapshots = .empty;
+        self.backend_ctx = null;
+        self.backend_vtable = null;
     }
 
-    /// Attaches a concrete backend implementation to this service.
+    /// Safely replaces the active backend: destroys any active controllers on the previous
+    /// backend and clears handle/interpolation state before binding the new backend.
     pub fn setBackend(self: *CharacterService, ctx: *anyopaque, vtable: *const CharacterBackendVTable) void {
+        self.clearBackend();
         self.backend_ctx = ctx;
         self.backend_vtable = vtable;
     }
@@ -277,7 +348,17 @@ pub const CharacterService = struct {
         return self.backend_ctx != null and self.backend_vtable != null;
     }
 
-    /// Creates a runtime controller for `entity` and records its handle.
+    /// Returns true if `entity` has a live runtime handle registered in this service.
+    pub fn hasController(self: *const CharacterService, entity: engine.EntityHandle) bool {
+        return self.entity_to_handle.contains(@bitCast(entity));
+    }
+
+    /// Returns the runtime handle for `entity`, or `null` if none is registered.
+    pub fn getHandle(self: *const CharacterService, entity: engine.EntityHandle) ?u64 {
+        return self.entity_to_handle.get(@bitCast(entity));
+    }
+
+    /// Creates a runtime controller for `entity` and records its handle and profile snapshot.
     pub fn createController(self: *CharacterService, desc: CharacterCreateDesc) !u64 {
         const ctx = self.backend_ctx orelse return error.MissingCharacterBackend;
         const vt = self.backend_vtable orelse return error.MissingCharacterBackend;
@@ -290,18 +371,59 @@ pub const CharacterService = struct {
         const handle = try vt.create(ctx, desc);
         errdefer vt.destroy(ctx, handle);
         try self.entity_to_handle.put(self.allocator, key, handle);
+        errdefer _ = self.entity_to_handle.remove(key);
+        try self.profile_snapshots.put(self.allocator, key, ProfileSnapshot.fromProfile(desc.profile));
         return handle;
     }
 
     /// Destroys the runtime controller associated with `entity`, if any.
     pub fn destroyController(self: *CharacterService, entity: engine.EntityHandle) void {
         const key: u64 = @bitCast(entity);
+        _ = self.pose_history.remove(key);
+        _ = self.profile_snapshots.remove(key);
         const removed = self.entity_to_handle.fetchRemove(key) orelse return;
         if (self.backend_ctx) |ctx| {
             if (self.backend_vtable) |vt| {
                 vt.destroy(ctx, removed.value);
             }
         }
+    }
+
+    /// Returns true if backend-owned fields of `profile` differ from the recorded snapshot for `entity`.
+    pub fn needsProfileRebuild(self: *const CharacterService, entity: engine.EntityHandle, profile: CharacterProfile) bool {
+        const snap = self.profile_snapshots.get(@bitCast(entity)) orelse return false;
+        return !snap.eql(ProfileSnapshot.fromProfile(profile));
+    }
+
+    /// Records the latest simulated world-space pose for `entity`.
+    /// When `reset_history` is true (e.g. on spawn or teleport), sets `prev = curr`.
+    pub fn recordPose(self: *CharacterService, entity: engine.EntityHandle, pos: [3]f32, rot: [4]f32, reset_history: bool) !void {
+        const key: u64 = @bitCast(entity);
+        if (self.pose_history.getPtr(key)) |hist| {
+            if (reset_history or !hist.initialized) {
+                hist.prev_pos = pos;
+                hist.prev_rot = rot;
+            } else {
+                hist.prev_pos = hist.curr_pos;
+                hist.prev_rot = hist.curr_rot;
+            }
+            hist.curr_pos = pos;
+            hist.curr_rot = rot;
+            hist.initialized = true;
+        } else {
+            try self.pose_history.put(self.allocator, key, .{
+                .prev_pos = pos,
+                .prev_rot = rot,
+                .curr_pos = pos,
+                .curr_rot = rot,
+                .initialized = true,
+            });
+        }
+    }
+
+    /// Returns the recorded `PoseHistory` for `entity`, if any.
+    pub fn getPoseHistory(self: *const CharacterService, entity: engine.EntityHandle) ?PoseHistory {
+        return self.pose_history.get(@bitCast(entity));
     }
 
     /// Reaps any runtime handles whose entities are no longer alive in `world` or no longer

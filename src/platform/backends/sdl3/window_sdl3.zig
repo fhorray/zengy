@@ -47,6 +47,7 @@ const SdlState = struct {
     owns_sdl: bool,
     applied_cursor: window.CursorShape = .default,
     cursors: [7]?*c.SDL_Cursor = .{ null, null, null, null, null, null, null },
+    relative_mouse: bool = false,
 };
 
 /// Maps SDL mouse button indices (1 left, 2 middle, 3 right) to `window.MouseButton`.
@@ -309,8 +310,13 @@ pub fn pollEvents(app: *engine.App) void {
                 }
             },
             c.SDL_EVENT_MOUSE_MOTION => {
-                const m = mouseToLogical(state, ev.motion.x, ev.motion.y);
-                state.input_svc.injectMouseMove(m[0], m[1]);
+                if (state.relative_mouse) {
+                    state.input_svc.mouse_delta_x += ev.motion.xrel;
+                    state.input_svc.mouse_delta_y += ev.motion.yrel;
+                } else {
+                    const m = mouseToLogical(state, ev.motion.x, ev.motion.y);
+                    state.input_svc.injectMouseMove(m[0], m[1]);
+                }
             },
             c.SDL_EVENT_MOUSE_WHEEL => {
                 state.input_svc.injectMouseWheel(ev.wheel.x, ev.wheel.y);
@@ -328,6 +334,13 @@ pub fn pollEvents(app: *engine.App) void {
         }
     }
     syncModifiers(state, c.SDL_GetModState());
+}
+
+/// Enables or disables relative mouse mode (hides and captures cursor for 3D camera look).
+pub fn setRelativeMouseMode(app: *engine.App, enabled: bool) void {
+    const state = app.resources.get(SdlState) orelse return;
+    _ = c.SDL_SetWindowRelativeMouseMode(state.sdl_window, enabled);
+    state.relative_mouse = enabled;
 }
 
 /// Requests a close from the application side (e.g. a "Quit" button).

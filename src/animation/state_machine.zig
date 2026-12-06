@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const parameters = @import("parameters.zig");
+const pose = @import("pose.zig");
 const ParamValue = parameters.ParamValue;
 const ParameterSet = parameters.ParameterSet;
 
@@ -118,6 +119,9 @@ pub const ValidationError = error{
     InvalidInitialState,
     InvalidTransitionSource,
     InvalidTransitionTarget,
+    NegativeDuration,
+    NonFiniteValue,
+    SelfTransition,
 };
 
 /// Immutable definition of an animation state machine.
@@ -139,6 +143,7 @@ pub const AnimationStateMachine = struct {
     pub fn validate(self: *const AnimationStateMachine) ValidationError!void {
         for (self.states, 0..) |s, i| {
             if (s.name.len == 0) return error.EmptyStateName;
+            if (!std.math.isFinite(s.speed)) return error.NonFiniteValue;
             for (self.states[i + 1 ..]) |other| {
                 if (other.id == s.id) return error.DuplicateStateId;
             }
@@ -151,6 +156,15 @@ pub const AnimationStateMachine = struct {
             }
             if (self.findState(tr.to_state) == null) {
                 return error.InvalidTransitionTarget;
+            }
+            if (!tr.any_state and tr.from_state == tr.to_state) {
+                return error.SelfTransition;
+            }
+            if (!std.math.isFinite(tr.duration_s)) return error.NonFiniteValue;
+            if (tr.duration_s < 0.0) return error.NegativeDuration;
+            if (tr.exit_time) |et| {
+                if (!std.math.isFinite(et)) return error.NonFiniteValue;
+                if (et < 0.0) return error.NegativeDuration;
             }
         }
     }
@@ -168,10 +182,42 @@ pub const StateMachineRuntime = struct {
     exit_pose_time: f32 = 0.0,
     /// Preserved blend alpha at the moment an active transition was interrupted.
     interrupted_blend_alpha: f32 = 0.0,
+    /// Optional snapshotted composite pose captured when an active transition is interrupted.
+    interrupted_pose: ?pose.PoseBuffer = null,
 
     /// Initializes a runtime at `sm.initial_state_id`.
     pub fn init(sm: *const AnimationStateMachine) StateMachineRuntime {
         return .{ .current_state = sm.initial_state_id };
+    }
+
+    /// Releases any snapshotted interrupted pose buffer owned by this runtime.
+    pub fn deinit(self: *StateMachineRuntime) void {
+        self.clearInterruptedPose();
+    }
+
+    /// Frees and clears `interrupted_pose` if present.
+    pub fn clearInterruptedPose(self: *StateMachineRuntime) void {
+        if (self.interrupted_pose) |*buf| {
+            buf.deinit();
+            self.interrupted_pose = null;
+        }
+    }
+
+    /// Snapshots `composite_pose` into `interrupted_pose` so an interrupting transition
+    /// blends from the composite pose rather than jumping to `prev_state`.
+    pub fn snapshotInterruptedPose(
+        self: *StateMachineRuntime,
+        allocator: std.mem.Allocator,
+        composite_pose: *const pose.PoseBuffer,
+    ) !void {
+        if (self.interrupted_pose) |*existing| {
+            try existing.copyFrom(composite_pose);
+        } else {
+            var buf = try pose.PoseBuffer.init(allocator, composite_pose.bone_count);
+            errdefer buf.deinit();
+            try buf.copyFrom(composite_pose);
+            self.interrupted_pose = buf;
+        }
     }
 
     /// Returns the normalized transition blend factor in `[0, 1]` (`1.0` when no transition is active).
@@ -204,6 +250,7 @@ pub const StateMachineRuntime = struct {
                 self.transition_elapsed = 0.0;
                 self.transition_duration = 0.0;
                 self.interrupted_blend_alpha = 0.0;
+                self.clearInterruptedPose();
             }
         }
 
@@ -257,6 +304,7 @@ pub const StateMachineRuntime = struct {
                 self.active_transition = null;
                 self.transition_elapsed = 0.0;
                 self.transition_duration = 0.0;
+                self.clearInterruptedPose();
             }
 
             self.current_state = tr.to_state;
