@@ -25,6 +25,7 @@ pub const Modules = struct {
     character_mod: *std.Build.Module,
     toml_format_mod: *std.Build.Module,
     json_format_mod: *std.Build.Module,
+    persistence_mod: *std.Build.Module,
     file_watcher_mod: *std.Build.Module,
     testing_sdk_mod: *std.Build.Module,
     scripting_lua_mod: *std.Build.Module,
@@ -237,6 +238,13 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     });
     json_format_mod.addImport("engine", engine_mod);
     json_format_mod.addImport("yyjson_c", yyjson_c_mod);
+
+    const persistence_mod = b.createModule(.{
+        .root_source_file = b.path("src/serialization/persistence.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    persistence_mod.addImport("engine", engine_mod);
 
     const file_watcher_mod = b.createModule(.{
         .root_source_file = b.path("src/platform/filesystem/file_watcher.zig"),
@@ -683,6 +691,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     zengy_mod.addImport("scripting_python", scripting_python_mod);
     zengy_mod.addImport("toml_format", toml_format_mod);
     zengy_mod.addImport("json_format", json_format_mod);
+    zengy_mod.addImport("persistence", persistence_mod);
     zengy_mod.addImport("input", input_mod);
     zengy_mod.addImport("input_haptics", input_haptics_mod);
     zengy_mod.addImport("camera", camera_mod);
@@ -733,6 +742,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .character_mod = character_mod,
         .toml_format_mod = toml_format_mod,
         .json_format_mod = json_format_mod,
+        .persistence_mod = persistence_mod,
         .file_watcher_mod = file_watcher_mod,
         .testing_sdk_mod = testing_sdk_mod,
         .scripting_lua_mod = scripting_lua_mod,

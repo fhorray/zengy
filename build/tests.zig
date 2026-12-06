@@ -332,6 +332,10 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "toml_format", .mod = toml_format_mod },
     }, null);
 
+    addModuleTest(b, test_step, "src/serialization/persistence.zig", target, optimize, false, &.{
+        .{ .name = "engine", .mod = engine_mod },
+    }, null);
+
     addModuleTest(b, test_step, "src/serialization/json/tests/json_tests.zig", target, optimize, true, &.{
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "json_format", .mod = json_format_mod },

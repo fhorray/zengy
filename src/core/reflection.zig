@@ -410,9 +410,11 @@ test "filtered world snapshots select entities and reflected component types" {
     defer output.deinit(testing.allocator);
     try registry.serializeWorldFiltered(testing.allocator, &world, &output, .{ .entities = &.{second}, .included_types = &.{schema.stable_id} });
     try testing.expectEqualStrings("ZENGYWLD", output.items[0..8]);
+    try testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, output.items[8..12], .little));
     try testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, output.items[12..16], .little));
-    try testing.expectEqual(second.index, std.mem.readInt(u32, output.items[16..20], .little));
-    try testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, output.items[24..28], .little));
+    try testing.expectEqual(world.guidHighWatermark(), std.mem.readInt(u128, output.items[16..32], .little));
+    try testing.expectEqual(second.index, std.mem.readInt(u32, output.items[32..36], .little));
+    try testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, output.items[40..44], .little));
 }
 
 /// Upgrades the raw bytes of version `v` into the layout of version `v + 1`.
@@ -739,14 +741,47 @@ pub const TypeRegistry = struct {
         return n;
     }
 
+    fn encodedWorldPayloadSize(schema: ComponentSchema) usize {
+        var n: usize = 0;
+        for (schema.fields) |field| n += if (field.field_type == .entity_ref_t) @sizeOf(world_mod.EntityGuid) else field.field_type.byteSize();
+        return n;
+    }
+
     const header_size = 16 + 4 + 4;
 
     /// Appends the portable encoding of one component: `stable_id (u128) | version (u32) |
     /// payload_len (u32) | fields...` with every field little-endian and unpadded, so files are
     /// independent of host layout, alignment, and Zig type names.
     pub fn encodeComponent(allocator: std.mem.Allocator, schema: ComponentSchema, bytes: []const u8, out: *std.ArrayList(u8)) !void {
+        return encodeComponentInternal(allocator, schema, bytes, out, null);
+    }
+
+    const WorldEncodeContext = struct {
+        world: *const world_mod.World,
+        owner: world_mod.EntityHandle,
+    };
+
+    /// Encodes one reflected component for a world snapshot, storing entity references as persistent GUIDs.
+    pub fn encodeWorldComponent(
+        allocator: std.mem.Allocator,
+        world: *const world_mod.World,
+        owner: world_mod.EntityHandle,
+        schema: ComponentSchema,
+        bytes: []const u8,
+        out: *std.ArrayList(u8),
+    ) !void {
+        return encodeComponentInternal(allocator, schema, bytes, out, .{ .world = world, .owner = owner });
+    }
+
+    fn encodeComponentInternal(
+        allocator: std.mem.Allocator,
+        schema: ComponentSchema,
+        bytes: []const u8,
+        out: *std.ArrayList(u8),
+        world_context: ?WorldEncodeContext,
+    ) !void {
         if (bytes.len < schema.byte_size) return error.BufferTooSmall;
-        const payload_len = encodedPayloadSize(schema);
+        const payload_len = if (world_context != null) encodedWorldPayloadSize(schema) else encodedPayloadSize(schema);
         try out.ensureUnusedCapacity(allocator, header_size + payload_len);
         var hdr: [header_size]u8 = undefined;
         std.mem.writeInt(u128, hdr[0..16], schema.stable_id, .little);
@@ -761,10 +796,22 @@ pub const TypeRegistry = struct {
                 .i64_t, .u64_t, .f64_t, .asset_ref_t => out.appendSliceAssumeCapacity(&toLe(u64, slot)),
                 .entity_ref_t => {
                     const eh = std.mem.bytesToValue(world_mod.EntityHandle, slot[0..@sizeOf(world_mod.EntityHandle)]);
-                    var buf: [8]u8 = undefined;
-                    std.mem.writeInt(u32, buf[0..4], eh.index, .little);
-                    std.mem.writeInt(u32, buf[4..8], eh.generation, .little);
-                    out.appendSliceAssumeCapacity(&buf);
+                    if (world_context) |context| {
+                        var guid: world_mod.EntityGuid = 0;
+                        if (eh.isValid()) {
+                            guid = context.world.getGuid(eh) orelse return error.InvalidEntityReference;
+                        } else if (context.world.getGuid(context.owner)) |owner_guid| {
+                            guid = context.world.pendingEntityReference(owner_guid, schema.component_type_id, f.offset) orelse 0;
+                        }
+                        var buf: [@sizeOf(world_mod.EntityGuid)]u8 = undefined;
+                        std.mem.writeInt(world_mod.EntityGuid, &buf, guid, .little);
+                        out.appendSliceAssumeCapacity(&buf);
+                    } else {
+                        var buf: [@sizeOf(world_mod.EntityHandle)]u8 = undefined;
+                        std.mem.writeInt(u32, buf[0..4], eh.index, .little);
+                        std.mem.writeInt(u32, buf[4..8], eh.generation, .little);
+                        out.appendSliceAssumeCapacity(&buf);
+                    }
                 },
                 .vec2_t, .vec3_t, .vec4_t => {
                     var i: usize = 0;
@@ -790,10 +837,61 @@ pub const TypeRegistry = struct {
         consumed: usize,
     };
 
+    /// One GUID-based reference decoded from a world component.
+    pub const DecodedEntityReference = struct {
+        field_name: []const u8,
+        target_guid: world_mod.EntityGuid,
+        field_offset: usize,
+    };
+
+    /// Component bytes plus persistent references found in its world-snapshot payload.
+    pub const DecodedWorldComponent = struct {
+        component: Decoded,
+        references: []DecodedEntityReference,
+    };
+
     /// Decodes one component written by `encodeComponent`, then applies registered migrations until
     /// it reaches the latest version. Errors: `UnknownSchema`, `SchemaTooNew` (data is newer than
     /// this build), `MissingMigration`, `PayloadTruncated`, `PayloadSizeMismatch`.
     pub fn decodeComponent(self: *const TypeRegistry, allocator: std.mem.Allocator, data: []const u8) !Decoded {
+        return self.decodeComponentInternal(allocator, data, false, null);
+    }
+
+    /// Decodes a world-snapshot component with entity references represented by persistent GUIDs.
+    pub fn decodeWorldComponent(self: *const TypeRegistry, allocator: std.mem.Allocator, data: []const u8) !DecodedWorldComponent {
+        var wire_references: std.ArrayList(DecodedEntityReference) = .empty;
+        defer wire_references.deinit(allocator);
+        const decoded = try self.decodeComponentInternal(allocator, data, true, &wire_references);
+        errdefer allocator.free(decoded.bytes);
+
+        var references: std.ArrayList(DecodedEntityReference) = .empty;
+        errdefer references.deinit(allocator);
+        for (wire_references.items) |wire_reference| {
+            var latest_field: ?FieldDescriptor = null;
+            for (decoded.schema.fields) |field| {
+                if (std.mem.eql(u8, field.name, wire_reference.field_name)) {
+                    latest_field = field;
+                    break;
+                }
+            }
+            const field = latest_field orelse return error.MigrationRemovedEntityReference;
+            if (field.field_type != .entity_ref_t) return error.MigrationChangedEntityReferenceType;
+            try references.append(allocator, .{
+                .field_name = field.name,
+                .target_guid = wire_reference.target_guid,
+                .field_offset = field.offset,
+            });
+        }
+        return .{ .component = decoded, .references = try references.toOwnedSlice(allocator) };
+    }
+
+    fn decodeComponentInternal(
+        self: *const TypeRegistry,
+        allocator: std.mem.Allocator,
+        data: []const u8,
+        world_entity_refs: bool,
+        wire_references: ?*std.ArrayList(DecodedEntityReference),
+    ) !Decoded {
         if (data.len < header_size) return error.PayloadTruncated;
         const stable_id = std.mem.readInt(u128, data[0..16], .little);
         const version = std.mem.readInt(u32, data[16..20], .little);
@@ -804,7 +902,7 @@ pub const TypeRegistry = struct {
         const latest = self.latest_version.get(stable_id) orelse return error.UnknownSchema;
         if (version > latest) return error.SchemaTooNew;
         var schema = self.getVersion(stable_id, version) orelse return error.UnknownSchema;
-        if (payload.len != encodedPayloadSize(schema)) return error.PayloadSizeMismatch;
+        if (payload.len != (if (world_entity_refs) encodedWorldPayloadSize(schema) else encodedPayloadSize(schema))) return error.PayloadSizeMismatch;
 
         var bytes = try allocator.alloc(u8, schema.byte_size);
         errdefer allocator.free(bytes);
@@ -813,17 +911,24 @@ pub const TypeRegistry = struct {
         for (schema.fields) |f| {
             const sz = f.field_type.byteSize();
             const dst = bytes[f.offset .. f.offset + sz];
-            const src = payload[cursor .. cursor + sz];
+            const wire_size = if (world_entity_refs and f.field_type == .entity_ref_t) @sizeOf(world_mod.EntityGuid) else sz;
+            if (cursor > payload.len or payload.len - cursor < wire_size) return error.PayloadTruncated;
+            const src = payload[cursor .. cursor + wire_size];
             switch (f.field_type) {
                 .bool_t => dst[0] = if (src[0] != 0) 1 else 0,
                 .i32_t, .u32_t, .f32_t, .enum_u32_t => fromLe(u32, dst, src),
                 .i64_t, .u64_t, .f64_t, .asset_ref_t => fromLe(u64, dst, src),
                 .entity_ref_t => {
-                    const eh = world_mod.EntityHandle{
+                    const eh = if (world_entity_refs) world_mod.EntityHandle.invalid else world_mod.EntityHandle{
                         .index = std.mem.readInt(u32, src[0..4], .little),
                         .generation = std.mem.readInt(u32, src[4..8], .little),
                     };
                     @memcpy(dst, std.mem.asBytes(&eh));
+                    if (world_entity_refs) try wire_references.?.append(allocator, .{
+                        .field_name = f.name,
+                        .target_guid = std.mem.readInt(world_mod.EntityGuid, src[0..@sizeOf(world_mod.EntityGuid)], .little),
+                        .field_offset = f.offset,
+                    });
                 },
                 .vec2_t, .vec3_t, .vec4_t => {
                     var i: usize = 0;
@@ -831,7 +936,7 @@ pub const TypeRegistry = struct {
                 },
                 .fixed_str64_t => @memcpy(dst, src),
             }
-            cursor += sz;
+            cursor += wire_size;
         }
 
         var v = version;
@@ -938,10 +1043,12 @@ pub const TypeRegistry = struct {
     };
 
     const world_magic = "ZENGYWLD";
-    const world_format_version: u32 = 1;
+    const world_format_version: u32 = 3;
+    const world_header_size: usize = 32;
+    const world_entity_header_size: usize = 28;
 
-    /// Serializes all alive entities and their reflected components from `world` into a
-    /// portable, endian-independent binary stream.
+    /// Serializes all alive entities, persistent GUIDs, and reflected components from `world`
+    /// into a portable, endian-independent binary stream.
     pub fn serializeWorld(self: *const TypeRegistry, allocator: std.mem.Allocator, world: *const world_mod.World, out: *std.ArrayList(u8)) !void {
         return self.serializeWorldFiltered(allocator, world, out, .{});
     }
@@ -955,6 +1062,9 @@ pub const TypeRegistry = struct {
         out: *std.ArrayList(u8),
         opts: WorldSerializeOptions,
     ) !void {
+        const output_start = out.items.len;
+        errdefer out.items.len = output_start;
+
         var alive_entities: std.ArrayList(world_mod.EntityHandle) = .empty;
         defer alive_entities.deinit(allocator);
 
@@ -995,16 +1105,19 @@ pub const TypeRegistry = struct {
             }
         }
 
-        try out.appendSlice(allocator, world_magic);
-        var hdr: [8]u8 = undefined;
-        std.mem.writeInt(u32, hdr[0..4], world_format_version, .little);
-        std.mem.writeInt(u32, hdr[4..8], @intCast(alive_entities.items.len), .little);
+        var hdr: [world_header_size]u8 = @splat(0);
+        @memcpy(hdr[0..8], world_magic);
+        std.mem.writeInt(u32, hdr[8..12], world_format_version, .little);
+        std.mem.writeInt(u32, hdr[12..16], @intCast(alive_entities.items.len), .little);
+        std.mem.writeInt(u128, hdr[16..32], world.guidHighWatermark(), .little);
         try out.appendSlice(allocator, &hdr);
 
         for (alive_entities.items) |h| {
-            var ehdr: [12]u8 = undefined;
+            var ehdr: [world_entity_header_size]u8 = @splat(0);
             std.mem.writeInt(u32, ehdr[0..4], h.index, .little);
             std.mem.writeInt(u32, ehdr[4..8], h.generation, .little);
+            const guid = world.getGuid(h) orelse return error.MissingEntityGuid;
+            std.mem.writeInt(u128, ehdr[12..28], guid, .little);
 
             const count_pos = out.items.len + 8;
             std.mem.writeInt(u32, ehdr[8..12], 0, .little);
@@ -1018,16 +1131,15 @@ pub const TypeRegistry = struct {
                 if (containsStableType(opts.excluded_types, schema.stable_id)) continue;
                 const pool = world.pools.get(schema.component_type_id) orelse continue;
                 const bytes = pool.getBytesConst(h) orelse continue;
-                try encodeComponent(allocator, schema, bytes, out);
+                try encodeWorldComponent(allocator, world, h, schema, bytes, out);
                 comp_count += 1;
             }
             std.mem.writeInt(u32, out.items[count_pos..][0..4], comp_count, .little);
         }
     }
 
-    /// Deserializes a stream produced by `serializeWorld` into `world`, spawning entities,
-    /// upgrading older component versions via registered migrations, and remapping `entity_ref_t`
-    /// handles to the newly spawned entities. Returns the number of spawned entities.
+    /// Deserializes the current world snapshot format. Entity references resolve by persistent GUID;
+    /// targets absent from this snapshot stay pending until their region is loaded.
     pub fn deserializeWorld(
         self: *const TypeRegistry,
         allocator: std.mem.Allocator,
@@ -1035,46 +1147,79 @@ pub const TypeRegistry = struct {
         data: []const u8,
         opts: WorldDeserializeOptions,
     ) !usize {
-        if (data.len < 16) return error.PayloadTruncated;
+        if (data.len < world_header_size) return error.PayloadTruncated;
         if (!std.mem.eql(u8, data[0..8], world_magic)) return error.InvalidWorldHeader;
         const fmt_ver = std.mem.readInt(u32, data[8..12], .little);
         if (fmt_ver != world_format_version) return error.UnsupportedWorldVersion;
         const entity_count: usize = std.mem.readInt(u32, data[12..16], .little);
+        const next_guid_floor = std.mem.readInt(u128, data[16..32], .little);
 
-        var cursor: usize = 16;
-        var remap: std.AutoHashMapUnmanaged(u64, world_mod.EntityHandle) = .empty;
-        defer remap.deinit(allocator);
+        var cursor: usize = world_header_size;
+        var seen_entity_keys: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer seen_entity_keys.deinit(allocator);
+        var guid_to_entity: std.AutoHashMapUnmanaged(world_mod.EntityGuid, world_mod.EntityHandle) = .empty;
+        defer guid_to_entity.deinit(allocator);
+        var spawned_entities: std.ArrayList(world_mod.EntityHandle) = .empty;
+        defer spawned_entities.deinit(allocator);
+        var guid_records: std.ArrayList(world_mod.World.GuidRestoreRecord) = .empty;
+        defer guid_records.deinit(allocator);
+        var pending_references: std.ArrayList(world_mod.World.PendingEntityReference) = .empty;
+        defer pending_references.deinit(allocator);
+        const original_pending_count = world.pending_entity_references.items.len;
+        try spawned_entities.ensureTotalCapacity(allocator, @intCast(entity_count));
+        try guid_records.ensureTotalCapacity(allocator, @intCast(entity_count));
+        try seen_entity_keys.ensureTotalCapacity(allocator, @intCast(entity_count));
+        const guid_capacity = std.math.add(usize, world.entity_count, entity_count) catch return error.EntityCapacityExceeded;
+        try guid_to_entity.ensureTotalCapacity(allocator, @intCast(guid_capacity));
+        for (world.alive_flags.items, 0..) |alive, index| {
+            if (!alive) continue;
+            const existing = world_mod.EntityHandle{ .index = @intCast(index), .generation = world.generations.items[index] };
+            const guid = world.getGuid(existing) orelse return error.MissingEntityGuid;
+            const entry = try guid_to_entity.getOrPut(allocator, guid);
+            if (entry.found_existing) return error.DuplicateEntityGuid;
+            entry.value_ptr.* = existing;
+        }
+        errdefer {
+            for (spawned_entities.items) |entity| _ = world.despawn(entity) catch {};
+            world.pending_entity_references.items.len = original_pending_count;
+        }
 
-        // Pass 1: allocate entities and record old -> new handle mapping.
+        // Pass 1: allocate all entities and build persistent identity maps.
         var scan_cursor = cursor;
         for (0..entity_count) |_| {
-            if (scan_cursor + 12 > data.len) return error.PayloadTruncated;
+            if (scan_cursor > data.len or data.len - scan_cursor < world_entity_header_size) return error.PayloadTruncated;
             const old_idx = std.mem.readInt(u32, data[scan_cursor..][0..4], .little);
             const old_gen = std.mem.readInt(u32, data[scan_cursor + 4 ..][0..4], .little);
             const comp_count: usize = std.mem.readInt(u32, data[scan_cursor + 8 ..][0..4], .little);
-            scan_cursor += 12;
-            const new_h = try world.spawn();
             const key = (@as(u64, old_gen) << 32) | old_idx;
-            try remap.put(allocator, key, new_h);
+            const old_key_entry = try seen_entity_keys.getOrPut(allocator, key);
+            if (old_key_entry.found_existing) return error.DuplicateEntity;
+            const guid = std.mem.readInt(world_mod.EntityGuid, data[scan_cursor + 12 ..][0..16], .little);
+            scan_cursor += world_entity_header_size;
+            const new_h = try world.spawn();
+            spawned_entities.appendAssumeCapacity(new_h);
+            const guid_entry = try guid_to_entity.getOrPut(allocator, guid);
+            if (guid_entry.found_existing) return error.DuplicateEntityGuid;
+            guid_entry.value_ptr.* = new_h;
+            guid_records.appendAssumeCapacity(.{ .entity = new_h, .guid = guid });
             for (0..comp_count) |_| {
-                if (scan_cursor + header_size > data.len) return error.PayloadTruncated;
+                if (scan_cursor > data.len or data.len - scan_cursor < header_size) return error.PayloadTruncated;
                 const plen: usize = std.mem.readInt(u32, data[scan_cursor + 20 ..][0..4], .little);
-                if (scan_cursor + header_size + plen > data.len) return error.PayloadTruncated;
+                if (data.len - scan_cursor - header_size < plen) return error.PayloadTruncated;
                 scan_cursor += header_size + plen;
             }
         }
+        if (scan_cursor != data.len) return error.TrailingWorldData;
 
-        // Pass 2: decode components, remap `entity_ref_t`, and store into `world`.
+        // Pass 2: decode components, resolve resident targets, and retain unloaded references.
         for (0..entity_count) |_| {
-            const old_idx = std.mem.readInt(u32, data[cursor..][0..4], .little);
-            const old_gen = std.mem.readInt(u32, data[cursor + 4 ..][0..4], .little);
             const comp_count: usize = std.mem.readInt(u32, data[cursor + 8 ..][0..4], .little);
-            cursor += 12;
-            const key = (@as(u64, old_gen) << 32) | old_idx;
-            const target_h = remap.get(key).?;
+            const owner_guid = std.mem.readInt(world_mod.EntityGuid, data[cursor + 12 ..][0..16], .little);
+            const target_h = guid_to_entity.get(owner_guid).?;
+            cursor += world_entity_header_size;
 
             for (0..comp_count) |_| {
-                const decoded = self.decodeComponent(allocator, data[cursor..]) catch |err| switch (err) {
+                const decoded = self.decodeWorldComponent(allocator, data[cursor..]) catch |err| switch (err) {
                     error.UnknownSchema => {
                         if (opts.unknown_policy == .skip_unknown) {
                             const plen: usize = std.mem.readInt(u32, data[cursor + 20 ..][0..4], .little);
@@ -1085,21 +1230,29 @@ pub const TypeRegistry = struct {
                     },
                     else => return err,
                 };
-                defer allocator.free(decoded.bytes);
-                cursor += decoded.consumed;
+                defer allocator.free(decoded.component.bytes);
+                defer allocator.free(decoded.references);
+                cursor += decoded.component.consumed;
 
-                for (decoded.schema.fields) |f| {
-                    if (f.field_type == .entity_ref_t) {
-                        const slot = decoded.bytes[f.offset .. f.offset + 8];
-                        const old_ref = std.mem.bytesToValue(world_mod.EntityHandle, slot[0..8]);
-                        const ref_key = (@as(u64, old_ref.generation) << 32) | old_ref.index;
-                        const new_ref = remap.get(ref_key) orelse world_mod.EntityHandle.invalid;
+                for (decoded.references) |reference| {
+                    const slot = decoded.component.bytes[reference.field_offset .. reference.field_offset + @sizeOf(world_mod.EntityHandle)];
+                    if (reference.target_guid == 0) continue;
+                    if (guid_to_entity.get(reference.target_guid)) |new_ref| {
                         @memcpy(slot, std.mem.asBytes(&new_ref));
+                    } else {
+                        try pending_references.append(allocator, .{
+                            .owner_guid = owner_guid,
+                            .target_guid = reference.target_guid,
+                            .component_type_id = decoded.component.schema.component_type_id,
+                            .field_offset = reference.field_offset,
+                        });
                     }
                 }
-                try world.setRaw(target_h, decoded.schema.component_type_id, decoded.bytes);
+                try world.setRaw(target_h, decoded.component.schema.component_type_id, decoded.component.bytes);
             }
         }
+        try world.appendPendingEntityReferences(pending_references.items);
+        try world.restoreGuids(guid_records.items, next_guid_floor);
         return entity_count;
     }
 };

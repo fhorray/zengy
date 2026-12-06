@@ -2,7 +2,7 @@
 
 **Namespace:** `zengy.serialization.json`, `toml`
 
-JSON/TOML services parse supported data formats; `TomlService.parseGameManifest` reads `[game]`. Reflection and scene snapshots handle supported component data and stable IDs. Prefabs use schema-versioned blobs and cooked format. Serialize game-owned persistent state, not arbitrary memory or live backend state. Validate malformed input and free allocated values via documented deinitializers.
+JSON/TOML services parse supported data formats; `TomlService.parseGameManifest` reads `[game]`. Reflection world snapshots use format v3 and persist entity GUIDs, reflected component fields, and GUID-based entity references; older world snapshot formats are rejected. Prefabs use schema-versioned blobs and cooked format. Save slots, resource codecs, settings, region snapshots, asynchronous autosaves, checksummed generations, and recovery are available through [`zengy.serialization.persistence`](persistence.md). Serialize game-owned persistent state, not arbitrary memory or live backend state. Validate malformed input and release loaded values through their documented deinitializers.
 
 ## See also
 

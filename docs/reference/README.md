@@ -45,6 +45,7 @@ Outputs are written to `zig-out/docs/api/{headless,desktop}/index.html`, `zig-ou
 - [UI](ui.md) — `zengy.ui.core`, `widgets`, `plume`, `markup`
 - [Scripting host](scripting.md) — `zengy.scripting.host`
 - [Serialization](serialization.md) — `zengy.serialization.json`, `toml`
+- [Save-game persistence](persistence.md) — `zengy.serialization.persistence`
 - [Testing](testing.md) — `zengy.testing`, `zengy_testing`
 - [Plugin registration](plugins.md) — `zengy.App`
 - [Services](services.md) — `zengy.core.ServiceRegistry`

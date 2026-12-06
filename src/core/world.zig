@@ -400,6 +400,7 @@ pub const World = struct {
     free_list_rebuild_needed: bool = false,
     guids: std.ArrayList(EntityGuid),
     next_guid: u128,
+    pending_entity_references: std.ArrayList(PendingEntityReference) = .empty,
     pools: std.AutoHashMapUnmanaged(ComponentTypeId, *ComponentPool),
     /// Pools in registration order; index == `ComponentPool.pool_index`.
     pool_list: std.ArrayList(*ComponentPool),
@@ -436,6 +437,7 @@ pub const World = struct {
             .free_indices = .empty,
             .guids = .empty,
             .next_guid = 1,
+            .pending_entity_references = .empty,
             .pools = .empty,
             .pool_list = .empty,
             .membership = .empty,
@@ -473,6 +475,7 @@ pub const World = struct {
         self.alive_flags.deinit(self.allocator);
         self.free_indices.deinit(self.allocator);
         self.guids.deinit(self.allocator);
+        self.pending_entity_references.deinit(self.allocator);
     }
 
     /// Runs removal/despawn hooks for every live entity while its services are still available.
@@ -958,6 +961,122 @@ pub const World = struct {
     pub fn getGuid(self: *const World, entity: EntityHandle) ?EntityGuid {
         if (!self.isAlive(entity)) return null;
         return self.guids.items[entity.index];
+    }
+
+    /// Returns the next GUID value the world will allocate.
+    pub fn guidHighWatermark(self: *const World) EntityGuid {
+        return self.next_guid;
+    }
+
+    /// Entity/GUID pair used to restore persistent identity during deserialization.
+    pub const GuidRestoreRecord = struct {
+        entity: EntityHandle,
+        guid: EntityGuid,
+    };
+
+    /// A persistent component reference whose target entity is not currently resident.
+    pub const PendingEntityReference = struct {
+        owner_guid: EntityGuid,
+        target_guid: EntityGuid,
+        component_type_id: ComponentTypeId,
+        field_offset: usize,
+    };
+
+    /// Atomically restores persistent GUIDs for live entities, rejecting zero or duplicate IDs.
+    /// Handles remain local to this world; GUIDs are the cross-world save identity. An optional
+    /// high-water mark preserves IDs consumed by entities omitted from a filtered snapshot.
+    pub fn restoreGuids(self: *World, records: []const GuidRestoreRecord, next_guid_floor: ?EntityGuid) !void {
+        try self.checkMutable();
+        var updated_entities: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer updated_entities.deinit(self.allocator);
+        var used_guids: std.AutoHashMapUnmanaged(EntityGuid, void) = .empty;
+        defer used_guids.deinit(self.allocator);
+
+        for (records) |record| {
+            if (!self.isAlive(record.entity)) return error.InvalidEntity;
+            if (record.guid == 0) return error.InvalidEntityGuid;
+            const inserted = try updated_entities.getOrPut(self.allocator, record.entity.index);
+            if (inserted.found_existing) return error.DuplicateEntity;
+        }
+
+        for (self.alive_flags.items, 0..) |alive, index| {
+            if (!alive or updated_entities.contains(@intCast(index))) continue;
+            const inserted = try used_guids.getOrPut(self.allocator, self.guids.items[index]);
+            if (inserted.found_existing) return error.DuplicateEntityGuid;
+        }
+
+        var next_guid = self.next_guid;
+        if (next_guid_floor) |floor| {
+            if (floor == 0) return error.InvalidEntityGuid;
+            next_guid = @max(next_guid, floor);
+        }
+        for (records) |record| {
+            const inserted = try used_guids.getOrPut(self.allocator, record.guid);
+            if (inserted.found_existing) return error.DuplicateEntityGuid;
+            const after_guid = try std.math.add(EntityGuid, record.guid, 1);
+            next_guid = @max(next_guid, after_guid);
+        }
+
+        for (records) |record| self.guids.items[record.entity.index] = record.guid;
+        self.next_guid = next_guid;
+    }
+
+    /// Returns the target GUID for a reflected entity-reference field awaiting region load.
+    pub fn pendingEntityReference(self: *const World, owner_guid: EntityGuid, component_type_id: ComponentTypeId, field_offset: usize) ?EntityGuid {
+        for (self.pending_entity_references.items) |reference| {
+            if (reference.owner_guid == owner_guid and
+                reference.component_type_id == component_type_id and
+                reference.field_offset == field_offset)
+            {
+                return reference.target_guid;
+            }
+        }
+        return null;
+    }
+
+    /// Appends unresolved references captured by a partial world or region snapshot.
+    pub fn appendPendingEntityReferences(self: *World, references: []const PendingEntityReference) !void {
+        try self.checkMutable();
+        try self.pending_entity_references.appendSlice(self.allocator, references);
+    }
+
+    /// Resolves pending references whose owner and target GUIDs are now resident in this world.
+    /// Unresolved links remain queued for later region loads. Returns the number of links resolved.
+    pub fn resolvePendingEntityReferences(self: *World) !usize {
+        try self.checkMutable();
+        if (self.pending_entity_references.items.len == 0) return 0;
+
+        var by_guid: std.AutoHashMapUnmanaged(EntityGuid, EntityHandle) = .empty;
+        defer by_guid.deinit(self.allocator);
+        try by_guid.ensureTotalCapacity(self.allocator, @intCast(self.entity_count));
+        for (self.alive_flags.items, 0..) |alive, index| {
+            if (!alive) continue;
+            const guid = self.guids.items[index];
+            const inserted = by_guid.getOrPutAssumeCapacity(guid);
+            if (inserted.found_existing) return error.DuplicateEntityGuid;
+            inserted.value_ptr.* = .{ .index = @intCast(index), .generation = self.generations.items[index] };
+        }
+
+        var resolved: usize = 0;
+        var write_index: usize = 0;
+        for (self.pending_entity_references.items) |reference| {
+            const owner = by_guid.get(reference.owner_guid) orelse {
+                self.pending_entity_references.items[write_index] = reference;
+                write_index += 1;
+                continue;
+            };
+            const target = by_guid.get(reference.target_guid) orelse {
+                self.pending_entity_references.items[write_index] = reference;
+                write_index += 1;
+                continue;
+            };
+            const raw = self.getRaw(owner, reference.component_type_id) orelse return error.PendingReferenceOwnerComponentMissing;
+            if (reference.field_offset > raw.len or raw.len - reference.field_offset < @sizeOf(EntityHandle)) return error.PendingReferenceFieldOutOfBounds;
+            @memcpy(raw[reference.field_offset..][0..@sizeOf(EntityHandle)], std.mem.asBytes(&target));
+            resolved += 1;
+        }
+        self.pending_entity_references.items.len = write_index;
+        return resolved;
     }
 
     /// Sets component `T` (and any missing `T.required_components` defaults) on a live entity,

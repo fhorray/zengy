@@ -3001,11 +3001,15 @@ test "TypeRegistry serializeWorld and deserializeWorld remap EntityRef and prese
 
     var src_world = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
     defer src_world.deinit();
+    try src_world.setGuidNamespace(2);
     _ = try src_world.registerDynamicComponent("game.NodeMeta", schema.byte_size);
 
     const dummy = try src_world.spawn();
     const target_e = try src_world.spawn();
     const owner_e = try src_world.spawn();
+    const target_guid = src_world.getGuid(target_e).?;
+    const owner_guid = src_world.getGuid(owner_e).?;
+    const source_next_guid = src_world.guidHighWatermark();
     _ = try src_world.despawn(dummy); // shift indices so dst_world spawns at different indices
 
     const owner_bytes = try testing.allocator.alloc(u8, schema.byte_size);
@@ -3033,10 +3037,12 @@ test "TypeRegistry serializeWorld and deserializeWorld remap EntityRef and prese
 
     var dst_world = engine.World.init(testing.allocator, .{ .index = 2, .generation = 1 });
     defer dst_world.deinit();
+    try dst_world.setGuidNamespace(1);
     _ = try dst_world.registerDynamicComponent("game.NodeMeta", schema.byte_size);
 
     const spawned = try reg.deserializeWorld(testing.allocator, &dst_world, blob.items, .{});
     try testing.expectEqual(@as(usize, 2), spawned);
+    try testing.expectEqual(source_next_guid, dst_world.guidHighWatermark());
 
     var found_owner = false;
     for (dst_world.generations.items, 0..) |gen, idx| {
@@ -3046,17 +3052,122 @@ test "TypeRegistry serializeWorld and deserializeWorld remap EntityRef and prese
         const kind = (try engine.reflection.TypeRegistry.getField(schema, raw, "kind")).enum_u32_t;
         if (kind == 2) {
             found_owner = true;
+            try testing.expectEqual(owner_guid, dst_world.getGuid(h).?);
             const asset_id = (try engine.reflection.TypeRegistry.getField(schema, raw, "asset_id")).asset_ref_t;
             const label = (try engine.reflection.TypeRegistry.getField(schema, raw, "label")).fixed_str64_t;
             const remapped_target = (try engine.reflection.TypeRegistry.getField(schema, raw, "target")).entity_ref_t;
             try testing.expectEqual(@as(u64, 0xDEADBEEF_CAFEBABE), asset_id);
             try testing.expectEqualStrings("Player", label[0..6]);
             try testing.expect(dst_world.isAlive(remapped_target));
+            try testing.expectEqual(target_guid, dst_world.getGuid(remapped_target).?);
             const tgt_raw = dst_world.getRaw(remapped_target, schema.component_type_id).?;
             try testing.expectEqual(@as(u32, 1), (try engine.reflection.TypeRegistry.getField(schema, tgt_raw, "kind")).enum_u32_t);
         }
     }
     try testing.expect(found_owner);
+    const following_entity = try dst_world.spawn();
+    try testing.expectEqual(source_next_guid, dst_world.getGuid(following_entity).?);
+}
+
+test "world snapshots reject older formats instead of applying compatibility fallbacks" {
+    var registry = engine.reflection.TypeRegistry.init(testing.allocator);
+    defer registry.deinit();
+
+    var source = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer source.deinit();
+    var snapshot: std.ArrayList(u8) = .empty;
+    defer snapshot.deinit(testing.allocator);
+    try registry.serializeWorld(testing.allocator, &source, &snapshot);
+    std.mem.writeInt(u32, snapshot.items[8..12], 2, .little);
+
+    var restored = engine.World.init(testing.allocator, .{ .index = 3, .generation = 1 });
+    defer restored.deinit();
+    try testing.expectError(error.UnsupportedWorldVersion, registry.deserializeWorld(testing.allocator, &restored, snapshot.items, .{}));
+    try testing.expectEqual(@as(usize, 0), restored.generations.items.len);
+}
+
+test "world snapshots retain unresolved GUID references until another region is restored" {
+    var registry = engine.reflection.TypeRegistry.init(testing.allocator);
+    defer registry.deinit();
+    const schema = try registry.registerSchema("game", "PortalLink", 1, .blittable, &.{
+        .{ .name = "destination", .field_type = .entity_ref_t },
+    });
+
+    var source = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer source.deinit();
+    _ = try source.registerDynamicComponent("game.PortalLink", schema.byte_size);
+    const target = try source.spawn();
+    const owner = try source.spawn();
+    const target_guid = source.getGuid(target).?;
+    const owner_guid = source.getGuid(owner).?;
+    var component: [@sizeOf(engine.EntityHandle)]u8 = undefined;
+    @memcpy(&component, std.mem.asBytes(&target));
+    try source.setRaw(owner, schema.component_type_id, &component);
+
+    var owner_region: std.ArrayList(u8) = .empty;
+    defer owner_region.deinit(testing.allocator);
+    try registry.serializeWorldFiltered(testing.allocator, &source, &owner_region, .{ .entities = &.{owner} });
+
+    var target_region: std.ArrayList(u8) = .empty;
+    defer target_region.deinit(testing.allocator);
+    try registry.serializeWorldFiltered(testing.allocator, &source, &target_region, .{ .entities = &.{target} });
+
+    var restored = engine.World.init(testing.allocator, .{ .index = 5, .generation = 1 });
+    defer restored.deinit();
+    _ = try restored.registerDynamicComponent("game.PortalLink", schema.byte_size);
+    try testing.expectEqual(@as(usize, 1), try registry.deserializeWorld(testing.allocator, &restored, owner_region.items, .{}));
+    try testing.expectEqual(@as(usize, 0), try restored.resolvePendingEntityReferences());
+
+    var unresolved_copy: std.ArrayList(u8) = .empty;
+    defer unresolved_copy.deinit(testing.allocator);
+    const restored_owner = engine.EntityHandle{ .index = 0, .generation = restored.generations.items[0] };
+    try registry.serializeWorldFiltered(testing.allocator, &restored, &unresolved_copy, .{ .entities = &.{restored_owner} });
+
+    try testing.expectEqual(@as(usize, 1), try registry.deserializeWorld(testing.allocator, &restored, target_region.items, .{}));
+    try testing.expectEqual(@as(usize, 1), try restored.resolvePendingEntityReferences());
+    try testing.expectEqual(owner_guid, restored.getGuid(restored_owner).?);
+    const restored_link = restored.getRaw(restored_owner, schema.component_type_id).?;
+    const resolved_target = std.mem.bytesToValue(engine.EntityHandle, restored_link);
+    try testing.expectEqual(target_guid, restored.getGuid(resolved_target).?);
+}
+
+test "world snapshots preserve 10k persistent references across restart" {
+    const entity_count = 10_000;
+    var registry = engine.reflection.TypeRegistry.init(testing.allocator);
+    defer registry.deinit();
+    const schema = try registry.registerSchema("stress", "Link", 1, .blittable, &.{
+        .{ .name = "target", .field_type = .entity_ref_t },
+    });
+
+    var source = engine.World.init(testing.allocator, .{ .index = 0, .generation = 1 });
+    defer source.deinit();
+    _ = try source.registerDynamicComponent("stress.Link", schema.byte_size);
+    const entities = try testing.allocator.alloc(engine.EntityHandle, entity_count);
+    defer testing.allocator.free(entities);
+    for (entities) |*entity| entity.* = try source.spawn();
+
+    for (entities, 0..) |entity, index| {
+        var bytes: [@sizeOf(engine.EntityHandle)]u8 = undefined;
+        const target = entities[if (index + 1 == entity_count) 0 else index + 1];
+        @memcpy(&bytes, std.mem.asBytes(&target));
+        try source.setRaw(entity, schema.component_type_id, &bytes);
+    }
+
+    var snapshot: std.ArrayList(u8) = .empty;
+    defer snapshot.deinit(testing.allocator);
+    try registry.serializeWorld(testing.allocator, &source, &snapshot);
+
+    var restored = engine.World.init(testing.allocator, .{ .index = 7, .generation = 1 });
+    defer restored.deinit();
+    _ = try restored.registerDynamicComponent("stress.Link", schema.byte_size);
+    try testing.expectEqual(@as(usize, entity_count), try registry.deserializeWorld(testing.allocator, &restored, snapshot.items, .{}));
+    for ([_]usize{ 0, 127, 4096, 9999 }) |index| {
+        const owner = engine.EntityHandle{ .index = @intCast(index), .generation = restored.generations.items[index] };
+        const raw = restored.getRaw(owner, schema.component_type_id).?;
+        const target = std.mem.bytesToValue(engine.EntityHandle, raw);
+        const target_index = if (index + 1 == entity_count) 0 else index + 1;
+        try testing.expectEqual(source.getGuid(entities[target_index]).?, restored.getGuid(target).?);
+    }
 }
 
 test "AppConfig.enable_parallel configures and tears down parallel scheduler automatically" {

@@ -89,6 +89,8 @@ pub const serialization = struct {
     pub const json = @import("json_format");
     /// TOML adapters.
     pub const toml = @import("toml_format");
+    /// Save-game slots, region snapshots, and user settings persistence.
+    pub const persistence = @import("persistence");
 };
 /// Interaction systems.
 pub const interaction = struct {
@@ -131,4 +133,5 @@ test "integrated headless facade preserves core type identity" {
     try std.testing.expect(World == core.World);
     try std.testing.expect(EntityHandle == core.EntityHandle);
     try std.testing.expect(TaskPool == core.TaskPool);
+    try std.testing.expect(serialization.persistence.Store == @import("persistence").Store);
 }
