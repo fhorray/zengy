@@ -1068,6 +1068,12 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const run_visual_city_step = b.step("run-visual-city", "Open the procedural city rendering workload");
     run_visual_city_step.dependOn(&run_visual_city.step);
 
+    const run_renderer_scale = b.addRunArtifact(visual_city_exe);
+    run_renderer_scale.addArg("--renderer-scale");
+    if (wgpu_missing) |fail| run_renderer_scale.step.dependOn(&fail.step);
+    const run_renderer_scale_step = b.step("run-renderer-scale", "Run the fixed 1,024-object renderer scalability workload");
+    run_renderer_scale_step.dependOn(&run_renderer_scale.step);
+
     // Visual 3D Gizmos Showcase. Run with `zig build run-visual-gizmos`.
     const visual_gizmos_mod = b.createModule(.{
         .root_source_file = b.path("examples/visual-gizmos/main.zig"),

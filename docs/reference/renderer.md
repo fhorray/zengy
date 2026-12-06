@@ -4,6 +4,12 @@
 
 `render_2d.Sprite` and `Visibility` support sprite extraction. `render_3d.Transform3D`, `MeshRef`, `Render3DService`, `pbr.StandardMaterial`, `MaterialRegistry`, lights and environments provide 3D data. `prism` controls view settings and extensions, `helios` optional indirect lighting. `gpu` provides device/frame contracts; `wgpu` is desktop-only. Graphics resources require a live device; use compatible frame ownership and handle lifetime. Public namespace access does not mean every internal pass can be replaced.
 
+Attach `render_3d.MeshLod` beside a static `MeshRef` to choose among up to four pre-authored lower-detail meshes by camera distance. Switch distances are expressed in world units, must increase, and use configurable hysteresis. Each level can provide its own culling sphere or use bounds from the glTF asset bridge. Missing streamed LOD assets fall back toward the base mesh; skinned entities keep their original mesh.
+
+The lit PBR pass instances compatible opaque and alpha-masked draws that share a mesh, standard material, pipeline state, layer mask, tint, and motion-history validity. Blended, skinned, custom-material, and screen-transport draws keep their individual path. `FrameProfilerService.submission` reports queued visible objects, recorded lit draw calls, instanced batches and objects, and the reusable instance-buffer capacity.
+
+Run `zig build run-renderer-scale -Dzengy-profile=desktop` for a deterministic 1,024-cube workload. The overlay reports frame rate, visible objects, recorded draw calls, instance batches, and instance-buffer capacity.
+
 ## See also
 
 - [Readme](README.md)

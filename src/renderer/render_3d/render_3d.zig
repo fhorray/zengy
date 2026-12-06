@@ -72,6 +72,61 @@ pub const MeshRef = struct {
     color: [4]f32 = .{ 1.0, 1.0, 1.0, 1.0 },
 };
 
+/// Maximum number of pre-authored lower-detail meshes attached to one `MeshRef`.
+pub const MAX_MESH_LOD_LEVELS: usize = 4;
+
+/// One replacement mesh selected after `switch_distance` world units from the camera.
+pub const MeshLodLevel = struct {
+    /// Logical glTF mesh ID or live renderer mesh handle for this detail level.
+    mesh_asset: u64 = 0,
+    /// Distance boundary that enters this level when moving away from the camera.
+    switch_distance: f32 = 0,
+    /// Optional model-space culling sphere; zero uses bounds published by the glTF asset bridge.
+    bounds_radius: f32 = 0,
+    /// Model-space center of the optional culling sphere.
+    bounds_offset: [3]f32 = .{ 0, 0, 0 },
+};
+
+/// Pre-authored mesh levels for a static `MeshRef`; level zero is the mesh in `MeshRef` itself.
+/// Distances and hysteresis use world units; hysteresis prevents rapid level changes near a boundary.
+pub const MeshLod = struct {
+    /// Replacement meshes in increasing distance order; level zero remains the base `MeshRef`.
+    levels: [MAX_MESH_LOD_LEVELS]MeshLodLevel = @splat(.{}),
+    /// Number of active replacement entries in `levels`.
+    level_count: u8 = 0,
+    /// Distance margin, in world units, applied on both sides of each switch boundary.
+    hysteresis: f32 = 1,
+
+    /// Rejects empty asset IDs, non-finite distances, unsorted thresholds, and overlapping hysteresis bands.
+    pub fn validate(self: MeshLod) !void {
+        if (@as(usize, self.level_count) > MAX_MESH_LOD_LEVELS or !std.math.isFinite(self.hysteresis) or self.hysteresis < 0) {
+            return error.InvalidMeshLodConfiguration;
+        }
+        var previous_distance: f32 = 0;
+        for (self.levels[0..@as(usize, self.level_count)]) |level| {
+            if (level.mesh_asset == 0 or !std.math.isFinite(level.switch_distance) or level.switch_distance <= previous_distance) {
+                return error.InvalidMeshLodConfiguration;
+            }
+            if (!std.math.isFinite(level.bounds_radius) or level.bounds_radius < 0) return error.InvalidMeshLodConfiguration;
+            for (level.bounds_offset) |offset| {
+                if (!std.math.isFinite(offset)) return error.InvalidMeshLodConfiguration;
+            }
+            if (self.hysteresis * 2 >= level.switch_distance - previous_distance) return error.InvalidMeshLodConfiguration;
+            previous_distance = level.switch_distance;
+        }
+    }
+
+    /// Selects the current level index, where zero keeps the `MeshRef` mesh and higher values select `levels`.
+    pub fn selectLevel(self: MeshLod, distance_world: f32, previous_level: u8) !u8 {
+        try self.validate();
+        if (!std.math.isFinite(distance_world) or distance_world < 0) return error.InvalidMeshLodDistance;
+        var selected = @min(previous_level, self.level_count);
+        while (selected < self.level_count and distance_world > self.levels[selected].switch_distance + self.hysteresis) : (selected += 1) {}
+        while (selected > 0 and distance_world < self.levels[selected - 1].switch_distance - self.hysteresis) : (selected -= 1) {}
+        return selected;
+    }
+};
+
 /// Extracted 3D draw item prepared during `.render_extract`.
 pub const ExtractedMeshDraw = struct {
     entity: engine.EntityHandle,
@@ -107,6 +162,11 @@ pub const ShadowCasterDraw = struct {
 
 /// Extracts visible 3D meshes, lights, environment, and post-processing state for GPU submission.
 pub const Render3DService = struct {
+    const LodHistory = struct {
+        level: u8,
+        last_seen_frame: u64,
+    };
+
     allocator: std.mem.Allocator,
     extracted_draws: std.ArrayList(ExtractedMeshDraw),
     shadow_casters: std.ArrayList(ShadowCasterDraw) = .empty,
@@ -122,6 +182,9 @@ pub const Render3DService = struct {
     asset_event_sub_id: ?u64 = null,
     active_cameras: usize,
     culled_count: usize,
+    lod_frame_index: u64 = 0,
+    lod_history: std.AutoHashMapUnmanaged(u128, LodHistory) = .empty,
+    stale_lod_keys: std.ArrayList(u128) = .empty,
     view_proj: math3d.Mat4,
     viewport_aspect: f32,
 
@@ -146,6 +209,8 @@ pub const Render3DService = struct {
         self.spot_lights.deinit(self.allocator);
         self.rect_lights.deinit(self.allocator);
         self.reflection_probes.deinit(self.allocator);
+        self.lod_history.deinit(self.allocator);
+        self.stale_lod_keys.deinit(self.allocator);
         for (self.pending_asset_events.items) |ev| {
             self.allocator.free(ev.uri);
             if (ev.error_name) |err| self.allocator.free(err);
@@ -206,6 +271,18 @@ pub const Render3DService = struct {
     pub fn drawCount(self: *const Render3DService) usize {
         return self.extracted_draws.items.len;
     }
+
+    fn pruneLodHistory(self: *Render3DService) !void {
+        self.stale_lod_keys.clearRetainingCapacity();
+        try self.stale_lod_keys.ensureTotalCapacity(self.allocator, self.lod_history.count());
+        var it = self.lod_history.iterator();
+        while (it.next()) |entry| {
+            if (self.lod_frame_index -% entry.value_ptr.last_seen_frame > 120) {
+                self.stale_lod_keys.appendAssumeCapacity(entry.key_ptr.*);
+            }
+        }
+        for (self.stale_lod_keys.items) |key| _ = self.lod_history.remove(key);
+    }
 };
 
 fn rotateDir(
@@ -253,6 +330,8 @@ pub fn resolveMaterialTextures(mat: pbr.StandardMaterial, bridge: ?*const GltfRu
 fn extract3DSystem(ctx: *engine.SystemContext) !void {
     const svc = ctx.resources.get(Render3DService) orelse return;
     svc.active_cameras = 0;
+    svc.lod_frame_index +%= 1;
+    const prune_lod_history = svc.lod_frame_index % 120 == 0;
 
     const mat_reg_opt = ctx.resources.get(pbr.MaterialRegistry);
     if (svc.pending_asset_events.items.len > 0) {
@@ -270,10 +349,16 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
         svc.pending_asset_events.clearRetainingCapacity();
     }
 
-    const cam_svc = ctx.resources.get(camera.CameraService) orelse return;
+    const cam_svc = ctx.resources.get(camera.CameraService) orelse {
+        if (prune_lod_history) try svc.pruneLodHistory();
+        return;
+    };
     const active = cam_svc.sortedActiveCameras();
     svc.active_cameras = active.len;
-    if (active.len == 0) return;
+    if (active.len == 0) {
+        if (prune_lod_history) try svc.pruneLodHistory();
+        return;
+    }
 
     const bridge: ?*const GltfRuntimeBridge = svc.gltf_bridge orelse ctx.resources.getConst(GltfRuntimeBridge);
 
@@ -298,18 +383,11 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
 
         var mesh_q = try ctx.query(.{
             .read = .{MeshRef},
-            .optional = .{ scene.incremental.PresentationTransform3D, scene.incremental.GlobalTransform3D, Transform3D, pbr.RenderLayers },
+            .optional = .{ scene.incremental.PresentationTransform3D, scene.incremental.GlobalTransform3D, Transform3D, pbr.RenderLayers, MeshLod },
         });
         defer mesh_q.deinit();
         while (mesh_q.next()) |row| {
             const m = row.read(MeshRef);
-            if ((m.mesh_asset & BRIDGE_ID_NAMESPACE_BIT) != 0) {
-                if (bridge) |b| {
-                    if (b.gpu_hooks != null and b.getGpuMeshHandle(m.mesh_asset) == null) {
-                        continue;
-                    }
-                }
-            }
             const layers: u32 = if (row.optional(pbr.RenderLayers)) |rl| rl.mask else pbr.DEFAULT_LAYER;
             var model: math3d.Mat4 = undefined;
             var pos: [3]f32 = .{ 0, 0, 0 };
@@ -348,12 +426,48 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
                 max_scale = @max(@abs(t.scale[0]), @max(@abs(t.scale[1]), @abs(t.scale[2])));
             } else continue;
 
-            const resolved_mesh_asset = if (bridge) |b| (b.getGpuMeshHandle(m.mesh_asset) orelse m.mesh_asset) else m.mesh_asset;
-            var bounds_radius = m.bounds_radius;
-            var bounds_offset = m.bounds_offset;
-            if (!m.bounds_override) {
+            const has_skin = ctx.world.get(row.entity, scene.skin.JointMatrices) != null or
+                ctx.world.get(row.entity, scene.skin.SkinBinding) != null;
+            const lod = if (has_skin) null else row.optional(MeshLod);
+            var selected_lod: u8 = 0;
+            if (lod) |lod_set| {
+                const dx = pos[0] - primary.computed.world_from_view[12];
+                const dy = pos[1] - primary.computed.world_from_view[13];
+                const dz = pos[2] - primary.computed.world_from_view[14];
+                const distance = @sqrt(dx * dx + dy * dy + dz * dz);
+                const history_key = (@as(u128, primary.entity.toU64()) << 64) | @as(u128, row.entity.toU64());
+                const previous = if (svc.lod_history.get(history_key)) |entry| entry.level else 0;
+                selected_lod = try lod_set.selectLevel(distance, previous);
+            }
+
+            var logical_mesh_asset = m.mesh_asset;
+            var mesh_available = true;
+            while (true) {
+                logical_mesh_asset = if (selected_lod == 0) m.mesh_asset else lod.?.levels[selected_lod - 1].mesh_asset;
                 if (bridge) |b| {
-                    if (b.getMeshBounds(m.mesh_asset)) |live_bounds| {
+                    if ((logical_mesh_asset & BRIDGE_ID_NAMESPACE_BIT) != 0 and b.gpu_hooks != null and b.getGpuMeshHandle(logical_mesh_asset) == null) {
+                        if (selected_lod == 0) {
+                            mesh_available = false;
+                            break;
+                        }
+                        selected_lod -= 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if (!mesh_available) continue;
+            if (lod != null) {
+                const history_key = (@as(u128, primary.entity.toU64()) << 64) | @as(u128, row.entity.toU64());
+                try svc.lod_history.put(svc.allocator, history_key, .{ .level = selected_lod, .last_seen_frame = svc.lod_frame_index });
+            }
+            const resolved_mesh_asset = if (bridge) |b| (b.getGpuMeshHandle(logical_mesh_asset) orelse logical_mesh_asset) else logical_mesh_asset;
+            var bounds_radius = if (selected_lod == 0) m.bounds_radius else lod.?.levels[selected_lod - 1].bounds_radius;
+            var bounds_offset = if (selected_lod == 0) m.bounds_offset else lod.?.levels[selected_lod - 1].bounds_offset;
+            const has_bounds_override = selected_lod == 0 and m.bounds_override;
+            if (!has_bounds_override and bridge != null) {
+                if (bridge.?.getMeshBounds(logical_mesh_asset)) |live_bounds| {
+                    if (selected_lod == 0 or bounds_radius <= 0) {
                         bounds_radius = live_bounds.radius;
                         bounds_offset = live_bounds.center;
                     }
@@ -652,6 +766,8 @@ fn extract3DSystem(ctx: *engine.SystemContext) !void {
             try be.endPbrFrame(be.ctx);
         }
     }
+
+    if (prune_lod_history) try svc.pruneLodHistory();
 }
 
 fn buildModule(raw_app: *anyopaque) !void {
@@ -723,6 +839,7 @@ fn buildModule(raw_app: *anyopaque) !void {
 
     _ = try app.registerComponent(Transform3D);
     _ = try app.registerComponent(MeshRef);
+    _ = try app.registerComponent(MeshLod);
     _ = try app.registerComponent(pbr.DirectionalLight);
     _ = try app.registerComponent(pbr.PointLight);
     _ = try app.registerComponent(pbr.SpotLight);
@@ -1116,82 +1233,82 @@ pub fn spawnGltfScene(
                     }
                 } else {
                     for (gscene.animations) |ganim| {
-                    var max_t: f32 = 0.0;
-                    for (ganim.samplers) |s| {
-                        if (s.input_times.len > 0) {
-                            max_t = @max(max_t, s.input_times[s.input_times.len - 1]);
+                        var max_t: f32 = 0.0;
+                        for (ganim.samplers) |s| {
+                            if (s.input_times.len > 0) {
+                                max_t = @max(max_t, s.input_times[s.input_times.len - 1]);
+                            }
                         }
-                    }
-                    var clip = try animation.AnimationClip.init(allocator, max_t, ganim.name);
-                    var clip_owned = true;
-                    errdefer if (clip_owned) clip.deinit();
+                        var clip = try animation.AnimationClip.init(allocator, max_t, ganim.name);
+                        var clip_owned = true;
+                        errdefer if (clip_owned) clip.deinit();
 
-                    for (ganim.channels) |ch| {
-                        const tnode = ch.target_node orelse continue;
-                        if (tnode >= gscene.nodes.len) continue;
-                        if (ch.sampler_index >= ganim.samplers.len) continue;
-                        const sampler = ganim.samplers[ch.sampler_index];
-                        if (sampler.input_times.len == 0) continue;
+                        for (ganim.channels) |ch| {
+                            const tnode = ch.target_node orelse continue;
+                            if (tnode >= gscene.nodes.len) continue;
+                            if (ch.sampler_index >= ganim.samplers.len) continue;
+                            const sampler = ganim.samplers[ch.sampler_index];
+                            if (sampler.input_times.len == 0) continue;
 
-                        const tid = node_target_ids[tnode];
-                        const interp: animation.Interpolation = switch (sampler.interpolation) {
-                            .linear => .linear,
-                            .step => .step,
-                            .cubicspline => .cubic_spline,
-                        };
-                        switch (ch.path) {
-                            .translation, .scale => {
-                                const count = sampler.output_values.len / 3;
-                                if (count > 0) {
-                                    const vecs = try allocator.alloc([3]f32, count);
-                                    defer allocator.free(vecs);
-                                    for (0..count) |vi| {
-                                        vecs[vi] = .{
-                                            sampler.output_values[vi * 3 + 0],
-                                            sampler.output_values[vi * 3 + 1],
-                                            sampler.output_values[vi * 3 + 2],
-                                        };
+                            const tid = node_target_ids[tnode];
+                            const interp: animation.Interpolation = switch (sampler.interpolation) {
+                                .linear => .linear,
+                                .step => .step,
+                                .cubicspline => .cubic_spline,
+                            };
+                            switch (ch.path) {
+                                .translation, .scale => {
+                                    const count = sampler.output_values.len / 3;
+                                    if (count > 0) {
+                                        const vecs = try allocator.alloc([3]f32, count);
+                                        defer allocator.free(vecs);
+                                        for (0..count) |vi| {
+                                            vecs[vi] = .{
+                                                sampler.output_values[vi * 3 + 0],
+                                                sampler.output_values[vi * 3 + 1],
+                                                sampler.output_values[vi * 3 + 2],
+                                            };
+                                        }
+                                        try clip.addVec3Track(tid, if (ch.path == .translation) .translation else .scale, sampler.input_times, vecs, interp);
                                     }
-                                    try clip.addVec3Track(tid, if (ch.path == .translation) .translation else .scale, sampler.input_times, vecs, interp);
-                                }
-                            },
-                            .rotation => {
-                                const count = sampler.output_values.len / 4;
-                                if (count > 0) {
-                                    const quats = try allocator.alloc([4]f32, count);
-                                    defer allocator.free(quats);
-                                    for (0..count) |qi| {
-                                        quats[qi] = .{
-                                            sampler.output_values[qi * 4 + 0],
-                                            sampler.output_values[qi * 4 + 1],
-                                            sampler.output_values[qi * 4 + 2],
-                                            sampler.output_values[qi * 4 + 3],
-                                        };
+                                },
+                                .rotation => {
+                                    const count = sampler.output_values.len / 4;
+                                    if (count > 0) {
+                                        const quats = try allocator.alloc([4]f32, count);
+                                        defer allocator.free(quats);
+                                        for (0..count) |qi| {
+                                            quats[qi] = .{
+                                                sampler.output_values[qi * 4 + 0],
+                                                sampler.output_values[qi * 4 + 1],
+                                                sampler.output_values[qi * 4 + 2],
+                                                sampler.output_values[qi * 4 + 3],
+                                            };
+                                        }
+                                        try clip.addQuatTrack(tid, sampler.input_times, quats, interp);
                                     }
-                                    try clip.addQuatTrack(tid, sampler.input_times, quats, interp);
-                                }
-                            },
-                            .weights => {},
+                                },
+                                .weights => {},
+                            }
                         }
-                    }
 
-                    try clips_list.ensureUnusedCapacity(allocator, 1);
-                    const cid = try anim_svc.registerClip(clip);
-                    clip_owned = false;
-                    clips_list.appendAssumeCapacity(cid);
-                }
-                if (clips_list.items.len > 0) {
-                    const cached = try bridge.allocator.dupe(u64, clips_list.items);
-                    errdefer bridge.allocator.free(cached);
-                    try bridge.scene_clips.ensureUnusedCapacity(bridge.allocator, 1);
-                    for (cached, 0..) |cid, ci| {
-                        if (!anim_svc.retainClip(cid)) {
-                            for (cached[0..ci]) |prev_cid| _ = anim_svc.releaseClip(prev_cid);
-                            return error.InvalidAnimationClip;
-                        }
+                        try clips_list.ensureUnusedCapacity(allocator, 1);
+                        const cid = try anim_svc.registerClip(clip);
+                        clip_owned = false;
+                        clips_list.appendAssumeCapacity(cid);
                     }
-                    bridge.scene_clips.putAssumeCapacity(scene_key, cached);
-                }
+                    if (clips_list.items.len > 0) {
+                        const cached = try bridge.allocator.dupe(u64, clips_list.items);
+                        errdefer bridge.allocator.free(cached);
+                        try bridge.scene_clips.ensureUnusedCapacity(bridge.allocator, 1);
+                        for (cached, 0..) |cid, ci| {
+                            if (!anim_svc.retainClip(cid)) {
+                                for (cached[0..ci]) |prev_cid| _ = anim_svc.releaseClip(prev_cid);
+                                return error.InvalidAnimationClip;
+                            }
+                        }
+                        bridge.scene_clips.putAssumeCapacity(scene_key, cached);
+                    }
                 }
             }
         }

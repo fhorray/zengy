@@ -36,6 +36,14 @@ pub const PbrVertUniforms = extern struct {
     skin_info: [4]u32 = .{ 0, 0, 0, 0 },
 };
 
+/// Per-instance transform data consumed by the opaque instanced PBR vertex shader.
+pub const PbrInstanceData = extern struct {
+    model: [16]f32,
+    normal_matrix: [16]f32,
+    mvp: [16]f32,
+    prev_mvp: [16]f32,
+};
+
 /// Uniforms for `volumetric_resolve.frag`; field order must match its std140 block.
 pub const VolResolveParams = extern struct {
     inv_view_proj: [16]f32,
@@ -225,6 +233,10 @@ pub const DrawOrderEntry = struct {
     depth: f32,
     blend: bool,
     double_sided: bool,
+    batchable: bool = false,
+    batch_key: u64 = 0,
+    batch_len: u32 = 1,
+    instance_offset: u32 = 0,
 };
 
 /// Opaque draws first (front to back, double-sided last so single-sided batches stay together);
@@ -235,6 +247,8 @@ pub fn drawOrderLess(_: void, a: DrawOrderEntry, b: DrawOrderEntry) bool {
         if (a.depth != b.depth) return a.depth > b.depth;
         return a.index < b.index;
     }
+    if (a.batchable != b.batchable) return a.batchable;
+    if (a.batchable and a.batch_key != b.batch_key) return a.batch_key < b.batch_key;
     if (a.double_sided != b.double_sided) return !a.double_sided;
     if (a.depth != b.depth) return a.depth < b.depth;
     return a.index < b.index;

@@ -2,7 +2,7 @@
 //!
 //! Controls: WASD + right mouse drag to fly, Shift to move faster, R to regenerate the city,
 //! and Space to pause or resume traffic. The fixed seed keeps the default scene reproducible.
-//! Run with: `zig build run-visual-city`.
+//! Run with: `zig build run-visual-city`. Use `zig build run-renderer-scale` for the fixed 1,024-object benchmark.
 
 const std = @import("std");
 const engine = @import("engine");
@@ -19,6 +19,7 @@ const draw_2d = @import("draw_2d");
 const ui_core = @import("ui_core");
 const ui_widgets = @import("ui_widgets");
 const ui_plume = @import("ui_plume");
+const dev_tools = zengy.diagnostics.tools;
 
 const INITIAL_SEED: u64 = 0x5A_454E_4759;
 const GRID_X: usize = 38;
@@ -61,6 +62,10 @@ const CityState = struct {
     fps_frames: u32 = 0,
     fps: f32 = 0,
     frame_ms: f32 = 0,
+    frame_time_history: [120]f32 = @splat(0),
+    frame_time_head: usize = 0,
+    frame_time_count: usize = 0,
+    renderer_scale_mode: bool = false,
     plume_root: usize = 0,
     plume_visible: bool = true,
     plume_toggles: [7]ui_plume.controls.toggles.ToggleVisualMeta = undefined,
@@ -140,8 +145,11 @@ const RouteGroup = struct {
 fn updateCity(ctx: *engine.SystemContext) !void {
     const state = ctx.resources.get(CityState) orelse return;
     state.elapsed += ctx.dt;
+    state.frame_time_history[state.frame_time_head] = ctx.dt * 1000.0;
+    state.frame_time_head = (state.frame_time_head + 1) % state.frame_time_history.len;
+    state.frame_time_count = @min(state.frame_time_count + 1, state.frame_time_history.len);
 
-    if (state.input.wasKeyPressed(@backingInt(input.KeyCode.key_r))) try regenerate(state, state.seed +% 1);
+    if (!state.renderer_scale_mode and state.input.wasKeyPressed(@backingInt(input.KeyCode.key_r))) try regenerate(state, state.seed +% 1);
     if (state.input.wasKeyPressed(@backingInt(input.KeyCode.space))) state.paused = !state.paused;
     const keys = ctx.resources.get(input.KeyInput);
     if (keys) |key_input| if (key_input.justPressed(.f1)) {
@@ -301,15 +309,23 @@ fn renderCityOverlay(ctx: *engine.SystemContext) !void {
         .{ .text = .{
             .x = 18,
             .y = 16,
-            .content = "Zengy Procedural City | WASD + RMB: fly | Shift: faster | R: new seed | Space: pause traffic",
+            .content = if (state.renderer_scale_mode) "Renderer Scalability | fixed 1,024-cube scene | WASD + RMB: fly" else "Zengy Procedural City | WASD + RMB: fly | Shift: faster | R: new seed | Space: pause traffic",
             .color = .{ .r = 0.94, .g = 0.96, .b = 0.98, .a = 1 },
         } },
     });
-    for (r3d.extracted_draws.items) |draw| {
-        const mesh: gpu_3d.MeshHandle = @bitCast(draw.mesh_asset);
-        try gpu_3d.queueMeshDraw(state.app, mesh, draw.mvp_matrix.m, draw.color, null);
+    if (!state.renderer_scale_mode) {
+        for (r3d.extracted_draws.items) |draw| {
+            const mesh: gpu_3d.MeshHandle = @bitCast(draw.mesh_asset);
+            try gpu_3d.queueMeshDraw(state.app, mesh, draw.mvp_matrix.m, draw.color, null);
+        }
     }
-    const fps_text = try std.fmt.allocPrintSentinel(state.allocator, "{d:.0} FPS | {d:.2} ms/frame | {d} static props / {d} batches | {d} cars | {d} pedestrians | {d} visible meshes | {d} culled | seed {d} | traffic {s}", .{ state.fps, state.frame_ms, state.static_instance_count, state.static_entities.items.len, state.car_count, state.pedestrians.items.len, r3d.extracted_draws.items.len, r3d.culled_count, state.seed, if (state.paused) "paused" else "running" }, 0);
+    const fps_text = if (state.renderer_scale_mode) blk: {
+        const profiler = ctx.resources.get(dev_tools.FrameProfilerService);
+        const stats: dev_tools.FrameSubmissionStats = if (profiler) |p| p.submission else .{};
+        const p50_ms = frameTimePercentileMs(state, 0.50);
+        const p95_ms = frameTimePercentileMs(state, 0.95);
+        break :blk try std.fmt.allocPrintSentinel(state.allocator, "{d:.0} FPS | frame p50 {d:.2} ms / p95 {d:.2} ms | {d} visible | {d} draw calls | {d} instanced batches / {d} instances | {d} B instance buffer", .{ state.fps, p50_ms, p95_ms, stats.visible_objects, stats.recorded_draw_calls, stats.instanced_batches, stats.instanced_objects, stats.instance_buffer_bytes }, 0);
+    } else try std.fmt.allocPrintSentinel(state.allocator, "{d:.0} FPS | {d:.2} ms/frame | {d} static props / {d} batches | {d} cars | {d} pedestrians | {d} visible meshes | {d} culled | seed {d} | traffic {s}", .{ state.fps, state.frame_ms, state.static_instance_count, state.static_entities.items.len, state.car_count, state.pedestrians.items.len, r3d.extracted_draws.items.len, r3d.culled_count, state.seed, if (state.paused) "paused" else "running" }, 0);
     defer state.allocator.free(fps_text);
     try state.gfx.submitDrawCommands(state.render_target, &.{.{ .text = .{
         .x = 18,
@@ -328,6 +344,20 @@ fn renderCityOverlay(ctx: *engine.SystemContext) !void {
 
 fn addCityLabel(state: *CityState, parent: usize, text: []const u8, scale: f32) !void {
     _ = try state.tree.createNode(parent, .{ .id = "", .kind = .label, .text = text, .style = .{ .min_height = 18, .padding = 1, .font_scale = scale, .bg_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 } } });
+}
+
+fn frameTimePercentileMs(state: *const CityState, percentile: f32) f32 {
+    if (state.frame_time_count == 0) return 0;
+    var samples: [120]f32 = undefined;
+    @memcpy(samples[0..state.frame_time_count], state.frame_time_history[0..state.frame_time_count]);
+    std.mem.sort(f32, samples[0..state.frame_time_count], {}, frameTimeLess);
+    const p = std.math.clamp(percentile, 0, 1);
+    const index: usize = @intFromFloat(@ceil(@as(f64, p) * @as(f64, @floatFromInt(state.frame_time_count - 1))));
+    return samples[index];
+}
+
+fn frameTimeLess(_: void, a: f32, b: f32) bool {
+    return a < b;
 }
 
 fn addCityToggle(state: *CityState, parent: usize, index: usize, label: []const u8, tag: []const u8, checked: bool) !void {
@@ -744,6 +774,26 @@ fn spawnBox(
     return entity;
 }
 
+/// Builds a fixed grid of compatible entities for repeatable draw-call comparisons.
+fn createRendererScaleBenchmark(state: *CityState) !void {
+    const side: usize = 32;
+    const object_count = side * side;
+    try state.static_entities.ensureTotalCapacity(state.allocator, object_count);
+    for (0..object_count) |index| {
+        const x = (@as(f32, @floatFromInt(index % side)) - 15.5) * 1.7;
+        const z = (@as(f32, @floatFromInt(index / side)) - 15.5) * 1.7;
+        const entity = try state.app.world.spawn();
+        errdefer _ = state.app.world.despawn(entity) catch {};
+        try state.app.world.set(entity, render_3d.Transform3D, .{ .position = .{ x, 0.5, z } });
+        try state.app.world.set(entity, render_3d.MeshRef, .{
+            .mesh_asset = @bitCast(state.cube_mesh),
+            .bounds_radius = 1,
+        });
+        try state.static_entities.append(state.allocator, entity);
+    }
+    state.static_instance_count = object_count;
+}
+
 fn spawnSphere(
     state: *CityState,
     materials: *render_3d.pbr.MaterialRegistry,
@@ -1109,10 +1159,18 @@ fn buildCity(state: *CityState, seed: u64) !void {
     state.car_count = state.cars.items.len;
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
     defer _ = debug_allocator.deinit();
     const allocator = debug_allocator.allocator();
+
+    var args = try init.minimal.args.iterateAllocator(allocator);
+    defer args.deinit();
+    _ = args.next();
+    var renderer_scale_mode = false;
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--renderer-scale")) renderer_scale_mode = true;
+    }
 
     var app = engine.App.init(allocator, .{});
     defer app.deinit();
@@ -1151,7 +1209,10 @@ pub fn main() !void {
     try app.world.set(camera_entity, camera.Camera, .{ .order = 0 });
     try app.world.set(camera_entity, camera.Projection, .{ .perspective = .{ .fov_rad = std.math.pi / 3.0, .near = 0.1, .far = 1000 } });
     const center: Vec3 = .{ 0, 0, 0 };
-    const initial_pose = camera.CameraPose.lookAt(.{ -140, 180, 240 }, center, .{ 0, 1, 0 });
+    const initial_pose = if (renderer_scale_mode)
+        camera.CameraPose.lookAt(.{ -70, 80, 100 }, center, .{ 0, 1, 0 })
+    else
+        camera.CameraPose.lookAt(.{ -140, 180, 240 }, center, .{ 0, 1, 0 });
     try app.world.set(camera_entity, camera.CameraPose, initial_pose);
     try app.world.set(camera_entity, render_3d.pbr.PostProcessSettings, .{
         .auto_exposure = .{ .enabled = true, .min_ev100 = -2, .max_ev100 = 4, .speed_brighten = 1.2, .speed_darken = 2.5 },
@@ -1195,6 +1256,8 @@ pub fn main() !void {
         .sun_entity = sun,
         .yaw = std.math.atan2(initial_pose.forward[0], -initial_pose.forward[2]),
         .pitch = std.math.asin(std.math.clamp(initial_pose.forward[1], -0.999, 0.999)),
+        .renderer_scale_mode = renderer_scale_mode,
+        .plume_visible = !renderer_scale_mode,
     };
     defer state.static_entities.deinit(allocator);
     defer state.cars.deinit(allocator);
@@ -1213,6 +1276,6 @@ pub fn main() !void {
     try app.resources.insert(CityState, state);
     const city_state = app.resources.get(CityState).?;
     try createCityControlPanel(city_state);
-    try regenerate(city_state, INITIAL_SEED);
+    if (renderer_scale_mode) try createRendererScaleBenchmark(city_state) else try regenerate(city_state, INITIAL_SEED);
     try window_sdl3.runVisualLoop(&app);
 }

@@ -174,6 +174,17 @@ fn profilerEnd(ctx: *anyopaque, frame_ns: u64) void {
     prof.endFrame(frame_ns);
 }
 
+fn profilerSubmission(ctx: *anyopaque, stats: pbr_renderer.SubmissionStats) void {
+    const prof: *dev_tools.FrameProfilerService = @ptrCast(@alignCast(ctx));
+    prof.submission = .{
+        .visible_objects = stats.visible_objects,
+        .recorded_draw_calls = stats.recorded_draw_calls,
+        .instanced_batches = stats.instanced_batches,
+        .instanced_objects = stats.instanced_objects,
+        .instance_buffer_bytes = stats.instance_buffer_bytes,
+    };
+}
+
 fn prismBeginFrame(ctx: ?*anyopaque, epoch: u64) !void {
     const pbr: *PbrRenderer = @ptrCast(@alignCast(ctx.?));
     try pbr.beginPrismGraph(epoch);
@@ -200,7 +211,13 @@ fn startModule(raw_app: *anyopaque) !void {
     }
     if (app.resources.get(PbrRenderer)) |pbr| {
         if (app.resources.get(dev_tools.FrameProfilerService)) |prof| {
-            pbr.setTimingSink(.{ .ctx = prof, .begin_frame = profilerBegin, .record = profilerRecord, .end_frame = profilerEnd });
+            pbr.setTimingSink(.{
+                .ctx = prof,
+                .begin_frame = profilerBegin,
+                .record = profilerRecord,
+                .end_frame = profilerEnd,
+                .submission = profilerSubmission,
+            });
         }
     }
     // The PBR renderer consumes Prism's compiled schedule at each live recording group. Capabilities describe what

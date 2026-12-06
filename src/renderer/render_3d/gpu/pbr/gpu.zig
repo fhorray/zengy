@@ -37,6 +37,7 @@ const sh = struct {
     const fullscreen_vs = @embedFile("../shaders/sky_vs.wgsl");
     const sky_fs = @embedFile("../shaders/sky_fs.wgsl");
     const pbr_vs = @embedFile("../shaders/pbr_vs.wgsl");
+    const pbr_instanced_vs = @embedFile("../shaders/pbr_instanced_vs.wgsl");
     const pbr_skinned_vs = @embedFile("../shaders/pbr_skinned_vs.wgsl");
     const pbr_fs = @embedFile("../shaders/pbr_fs.wgsl");
     const shadow_vs = @embedFile("../shaders/shadow_vs.wgsl");
@@ -165,6 +166,7 @@ pub const Gpu = struct {
     l_material: gpu.BindGroupLayoutHandle = undefined,
     l_material_custom: gpu.BindGroupLayoutHandle = undefined,
     l_vs_pbr: gpu.BindGroupLayoutHandle = undefined,
+    l_vs_pbr_instanced: gpu.BindGroupLayoutHandle = undefined,
     l_vs_pbr_skinned: gpu.BindGroupLayoutHandle = undefined,
     l_frame: gpu.BindGroupLayoutHandle = undefined,
     l_fs_pbr: gpu.BindGroupLayoutHandle = undefined,
@@ -179,6 +181,7 @@ pub const Gpu = struct {
     // Shader modules shared by several pipelines.
     m_fullscreen_vs: gpu.ShaderModuleHandle = undefined,
     m_pbr_vs: gpu.ShaderModuleHandle = undefined,
+    m_pbr_instanced_vs: gpu.ShaderModuleHandle = undefined,
     m_pbr_skinned_vs: gpu.ShaderModuleHandle = undefined,
     m_pbr_fs: gpu.ShaderModuleHandle = undefined,
     m_pbr_screen_fs: ?gpu.ShaderModuleHandle = null,
@@ -198,6 +201,14 @@ pub const Gpu = struct {
     pbr_blend_no_motion: gpu.RenderPipelineHandle = undefined,
     pbr_reuse_no_motion: gpu.RenderPipelineHandle = undefined,
     pbr_reuse_double_sided_no_motion: gpu.RenderPipelineHandle = undefined,
+    pbr_instanced_opaque: gpu.RenderPipelineHandle = undefined,
+    pbr_instanced_double_sided: gpu.RenderPipelineHandle = undefined,
+    pbr_instanced_reuse: gpu.RenderPipelineHandle = undefined,
+    pbr_instanced_reuse_double_sided: gpu.RenderPipelineHandle = undefined,
+    pbr_instanced_opaque_no_motion: gpu.RenderPipelineHandle = undefined,
+    pbr_instanced_double_sided_no_motion: gpu.RenderPipelineHandle = undefined,
+    pbr_instanced_reuse_no_motion: gpu.RenderPipelineHandle = undefined,
+    pbr_instanced_reuse_double_sided_no_motion: gpu.RenderPipelineHandle = undefined,
     pbr_skinned_opaque: gpu.RenderPipelineHandle = undefined,
     pbr_skinned_double_sided: gpu.RenderPipelineHandle = undefined,
     pbr_skinned_blend: gpu.RenderPipelineHandle = undefined,
@@ -483,6 +494,10 @@ pub const Gpu = struct {
             ubo(3, 0, .{ .vertex = true, .fragment = true }),
         });
         self.l_vs_pbr = try self.newLayout(&.{ubo(0, @sizeOf(layout.PbrVertUniforms), vert)});
+        self.l_vs_pbr_instanced = try self.newLayout(&.{
+            ubo(0, @sizeOf(layout.PbrVertUniforms), vert),
+            sbo(1, true, vert),
+        });
         self.l_vs_pbr_skinned = try self.newLayout(&.{
             ubo(0, @sizeOf(layout.PbrVertUniforms), vert),
             sbo(1, true, vert),
@@ -512,6 +527,8 @@ pub const Gpu = struct {
         self.m_fullscreen_vs = try self.newShader("fullscreen", sh.fullscreen_vs);
         const pbr_vs = try self.newShader("pbr vs", sh.pbr_vs);
         self.m_pbr_vs = pbr_vs;
+        const pbr_instanced_vs = try self.newShader("pbr instanced vs", sh.pbr_instanced_vs);
+        self.m_pbr_instanced_vs = pbr_instanced_vs;
         const pbr_skinned_vs = try self.newShader("pbr skinned vs", sh.pbr_skinned_vs);
         self.m_pbr_skinned_vs = pbr_skinned_vs;
         const pbr_fs_source = try shader_source.compose(self.allocator, shader_source.common_prefix, sh.pbr_fs);
@@ -536,6 +553,15 @@ pub const Gpu = struct {
         self.pbr_blend_no_motion = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, true, false, false, false);
         self.pbr_reuse_no_motion = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, false, false, true, false, false);
         self.pbr_reuse_double_sided_no_motion = try self.pbrPipeline(pbr_pl, pbr_vs, pbr_fs, true, false, true, false, false);
+        const pbr_instanced_pl = try self.newPipelineLayout(&.{ self.l_material, self.l_vs_pbr_instanced, self.l_frame, self.l_fs_pbr });
+        self.pbr_instanced_opaque = try self.pbrPipeline(pbr_instanced_pl, pbr_instanced_vs, pbr_fs, false, false, false, false, true);
+        self.pbr_instanced_double_sided = try self.pbrPipeline(pbr_instanced_pl, pbr_instanced_vs, pbr_fs, true, false, false, false, true);
+        self.pbr_instanced_reuse = try self.pbrPipeline(pbr_instanced_pl, pbr_instanced_vs, pbr_fs, false, false, true, false, true);
+        self.pbr_instanced_reuse_double_sided = try self.pbrPipeline(pbr_instanced_pl, pbr_instanced_vs, pbr_fs, true, false, true, false, true);
+        self.pbr_instanced_opaque_no_motion = try self.pbrPipeline(pbr_instanced_pl, pbr_instanced_vs, pbr_fs, false, false, false, false, false);
+        self.pbr_instanced_double_sided_no_motion = try self.pbrPipeline(pbr_instanced_pl, pbr_instanced_vs, pbr_fs, true, false, false, false, false);
+        self.pbr_instanced_reuse_no_motion = try self.pbrPipeline(pbr_instanced_pl, pbr_instanced_vs, pbr_fs, false, false, true, false, false);
+        self.pbr_instanced_reuse_double_sided_no_motion = try self.pbrPipeline(pbr_instanced_pl, pbr_instanced_vs, pbr_fs, true, false, true, false, false);
         const pbr_skinned_pl = try self.newPipelineLayout(&.{ self.l_material, self.l_vs_pbr_skinned, self.l_frame, self.l_fs_pbr });
         self.pbr_custom_skinned_pl = try self.newPipelineLayout(&.{ self.l_material_custom, self.l_vs_pbr_skinned, self.l_frame, self.l_fs_pbr });
         self.pbr_skinned_opaque = try self.pbrPipelineWithBuffers(pbr_skinned_pl, pbr_skinned_vs, pbr_fs, &skinned_mesh_vertex_buffers, false, false, false, false, true);
