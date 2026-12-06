@@ -104,6 +104,7 @@ const UiShowcaseState = struct {
     next_spawn_item: u64 = 1,
     compact_locale: bool = false,
     modal_open: bool = false,
+    show_inspector: bool = false,
     message_page: usize = 0,
 
     hud_status_idx: usize = 0,
@@ -381,6 +382,10 @@ fn uiUpdateSystem(ctx: *engine.SystemContext) !void {
     const st = ctx.resources.get(UiShowcaseState) orelse return;
     const dt: f32 = @floatCast(ctx.dt);
 
+    if (st.input.wasKeyPressed(58)) { // F1
+        st.show_inspector = !st.show_inspector;
+        _ = st.toasts.push(if (st.show_inspector) "UI Inspector: ON (F1)" else "UI Inspector: OFF (F1)", 2.0, 0) catch {};
+    }
     if (st.input.wasKeyPressed(41)) { // Esc
         try st.toggleModal();
     }
@@ -562,6 +567,9 @@ fn uiRenderSystem(ctx: *engine.SystemContext) !void {
 
     try st.cmds.append(st.app.allocator, .{ .clear = c_canvas });
     try st.tree.paint(st.app.allocator, &st.cmds);
+    if (st.show_inspector) {
+        try st.tree.paintInspector(st.app.allocator, &st.cmds);
+    }
     st.tree.clearDirtyFlags();
 
     try st.gfx.beginFrame(st.rt);
@@ -1081,7 +1089,7 @@ pub fn main() !void {
             .id = "cat_lbl",
             .kind = .label,
             .pickable = false,
-            .style = .{ .width_spec = .{ .px = 260 }, .height_spec = .{ .px = 24 }, .min_height = 24, .padding = 0, .bg_color = c_clear, .font_scale = 1.45, .text_color = c_text_primary },
+            .style = .{ .width_spec = .{ .px = 260 }, .height_spec = .{ .px = 24 }, .min_height = 24, .padding = 0, .bg_color = c_clear, .font_scale = 1.45, .text_color = c_text_primary, .text_overflow = .ellipsis },
         });
         _ = try tree.createNode(catalog_row_nodes[r], .{
             .id = "cat_cr_ic",
@@ -1147,8 +1155,9 @@ pub fn main() !void {
     _ = try tree.createNode(msg_body, .{
         .id = "msg_hdr_lbl",
         .kind = .label,
-        .text = "Interactive System Tips",
-        .style = .{ .height_spec = .{ .px = 24 }, .min_height = 24, .padding = 0, .bg_color = c_clear, .font_scale = 1.7, .text_color = c_text_primary },
+        .text = "Interactive [color=#57EB9C]System Tips[/color]  (F1: Inspector)",
+        .rich_text = true,
+        .style = .{ .height_spec = .{ .px = 24 }, .min_height = 24, .padding = 0, .bg_color = c_clear, .font_scale = 1.7, .text_color = c_text_primary, .text_shadow = .{ .offset_x = 1, .offset_y = 1 } },
     });
     const message_text_idx = try tree.createNode(msg_body, .{
         .id = "msg_text",
