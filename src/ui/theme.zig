@@ -3,6 +3,20 @@
 const graphics = @import("graphics");
 const ui_core = @import("ui_core.zig");
 
+/// Interaction and selection state flags used by `UiTheme.resolveStyle`.
+pub const StyleStateFlags = struct {
+    /// Pointer is hovering over the node.
+    hovered: bool = false,
+    /// Node is actively pressed.
+    pressed: bool = false,
+    /// Node currently holds keyboard/gamepad focus.
+    focused: bool = false,
+    /// Node is disabled and non-interactive.
+    disabled: bool = false,
+    /// Node is in a selected/active state.
+    selected: bool = false,
+};
+
 /// Semantic design token set for runtime theming (Dark, Light, High-Contrast, or custom).
 pub const UiTheme = struct {
     bg_canvas: graphics.Color,
@@ -82,5 +96,36 @@ pub const UiTheme = struct {
         style.border_widths = .{ 1, 1, 1, 1 };
         style.corner_radii = .{ self.radius_sm, self.radius_sm, self.radius_sm, self.radius_sm };
         style.text_color = self.text_primary;
+    }
+
+    /// Resolves effective `UiStyle` for `base` given interaction `flags` and `theme` tokens.
+    pub fn resolveStyle(theme: UiTheme, base: ui_core.UiStyle, flags: StyleStateFlags) ui_core.UiStyle {
+        var resolved = base;
+        if (flags.disabled) {
+            resolved.bg_color = base.disabled_bg_color orelse theme.bg_inset;
+            resolved.text_color = base.disabled_text_color orelse theme.text_muted;
+            resolved.border_color = base.disabled_border_color orelse theme.border;
+            resolved.opacity *= 0.6;
+            return resolved;
+        }
+        if (flags.pressed) {
+            resolved.bg_color = base.pressed_bg_color orelse theme.accent;
+            resolved.border_color = base.pressed_border_color orelse theme.accent_hover;
+        } else if (flags.hovered) {
+            resolved.bg_color = base.hover_bg_color orelse theme.accent_hover;
+            resolved.border_color = base.hover_border_color orelse theme.accent;
+        } else if (flags.selected) {
+            resolved.bg_color = theme.accent;
+            resolved.border_color = theme.accent_hover;
+        }
+        if (flags.focused) {
+            resolved.border_color = base.focus_ring_color;
+            if (resolved.border_widths[0] == 0 and resolved.border_widths[1] == 0 and
+                resolved.border_widths[2] == 0 and resolved.border_widths[3] == 0)
+            {
+                resolved.border_widths = .{ 1, 1, 1, 1 };
+            }
+        }
+        return resolved;
     }
 };

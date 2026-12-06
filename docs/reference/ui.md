@@ -1,16 +1,24 @@
-# UI
+# UI Core Reference (`ui_core`)
 
-**Namespace:** `zengy.ui.core`, `widgets`, `plume`, `markup`
+Zengy provides a syntax-agnostic, headless-first retained UI framework under `src/ui/` (`@import("zengy").ui.core` or `@import("ui_core")`).
 
-`UiTree.createNode(parent_idx,desc) !usize`, `idOf`, `resolveId`, `findById`, `removeSubtree`, `clearChildren`, `layoutTree`, `hitTest`, `handlePointerClick`, `setFocus`, `paint`. `UiStyle` defines flex-like layout and appearance; `UiNodeDescriptor` defines kind, text, action and interaction flags. Plume supplies higher-level widgets. `markup.parseIntoTree(allocator,source,tree)` handles a small declarative subset. UI events use `ui.action`.
+## Core Architecture
 
-## See also
+- **Retained Tree (`UiTree`)**: Manages generational `UiNodeId` handles, flex/grid/radial layout, dirty-flag invalidation (`DirtyFlags`), pointer hit-testing with `PointerEvents` and accumulated `UiTransform2D`, modal focus scopes, and `DrawCommand` emission.
+- **Unified Runtime (`ui_core.runtime.UiRuntime`)**: Coordinates `UiTree`, `EventRouter`, `BehaviorHost`, `BindingStore`, `TransitionManager`, `UiRouter`, and `ToastQueue` in a single `step(realtime_dt, game_dt, ...)` and `paint(frame_allocator, out_cmds)` lifecycle.
+- **Extensible Behaviors (`ui_core.behavior`)**: `BehaviorDescriptor(State)` and `BehaviorHost` allow external custom components without modifying closed core enums.
+- **Ordered Event Routing (`ui_core.event_router`)**: `EventRouter` dispatches `UiEvent` through `.capture` -> `.target` -> `.bubble` phases with `stopPropagation()` and `preventDefault()`.
+- **General Drawing (`ui_core.canvas`)**: `UiCanvas` provides `save`/`restore`, transforms, clips, circles, arcs, and quadratic Bézier curves over `DrawCommand`.
+- **Styling, Fonts & Materials**:
+  - `ui_core.theme.UiTheme`: semantic design tokens (`dark()`, `light()`, `highContrast()`) and `resolveStyle`.
+  - `ui_core.fonts.FontRegistry`: generational `FontHandle` registry and pixel-size scaling.
+  - `ui_core.material.MaterialRegistry`: generational `UiMaterialHandle` registry with `ImageFit` (`stretch`, `contain`, `cover`, `center`).
+- **Surfaces & Accessibility**:
+  - `ui_core.surface.UiSurfaceRegistry`: `screen`, `camera_viewport`, `offscreen`, and `world_planar` surfaces with `mapPlanarUvToLocal`.
+  - `ui_core.accessibility`: `SemanticRole`, `SemanticNode`, and `buildSemanticSnapshot`.
+- **Interactive Subsystems**: `binding` (`BindingStore`, `VirtualGridWindow`), `drag_drop` (`DragDropState`), `focus` (`FocusStack`, `TooltipState`, `navigateDirectional`, `inputConsumed`), `transitions` (`TransitionManager`, `SpringSpec`), `router` (`UiRouter`, `ToastQueue`), `localization` (`LocalizationTable`), `rich_text`, `world_anchor`, and `test_harness` (`UiTestHarness`).
 
-- [Readme](README.md)
-- [Zig Projects](../getting-started/zig-projects.md)
+## Optional Frontends
 
-## Source reference
-
-- [src/ui/ui_core.zig](https://github.com/fhorray/zengy/blob/1ca549efea4f577a7674b0d8fa34eb70ef8459d5/src/ui/ui_core.zig)
-- [src/ui/plume/ui_plume.zig](https://github.com/fhorray/zengy/blob/1ca549efea4f577a7674b0d8fa34eb70ef8459d5/src/ui/plume/ui_plume.zig)
-- [packages/ui/markup/src/ui_markup.zig](https://github.com/fhorray/zengy/blob/1ca549efea4f577a7674b0d8fa34eb70ef8459d5/packages/ui/markup/src/ui_markup.zig)
+- **`ui_widgets` / `ui_plume`**: First-party widget and theme libraries built on top of `ui_core`; optional for games.
+- **`ui_markup` (`packages/ui/markup`)**: Optional XML/HTML-like frontend that lowers into `UiTree` nodes.

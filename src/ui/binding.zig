@@ -1,6 +1,18 @@
 //! Typed UI data bindings (recursion-guarded two-way sync) and virtualized grid windowing.
 
 const std = @import("std");
+const ui_core = @import("ui_core.zig");
+
+/// Callback invoked when a subscribed binding key changes.
+pub const BindingListenerFn = *const fn (ctx: ?*anyopaque, key: []const u8, value: BindingValue) void;
+
+/// Subscription record linking a binding key to a UI node listener.
+pub const Subscription = struct {
+    key: []const u8,
+    node_id: ui_core.UiNodeId,
+    cb: BindingListenerFn,
+    ctx: ?*anyopaque,
+};
 
 /// Typed value stored in `BindingStore`.
 pub const BindingValue = union(enum) {
@@ -20,13 +32,14 @@ pub const BindingStore = struct {
 
     allocator: std.mem.Allocator,
     entries: std.StringHashMapUnmanaged(Entry) = .empty,
+    subscriptions: std.ArrayList(Subscription) = .empty,
 
     /// Initializes an empty `BindingStore`.
     pub fn init(allocator: std.mem.Allocator) BindingStore {
         return .{ .allocator = allocator };
     }
 
-    /// Frees all binding keys and owned string values.
+    /// Frees all binding keys, owned string values, and subscription keys.
     pub fn deinit(self: *BindingStore) void {
         var it = self.entries.iterator();
         while (it.next()) |kv| {
@@ -36,6 +49,10 @@ pub const BindingStore = struct {
             }
         }
         self.entries.deinit(self.allocator);
+        for (self.subscriptions.items) |sub| {
+            self.allocator.free(sub.key);
+        }
+        self.subscriptions.deinit(self.allocator);
     }
 
     /// Sets a binding value; returns `false` if suppressed by two-way recursion guard or unchanged.
@@ -73,6 +90,57 @@ pub const BindingStore = struct {
     pub fn revision(self: *const BindingStore, key: []const u8) u64 {
         const e = self.entries.get(key) orelse return 0;
         return e.revision;
+    }
+
+    /// Subscribes `node_id` to notifications for `key`.
+    pub fn subscribe(
+        self: *BindingStore,
+        key: []const u8,
+        node_id: ui_core.UiNodeId,
+        cb: BindingListenerFn,
+        ctx: ?*anyopaque,
+    ) !void {
+        const key_copy = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(key_copy);
+        try self.subscriptions.append(self.allocator, .{
+            .key = key_copy,
+            .node_id = node_id,
+            .cb = cb,
+            .ctx = ctx,
+        });
+    }
+
+    /// Removes all subscriptions associated with `node_id`.
+    pub fn unsubscribeNode(self: *BindingStore, node_id: ui_core.UiNodeId) void {
+        var i: usize = self.subscriptions.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.subscriptions.items[i].node_id == node_id) {
+                self.allocator.free(self.subscriptions.items[i].key);
+                _ = self.subscriptions.swapRemove(i);
+            }
+        }
+    }
+
+    /// Invokes all active subscriptions whose keys currently have a value.
+    pub fn notifyAll(self: *const BindingStore) void {
+        for (self.subscriptions.items) |sub| {
+            if (self.get(sub.key)) |val| {
+                sub.cb(sub.ctx, sub.key, val);
+            }
+        }
+    }
+
+    /// Sets `key` to `value` and notifies matching subscribers if the value changed.
+    pub fn setAndNotify(self: *BindingStore, key: []const u8, value: BindingValue) !void {
+        if (try self.set(key, value)) {
+            const val = self.get(key) orelse return;
+            for (self.subscriptions.items) |sub| {
+                if (std.mem.eql(u8, sub.key, key)) {
+                    sub.cb(sub.ctx, sub.key, val);
+                }
+            }
+        }
     }
 
     fn valuesEqual(a: BindingValue, b: BindingValue) bool {
@@ -121,5 +189,31 @@ pub const VirtualGridWindow = struct {
             .end_index = @min(total_items, end_row * cols),
             .total_content_height = total_h,
         };
+    }
+
+    /// Adjusts `current_scroll_y` so that `item_index` is visible within `viewport_height`.
+    pub fn ensureVisible(
+        item_index: usize,
+        columns: usize,
+        row_height: f32,
+        current_scroll_y: f32,
+        viewport_height: f32,
+    ) f32 {
+        const cols: usize = @max(@as(usize, 1), columns);
+        const rh: f32 = if (std.math.isFinite(row_height) and row_height > 1.0) row_height else 1.0;
+        const safe_scroll: f32 = if (std.math.isFinite(current_scroll_y)) @max(@as(f32, 0.0), current_scroll_y) else 0.0;
+        if (!std.math.isFinite(viewport_height) or viewport_height <= 0.0) return safe_scroll;
+
+        const row: usize = item_index / cols;
+        const item_top: f32 = @as(f32, @floatFromInt(row)) * rh;
+        const item_bottom: f32 = item_top + rh;
+
+        if (item_top < safe_scroll) {
+            return item_top;
+        }
+        if (item_bottom > safe_scroll + viewport_height) {
+            return @max(@as(f32, 0.0), item_bottom - viewport_height);
+        }
+        return safe_scroll;
     }
 };

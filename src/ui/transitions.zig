@@ -24,11 +24,21 @@ pub const Easing = enum {
     }
 };
 
+/// Clock source used to advance a `UiTransition`.
+pub const TransitionClock = enum {
+    realtime,
+    game_time,
+};
+
 /// Active property tween attached to a `UiNodeId`.
 pub const UiTransition = struct {
     node: ui_core.UiNodeId,
     duration_s: f32,
     elapsed_s: f32 = 0.0,
+    delay_s: f32 = 0.0,
+    repeat_count: u32 = 0,
+    ping_pong: bool = false,
+    clock: TransitionClock = .realtime,
     easing: Easing = .ease_out_cubic,
     from_offset_x: f32 = 0,
     to_offset_x: f32 = 0,
@@ -60,6 +70,12 @@ pub const UiTransition = struct {
         return self.from_offset_y + (self.to_offset_y - self.from_offset_y) * u;
     }
 
+    /// Current eased uniform scale.
+    pub fn currentScale(self: *const UiTransition) f32 {
+        const u = self.easing.eval(self.progress());
+        return self.from_scale + (self.to_scale - self.from_scale) * u;
+    }
+
     /// Normalized linear progress `[0, 1]`.
     pub fn progress(self: *const UiTransition) f32 {
         if (self.duration_s <= 1e-6) return 1.0;
@@ -89,7 +105,9 @@ pub const TransitionManager = struct {
         var copy = t;
         copy.active = true;
         if (self.reduced_motion or copy.duration_s <= 1e-6) {
+            copy.delay_s = 0.0;
             copy.elapsed_s = copy.duration_s;
+            copy.repeat_count = 0;
         }
         try self.items.append(self.allocator, copy);
     }
@@ -108,6 +126,11 @@ pub const TransitionManager = struct {
 
     /// Advances all transitions by `dt` seconds and removes completed or dead-node entries.
     pub fn step(self: *TransitionManager, tree: *ui_core.UiTree, dt: f32) void {
+        self.stepWithClocks(tree, dt, dt);
+    }
+
+    /// Advances transitions using separate `realtime_dt` and `game_dt` clocks.
+    pub fn stepWithClocks(self: *TransitionManager, tree: *ui_core.UiTree, realtime_dt: f32, game_dt: f32) void {
         var i: usize = self.items.items.len;
         while (i > 0) {
             i -= 1;
@@ -116,11 +139,50 @@ pub const TransitionManager = struct {
                 _ = self.items.swapRemove(i);
                 continue;
             };
-            tr.elapsed_s += @max(@as(f32, 0.0), dt);
+            var dt = @max(@as(f32, 0.0), switch (tr.clock) {
+                .realtime => realtime_dt,
+                .game_time => game_dt,
+            });
+            if (tr.delay_s > 0.0) {
+                if (dt <= tr.delay_s) {
+                    tr.delay_s -= dt;
+                    continue;
+                }
+                dt -= tr.delay_s;
+                tr.delay_s = 0.0;
+            }
+            tr.elapsed_s += dt;
+
+            var completed = false;
+            if (tr.duration_s <= 1e-6) {
+                completed = true;
+            } else {
+                while (tr.elapsed_s >= tr.duration_s) {
+                    if (tr.repeat_count > 0) {
+                        tr.repeat_count -= 1;
+                        tr.elapsed_s -= tr.duration_s;
+                        if (tr.ping_pong) {
+                            std.mem.swap(f32, &tr.from_offset_x, &tr.to_offset_x);
+                            std.mem.swap(f32, &tr.from_offset_y, &tr.to_offset_y);
+                            std.mem.swap(f32, &tr.from_scale, &tr.to_scale);
+                            std.mem.swap(f32, &tr.from_alpha, &tr.to_alpha);
+                            std.mem.swap(?graphics.Color, &tr.from_color, &tr.to_color);
+                        }
+                    } else {
+                        tr.elapsed_s = tr.duration_s;
+                        completed = true;
+                        break;
+                    }
+                }
+            }
+
             const node_style = &tree.nodes.items[idx].style;
             node_style.opacity = tr.currentAlpha();
             node_style.transform.translate_x = tr.currentOffsetX();
             node_style.transform.translate_y = tr.currentOffsetY();
+            const sc = tr.currentScale();
+            node_style.transform.scale_x = sc;
+            node_style.transform.scale_y = sc;
             if (tr.to_color) |tc| {
                 const fc = tr.from_color orelse tc;
                 const u = tr.easing.eval(tr.progress());
@@ -132,7 +194,7 @@ pub const TransitionManager = struct {
                 };
             }
             tree.markPaintDirty();
-            if (tr.elapsed_s >= tr.duration_s) {
+            if (completed) {
                 _ = self.items.swapRemove(i);
             }
         }

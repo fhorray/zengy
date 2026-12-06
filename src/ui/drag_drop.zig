@@ -24,6 +24,10 @@ pub const DragDropState = struct {
     payload: DragPayload = .{},
     pointer_x: f32 = 0,
     pointer_y: f32 = 0,
+    drag_threshold_px: f32 = 4.0,
+    start_x: f32 = 0,
+    start_y: f32 = 0,
+    threshold_met: bool = false,
 
     /// Starts a drag from `source` with `payload`.
     pub fn beginDrag(self: *DragDropState, source: ui_core.UiNodeId, payload: DragPayload, px: f32, py: f32) void {
@@ -33,6 +37,9 @@ pub const DragDropState = struct {
         self.payload = payload;
         self.pointer_x = px;
         self.pointer_y = py;
+        self.start_x = px;
+        self.start_y = py;
+        self.threshold_met = false;
     }
 
     /// Updates pointer coordinates and current drop hover target.
@@ -41,6 +48,13 @@ pub const DragDropState = struct {
         self.pointer_x = px;
         self.pointer_y = py;
         self.hover_target = target;
+        if (!self.threshold_met) {
+            const dx = px - self.start_x;
+            const dy = py - self.start_y;
+            if (@sqrt(dx * dx + dy * dy) >= self.drag_threshold_px) {
+                self.threshold_met = true;
+            }
+        }
     }
 
     /// Cancels an active drag if either its source or hovered target node is no longer alive.
@@ -86,5 +100,6 @@ pub const DragDropState = struct {
         self.source_node = null;
         self.hover_target = null;
         self.payload = .{};
+        self.threshold_met = false;
     }
 };
