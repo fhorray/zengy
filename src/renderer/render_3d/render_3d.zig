@@ -47,17 +47,21 @@ const ModuleOwnership = struct {
 
 /// 3D spatial transform component.
 pub const Transform3D = struct {
+    /// Translation in world units.
     position: [3]f32 = .{ 0, 0, 0 },
+    /// Euler rotation angles in radians, composed in Y * X * Z order.
     rotation_euler: [3]f32 = .{ 0, 0, 0 },
+    /// Per-axis scale; negative values mirror the mesh.
     scale: [3]f32 = .{ 1, 1, 1 },
 
-    /// Converts local position, Euler rotation (`Y * X` order), and scale into a 4x4 model matrix.
+    /// Converts local position, Euler rotation (`Y * X * Z` order), and scale into a 4x4 model matrix.
     pub fn toModelMatrix(self: Transform3D) math3d.Mat4 {
         const t = math3d.Mat4.translation(self.position[0], self.position[1], self.position[2]);
         const ry = math3d.Mat4.rotationY(self.rotation_euler[1]);
         const rx = math3d.Mat4.rotationX(self.rotation_euler[0]);
+        const rz = math3d.Mat4.rotationZ(self.rotation_euler[2]);
         const s = math3d.Mat4.scale(self.scale[0], self.scale[1], self.scale[2]);
-        return math3d.Mat4.mul(t, math3d.Mat4.mul(ry, math3d.Mat4.mul(rx, s)));
+        return math3d.Mat4.mul(t, math3d.Mat4.mul(ry, math3d.Mat4.mul(rx, math3d.Mat4.mul(rz, s))));
     }
 };
 
@@ -903,11 +907,40 @@ fn decomposeMatrixToTrs(m: [16]f32) scene.incremental.LocalTransform3D {
     return .{ .translation = t, .rotation = q, .scale = .{ sx, sy, sz } };
 }
 
+/// One glTF node passed to an application metadata importer.
+pub const NodeMetadataImport = struct {
+    /// Zero-based glTF node index. This is diagnostic only and must not be persisted as identity.
+    node_index: usize,
+    /// Scene asset URI provided by the caller, if known.
+    asset_uri: ?[]const u8,
+    /// Explicit stable ID from `extras.zengy.stable_id`, if present.
+    stable_id: ?[]const u8,
+    /// Parsed engine metadata. Its strings are valid until `spawnGltfScene` returns.
+    metadata: *const scene.authoring.NodeMetadata,
+    /// Source node including its complete preserved application-defined extras JSON.
+    node: *const gltf.GltfNode,
+};
+
+/// Application hook for mapping glTF node metadata to game-defined components.
+pub const NodeMetadataImporter = struct {
+    context: ?*anyopaque = null,
+    import_node: *const fn (
+        context: ?*anyopaque,
+        world: *engine.World,
+        entity: engine.EntityHandle,
+        import: NodeMetadataImport,
+    ) anyerror!void,
+};
+
 /// Options controlling which glTF scene root is instantiated by `spawnGltfScene`.
 pub const SpawnSceneOptions = struct {
     scene_index: ?u32 = null,
     animations: bool = true,
     animation_service: ?*animation.AnimationService = null,
+    /// Optional source URI surfaced to the metadata import hook.
+    asset_uri: ?[]const u8 = null,
+    /// Maps source extras to application-owned component data during scene instantiation.
+    node_importer: ?NodeMetadataImporter = null,
 };
 
 /// Live ECS instance of a spawned glTF scene, retaining `scene_handle` and tracking
@@ -922,6 +955,7 @@ pub const SceneInstance = struct {
     clips: []u64 = &.{},
     animation_service: ?*animation.AnimationService = null,
     named_nodes: std.StringHashMapUnmanaged(engine.EntityHandle) = .empty,
+    stable_nodes: std.StringHashMapUnmanaged(engine.EntityHandle) = .empty,
 
     /// Returns the first root node entity of the spawned scene, if any.
     pub fn root(self: *const SceneInstance) ?engine.EntityHandle {
@@ -937,6 +971,11 @@ pub const SceneInstance = struct {
     /// Looks up a spawned node entity by its glTF node name.
     pub fn findNode(self: *const SceneInstance, name: []const u8) ?engine.EntityHandle {
         return self.named_nodes.get(name);
+    }
+
+    /// Looks up a spawned node by its explicit `extras.zengy.stable_id`.
+    pub fn findNodeByStableId(self: *const SceneInstance, stable_id: []const u8) ?engine.EntityHandle {
+        return self.stable_nodes.get(stable_id);
     }
 
     /// Destroys all spawned entities in `world`, frees instance metadata, and releases `scene_handle`.
@@ -955,6 +994,9 @@ pub const SceneInstance = struct {
         var it = self.named_nodes.keyIterator();
         while (it.next()) |k| self.allocator.free(k.*);
         self.named_nodes.deinit(self.allocator);
+        var stable_it = self.stable_nodes.keyIterator();
+        while (stable_it.next()) |k| self.allocator.free(k.*);
+        self.stable_nodes.deinit(self.allocator);
         if (svc) |s| s.release(self.scene_handle);
         self.* = undefined;
     }
@@ -1017,6 +1059,19 @@ pub fn spawnGltfScene(
         }
     }
 
+    // Parse metadata before exposing any entity to the application callback. Stable IDs are copied
+    // into the returned SceneInstance map; game-owned extras remain raw JSON on the source node.
+    const node_metadata = try allocator.alloc(?scene.authoring.NodeMetadata, gscene.nodes.len);
+    @memset(node_metadata, null);
+    defer {
+        for (node_metadata) |*entry| if (entry.*) |*metadata| metadata.deinit();
+        allocator.free(node_metadata);
+    }
+    for (gscene.nodes, 0..) |node, ni| {
+        if (!reachable[ni] or node.extras_json == null) continue;
+        node_metadata[ni] = try scene.authoring.parseNodeMetadata(allocator, node.extras_json);
+    }
+
     const node_entities = try allocator.alloc(?engine.EntityHandle, gscene.nodes.len);
     errdefer allocator.free(node_entities);
     @memset(node_entities, null);
@@ -1036,6 +1091,13 @@ pub fn spawnGltfScene(
         named_nodes.deinit(allocator);
     }
 
+    var stable_nodes: std.StringHashMapUnmanaged(engine.EntityHandle) = .empty;
+    errdefer {
+        var it = stable_nodes.keyIterator();
+        while (it.next()) |k| allocator.free(k.*);
+        stable_nodes.deinit(allocator);
+    }
+
     for (gscene.nodes, 0..) |node, ni| {
         if (!reachable[ni]) continue;
 
@@ -1051,6 +1113,15 @@ pub fn spawnGltfScene(
         try world.set(ent, scene.incremental.LocalTransform3D, lxf);
         try world.set(ent, scene.incremental.GlobalTransform3D, .{});
 
+        if (node_metadata[ni]) |*metadata| if (metadata.stable_id) |stable_id| {
+            if (stable_nodes.contains(stable_id)) return error.DuplicateStableNodeId;
+            const stable_id_copy = try allocator.dupe(u8, stable_id);
+            var id_owned = true;
+            errdefer if (id_owned) allocator.free(stable_id_copy);
+            try stable_nodes.put(allocator, stable_id_copy, ent);
+            id_owned = false;
+        };
+
         if (node.name) |n| {
             if (!named_nodes.contains(n)) {
                 const name_copy = try allocator.dupe(u8, n);
@@ -1063,6 +1134,17 @@ pub fn spawnGltfScene(
                 try world.set(ent, scene.Name, .{ .value = named_nodes.getKey(n).? });
             }
         }
+
+        if (opts.node_importer) |importer| if (node.extras_json != null) {
+            const metadata = if (node_metadata[ni]) |*value| value else return error.InvalidSceneMetadata;
+            try importer.import_node(importer.context, world, ent, .{
+                .node_index = ni,
+                .asset_uri = opts.asset_uri,
+                .stable_id = metadata.stable_id,
+                .metadata = metadata,
+                .node = &node,
+            });
+        };
     }
 
     var label_buf: [64]u8 = undefined;
@@ -1331,6 +1413,7 @@ pub fn spawnGltfScene(
         .clips = clips_slice,
         .animation_service = opts.animation_service,
         .named_nodes = named_nodes,
+        .stable_nodes = stable_nodes,
     };
 }
 

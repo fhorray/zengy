@@ -409,6 +409,8 @@ test "cooked binary round-trips prefabs (nested + overrides) and rejects corrupt
 
     var pf = prefab.Prefab.init(testing.allocator);
     defer pf.deinit();
+    try pf.addAssetDependency("project://models/guard.glb");
+    try pf.addAssetDependency("project://materials/iron.mat");
     try addStatsEntity(&pf, stats, "body", null, 100);
     try pf.addNested("hand", "body", "weapon", &.{
         .{ .local_id = "blade", .stable_id = stats.stable_id, .field = "hp", .value = .{ .i32_t = 99 } },
@@ -419,6 +421,8 @@ test "cooked binary round-trips prefabs (nested + overrides) and rejects corrupt
     defer testing.allocator.free(bytes);
     var back = try prefab.cooked.load(testing.allocator, bytes);
     defer back.deinit();
+    try testing.expectEqual(@as(usize, 2), back.asset_dependencies.items.len);
+    try testing.expectEqualStrings("project://models/guard.glb", back.asset_dependencies.items[0]);
 
     try testing.expectEqual(@as(usize, 2), back.entities.items.len);
     try testing.expectEqualStrings("hand", back.entities.items[1].local_id);
@@ -450,6 +454,51 @@ test "cooked binary round-trips prefabs (nested + overrides) and rejects corrupt
         } else |_| {}
     }
     try testing.expectError(error.CorruptPrefab, prefab.cooked.load(testing.allocator, "not a prefab at all, definitely"));
+}
+
+test "prefab JSON dependencies validate, clone, diff, merge, and require an availability resolver" {
+    var types = engine.TypeRegistry.init(testing.allocator);
+    defer types.deinit();
+
+    var from_json = try prefab.json.parsePrefab(testing.allocator, &types,
+        \\{"asset_dependencies":["project://models/tree.glb"],"entities":[{"id":"tree"}]}
+    );
+    defer from_json.deinit();
+    try testing.expectEqual(@as(usize, 1), from_json.asset_dependencies.items.len);
+    try testing.expectError(error.InvalidAssetDependencyUri, from_json.addAssetDependency("project://"));
+    try testing.expectError(error.DuplicateAssetDependency, from_json.addAssetDependency("project://models/tree.glb"));
+
+    var corrupted_dependency = prefab.Prefab.init(testing.allocator);
+    defer corrupted_dependency.deinit();
+    try corrupted_dependency.addAssetDependency("project://models/tree.glb");
+    corrupted_dependency.asset_dependencies.items[0] = "project://";
+    try testing.expectError(error.InvalidAssetDependencyUri, prefab.cooked.cook(testing.allocator, &corrupted_dependency));
+
+    var base = try from_json.clone(testing.allocator);
+    defer base.deinit();
+    var local = try base.clone(testing.allocator);
+    defer local.deinit();
+    var remote = try base.clone(testing.allocator);
+    defer remote.deinit();
+    try local.addAssetDependency("project://materials/leaves.mat");
+
+    var changed = try prefab.Prefab.diff(testing.allocator, &base, &local);
+    defer changed.deinit();
+    try testing.expect(changed.asset_dependencies_changed);
+
+    var merged = try prefab.Prefab.mergeThreeWay(testing.allocator, &base, &local, &remote);
+    defer merged.deinit();
+    try testing.expectEqual(@as(usize, 2), merged.asset_dependencies.items.len);
+
+    try testing.expectError(error.MissingAssetResolver, prefab.prepare(testing.allocator, &types, &merged, .{}));
+    const EmptyResolver = struct {
+        fn contains(_: ?*anyopaque, _: []const u8) bool {
+            return false;
+        }
+    };
+    try testing.expectError(error.MissingAssetDependency, prefab.prepare(testing.allocator, &types, &merged, .{
+        .asset_resolver = .{ .contains = EmptyResolver.contains },
+    }));
 }
 
 test "merged prefab cooks, loads, and instantiates when parent follows child" {

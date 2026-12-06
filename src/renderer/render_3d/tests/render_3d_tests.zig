@@ -14,6 +14,45 @@ const assets = @import("assets");
 const render_3d = @import("render_3d");
 const pbr = render_3d.pbr;
 
+const ImportedSceneMarker = struct { stable_id_hash: u64, game_kind_hash: u64 };
+const MetadataImportState = struct { count: usize = 0 };
+
+fn importSceneMarker(
+    context: ?*anyopaque,
+    world: *engine.World,
+    entity: engine.EntityHandle,
+    imported: render_3d.NodeMetadataImport,
+) anyerror!void {
+    const state: *MetadataImportState = @ptrCast(@alignCast(context.?));
+    const stable_id = imported.stable_id orelse return error.MissingStableNodeId;
+    const extras_json = imported.node.extras_json orelse return error.MissingPreservedExtras;
+    const expected_game_kind = if (std.mem.eql(u8, stable_id, "village.house.root"))
+        "house"
+    else if (std.mem.eql(u8, stable_id, "village.house.door"))
+        "door"
+    else if (std.mem.eql(u8, stable_id, "village.house.collider"))
+        "collision-proxy"
+    else
+        "tree";
+    const expected_extras = try std.fmt.allocPrint(testing.allocator, "\"kind\":\"{s}\"", .{expected_game_kind});
+    defer testing.allocator.free(expected_extras);
+    if (std.mem.indexOf(u8, extras_json, expected_extras) == null) return error.GameExtrasNotPreserved;
+    _ = try world.registerComponent(ImportedSceneMarker);
+    try world.set(entity, ImportedSceneMarker, .{
+        .stable_id_hash = std.hash.Wyhash.hash(0, stable_id),
+        .game_kind_hash = std.hash.Wyhash.hash(0, expected_game_kind),
+    });
+    state.count += 1;
+}
+
+test "Transform3D applies all three Euler axes" {
+    const matrix = (render_3d.Transform3D{ .rotation_euler = .{ 0, 0, std.math.pi / 2.0 } }).toModelMatrix();
+    try testing.expectApproxEqAbs(@as(f32, 0), matrix.m[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 1), matrix.m[1], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, -1), matrix.m[4], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0), matrix.m[5], 1e-5);
+}
+
 const ExtractedCameraCapture = struct {
     frames: usize = 0,
     ended: usize = 0,
@@ -1725,7 +1764,7 @@ test "P1-02: GltfRuntimeBridge invokes GpuResourceHooks, rolls back on upload fa
 }
 
 test "P1-03: spawnGltfScene filters by scene_index and rolls back transactionally on OOM" {
-    // Build a 2-scene glTF where scene 0 uses node 0 (child 1) and scene 1 uses unrelated node 2.
+    // Build a 2-scene glTF where scene 0 contains a house, door, and collider marker while scene 1 has a forest tree.
     const multi_scene_gltf =
         \\{
         \\  "asset": { "version": "2.0" },
@@ -1735,9 +1774,10 @@ test "P1-03: spawnGltfScene filters by scene_index and rolls back transactionall
         \\    { "name": "Extra", "nodes": [2] }
         \\  ],
         \\  "nodes": [
-        \\    { "name": "MainRoot", "children": [1] },
-        \\    { "name": "MainChild" },
-        \\    { "name": "UnrelatedNode" }
+        \\    { "name": "MainRoot", "children": [1, 3], "extras": { "zengy": { "schema": "zengy.scene/1", "stable_id": "village.house.root", "role": "house-anchor" }, "game": { "kind": "house" } } },
+        \\    { "name": "MainChild", "extras": { "zengy": { "schema": "zengy.scene/1", "stable_id": "village.house.door", "role": "door-anchor" }, "game": { "kind": "door" } } },
+        \\    { "name": "UnrelatedNode", "extras": { "zengy": { "schema": "zengy.scene/1", "stable_id": "village.forest.tree" }, "game": { "kind": "tree" } } },
+        \\    { "name": "HouseCollider", "translation": [0.25, 1.5, -0.5], "scale": [2, 1, 2], "extras": { "zengy": { "schema": "zengy.scene/1", "stable_id": "village.house.collider", "role": "collision-proxy" }, "game": { "kind": "collision-proxy", "shape": "box" } } }
         \\  ]
         \\}
     ;
@@ -1759,13 +1799,44 @@ test "P1-03: spawnGltfScene filters by scene_index and rolls back transactionall
     var world = engine.World.init(testing.allocator, @bitCast(@as(u64, 1)));
     defer world.deinit();
 
-    // Default scene (0) spawns only MainRoot + MainChild, NOT UnrelatedNode
-    var inst0 = try render_3d.spawnGltfScene(testing.allocator, &world, &svc, &bridge, sc_h.raw, .{});
+    // Default scene (0) spawns only the house subtree, NOT the forest tree.
+    var import_state = MetadataImportState{};
+    var inst0 = try render_3d.spawnGltfScene(testing.allocator, &world, &svc, &bridge, sc_h.raw, .{
+        .asset_uri = "memory://models/multi.gltf",
+        .node_importer = .{ .context = &import_state, .import_node = importSceneMarker },
+    });
     try testing.expect(inst0.findNode("MainRoot") != null);
     try testing.expect(inst0.findNode("MainChild") != null);
+    try testing.expect(inst0.findNode("HouseCollider") != null);
     try testing.expect(inst0.findNode("UnrelatedNode") == null);
+    try testing.expect(inst0.findNodeByStableId("village.house.root") != null);
+    try testing.expect(inst0.findNodeByStableId("village.house.door") != null);
+    try testing.expect(inst0.findNodeByStableId("village.house.collider") != null);
+    try testing.expect(inst0.findNodeByStableId("village.forest.tree") == null);
+    try testing.expectEqual(@as(usize, 3), import_state.count);
+    const imported_root = inst0.findNodeByStableId("village.house.root").?;
+    try testing.expect(world.getConst(imported_root, ImportedSceneMarker) != null);
+    const imported_collider = inst0.findNodeByStableId("village.house.collider").?;
+    const collider_transform = world.getConst(imported_collider, scene.incremental.LocalTransform3D).?;
+    try testing.expectEqual(imported_root, world.getConst(imported_collider, scene.Parent).?.entity);
+    try testing.expectApproxEqAbs(@as(f32, 0.25), collider_transform.translation[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 1.5), collider_transform.translation[1], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, -0.5), collider_transform.translation[2], 1e-5);
+    try testing.expectEqual(@as([3]f32, .{ 2, 1, 2 }), collider_transform.scale);
     try testing.expectEqual(@as(u32, 1), svc.refCount(sc_h.raw));
     inst0.deinit(&world, &svc);
+    try testing.expectEqual(@as(u32, 0), svc.refCount(sc_h.raw));
+
+    var forest_state = MetadataImportState{};
+    var forest = try render_3d.spawnGltfScene(testing.allocator, &world, &svc, &bridge, sc_h.raw, .{
+        .scene_index = 1,
+        .asset_uri = "memory://models/multi.gltf",
+        .node_importer = .{ .context = &forest_state, .import_node = importSceneMarker },
+    });
+    try testing.expect(forest.findNodeByStableId("village.forest.tree") != null);
+    try testing.expect(forest.findNodeByStableId("village.house.root") == null);
+    try testing.expectEqual(@as(usize, 1), forest_state.count);
+    forest.deinit(&world, &svc);
     try testing.expectEqual(@as(u32, 0), svc.refCount(sc_h.raw));
 
     // FailingAllocator sweep: verify 0 leaked entities and refCount == 0 on every OOM point
@@ -2336,9 +2407,6 @@ test "P1-04 (audit 4): hot reload updates live mesh_bounds reflected in Render3D
     try testing.expectApproxEqRel(radius_before * 5.0, radius_after, 1e-4);
 }
 
-
-
-
 test "P1-01 (audit 5): extract3DSystem resolves all 5 logical texture IDs while keeping MaterialRegistry logical" {
     const allocator = std.testing.allocator;
     var app = engine.App.init(allocator, .{});
@@ -2743,10 +2811,10 @@ test "debug UAL1_Standard Idle_Loop joint matrices" {
             const j6_lt = app.world.getConst(j6, scene.incremental.LocalTransform3D).?;
             const j6_p = app.world.getConst(j6, scene.Parent);
             std.debug.print("Head j6_gt trans=({d:.3},{d:.3},{d:.3}) lt_trans=({d:.3},{d:.3},{d:.3}) has_parent={} jm6=({d:.3},{d:.3},{d:.3})\n", .{
-                j6_gt[12], j6_gt[13], j6_gt[14],
+                j6_gt[12],            j6_gt[13],            j6_gt[14],
                 j6_lt.translation[0], j6_lt.translation[1], j6_lt.translation[2],
-                j6_p != null,
-                jm.matrices[6][12], jm.matrices[6][13], jm.matrices[6][14],
+                j6_p != null,         jm.matrices[6][12],   jm.matrices[6][13],
+                jm.matrices[6][14],
             });
             const j5 = sm.joints[5];
             const j5_gt = app.world.getConst(j5, scene.incremental.GlobalTransform3D).?.m;

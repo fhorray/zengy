@@ -4,7 +4,8 @@
 //! combined with `camera.Camera.viewportToWorld` ray picking:
 //! - Ground grid, RGB coordinate axes, wireframe cuboids, spheres, circles,
 //!   directional arrows, and X-ray (always-on-top) overlays.
-//! - Left-Click & Drag on the center cube (or its RGB axis handles) to move it!
+//! - Left-Click + Drag on the cube or gizmo handles to translate, rotate, and scale it.
+//! - Ctrl+Z / Ctrl+Y: Undo / redo the last placement edit; Ctrl+S: Save scene overrides.
 //!
 //! Controls:
 //! - Left-Click + Drag on Cube / Axis: Select & Move Cube (hold Shift for Y-axis)
@@ -27,6 +28,12 @@ const input_sdl3 = @import("input_sdl3");
 const camera = @import("camera");
 const render_3d = @import("render_3d");
 const gizmos = @import("gizmos");
+const authoring = zengy.scene.authoring;
+
+const authoring_output_path = "zig-out/scene-authoring/visual-gizmos.scene.json";
+const showcase_placement_id = "showcase.center_cube";
+const loaded_status_message = "Loaded saved overrides";
+const ignored_status_message = "Saved scene has no showcase cube; using defaults";
 
 const DragAxis = enum {
     none,
@@ -39,9 +46,12 @@ const DragAxis = enum {
 const GizmoShowcaseState = struct {
     app: *engine.App,
     gfx: *graphics.GraphicsDeviceService,
+    io: std.Io,
     rt: graphics.RenderTargetHandle,
     cam_entity: engine.EntityHandle,
     box_entity: engine.EntityHandle,
+    document: *authoring.SceneDocument,
+    history: *authoring.TransformHistory,
     time: f32 = 0.0,
     show_xray: bool = true,
     selected: bool = true,
@@ -52,9 +62,54 @@ const GizmoShowcaseState = struct {
     drag_hit: [3]f32 = .{ 0, 0, 0 },
     drag_offset: [3]f32 = .{ 0, 0, 0 },
     drag_plane_y: f32 = 1.0,
+    dirty: bool = false,
     hud: [220]u8 = @splat(0),
     hud_len: usize = 0,
+    inspector: [220]u8 = @splat(0),
+    inspector_len: usize = 0,
+    help: [120]u8 = @splat(0),
+    help_len: usize = 0,
+    status: [80]u8 = @splat(0),
+    status_len: usize = 0,
 };
+
+fn toPlacementTransform(transform: render_3d.Transform3D) authoring.PlacementTransform {
+    return .{
+        .translation = transform.position,
+        .rotation_euler_radians = transform.rotation_euler,
+        .scale = transform.scale,
+    };
+}
+
+fn applyPlacementTransform(transform: *render_3d.Transform3D, placement: authoring.PlacementTransform) void {
+    transform.position = placement.translation;
+    transform.rotation_euler = placement.rotation_euler_radians;
+    transform.scale = placement.scale;
+}
+
+fn findPlacement(document: *authoring.SceneDocument, id: []const u8) ?*authoring.ScenePlacement {
+    for (document.placements) |*placement| {
+        if (std.mem.eql(u8, placement.id, id)) return placement;
+    }
+    return null;
+}
+
+fn saveAuthoringDocument(st: *GizmoShowcaseState) !void {
+    const transform = st.app.world.get(st.box_entity, render_3d.Transform3D) orelse return error.MissingShowcaseTransform;
+    _ = try st.history.setTransform(st.document, showcase_placement_id, toPlacementTransform(transform.*));
+    const bytes = try authoring.encodeSceneDocument(st.app.allocator, st.document);
+    defer st.app.allocator.free(bytes);
+
+    try std.Io.Dir.cwd().createDirPath(st.io, "zig-out/scene-authoring");
+    var file = try std.Io.Dir.cwd().createFileAtomic(st.io, authoring_output_path, .{ .replace = true });
+    defer file.deinit(st.io);
+    try file.file.writeStreamingAll(st.io, bytes);
+    try file.file.sync(st.io);
+    try file.replace(st.io);
+    st.dirty = false;
+    const status = std.fmt.bufPrint(&st.status, "Saved to {s}", .{authoring_output_path}) catch "Saved";
+    st.status_len = status.len;
+}
 
 fn intersectRayAabb(origin: [3]f32, dir: [3]f32, min_b: [3]f32, max_b: [3]f32) ?f32 {
     var tmin: f32 = 0.0;
@@ -110,6 +165,31 @@ fn updateShowcase(ctx: *engine.SystemContext) !void {
     const giz = ctx.resources.get(gizmos.GizmoService) orelse return;
     const cam = ctx.world.get(st.cam_entity, camera.Camera) orelse return;
     const box_tf = ctx.world.get(st.box_entity, render_3d.Transform3D) orelse return;
+
+    const control = keys.pressed(.control_left) or keys.pressed(.control_right);
+    if (control and st.drag_axis == .none and keys.justPressed(.key_z)) {
+        if (try st.history.undo(st.document)) {
+            const placement = findPlacement(st.document, showcase_placement_id) orelse return error.MissingShowcasePlacement;
+            applyPlacementTransform(box_tf, placement.transform);
+            st.dirty = true;
+            @memcpy(st.status[0..4], "Undo");
+            st.status_len = 4;
+        }
+    } else if (control and st.drag_axis == .none and keys.justPressed(.key_y)) {
+        if (try st.history.redo(st.document)) {
+            const placement = findPlacement(st.document, showcase_placement_id) orelse return error.MissingShowcasePlacement;
+            applyPlacementTransform(box_tf, placement.transform);
+            st.dirty = true;
+            @memcpy(st.status[0..4], "Redo");
+            st.status_len = 4;
+        }
+    }
+    if (control and keys.justPressed(.key_s)) {
+        saveAuthoringDocument(st) catch |err| {
+            const failure = std.fmt.bufPrint(&st.status, "Save failed: {s}", .{@errorName(err)}) catch "Save failed";
+            st.status_len = failure.len;
+        };
+    }
 
     st.time += ctx.dt;
     if (keys.justPressed(.key_g)) giz.config.enabled = !giz.config.enabled;
@@ -231,6 +311,8 @@ fn updateShowcase(ctx: *engine.SystemContext) !void {
     } else {
         if (mouse.justReleased(.left) or !mouse.pressed(.left)) {
             st.drag_axis = .none;
+            const changed = try st.history.setTransform(st.document, showcase_placement_id, toPlacementTransform(box_tf.*));
+            st.dirty = st.dirty or changed;
         } else if (maybe_ray) |r| {
             const shift = keys.pressed(.shift_left) or keys.pressed(.shift_right);
             if (st.gizmo_mode == .translate) {
@@ -328,6 +410,26 @@ fn updateShowcase(ctx: *engine.SystemContext) !void {
         .{ @tagName(st.gizmo_mode), ls_tag, @tagName(giz.config.arrow.style), giz.config.line.width, giz.config.enabled },
     ) catch "Gizmos Showcase";
     st.hud_len = h.len;
+    const inspector = std.fmt.bufPrint(
+        &st.inspector,
+        "ID:{s} Pos:{d:.1},{d:.1},{d:.1} Rot:{d:.1},{d:.1},{d:.1} Scale:{d:.1},{d:.1},{d:.1} | {s}",
+        .{
+            showcase_placement_id,
+            box_tf.position[0],
+            box_tf.position[1],
+            box_tf.position[2],
+            box_tf.rotation_euler[0],
+            box_tf.rotation_euler[1],
+            box_tf.rotation_euler[2],
+            box_tf.scale[0],
+            box_tf.scale[1],
+            box_tf.scale[2],
+            if (st.dirty) "Modified" else "Saved",
+        },
+    ) catch "Scene placement inspector";
+    st.inspector_len = inspector.len;
+    const help = std.fmt.bufPrint(&st.help, "Ctrl+S Save | Ctrl+Z Undo | Ctrl+Y Redo | {s}", .{st.status[0..st.status_len]}) catch "Ctrl+S Save | Ctrl+Z Undo | Ctrl+Y Redo";
+    st.help_len = help.len;
 
     // Large ground grid + world origin axes.
     giz.grid(.{ 0, 0, 0 }, .{ 28, 28 }, .{ 1.5, 1.5 }, .{ 0.55, 0.58, 0.62, 0.45 });
@@ -411,12 +513,53 @@ fn renderOverlay(ctx: *engine.SystemContext) !void {
     try st.gfx.beginFrame(st.rt);
     try st.gfx.submitDrawCommands(st.rt, &.{
         .{ .text = .{ .x = 18, .y = 18, .content = st.hud[0..st.hud_len], .color = .{ .r = 0.95, .g = 0.98, .b = 1.0, .a = 1.0 } } },
+        .{ .text = .{ .x = 18, .y = 42, .content = st.inspector[0..st.inspector_len], .color = .{ .r = 0.65, .g = 0.92, .b = 1.0, .a = 1.0 } } },
+        .{ .text = .{ .x = 18, .y = 66, .content = st.help[0..st.help_len], .color = .{ .r = 0.75, .g = 0.82, .b = 0.9, .a = 1.0 } } },
     });
     _ = try st.gfx.present(st.rt);
 }
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
+    const default_transform = authoring.PlacementTransform{
+        .translation = .{ 0, 0.75, 0 },
+        .scale = .{ 1.4, 1.5, 1.4 },
+    };
+    var showcase_placements = [_]authoring.ScenePlacement{
+        .{
+            .id = showcase_placement_id,
+            .source_node_id = "showcase.center_cube",
+            .asset_uri = "memory://examples/visual-gizmos/cube",
+            .transform = default_transform,
+        },
+    };
+    var scene_document = authoring.SceneDocument{
+        .source_uri = "memory://examples/visual-gizmos.scene",
+        .placements = &showcase_placements,
+    };
+    var loaded_document: ?std.json.Parsed(authoring.SceneDocument) = null;
+    if (std.Io.Dir.cwd().readFileAlloc(init.io, authoring_output_path, allocator, .limited(1024 * 1024))) |bytes| {
+        defer allocator.free(bytes);
+        loaded_document = try authoring.parseSceneDocument(allocator, bytes);
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+    defer if (loaded_document) |*loaded| loaded.deinit();
+    var loaded_saved_overrides = false;
+    var ignored_saved_document = false;
+    if (loaded_document) |*loaded| {
+        if (findPlacement(&loaded.value, showcase_placement_id) != null) {
+            scene_document = loaded.value;
+            loaded_saved_overrides = true;
+        } else {
+            ignored_saved_document = true;
+        }
+    }
+    const cube_placement = findPlacement(&scene_document, showcase_placement_id) orelse return error.MissingShowcasePlacement;
+    const initial_cube_transform = cube_placement.transform;
+    var transform_history = authoring.TransformHistory.init(allocator);
+    defer transform_history.deinit();
     var app = engine.App.init(allocator, .{});
     defer app.deinit();
 
@@ -461,7 +604,9 @@ pub fn main(init: std.process.Init) !void {
     // Solid interactive cube with transform gizmo.
     const mat = try mats.add(.{ .base_color = .{ 0.62, 0.64, 0.68, 1.0 }, .roughness = 0.45, .metallic = 0.15 });
     const box_e = try app.world.spawn();
-    try app.world.set(box_e, render_3d.Transform3D, .{ .position = .{ 0, 0.75, 0 }, .scale = .{ 1.4, 1.5, 1.4 } });
+    var box_transform = render_3d.Transform3D{};
+    applyPlacementTransform(&box_transform, initial_cube_transform);
+    try app.world.set(box_e, render_3d.Transform3D, box_transform);
     try app.world.set(box_e, render_3d.MeshRef, .{ .mesh_asset = @bitCast(gpu_cube), .material_handle = mat });
 
     const sun_e = try app.world.spawn();
@@ -483,9 +628,21 @@ pub fn main(init: std.process.Init) !void {
     try app.resources.insert(GizmoShowcaseState, .{
         .app = &app,
         .gfx = gfx,
+        .io = init.io,
         .rt = rt,
         .cam_entity = cam_e,
         .box_entity = box_e,
+        .document = &scene_document,
+        .history = &transform_history,
+        .dirty = !loaded_saved_overrides,
+        .status = if (loaded_saved_overrides or ignored_saved_document) blk: {
+            const status = if (loaded_saved_overrides) loaded_status_message else ignored_status_message;
+            var buf: [80]u8 = @splat(0);
+            const status_len = @min(status.len, buf.len);
+            @memcpy(buf[0..status_len], status[0..status_len]);
+            break :blk buf;
+        } else @splat(0),
+        .status_len = if (loaded_saved_overrides) loaded_status_message.len else if (ignored_saved_document) ignored_status_message.len else 0,
     });
 
     try window_sdl3.runVisualLoop(&app);

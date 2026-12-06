@@ -2,6 +2,7 @@
 //!
 //! ```json
 //! { "prefab": { "id": "enemy.guard" },
+//!   "asset_dependencies": ["project://models/guard.glb", "project://materials/iron.mat"],
 //!   "entities": [
 //!     { "id": "guard", "components": { "game.Stats": { "hp": 150, "armor": 2.5 } } },
 //!     { "id": "sword", "parent": "guard", "components": { "game.Pose": { "pos": [0, 1, 0] } } } ] }
@@ -120,6 +121,20 @@ pub fn parsePrefabValue(allocator: std.mem.Allocator, types: *const engine.TypeR
 
     var pf = prefab_mod.Prefab.init(allocator);
     errdefer pf.deinit();
+
+    if (root.get("asset_dependencies")) |dependencies_value| {
+        const dependencies = switch (dependencies_value) {
+            .array => |array| array,
+            else => return error.InvalidDocument,
+        };
+        for (dependencies.items) |dependency_value| {
+            const uri = switch (dependency_value) {
+                .string => |value| value,
+                else => return error.InvalidDocument,
+            };
+            try pf.addAssetDependency(uri);
+        }
+    }
 
     for (entities.items) |ev| {
         const eo = try asObject(ev);

@@ -54,6 +54,8 @@ pub const renderer = struct {
 pub const scene = struct {
     /// Scene graph, transforms, and snapshots.
     pub const graph = @import("scene");
+    /// glTF metadata, editable placements, validation, and transform history.
+    pub const authoring = graph.authoring;
     /// Prefab authoring and instantiation.
     pub const prefab = @import("prefab");
 };
