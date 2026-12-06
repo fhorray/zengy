@@ -1041,3 +1041,333 @@ test "P0-04: inputConsumed reflects pointer_capture_node, modal, and textbox foc
     tree.setFocus(tb, false);
     try std.testing.expect(ui_core.focus.inputConsumed(&tree));
 }
+
+test "BehaviorHost attaches, measures, updates, and detaches custom KnobState without modifying closed enums" {
+    const KnobState = struct {
+        value: f32,
+        radius: f32,
+        unmount_count: *usize,
+
+        pub fn init(initial_value: f32, radius: f32, unmount_count: *usize) @This() {
+            return .{ .value = initial_value, .radius = radius, .unmount_count = unmount_count };
+        }
+    };
+
+    const knob_desc = ui_core.behavior.BehaviorDescriptor(KnobState){
+        .measure = struct {
+            fn call(
+                state: *KnobState,
+                _: *const ui_core.UiTree,
+                _: ui_core.UiNodeId,
+                avail_w: f32,
+                avail_h: f32,
+            ) ui_core.behavior.MeasureResult {
+                const d = state.radius * 2.0;
+                return .{
+                    .width = @min(d, avail_w),
+                    .height = @min(d, avail_h),
+                };
+            }
+        }.call,
+        .update = struct {
+            fn call(state: *KnobState, _: *ui_core.UiTree, _: ui_core.UiNodeId, dt: f32) void {
+                state.value = @min(1.0, state.value + dt * 0.5);
+            }
+        }.call,
+        .unmount = struct {
+            fn call(state: *KnobState, _: std.mem.Allocator) void {
+                state.unmount_count.* += 1;
+            }
+        }.call,
+    };
+
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    const knob_idx = try tree.createNode(null, .{
+        .id = "volume_knob",
+        .kind = .custom,
+    });
+    const knob_id = tree.idOf(knob_idx).?;
+
+    var host = ui_core.behavior.BehaviorHost.init(std.testing.allocator);
+    defer host.deinit();
+
+    var unmount_count: usize = 0;
+    const attached = try host.attach(KnobState, knob_id, knob_desc, .{ @as(f32, 0.25), @as(f32, 24.0), &unmount_count });
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), attached.value, 1e-6);
+
+    const measured = host.measureNode(&tree, knob_id, 100.0, 100.0).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 48.0), measured.width, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 48.0), measured.height, 1e-6);
+
+    host.updateAll(&tree, 0.5);
+    const state_after = host.getState(KnobState, knob_id).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), state_after.value, 1e-6);
+
+    try std.testing.expect(host.detach(knob_id));
+    try std.testing.expectEqual(@as(usize, 1), unmount_count);
+    try std.testing.expect(host.getState(KnobState, knob_id) == null);
+    try std.testing.expect(!host.detach(knob_id));
+    try std.testing.expectEqual(@as(usize, 1), unmount_count);
+}
+
+test "EventRouter dispatches in capture -> target -> bubble order and respects stopPropagation" {
+    const er = ui_core.event_router;
+
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    const root = try tree.createNode(null, .{ .id = "root", .kind = .panel });
+    const parent = try tree.createNode(root, .{ .id = "parent", .kind = .panel });
+    const child = try tree.createNode(parent, .{ .id = "child", .kind = .button });
+
+    const root_id = ui_core.UiNodeId{ .index = @intCast(root), .generation = tree.nodes.items[root].generation };
+    const parent_id = ui_core.UiNodeId{ .index = @intCast(parent), .generation = tree.nodes.items[parent].generation };
+    const child_id = ui_core.UiNodeId{ .index = @intCast(child), .generation = tree.nodes.items[child].generation };
+
+    const Trace = struct {
+        entries: [8]u8 = undefined,
+        len: usize = 0,
+        stop_at: ?u8 = null,
+
+        fn record(self: *@This(), code: u8, ev: *er.UiEvent) void {
+            self.entries[self.len] = code;
+            self.len += 1;
+            if (self.stop_at) |s| {
+                if (s == code) ev.stopPropagation();
+            }
+        }
+    };
+
+    const Callbacks = struct {
+        fn onRootCap(ctx: ?*anyopaque, ev: *er.UiEvent) void {
+            const t: *Trace = @ptrCast(@alignCast(ctx.?));
+            std.debug.assert(ev.phase == .capture);
+            t.record('R', ev);
+        }
+        fn onParentCap(ctx: ?*anyopaque, ev: *er.UiEvent) void {
+            const t: *Trace = @ptrCast(@alignCast(ctx.?));
+            std.debug.assert(ev.phase == .capture);
+            t.record('P', ev);
+        }
+        fn onChildTarget(ctx: ?*anyopaque, ev: *er.UiEvent) void {
+            const t: *Trace = @ptrCast(@alignCast(ctx.?));
+            std.debug.assert(ev.phase == .target);
+            t.record('C', ev);
+        }
+        fn onParentBubble(ctx: ?*anyopaque, ev: *er.UiEvent) void {
+            const t: *Trace = @ptrCast(@alignCast(ctx.?));
+            std.debug.assert(ev.phase == .bubble);
+            t.record('p', ev);
+        }
+        fn onRootBubble(ctx: ?*anyopaque, ev: *er.UiEvent) void {
+            const t: *Trace = @ptrCast(@alignCast(ctx.?));
+            std.debug.assert(ev.phase == .bubble);
+            t.record('r', ev);
+        }
+    };
+
+    var router = er.EventRouter.init(std.testing.allocator);
+    defer router.deinit();
+
+    var trace = Trace{};
+    try router.on(root_id, .click, true, Callbacks.onRootCap, &trace);
+    try router.on(parent_id, .click, true, Callbacks.onParentCap, &trace);
+    try router.on(child_id, .click, false, Callbacks.onChildTarget, &trace);
+    try router.on(parent_id, .click, false, Callbacks.onParentBubble, &trace);
+    try router.on(root_id, .click, false, Callbacks.onRootBubble, &trace);
+
+    var ev = er.UiEvent{
+        .kind = .click,
+        .target = child_id,
+        .current_target = child_id,
+    };
+    try router.dispatch(&tree, child, &ev);
+    try std.testing.expectEqualStrings("RPCpr", trace.entries[0..trace.len]);
+
+    // stopPropagation during capture halts before target and bubble.
+    trace = .{ .stop_at = 'P' };
+    ev = .{
+        .kind = .click,
+        .target = child_id,
+        .current_target = child_id,
+    };
+    try router.dispatch(&tree, child, &ev);
+    try std.testing.expectEqualStrings("RP", trace.entries[0..trace.len]);
+    try std.testing.expect(ev.stop_propagation);
+
+    // offNode removes listeners for that node.
+    router.offNode(parent_id);
+    trace = .{};
+    ev = .{
+        .kind = .click,
+        .target = child_id,
+        .current_target = child_id,
+    };
+    try router.dispatch(&tree, child, &ev);
+    try std.testing.expectEqualStrings("RCr", trace.entries[0..trace.len]);
+}
+
+test "reparent moves nodes, updates roots/children, and rejects cycles" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    const root_a = try tree.createNode(null, .{ .id = "root_a", .kind = .panel });
+    const root_b = try tree.createNode(null, .{ .id = "root_b", .kind = .panel });
+    const child = try tree.createNode(root_a, .{ .id = "child", .kind = .panel });
+    const grandchild = try tree.createNode(child, .{ .id = "grandchild", .kind = .label, .text = "hi" });
+
+    // Cycle rejection: reparenting a node under itself or its descendant must fail.
+    try std.testing.expectError(error.CyclicHierarchy, tree.reparent(root_a, root_a));
+    try std.testing.expectError(error.CyclicHierarchy, tree.reparent(root_a, child));
+    try std.testing.expectError(error.CyclicHierarchy, tree.reparent(root_a, grandchild));
+
+    // Move `child` from `root_a` to `root_b`.
+    tree.clearDirtyFlags();
+    try tree.reparent(child, root_b);
+    try std.testing.expect(tree.dirty.layout);
+    try std.testing.expectEqual(@as(?usize, root_b), tree.nodes.items[child].parent);
+    try std.testing.expectEqual(@as(usize, 0), tree.nodes.items[root_a].children.items.len);
+    try std.testing.expectEqual(@as(usize, 1), tree.nodes.items[root_b].children.items.len);
+    try std.testing.expectEqual(child, tree.nodes.items[root_b].children.items[0]);
+
+    // Move `child` to root (`null`).
+    try tree.reparent(child, null);
+    try std.testing.expectEqual(@as(?usize, null), tree.nodes.items[child].parent);
+    try std.testing.expectEqual(@as(usize, 0), tree.nodes.items[root_b].children.items.len);
+    try std.testing.expectEqual(@as(usize, 3), tree.roots.items.len);
+}
+
+test "flex_wrap wraps row children onto multiple lines" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    const container = try tree.createNode(null, .{
+        .id = "wrap_box",
+        .kind = .panel,
+        .style = .{
+            .direction = .row,
+            .flex_wrap = .wrap,
+            .width = 100,
+            .height = 120,
+            .padding = 0,
+            .gap = 10,
+        },
+    });
+    const c1 = try tree.createNode(container, .{
+        .id = "c1",
+        .kind = .panel,
+        .style = .{ .width = 45, .height = 20, .min_height = 20 },
+    });
+    const c2 = try tree.createNode(container, .{
+        .id = "c2",
+        .kind = .panel,
+        .style = .{ .width = 45, .height = 20, .min_height = 20 },
+    });
+    const c3 = try tree.createNode(container, .{
+        .id = "c3",
+        .kind = .panel,
+        .style = .{ .width = 45, .height = 20, .min_height = 20 },
+    });
+
+    tree.layoutTree(400, 400);
+
+    // c1 (0..45) + gap(10) + c2 (55..100) fit on line 0; c3 wraps to line 1 (x=0, y=30).
+    try std.testing.expectApproxEqAbs(@as(f32, 0), tree.nodes.items[c1].layout.x, 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), tree.nodes.items[c1].layout.y, 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 55), tree.nodes.items[c2].layout.x, 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), tree.nodes.items[c2].layout.y, 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), tree.nodes.items[c3].layout.x, 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 30), tree.nodes.items[c3].layout.y, 0.1);
+}
+
+test "align_self overrides container align_items per child" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    const container = try tree.createNode(null, .{
+        .id = "col",
+        .kind = .panel,
+        .style = .{
+            .direction = .column,
+            .align_items = .start,
+            .width = 200,
+            .height = 200,
+            .padding = 0,
+            .gap = 0,
+        },
+    });
+    const c_start = try tree.createNode(container, .{
+        .id = "c_start",
+        .kind = .panel,
+        .style = .{ .width = 40, .height = 20, .min_height = 20 },
+    });
+    const c_center = try tree.createNode(container, .{
+        .id = "c_center",
+        .kind = .panel,
+        .style = .{ .width = 40, .height = 20, .min_height = 20, .align_self = .center },
+    });
+    const c_end = try tree.createNode(container, .{
+        .id = "c_end",
+        .kind = .panel,
+        .style = .{ .width = 40, .height = 20, .min_height = 20, .align_self = .end },
+    });
+
+    tree.layoutTree(400, 400);
+
+    try std.testing.expectApproxEqAbs(@as(f32, 0), tree.nodes.items[c_start].layout.x, 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 80), tree.nodes.items[c_center].layout.x, 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 160), tree.nodes.items[c_end].layout.x, 0.1);
+}
+
+test "grid row_span reserves cells in subsequent rows" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    const grid = try tree.createNode(null, .{
+        .id = "grid",
+        .kind = .panel,
+        .style = .{
+            .layout_mode = .grid,
+            .grid = .{
+                .columns = 2,
+                .column_gap = 10,
+                .row_gap = 10,
+                .cell_width = 50,
+                .cell_height = 30,
+            },
+            .width = 110,
+            .height = 100,
+            .padding = 0,
+        },
+    });
+
+    // Item A at (col 0, row 0) spanning 2 rows.
+    const a = try tree.createNode(grid, .{
+        .id = "a",
+        .kind = .panel,
+        .style = .{ .row_span = 2, .height = 70, .min_height = 30 },
+    });
+    // Item B goes to (col 1, row 0).
+    const b = try tree.createNode(grid, .{
+        .id = "b",
+        .kind = .panel,
+        .style = .{ .height = 30, .min_height = 30 },
+    });
+    // Item C must skip (col 0, row 1) because A spans into it, and land at (col 1, row 1).
+    const c = try tree.createNode(grid, .{
+        .id = "c",
+        .kind = .panel,
+        .style = .{ .height = 30, .min_height = 30 },
+    });
+
+    tree.layoutTree(400, 400);
+
+    try std.testing.expectApproxEqAbs(@as(f32, 0), tree.nodes.items[a].layout.x, 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), tree.nodes.items[a].layout.y, 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 60), tree.nodes.items[b].layout.x, 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), tree.nodes.items[b].layout.y, 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 60), tree.nodes.items[c].layout.x, 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 40), tree.nodes.items[c].layout.y, 0.1);
+}
