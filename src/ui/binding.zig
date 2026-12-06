@@ -6,12 +6,20 @@ const ui_core = @import("ui_core.zig");
 /// Callback invoked when a subscribed binding key changes.
 pub const BindingListenerFn = *const fn (ctx: ?*anyopaque, key: []const u8, value: BindingValue) void;
 
+/// Generational token identifying an active subscription in `BindingStore`.
+pub const SubscriptionToken = packed struct(u64) {
+    id: u32,
+    generation: u32,
+};
+
 /// Subscription record linking a binding key to a UI node listener.
 pub const Subscription = struct {
+    token: SubscriptionToken = .{ .id = 0, .generation = 0 },
     key: []const u8,
     node_id: ui_core.UiNodeId,
     cb: BindingListenerFn,
     ctx: ?*anyopaque,
+    alive: bool = true,
 };
 
 /// Typed value stored in `BindingStore`.
@@ -37,6 +45,9 @@ pub const BindingStore = struct {
     entries: std.StringHashMapUnmanaged(Entry) = .empty,
     subscriptions: std.ArrayList(Subscription) = .empty,
     notify_depth: u32 = 0,
+    next_token_id: u32 = 1,
+    token_generation: u32 = 1,
+    has_pending_unsubscribes: bool = false,
 
     /// Initializes an empty `BindingStore`.
     pub fn init(allocator: std.mem.Allocator) BindingStore {
@@ -104,18 +115,75 @@ pub const BindingStore = struct {
         cb: BindingListenerFn,
         ctx: ?*anyopaque,
     ) !void {
+        _ = try self.subscribeWithToken(key, node_id, cb, ctx);
+    }
+
+    /// Subscribes `node_id` to notifications for `key` and returns a generational `SubscriptionToken`.
+    pub fn subscribeWithToken(
+        self: *BindingStore,
+        key: []const u8,
+        node_id: ui_core.UiNodeId,
+        cb: BindingListenerFn,
+        ctx: ?*anyopaque,
+    ) !SubscriptionToken {
         const key_copy = try self.allocator.dupe(u8, key);
         errdefer self.allocator.free(key_copy);
+
+        const token = SubscriptionToken{
+            .id = self.next_token_id,
+            .generation = self.token_generation,
+        };
+        if (self.next_token_id == std.math.maxInt(u32)) {
+            self.next_token_id = 1;
+            self.token_generation +%= 1;
+            if (self.token_generation == 0) self.token_generation = 1;
+        } else {
+            self.next_token_id += 1;
+        }
+
         try self.subscriptions.append(self.allocator, .{
+            .token = token,
             .key = key_copy,
             .node_id = node_id,
             .cb = cb,
             .ctx = ctx,
+            .alive = true,
         });
+        return token;
+    }
+
+    /// Unsubscribes the subscription identified by `token`.
+    /// When called during notification (`notify_depth > 0`), removal is deferred until
+    /// `notify_depth` returns to zero. Returns `true` if an active subscription was matched.
+    pub fn unsubscribe(self: *BindingStore, token: SubscriptionToken) bool {
+        for (self.subscriptions.items, 0..) |*sub, idx| {
+            if (sub.alive and sub.token == token) {
+                if (self.notify_depth > 0) {
+                    sub.alive = false;
+                    self.has_pending_unsubscribes = true;
+                } else {
+                    self.allocator.free(sub.key);
+                    _ = self.subscriptions.swapRemove(idx);
+                }
+                return true;
+            }
+        }
+        return false;
     }
 
     /// Removes all subscriptions associated with `node_id`.
+    /// When called during notification (`notify_depth > 0`), removal is deferred until
+    /// `notify_depth` returns to zero.
     pub fn unsubscribeNode(self: *BindingStore, node_id: ui_core.UiNodeId) void {
+        if (self.notify_depth > 0) {
+            for (self.subscriptions.items) |*sub| {
+                if (sub.alive and sub.node_id == node_id) {
+                    sub.alive = false;
+                    self.has_pending_unsubscribes = true;
+                }
+            }
+            return;
+        }
         var i: usize = self.subscriptions.items.len;
         while (i > 0) {
             i -= 1;
@@ -126,9 +194,42 @@ pub const BindingStore = struct {
         }
     }
 
-    /// Invokes all active subscriptions whose keys currently have a value.
-    pub fn notifyAll(self: *const BindingStore) void {
+    fn flushPendingUnsubscribes(self: *BindingStore) void {
+        if (self.notify_depth != 0 or !self.has_pending_unsubscribes) return;
+        var i: usize = self.subscriptions.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (!self.subscriptions.items[i].alive) {
+                self.allocator.free(self.subscriptions.items[i].key);
+                _ = self.subscriptions.swapRemove(i);
+            }
+        }
+        self.has_pending_unsubscribes = false;
+    }
+
+    fn isTokenAlive(self: *const BindingStore, token: SubscriptionToken) bool {
         for (self.subscriptions.items) |sub| {
+            if (sub.token == token) return sub.alive;
+        }
+        return false;
+    }
+
+    /// Invokes all active subscriptions whose keys currently have a value.
+    pub fn notifyAll(self: *BindingStore) void {
+        if (self.notify_depth >= max_notify_depth) return;
+        self.notify_depth += 1;
+        defer {
+            self.notify_depth -= 1;
+            if (self.notify_depth == 0) {
+                self.flushPendingUnsubscribes();
+            }
+        }
+
+        const initial_len = self.subscriptions.items.len;
+        var i: usize = 0;
+        while (i < initial_len) : (i += 1) {
+            const sub = self.subscriptions.items[i];
+            if (!sub.alive) continue;
             if (self.get(sub.key)) |val| {
                 sub.cb(sub.ctx, sub.key, val);
             }
@@ -136,9 +237,32 @@ pub const BindingStore = struct {
     }
 
     /// Sets `key` to `value` and notifies matching subscribers if the value changed.
-    /// Suppresses same-key reentrancy and caps nested cross-key notifications at `max_notify_depth`.
+    /// Prepares the subscriber snapshot before mutating the stored value so an OOM leaves
+    /// the store unchanged. Suppresses same-key reentrancy and caps nested notifications.
     pub fn setAndNotify(self: *BindingStore, key: []const u8, value: BindingValue) !void {
         if (self.notify_depth >= max_notify_depth) return;
+        if (self.entries.getPtr(key)) |e| {
+            if (e.updating) return;
+            if (valuesEqual(e.value, value)) return;
+        }
+
+        var targets: std.ArrayList(struct {
+            token: SubscriptionToken,
+            cb: BindingListenerFn,
+            ctx: ?*anyopaque,
+        }) = .empty;
+        defer targets.deinit(self.allocator);
+        for (self.subscriptions.items) |sub| {
+            if (!sub.alive) continue;
+            if (std.mem.eql(u8, sub.key, key)) {
+                try targets.append(self.allocator, .{
+                    .token = sub.token,
+                    .cb = sub.cb,
+                    .ctx = sub.ctx,
+                });
+            }
+        }
+
         if (try self.set(key, value)) {
             const entry = self.entries.getPtr(key) orelse return;
             entry.updating = true;
@@ -147,17 +271,16 @@ pub const BindingStore = struct {
             };
 
             self.notify_depth += 1;
-            defer self.notify_depth -= 1;
-
-            const val = entry.value;
-            var targets: std.ArrayList(struct { cb: BindingListenerFn, ctx: ?*anyopaque }) = .empty;
-            defer targets.deinit(self.allocator);
-            for (self.subscriptions.items) |sub| {
-                if (std.mem.eql(u8, sub.key, key)) {
-                    try targets.append(self.allocator, .{ .cb = sub.cb, .ctx = sub.ctx });
+            defer {
+                self.notify_depth -= 1;
+                if (self.notify_depth == 0) {
+                    self.flushPendingUnsubscribes();
                 }
             }
+
+            const val = entry.value;
             for (targets.items) |t| {
+                if (!self.isTokenAlive(t.token)) continue;
                 t.cb(t.ctx, key, val);
             }
         }

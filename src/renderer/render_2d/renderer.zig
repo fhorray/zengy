@@ -21,6 +21,47 @@ pub const TextureId = graphics.TextureId;
 /// Triangle vertex in normalized device coordinates (x/y in -1..1, y up) with a per-vertex color.
 pub const NdcVertex = struct { x: f32, y: f32, r: f32, g: f32, b: f32, a: f32 };
 
+/// Blend mode for custom 2D WGSL materials registered with `Renderer2D.registerMaterial`.
+pub const MaterialBlendMode = enum {
+    alpha,
+    additive,
+    premultiplied,
+
+    fn toBlendState(self: MaterialBlendMode) gpu.BlendState {
+        return switch (self) {
+            .alpha => gpu.BlendState.alpha_blend,
+            .additive => gpu.BlendState.additive,
+            .premultiplied => .{
+                .color = .{ .src_factor = .one, .dst_factor = .one_minus_src_alpha },
+                .alpha = .{ .src_factor = .one, .dst_factor = .one_minus_src_alpha },
+            },
+        };
+    }
+};
+
+const MaterialUniforms = extern struct {
+    viewport: [4]f32,
+    params: [4]f32,
+    tint: [4]f32,
+};
+
+const MaterialEntry = struct {
+    wgsl_owned: []u8,
+    blend: MaterialBlendMode,
+};
+
+const MaterialGpuEntry = struct {
+    shader: gpu.ShaderModuleHandle,
+    pipeline: ?gpu.RenderPipelineHandle = null,
+    pipeline_format: ?gpu.TextureFormat = null,
+    blend: MaterialBlendMode,
+};
+
+const MaterialUniformSlot = struct {
+    buffer: gpu.BufferHandle,
+    group: gpu.BindGroupHandle,
+};
+
 const TextureEntry = struct {
     texture: gpu.TextureHandle,
     view: gpu.TextureViewHandle,
@@ -59,6 +100,16 @@ pub const Renderer2D = struct {
     gpu_state: ?GpuState = null,
     /// Bind groups for textures owned by the shared `graphics.textures` store, created on first use.
     user_groups: std.AutoHashMapUnmanaged(TextureId, gpu.BindGroupHandle) = .empty,
+    /// Extra TTF font atlases registered by `font_id` (`0` is reserved for built-in Fira Sans).
+    extra_fonts: std.AutoHashMapUnmanaged(u64, text.TtfAtlas) = .empty,
+    /// GPU texture entries for `extra_fonts`, created lazily on first draw.
+    extra_font_gpu: std.AutoHashMapUnmanaged(u64, TextureEntry) = .empty,
+    /// Custom WGSL material shaders registered by `material_id` (`0` = default `textured.wgsl`).
+    materials: std.AutoHashMapUnmanaged(u64, MaterialEntry) = .empty,
+    /// Cached GPU shader modules and pipelines for `materials`.
+    material_gpu: std.AutoHashMapUnmanaged(u64, MaterialGpuEntry) = .empty,
+    /// Per-frame pool of 48-byte uniform buffers for custom material batches.
+    material_uniform_pool: std.ArrayList(MaterialUniformSlot) = .empty,
 
     /// Bakes the CPU atlases. GPU resources are created lazily on the first frame.
     pub fn init(allocator: std.mem.Allocator) !Renderer2D {
@@ -72,6 +123,15 @@ pub const Renderer2D = struct {
     pub fn deinit(self: *Renderer2D) void {
         if (self.gpu_state) |gs| self.destroyGpu(gs.device);
         self.user_groups.deinit(self.allocator);
+        self.extra_font_gpu.deinit(self.allocator);
+        var fit = self.extra_fonts.valueIterator();
+        while (fit.next()) |atlas| atlas.deinit();
+        self.extra_fonts.deinit(self.allocator);
+        self.material_gpu.deinit(self.allocator);
+        self.material_uniform_pool.deinit(self.allocator);
+        var mit = self.materials.valueIterator();
+        while (mit.next()) |mat| self.allocator.free(mat.wgsl_owned);
+        self.materials.deinit(self.allocator);
         self.queued.deinit(self.allocator);
         self.ndc_triangles.deinit(self.allocator);
         self.triangle_scratch.deinit(self.allocator);
@@ -80,10 +140,71 @@ pub const Renderer2D = struct {
         self.font.deinit();
     }
 
+    /// Registers an additional TTF font atlas under `id` (`id == 0` is reserved for built-in Fira Sans).
+    pub fn registerFont(self: *Renderer2D, id: u64, ttf_bytes: []const u8) !void {
+        if (id == 0) return error.ReservedFontId;
+        var atlas = try text.TtfAtlas.bake(self.allocator, ttf_bytes, 28.0);
+        errdefer atlas.deinit();
+
+        if (self.extra_fonts.fetchRemove(id)) |old| {
+            var old_atlas = old.value;
+            old_atlas.deinit();
+            if (self.extra_font_gpu.fetchRemove(id)) |old_gpu| {
+                if (self.gpu_state) |gs| destroyEntry(gs.device, old_gpu.value);
+            }
+        }
+        try self.extra_fonts.put(self.allocator, id, atlas);
+    }
+
+    /// Registers or replaces a custom WGSL material shader under `id` (`id == 0` is reserved for default).
+    pub fn registerMaterial(self: *Renderer2D, id: u64, wgsl_source: []const u8, blend_mode: MaterialBlendMode) !void {
+        if (id == 0) return error.ReservedMaterialId;
+        const wgsl_owned = try self.allocator.dupe(u8, wgsl_source);
+        errdefer self.allocator.free(wgsl_owned);
+
+        if (self.materials.fetchRemove(id)) |old| {
+            self.allocator.free(old.value.wgsl_owned);
+            if (self.material_gpu.fetchRemove(id)) |old_gpu| {
+                if (self.gpu_state) |gs| {
+                    if (old_gpu.value.pipeline) |p| gs.device.destroyRenderPipeline(p);
+                    gs.device.destroyShaderModule(old_gpu.value.shader);
+                }
+            }
+        }
+        try self.materials.put(self.allocator, id, .{
+            .wgsl_owned = wgsl_owned,
+            .blend = blend_mode,
+        });
+    }
+
     /// Measures UI text width in logical pixels, matching the width the renderer will draw.
     pub fn measureTextWidth(self: *const Renderer2D, content: []const u8, scale: f32) f32 {
+        return self.measureTextWidthWithFont(0, content, scale);
+    }
+
+    /// Measures UI text width in logical pixels using the font registered under `id` (or default if `0`/unknown).
+    pub fn measureTextWidthWithFont(self: *const Renderer2D, id: u64, content: []const u8, scale: f32) f32 {
         const target_px = (if (scale > 0.0) scale else 2.0) * 8.0;
+        if (id != 0) {
+            if (self.extra_fonts.getPtr(id)) |atlas| {
+                return atlas.measureText(content, target_px).width;
+            }
+        }
         return self.font.measureText(content, target_px).width;
+    }
+
+    fn getExtraFontAtlas(ctx: *const anyopaque, font_id: u64) ?*const text.TtfAtlas {
+        const self: *const Renderer2D = @ptrCast(@alignCast(ctx));
+        return self.extra_fonts.getPtr(font_id);
+    }
+
+    /// Returns the CPU atlas bundle (including registered extra fonts) for `Batcher.build`.
+    pub fn atlases(self: *const Renderer2D) batcher_mod.Atlases {
+        return .{
+            .font = &self.font,
+            .icons = &self.icons,
+            .extra_fonts = .{ .ctx = self, .get_atlas = getExtraFontAtlas },
+        };
     }
 
     /// Queues a sprite quad (physical pixels) drawn under the next frame's command list.
@@ -165,6 +286,24 @@ pub const Renderer2D = struct {
         var groups = self.user_groups.valueIterator();
         while (groups.next()) |group| device.destroyBindGroup(group.*);
         self.user_groups.clearRetainingCapacity();
+
+        var fg_it = self.extra_font_gpu.valueIterator();
+        while (fg_it.next()) |entry| destroyEntry(device, entry.*);
+        self.extra_font_gpu.clearRetainingCapacity();
+
+        var mg_it = self.material_gpu.valueIterator();
+        while (mg_it.next()) |entry| {
+            if (entry.pipeline) |p| device.destroyRenderPipeline(p);
+            device.destroyShaderModule(entry.shader);
+        }
+        self.material_gpu.clearRetainingCapacity();
+
+        for (self.material_uniform_pool.items) |slot| {
+            device.destroyBindGroup(slot.group);
+            device.destroyBuffer(slot.buffer);
+        }
+        self.material_uniform_pool.clearRetainingCapacity();
+
         const gs = self.gpu_state orelse return;
         destroyEntry(device, gs.white);
         destroyEntry(device, gs.font);
@@ -186,6 +325,16 @@ pub const Renderer2D = struct {
         switch (slot) {
             .white => return gs.white.bind_group,
             .font => return gs.font.bind_group,
+            .font_id => |id| {
+                if (self.extra_font_gpu.get(id)) |entry| return entry.bind_group;
+                const atlas = self.extra_fonts.getPtr(id) orelse return gs.font.bind_group;
+                const entry = createTextureEntry(gs, atlas.width, atlas.height, atlas.rgba_pixels, .rgba8_unorm, gs.sampler_linear) catch return gs.font.bind_group;
+                self.extra_font_gpu.put(self.allocator, id, entry) catch {
+                    destroyEntry(gs.device, entry);
+                    return gs.font.bind_group;
+                };
+                return entry.bind_group;
+            },
             .icons => return gs.icons.bind_group,
             .user => |id| {
                 if (self.user_groups.get(id)) |group| return group;
@@ -202,6 +351,61 @@ pub const Renderer2D = struct {
                 return group;
             },
         }
+    }
+
+    fn ensureMaterialPipeline(self: *Renderer2D, gs: *const GpuState, material_id: u64, format: gpu.TextureFormat) !?gpu.RenderPipelineHandle {
+        const cpu_mat = self.materials.getPtr(material_id) orelse return null;
+        const gop = try self.material_gpu.getOrPut(self.allocator, material_id);
+        if (!gop.found_existing) {
+            const shader = try gs.device.createShaderModule(.{
+                .label = "render2d material",
+                .wgsl = cpu_mat.wgsl_owned,
+            });
+            gop.value_ptr.* = .{
+                .shader = shader,
+                .pipeline = null,
+                .pipeline_format = null,
+                .blend = cpu_mat.blend,
+            };
+        }
+        const entry = gop.value_ptr;
+        if (entry.pipeline) |existing| {
+            if (entry.pipeline_format == format) return existing;
+            gs.device.destroyRenderPipeline(existing);
+            entry.pipeline = null;
+            entry.pipeline_format = null;
+        }
+        const pipeline = try gs.device.createRenderPipeline(.{
+            .label = "render2d material",
+            .layout = gs.pipeline_layout,
+            .shader = entry.shader,
+            .vertex_buffers = &.{.{ .stride = vertex_stride, .attributes = &.{
+                .{ .format = .float32x2, .offset = @offsetOf(tess.Vertex2DTextured, "x"), .shader_location = 0 },
+                .{ .format = .float32x2, .offset = @offsetOf(tess.Vertex2DTextured, "u"), .shader_location = 1 },
+                .{ .format = .float32x4, .offset = @offsetOf(tess.Vertex2DTextured, "r"), .shader_location = 2 },
+            } }},
+            .color_targets = &.{.{ .format = format, .blend = entry.blend.toBlendState() }},
+        });
+        entry.pipeline = pipeline;
+        entry.pipeline_format = format;
+        return pipeline;
+    }
+
+    fn ensureMaterialUniformSlot(self: *Renderer2D, gs: *const GpuState, index: usize) !MaterialUniformSlot {
+        while (self.material_uniform_pool.items.len <= index) {
+            const buffer = try gs.device.createBuffer(.{
+                .label = "render2d material uniforms",
+                .size = @sizeOf(MaterialUniforms),
+                .usage = .{ .uniform = true, .copy_dst = true },
+            });
+            errdefer gs.device.destroyBuffer(buffer);
+            const group = try gs.device.createBindGroup(.{ .layout = gs.uniform_layout, .entries = &.{
+                .{ .binding = 0, .resource = .{ .buffer = .{ .buffer = buffer } } },
+            } });
+            errdefer gs.device.destroyBindGroup(group);
+            try self.material_uniform_pool.append(self.allocator, .{ .buffer = buffer, .group = group });
+        }
+        return self.material_uniform_pool.items[index];
     }
 
     pub fn render(self: *Renderer2D, input: *frame.FrameInput) !void {
@@ -222,29 +426,73 @@ pub const Renderer2D = struct {
                 .a = v.a,
             });
         }
-        try self.batcher.build(input.draw_commands, self.queued.items, self.triangle_scratch.items, input.target.dpi_scale, .{ .font = &self.font, .icons = &self.icons });
+        try self.batcher.build(
+            input.draw_commands,
+            self.queued.items,
+            self.triangle_scratch.items,
+            input.target.dpi_scale,
+            self.atlases(),
+        );
         self.queued.clearRetainingCapacity();
         self.ndc_triangles.clearRetainingCapacity();
         if (self.batcher.vertices.items.len == 0) return;
 
-        const pipeline = try ensurePipeline(gs, input.target.color_format);
+        const default_pipeline = try ensurePipeline(gs, input.target.color_format);
         const bytes = std.mem.sliceAsBytes(self.batcher.vertices.items);
         try ensureVertexCapacity(gs, bytes.len);
         try gs.device.writeBuffer(gs.vertex_buffer, 0, bytes);
         const viewport = [4]f32{ @floatFromInt(input.target.width), @floatFromInt(input.target.height), 0, 0 };
         try gs.device.writeBuffer(gs.uniform_buffer, 0, std.mem.sliceAsBytes(&viewport));
 
+        // Pre-upload custom material uniforms and ensure specialized pipelines before starting the render pass.
+        var mat_slot_idx: usize = 0;
+        for (self.batcher.batches.items) |batch| {
+            if (batch.material_id != 0) {
+                if (try self.ensureMaterialPipeline(gs, batch.material_id, input.target.color_format) != null) {
+                    const slot = try self.ensureMaterialUniformSlot(gs, mat_slot_idx);
+                    const mat_u: MaterialUniforms = .{
+                        .viewport = viewport,
+                        .params = batch.material_params,
+                        .tint = .{ batch.material_tint.r, batch.material_tint.g, batch.material_tint.b, batch.material_tint.a },
+                    };
+                    try gs.device.writeBuffer(slot.buffer, 0, std.mem.asBytes(&mat_u));
+                    mat_slot_idx += 1;
+                }
+            }
+        }
+
         const rec = input.recorder;
         const attachments = [_]gpu.ColorAttachment{input.colorAttachment()};
         try rec.beginRenderPass(.{ .label = "render2d", .color_attachments = &attachments });
-        try rec.setRenderPipeline(pipeline);
         try rec.setVertexBuffer(0, gs.vertex_buffer, 0, 0);
-        try rec.setBindGroup(0, gs.uniform_group, &.{});
+
+        var active_pipeline: ?gpu.RenderPipelineHandle = null;
+        var active_uniform_group: ?gpu.BindGroupHandle = null;
+        var draw_mat_idx: usize = 0;
         for (self.batcher.batches.items) |batch| {
+            var target_pipeline = default_pipeline;
+            var target_uniform_group = gs.uniform_group;
+            if (batch.material_id != 0) {
+                if (self.material_gpu.get(batch.material_id)) |mg| {
+                    if (mg.pipeline) |mp| {
+                        target_pipeline = mp;
+                        target_uniform_group = self.material_uniform_pool.items[draw_mat_idx].group;
+                        draw_mat_idx += 1;
+                    }
+                }
+            }
             const scissor = if (batch.scissor) |sc|
                 batcher_mod.clampScissor(sc, input.target.width, input.target.height) orelse continue
             else
                 batcher_mod.ScissorRect{ .x = 0, .y = 0, .w = input.target.width, .h = input.target.height };
+            if (active_pipeline == null or !std.meta.eql(active_pipeline.?, target_pipeline)) {
+                try rec.setRenderPipeline(target_pipeline);
+                active_pipeline = target_pipeline;
+            }
+            if (active_uniform_group == null or !std.meta.eql(active_uniform_group.?, target_uniform_group)) {
+                try rec.setBindGroup(0, target_uniform_group, &.{});
+                active_uniform_group = target_uniform_group;
+            }
             try rec.setScissor(@intCast(scissor.x), @intCast(scissor.y), scissor.w, scissor.h);
             try rec.setBindGroup(1, self.bindGroupFor(gs, input.textures, batch.texture), &.{});
             try rec.draw(batch.vertex_count, 1, batch.first_vertex, 0);
@@ -294,7 +542,7 @@ fn createGpuState(self: *Renderer2D, device: gpu.GpuDevice) !GpuState {
     const shader = try device.createShaderModule(.{ .label = "render2d textured", .wgsl = shader_source });
     errdefer device.destroyShaderModule(shader);
     const uniform_layout = try device.createBindGroupLayout(.{ .entries = &.{
-        .{ .binding = 0, .visibility = .{ .vertex = true }, .kind = .{ .buffer = .{ .type = .uniform } } },
+        .{ .binding = 0, .visibility = .{ .vertex = true, .fragment = true }, .kind = .{ .buffer = .{ .type = .uniform } } },
     } });
     errdefer device.destroyBindGroupLayout(uniform_layout);
     const texture_layout = try device.createBindGroupLayout(.{ .entries = &.{

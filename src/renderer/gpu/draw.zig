@@ -10,6 +10,18 @@ pub const Color = struct {
     a: f32 = 1.0,
 };
 
+/// 2D mesh vertex matching `Vertex2DTextured` layout (`pos`, `uv`, `color`).
+pub const MeshVertex2D = extern struct {
+    x: f32,
+    y: f32,
+    u: f32,
+    v: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+};
+
 /// Logical rectangle used for clipping and UI drawing commands.
 pub const ClipRect = struct {
     x: f32,
@@ -89,6 +101,9 @@ pub const DrawCommand = union(enum) {
         width: f32,
         height: f32,
         color: Color,
+        material_id: u64 = 0,
+        material_params: [4]f32 = .{ 0, 0, 0, 0 },
+        material_tint: Color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
     },
     rounded_rect: struct {
         x: f32,
@@ -101,6 +116,9 @@ pub const DrawCommand = union(enum) {
         border_widths: [4]f32 = .{ 0, 0, 0, 0 },
         /// Corner radii in logical pixels: top_left, top_right, bottom_right, bottom_left.
         corner_radii: [4]f32 = .{ 0, 0, 0, 0 },
+        material_id: u64 = 0,
+        material_params: [4]f32 = .{ 0, 0, 0, 0 },
+        material_tint: Color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
     },
     gradient_rect: struct {
         x: f32,
@@ -142,6 +160,17 @@ pub const DrawCommand = union(enum) {
         u1: f32 = 1.0,
         v1: f32 = 1.0,
         tint: Color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
+        material_id: u64 = 0,
+        material_params: [4]f32 = .{ 0, 0, 0, 0 },
+        material_tint: Color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
+    },
+    mesh_2d: struct {
+        vertices: []const MeshVertex2D,
+        indices: []const u32,
+        texture_id: u64 = 0,
+        material_id: u64 = 0,
+        material_params: [4]f32 = .{ 0, 0, 0, 0 },
+        material_tint: Color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
     },
     text: struct {
         x: f32,
@@ -153,6 +182,8 @@ pub const DrawCommand = union(enum) {
         /// Optional horizontal alignment within `box_width` when > 0.
         align_mode: enum { left, center, right } = .left,
         box_width: f32 = 0.0,
+        /// Font identifier (0 = built-in Fira Sans).
+        font_id: u64 = 0,
     },
     clip_rect: ?ClipRect,
     clip_push: ClipRect,

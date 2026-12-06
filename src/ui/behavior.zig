@@ -193,10 +193,19 @@ pub const BehaviorHost = struct {
         vtable: *const BehaviorVTable,
         type_id: usize,
         destroy_fn: *const fn (*anyopaque, std.mem.Allocator) void,
+        /// Marks an entry queued for detach during an active callback/iteration.
+        pending_detach: bool = false,
+    };
+
+    const PendingMutation = union(enum) {
+        detach: ui_core.UiNodeId,
+        attach: Entry,
     };
 
     allocator: std.mem.Allocator,
     entries: std.AutoArrayHashMapUnmanaged(u64, Entry) = .{},
+    iteration_depth: u32 = 0,
+    pending_mutations: std.ArrayList(PendingMutation) = .empty,
 
     /// Initializes an empty `BehaviorHost` using `allocator` for state storage.
     pub fn init(allocator: std.mem.Allocator) BehaviorHost {
@@ -212,9 +221,82 @@ pub const BehaviorHost = struct {
             entry.destroy_fn(entry.state, self.allocator);
         }
         self.entries.deinit(self.allocator);
+        for (self.pending_mutations.items) |mut| {
+            switch (mut) {
+                .attach => |entry| entry.destroy_fn(entry.state, self.allocator),
+                .detach => {},
+            }
+        }
+        self.pending_mutations.deinit(self.allocator);
+    }
+
+    fn beginIteration(self: *BehaviorHost) void {
+        self.iteration_depth += 1;
+    }
+
+    fn endIteration(self: *BehaviorHost) void {
+        std.debug.assert(self.iteration_depth > 0);
+        self.iteration_depth -= 1;
+        if (self.iteration_depth == 0) {
+            self.flushPendingMutations();
+        }
+    }
+
+    fn commitAttachImmediate(self: *BehaviorHost, new_entry: Entry) !void {
+        const key: u64 = @bitCast(new_entry.node_id);
+        const gop = try self.entries.getOrPut(self.allocator, key);
+        if (gop.found_existing) {
+            const prev = gop.value_ptr.*;
+            gop.value_ptr.* = new_entry;
+            if (prev.vtable.unmount) |unmount_fn| {
+                unmount_fn(prev.state, self.allocator);
+            }
+            prev.destroy_fn(prev.state, self.allocator);
+        } else {
+            gop.value_ptr.* = new_entry;
+        }
+    }
+
+    fn detachImmediate(self: *BehaviorHost, node_id: ui_core.UiNodeId) bool {
+        const key: u64 = @bitCast(node_id);
+        const kv = self.entries.fetchSwapRemove(key) orelse return false;
+        if (kv.value.vtable.unmount) |unmount_fn| {
+            unmount_fn(kv.value.state, self.allocator);
+        }
+        kv.value.destroy_fn(kv.value.state, self.allocator);
+        return true;
+    }
+
+    fn flushPendingMutations(self: *BehaviorHost) void {
+        if (self.iteration_depth != 0 or self.pending_mutations.items.len == 0) return;
+        var pending = self.pending_mutations;
+        self.pending_mutations = .empty;
+        defer {
+            if (self.pending_mutations.capacity == 0) {
+                pending.clearRetainingCapacity();
+                self.pending_mutations = pending;
+            } else {
+                pending.deinit(self.allocator);
+            }
+        }
+
+        for (pending.items) |mut| {
+            switch (mut) {
+                .detach => |node_id| _ = self.detachImmediate(node_id),
+                .attach => |entry| {
+                    self.commitAttachImmediate(entry) catch {
+                        entry.destroy_fn(entry.state, self.allocator);
+                    };
+                },
+            }
+        }
     }
 
     /// Attaches a typed behavior to `node_id`, replacing any previously attached behavior.
+    ///
+    /// Allocates and initializes the new `State` before detaching any previous behavior so
+    /// allocation failure leaves the previous behavior intact. When called inside an active
+    /// callback (`iteration_depth > 0`), the attachment is deferred until iteration completes.
     ///
     /// `init_args` may be either an initialized `State` value or a tuple of arguments
     /// forwarded to `State.init(...)` when `State` declares `pub fn init`.
@@ -225,9 +307,6 @@ pub const BehaviorHost = struct {
         comptime desc: BehaviorDescriptor(State),
         init_args: anytype,
     ) !*State {
-        const key: u64 = @bitCast(node_id);
-        _ = self.detach(node_id);
-
         const state_ptr = try self.allocator.create(State);
         errdefer self.allocator.destroy(state_ptr);
 
@@ -247,44 +326,63 @@ pub const BehaviorHost = struct {
             }
         }.call;
 
-        self.entries.put(self.allocator, key, .{
+        const new_entry = Entry{
             .node_id = node_id,
             .state = state_ptr,
             .vtable = &static_vt,
             .type_id = typeId(State),
             .destroy_fn = destroy,
-        }) catch |err| {
-            if (static_vt.unmount) |unmount_fn| {
-                unmount_fn(state_ptr, self.allocator);
-            }
-            return err;
         };
+
+        if (self.iteration_depth > 0) {
+            try self.pending_mutations.append(self.allocator, .{ .attach = new_entry });
+            return state_ptr;
+        }
+
+        try self.commitAttachImmediate(new_entry);
         return state_ptr;
     }
 
-    /// Returns the typed state pointer for `node_id`, or `null` if not attached or type-mismatched.
+    /// Returns the typed state pointer for `node_id`, or `null` if not attached, pending detach, or type-mismatched.
     pub fn getState(self: *BehaviorHost, comptime State: type, node_id: ui_core.UiNodeId) ?*State {
         const key: u64 = @bitCast(node_id);
         const entry = self.entries.get(key) orelse return null;
+        if (entry.pending_detach) return null;
         if (entry.type_id != typeId(State)) return null;
         return @ptrCast(@alignCast(entry.state));
     }
 
     /// Detaches the behavior for `node_id`, invoking `unmount` exactly once if present.
-    /// Returns `true` if a behavior was attached and removed.
+    /// When called inside an active callback (`iteration_depth > 0`), the detach is deferred
+    /// until the outermost iteration completes. Returns `true` if a behavior was attached.
     pub fn detach(self: *BehaviorHost, node_id: ui_core.UiNodeId) bool {
-        const key: u64 = @bitCast(node_id);
-        const kv = self.entries.fetchSwapRemove(key) orelse return false;
-        if (kv.value.vtable.unmount) |unmount_fn| {
-            unmount_fn(kv.value.state, self.allocator);
+        if (self.iteration_depth > 0) {
+            const key: u64 = @bitCast(node_id);
+            const has_live = if (self.entries.getPtr(key)) |e| !e.pending_detach else false;
+            var has_pending_attach = false;
+            for (self.pending_mutations.items) |mut| {
+                switch (mut) {
+                    .attach => |e| if (e.node_id == node_id) {
+                        has_pending_attach = true;
+                    },
+                    .detach => |id| if (id == node_id) {
+                        has_pending_attach = false;
+                    },
+                }
+            }
+            if (!has_live and !has_pending_attach) return false;
+            self.pending_mutations.append(self.allocator, .{ .detach = node_id }) catch return false;
+            if (self.entries.getPtr(key)) |e| {
+                e.pending_detach = true;
+            }
+            return true;
         }
-        kv.value.destroy_fn(kv.value.state, self.allocator);
-        return true;
+        return self.detachImmediate(node_id);
     }
 
     /// Invokes the `measure` callback for `node_id` if attached and implemented.
     pub fn measureNode(
-        self: *const BehaviorHost,
+        self: *BehaviorHost,
         tree: *const ui_core.UiTree,
         node_id: ui_core.UiNodeId,
         avail_width: f32,
@@ -292,7 +390,10 @@ pub const BehaviorHost = struct {
     ) ?MeasureResult {
         const key: u64 = @bitCast(node_id);
         const entry = self.entries.get(key) orelse return null;
+        if (entry.pending_detach) return null;
         const cb = entry.vtable.measure orelse return null;
+        self.beginIteration();
+        defer self.endIteration();
         return cb(entry.state, tree, node_id, avail_width, avail_height);
     }
 
@@ -305,7 +406,10 @@ pub const BehaviorHost = struct {
     ) void {
         const key: u64 = @bitCast(node_id);
         const entry = self.entries.get(key) orelse return;
+        if (entry.pending_detach) return;
         const cb = entry.vtable.arrange orelse return;
+        self.beginIteration();
+        defer self.endIteration();
         cb(entry.state, tree, node_id, rect);
     }
 
@@ -318,29 +422,40 @@ pub const BehaviorHost = struct {
     ) bool {
         const key: u64 = @bitCast(node_id);
         const entry = self.entries.get(key) orelse return false;
+        if (entry.pending_detach) return false;
         const cb = entry.vtable.event orelse return false;
+        self.beginIteration();
+        defer self.endIteration();
         return cb(entry.state, tree, node_id, event_ptr);
     }
 
     /// Prunes behaviors whose `UiNodeId` is no longer alive in `tree`, then invokes
     /// `update` on all remaining attached behaviors that implement it.
     pub fn updateAll(self: *BehaviorHost, tree: *ui_core.UiTree, dt: f32) void {
-        var i: usize = 0;
-        while (i < self.entries.count()) {
-            const entry = self.entries.values()[i];
-            if (tree.resolveId(entry.node_id) == null) {
-                const key: u64 = @bitCast(entry.node_id);
-                if (self.entries.fetchSwapRemove(key)) |kv| {
-                    if (kv.value.vtable.unmount) |unmount_fn| {
-                        unmount_fn(kv.value.state, self.allocator);
+        if (self.iteration_depth == 0) {
+            var i: usize = 0;
+            while (i < self.entries.count()) {
+                const entry = self.entries.values()[i];
+                if (tree.resolveId(entry.node_id) == null) {
+                    const key: u64 = @bitCast(entry.node_id);
+                    if (self.entries.fetchSwapRemove(key)) |kv| {
+                        if (kv.value.vtable.unmount) |unmount_fn| {
+                            unmount_fn(kv.value.state, self.allocator);
+                        }
+                        kv.value.destroy_fn(kv.value.state, self.allocator);
                     }
-                    kv.value.destroy_fn(kv.value.state, self.allocator);
+                    continue;
                 }
-                continue;
+                i += 1;
             }
-            i += 1;
         }
+
+        self.beginIteration();
+        defer self.endIteration();
+
         for (self.entries.values()) |entry| {
+            if (entry.pending_detach) continue;
+            if (tree.resolveId(entry.node_id) == null) continue;
             if (entry.vtable.update) |cb| {
                 cb(entry.state, tree, entry.node_id, dt);
             }
@@ -349,7 +464,7 @@ pub const BehaviorHost = struct {
 
     /// Invokes `paint` for `node_id` if attached and implemented.
     pub fn paintNode(
-        self: *const BehaviorHost,
+        self: *BehaviorHost,
         tree: *const ui_core.UiTree,
         node_id: ui_core.UiNodeId,
         rect: ui_core.Rect,
@@ -358,7 +473,10 @@ pub const BehaviorHost = struct {
     ) anyerror!void {
         const key: u64 = @bitCast(node_id);
         const entry = self.entries.get(key) orelse return;
+        if (entry.pending_detach) return;
         const cb = entry.vtable.paint orelse return;
+        self.beginIteration();
+        defer self.endIteration();
         return cb(entry.state, tree, node_id, rect, out_cmds, allocator);
     }
 };

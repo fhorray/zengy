@@ -37,6 +37,7 @@ pub const DeviceCapabilities = struct {
 /// Backend-neutral 2D draw command vocabulary (defined in draw.zig).
 pub const draw = @import("draw.zig");
 pub const Color = draw.Color;
+pub const MeshVertex2D = draw.MeshVertex2D;
 pub const ClipRect = draw.ClipRect;
 pub const GradientKind = draw.GradientKind;
 pub const IconKind = draw.IconKind;
