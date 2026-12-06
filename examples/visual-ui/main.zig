@@ -287,8 +287,8 @@ const UiShowcaseState = struct {
         self.active_scene = next_idx % scene_loader.SCENE_COUNT;
 
         // Clean up all children of stage_root atomically across all UiRuntime subsystems.
-        const stage_children = self.rt_ui.tree.nodes.items[self.stage_root_idx].children.items;
-        while (stage_children.len > 0) {
+        while (self.rt_ui.tree.nodes.items[self.stage_root_idx].children.items.len > 0) {
+            const stage_children = self.rt_ui.tree.nodes.items[self.stage_root_idx].children.items;
             const c_idx = stage_children[stage_children.len - 1];
             self.rt_ui.destroySubtree(c_idx);
         }

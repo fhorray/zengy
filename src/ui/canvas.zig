@@ -196,20 +196,10 @@ pub const UiCanvas = struct {
         }
     }
 
-    /// Emits a filled circle approximated by horizontal scanline `DrawCommand.rect` bands.
+    /// Emits a smooth filled circle using a `DrawCommand.rounded_rect` with corner radius equal to `radius`.
     pub fn drawCircle(self: *UiCanvas, cx: f32, cy: f32, radius: f32, segments: u32, color: graphics.Color) CanvasError!void {
         if (radius <= 0.0 or segments == 0) return;
-        const col = self.applyOpacity(color);
-        if (col.a <= 0.0) return;
-        const bands = @max(4, segments);
-        const step = (2.0 * radius) / @as(f32, @floatFromInt(bands));
-        for (0..bands) |i| {
-            const dy = -radius + (@as(f32, @floatFromInt(i)) + 0.5) * step;
-            const half_w = @sqrt(@max(0.0, radius * radius - dy * dy));
-            if (half_w > 0.0) {
-                try self.fillRect(cx - half_w, cy + dy - step * 0.5, half_w * 2.0, step, color);
-            }
-        }
+        try self.fillRoundedRect(cx - radius, cy - radius, radius * 2.0, radius * 2.0, radius, color);
     }
 
     /// Emits a circular arc from `start_rad` to `end_rad` using `segments` line segments.
@@ -234,7 +224,21 @@ pub const UiCanvas = struct {
             const ang = start_rad + @as(f32, @floatFromInt(i)) * step;
             const nx = cx + @cos(ang) * radius;
             const ny = cy + @sin(ang) * radius;
-            try self.drawLine(prev_x, prev_y, nx, ny, thickness, color);
+            if (thickness >= 2.0) {
+                const dx = nx - prev_x;
+                const dy = ny - prev_y;
+                const dist = @sqrt(dx * dx + dy * dy);
+                const sub_steps: usize = @max(1, @as(usize, @intFromFloat(@ceil(dist / @max(1.0, thickness * 0.25)))));
+                const inv_sub = 1.0 / @as(f32, @floatFromInt(sub_steps));
+                for (0..sub_steps + 1) |si| {
+                    const sf = @as(f32, @floatFromInt(si)) * inv_sub;
+                    const px = prev_x + dx * sf;
+                    const py = prev_y + dy * sf;
+                    try self.fillRoundedRect(px - thickness * 0.5, py - thickness * 0.5, thickness, thickness, thickness * 0.5, color);
+                }
+            } else {
+                try self.drawLine(prev_x, prev_y, nx, ny, thickness, color);
+            }
             prev_x = nx;
             prev_y = ny;
         }

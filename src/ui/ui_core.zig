@@ -1169,8 +1169,14 @@ pub const UiTree = struct {
                 }
             }
         } else if (style.layout_mode == .radial) {
+            const h_spec_resolved: f32 = switch (resolveHeightSpec(style)) {
+                .px => |px_h| std.math.clamp(px_h, style.min_height, style.max_height),
+                .percent => |pct| std.math.clamp(avail_h * (pct * 0.01), style.min_height, style.max_height),
+                .grow, .auto => avail_h,
+            };
+            const radial_inner_h = @max(@as(f32, 0.0), h_spec_resolved - pad.top - pad.bottom);
             const center_x = x + pad.left + inner_w * 0.5;
-            const center_y = y + pad.top + inner_h * 0.5;
+            const center_y = y + pad.top + radial_inner_h * 0.5;
             var r_idx: usize = 0;
             for (0..children_len) |ci| {
                 const c_idx = self.nodes.items[idx].children.items[ci];
@@ -2324,8 +2330,18 @@ pub const UiTree = struct {
             const line_end = std.mem.indexOfScalarPos(u8, node.text, cur_pos, '\n') orelse node.text.len;
             const full_line = node.text[line_start..line_end];
             const tail = prefix[line_start..];
-            const full_line_w = self.measureTextWidth(full_line, s_txt);
-            const tail_w = self.measureTextWidth(tail, s_txt);
+            const full_line_w: f32 = if (node.mask_char) |mc| blk: {
+                const cp = std.unicode.utf8CountCodepoints(full_line) catch full_line.len;
+                const mb = try allocator.alloc(u8, cp);
+                @memset(mb, mc);
+                break :blk self.measureTextWidth(mb, s_txt);
+            } else self.measureTextWidth(full_line, s_txt);
+            const tail_w: f32 = if (node.mask_char) |mc| blk: {
+                const cp = std.unicode.utf8CountCodepoints(tail) catch tail.len;
+                const mb = try allocator.alloc(u8, cp);
+                @memset(mb, mc);
+                break :blk self.measureTextWidth(mb, s_txt);
+            } else self.measureTextWidth(tail, s_txt);
             const caret_pad: f32 = if (tail_w <= 0.01) -1.0 else 0.0;
             const caret_x = switch (node.style.text_align) {
                 .left => node.layout.x + pad_txt.left + @min(tail_w + caret_pad, inner_w_txt),
