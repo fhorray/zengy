@@ -1,28 +1,22 @@
-//! Visual UI Framework Showcase (`examples/visual-ui/main.zig`).
+//! Visual UI Framework Gallery (`examples/visual-ui/main.zig`).
 //!
-//! Demonstrates Zengy's retained UI capabilities in a live native window:
-//!   - Sidebar + Top Tab Bar + Status Toolbar + 2-Column Main Workspace + Tips Banner
-//!   - Embedded 64x64 RGBA PNG item & UI icons (`PaintExtra.image` / `DrawCommand.image`)
-//!   - Lucide-style vector `IconKind`, gradient progress bar (`gradient_rect`), high-DPI
-//!     viewport scaling & `DirtyFlags`
-//!   - `ui_markup` HTML-like parser parity + interactive `textbox` with UTF-8 input
-//!   - 40-slot Inventory (`LayoutMode.grid`, 8x5) + Bag drop zones with `DragDropState`
-//!   - Live pointer hover highlighting (`hover_bg_color`, `hover_border_color`) & centered text
-//!   - Hover `TooltipState` with configurable delay and viewport clamping
-//!   - Virtualized list (`VirtualGridWindow` over 10,000 items, bounded visible rows)
-//!   - Directional arrow-key / gamepad focus traversal (`navigateDirectional`)
-//!   - Text panel with UTF-8 `wrapText` and `LocalizationTable` preset toggle
-//!   - Pause/Settings modal (`UiLayer.modal`) with dimmed fullscreen backdrop scrim,
-//!     `FocusStack` restore, `inputConsumed`, `TransitionManager` alpha fade,
-//!     `color_wheel` preview, and `reduced_motion` toggle
+//! Data-driven multi-scene showcase powered by `UiRuntime` (`src/ui/runtime.zig`) and
+//! 8 embedded JSON scene manifests (`examples/visual-ui/scenes/*.json`).
 //!
-//! Controls:
-//!   Left Click & Drag : Drag items between Inventory and Bag slots
-//!   Mouse Wheel       : Scroll virtualized 10,000-item catalog
-//!   Arrow Keys        : Directional focus navigation
-//!   I                 : Add a sample item to the first free inventory slot
-//!   L                 : Toggle localization preset (when textbox/modal not capturing)
-//!   Esc               : Open / Close Pause & Settings modal
+//! Press `Tab` / `Shift+Tab` (or click the top scene pills) to cycle through all 8 scenes:
+//!   01: Inventory (8x5 Grid), PNG Icons, Drag & Drop, 10k Virtual Catalog & ui_markup
+//!   02: Universal Layout Sandbox (FlexWrap.wrap, Grid col_span/row_span, Radial)
+//!   03: UiCanvas Vector Primitives (on_render, arcs, Bezier curves, animated telemetry)
+//!   04: Extensible BehaviorDescriptor(KnobState) & EventRouter (capture -> target -> bubble)
+//!   05: UiTheme Presets (Dark / Light / High Contrast), State Styles & ShadowSpec
+//!   06: Typography, Rich Text ([color]/[icon]), Ellipsis, ShrinkToFit, Masked Input & Markup
+//!   07: UiRouter (push/pop), TransitionManager (ping_pong/scale) & SpringSpec
+//!   08: Clamped World Anchors, PointerEvents & SemanticTreeSnapshot (Accessibility)
+//!
+//! Global Controls:
+//!   Tab / Shift+Tab : Next / Previous scene
+//!   F1              : Toggle live UI Inspector (`paintInspector`)
+//!   Esc             : Open / Close Pause & Settings modal
 //!
 //! Run with: `zig build run-visual-ui -Dzengy-profile=desktop`
 
@@ -35,6 +29,7 @@ const graphics = @import("graphics");
 const ui_core = @import("ui_core");
 const ui_markup = @import("ui_markup");
 const png_loader = @import("png_loader.zig");
+const scene_loader = @import("scene_loader.zig");
 
 const INVENTORY_SLOTS = 40;
 const CONTAINER_SLOTS = 4;
@@ -43,7 +38,6 @@ const CATALOG_TOTAL_ITEMS = 10_000;
 const STAMINA_TRACK_INNER_W: f32 = 124.0;
 const ITEM_KIND_COUNT = 11;
 
-// Emerald-accented dark-slate palette tokens.
 const c_canvas = graphics.Color{ .r = 0.038, .g = 0.052, .b = 0.082, .a = 1.0 };
 const c_sidebar = graphics.Color{ .r = 0.052, .g = 0.070, .b = 0.105, .a = 1.0 };
 const c_surface = graphics.Color{ .r = 0.075, .g = 0.098, .b = 0.142, .a = 1.0 };
@@ -54,6 +48,12 @@ const c_emerald_bright = graphics.Color{ .r = 0.34, .g = 0.92, .b = 0.64, .a = 1
 const c_text_primary = graphics.Color{ .r = 0.93, .g = 0.95, .b = 0.99, .a = 1.0 };
 const c_text_muted = graphics.Color{ .r = 0.62, .g = 0.70, .b = 0.82, .a = 1.0 };
 const c_clear = graphics.Color{ .r = 0, .g = 0, .b = 0, .a = 0 };
+
+const KnobState = struct {
+    value: i32 = 50,
+};
+
+const knob_behavior = ui_core.behavior.BehaviorDescriptor(KnobState){};
 
 const IconTextures = struct {
     items: [ITEM_KIND_COUNT]u64 = @splat(0),
@@ -75,18 +75,39 @@ const UiShowcaseState = struct {
     app: *engine.App,
     gfx: *graphics.GraphicsDeviceService,
     input: *window.InputService,
-    tree: *ui_core.UiTree,
+    rt_ui: ui_core.runtime.UiRuntime,
     rt: graphics.RenderTargetHandle,
     frame_arena: std.heap.ArenaAllocator,
     focus_stack: ui_core.focus.FocusStack = .{},
     drag_drop: ui_core.drag_drop.DragDropState = .{},
     tooltip: ui_core.focus.TooltipState = .{ .delay_s = 0.25 },
     loc: ui_core.localization.LocalizationTable,
-    bindings: ui_core.binding.BindingStore,
-    transitions: ui_core.transitions.TransitionManager,
-    toasts: ui_core.router.ToastQueue,
     icons: IconTextures,
 
+    active_scene: usize = 0,
+    scene_title_buf: [128]u8 = undefined,
+    scene_subtitle_buf: [256]u8 = undefined,
+    elapsed_s: f32 = 0.0,
+    spring: ui_core.transitions.SpringSpec = .{ .value = 0.0, .target = 0.0, .stiffness = 180.0, .damping = 14.0 },
+    s4_stop_prop: bool = false,
+    s4_trace_buf: [512]u8 = undefined,
+    s4_trace_len: usize = 0,
+
+    // Persistent shell indices
+    scene_tab_btns: [scene_loader.SCENE_COUNT]usize = undefined,
+    scene_header_lbl_idx: usize = 0,
+    stage_root_idx: usize = 0,
+    tooltip_idx: usize = 0,
+    drag_badge_idx: usize = 0,
+    drag_badge_icon_idx: usize = 0,
+    modal_backdrop_idx: usize = 0,
+    modal_root_idx: usize = 0,
+    modal_resume_idx: usize = 0,
+    modal_motion_idx: usize = 0,
+    modal_wheel_idx: usize = 0,
+    toast_banner_idx: usize = 0,
+
+    // Scene 01 dynamic indices & state
     inventory_items: [INVENTORY_SLOTS]u64 = @splat(0),
     container_items: [CONTAINER_SLOTS]u64 = @splat(0),
     slot_nodes: [INVENTORY_SLOTS]usize = undefined,
@@ -96,6 +117,12 @@ const UiShowcaseState = struct {
     catalog_row_icon_nodes: [CATALOG_VISIBLE_ROWS]usize = undefined,
     catalog_row_label_nodes: [CATALOG_VISIBLE_ROWS]usize = undefined,
     catalog_row_price_nodes: [CATALOG_VISIBLE_ROWS]usize = undefined,
+    hud_status_idx: usize = 0,
+    stamina_label_idx: usize = 0,
+    stamina_fill_idx: usize = 0,
+    top_preset_btn_idx: usize = 0,
+    message_text_idx: usize = 0,
+    catalog_title_idx: usize = 0,
 
     catalog_scroll_y: f32 = 0.0,
     credits: i64 = 1970,
@@ -106,22 +133,6 @@ const UiShowcaseState = struct {
     modal_open: bool = false,
     show_inspector: bool = false,
     message_page: usize = 0,
-
-    hud_status_idx: usize = 0,
-    stamina_label_idx: usize = 0,
-    stamina_fill_idx: usize = 0,
-    top_preset_btn_idx: usize = 0,
-    message_text_idx: usize = 0,
-    tooltip_idx: usize = 0,
-    drag_badge_idx: usize = 0,
-    drag_badge_icon_idx: usize = 0,
-    modal_backdrop_idx: usize = 0,
-    modal_root_idx: usize = 0,
-    modal_resume_idx: usize = 0,
-    modal_motion_idx: usize = 0,
-    modal_wheel_idx: usize = 0,
-    catalog_title_idx: usize = 0,
-    toast_banner_idx: usize = 0,
 
     fn itemName(self: *const UiShowcaseState, id: u64) []const u8 {
         return switch (id) {
@@ -158,9 +169,7 @@ const UiShowcaseState = struct {
     }
 
     fn itemTex(self: *const UiShowcaseState, id: u64) u64 {
-        if (id >= 1 and id <= ITEM_KIND_COUNT) {
-            return self.icons.items[id - 1];
-        }
+        if (id >= 1 and id <= ITEM_KIND_COUNT) return self.icons.items[id - 1];
         return 0;
     }
 
@@ -169,33 +178,32 @@ const UiShowcaseState = struct {
             if (self.inventory_items[i] == 0) {
                 self.inventory_items[i] = self.next_spawn_item;
                 self.next_spawn_item = (self.next_spawn_item % ITEM_KIND_COUNT) + 1;
-                try self.refreshAllTexts();
+                if (self.active_scene == 0) try self.refreshScene01Texts();
                 return;
             }
         }
     }
 
-    fn refreshAllTexts(self: *UiShowcaseState) !void {
+    fn refreshScene01Texts(self: *UiShowcaseState) !void {
+        if (self.active_scene != 0) return;
         var buf: [160]u8 = undefined;
 
-        const credits_msg = try std.fmt.bufPrint(&buf, "{s}: {d}", .{
-            self.loc.lookup("hud.credits"),
-            self.credits,
-        });
-        try self.tree.setText(self.hud_status_idx, credits_msg);
+        const credits_msg = try std.fmt.bufPrint(&buf, "{s}: {d}", .{ self.loc.lookup("hud.credits"), self.credits });
+        try self.rt_ui.tree.setText(self.hud_status_idx, credits_msg);
 
         const sta_msg = try std.fmt.bufPrint(&buf, "STA {d}%", .{self.stamina});
-        try self.tree.setText(self.stamina_label_idx, sta_msg);
+        try self.rt_ui.tree.setText(self.stamina_label_idx, sta_msg);
         const sta_ratio = std.math.clamp(@as(f32, @floatFromInt(self.stamina)) / 100.0, 0.0, 1.0);
-        self.tree.nodes.items[self.stamina_fill_idx].style.width_spec = .{ .px = STAMINA_TRACK_INNER_W * sta_ratio };
+        self.rt_ui.tree.nodes.items[self.stamina_fill_idx].style.width_spec = .{ .px = STAMINA_TRACK_INNER_W * sta_ratio };
+        self.rt_ui.tree.markLayoutDirty();
 
-        try self.tree.setText(self.top_preset_btn_idx, if (self.compact_locale) "Presets: Compact" else "Presets: Full");
+        try self.rt_ui.tree.setText(self.top_preset_btn_idx, if (self.compact_locale) "Presets: Compact" else "Presets: Full");
 
         for (0..INVENTORY_SLOTS) |i| {
             const id = self.inventory_items[i];
-            const node = &self.tree.nodes.items[self.slot_nodes[i]];
+            const node = &self.rt_ui.tree.nodes.items[self.slot_nodes[i]];
             if (id != 0) {
-                try self.tree.setText(self.slot_nodes[i], "");
+                try self.rt_ui.tree.setText(self.slot_nodes[i], "");
                 node.paint_extra = .{ .image = .{ .texture_id = self.itemTex(id), .width = 32, .height = 32 } };
                 node.style.bg_color = .{ .r = 0.09, .g = 0.20, .b = 0.16, .a = 1.0 };
                 node.style.hover_bg_color = .{ .r = 0.14, .g = 0.30, .b = 0.23, .a = 1.0 };
@@ -203,7 +211,7 @@ const UiShowcaseState = struct {
                 node.style.hover_border_color = c_emerald_bright;
             } else {
                 const num_txt = try std.fmt.bufPrint(&buf, "{d}", .{i + 1});
-                try self.tree.setText(self.slot_nodes[i], num_txt);
+                try self.rt_ui.tree.setText(self.slot_nodes[i], num_txt);
                 node.paint_extra = .none;
                 node.style.bg_color = .{ .r = 0.105, .g = 0.128, .b = 0.180, .a = 1.0 };
                 node.style.hover_bg_color = .{ .r = 0.15, .g = 0.185, .b = 0.26, .a = 1.0 };
@@ -215,10 +223,10 @@ const UiShowcaseState = struct {
 
         for (0..CONTAINER_SLOTS) |i| {
             const id = self.container_items[i];
-            const node = &self.tree.nodes.items[self.container_nodes[i]];
-            const icon_node = &self.tree.nodes.items[self.container_icon_nodes[i]];
+            const node = &self.rt_ui.tree.nodes.items[self.container_nodes[i]];
+            const icon_node = &self.rt_ui.tree.nodes.items[self.container_icon_nodes[i]];
             if (id != 0) {
-                try self.tree.setText(self.container_nodes[i], self.itemName(id));
+                try self.rt_ui.tree.setText(self.container_nodes[i], self.itemName(id));
                 icon_node.paint_extra = .{ .image = .{ .texture_id = self.itemTex(id), .width = 24, .height = 24 } };
                 node.style.bg_color = .{ .r = 0.12, .g = 0.24, .b = 0.19, .a = 1.0 };
                 node.style.hover_bg_color = .{ .r = 0.16, .g = 0.32, .b = 0.25, .a = 1.0 };
@@ -227,12 +235,8 @@ const UiShowcaseState = struct {
                 node.style.text_color = c_text_primary;
             } else {
                 const box_txt = try std.fmt.bufPrint(&buf, "Bag {d}", .{i + 1});
-                try self.tree.setText(self.container_nodes[i], box_txt);
-                icon_node.paint_extra = .{ .image = .{
-                    .texture_id = if (i == 0) self.icons.bag_accent else self.icons.bag_gold,
-                    .width = 22,
-                    .height = 22,
-                } };
+                try self.rt_ui.tree.setText(self.container_nodes[i], box_txt);
+                icon_node.paint_extra = .{ .image = .{ .texture_id = if (i == 0) self.icons.bag_accent else self.icons.bag_gold, .width = 22, .height = 22 } };
                 node.style.bg_color = .{ .r = 0.13, .g = 0.115, .b = 0.105, .a = 1.0 };
                 node.style.hover_bg_color = .{ .r = 0.19, .g = 0.165, .b = 0.145, .a = 1.0 };
                 node.style.border_color = .{ .r = 0.36, .g = 0.29, .b = 0.22, .a = 0.90 };
@@ -247,56 +251,515 @@ const UiShowcaseState = struct {
             win.start_index + 1,
             @min(CATALOG_TOTAL_ITEMS, win.start_index + CATALOG_VISIBLE_ROWS),
         });
-        try self.tree.setText(self.catalog_title_idx, cat_hdr);
+        try self.rt_ui.tree.setText(self.catalog_title_idx, cat_hdr);
         for (0..CATALOG_VISIBLE_ROWS) |r| {
             const item_idx = win.start_index + r;
             if (item_idx < CATALOG_TOTAL_ITEMS) {
                 const cost = 15 + (item_idx % 20) * 5;
                 const item_id: u64 = (item_idx % ITEM_KIND_COUNT) + 1;
-                self.tree.nodes.items[self.catalog_row_icon_nodes[r]].paint_extra = .{
+                self.rt_ui.tree.nodes.items[self.catalog_row_icon_nodes[r]].paint_extra = .{
                     .image = .{ .texture_id = self.itemTex(item_id), .width = 28, .height = 28 },
                 };
                 const row_txt = try std.fmt.bufPrint(&buf, "Catalog Item #{d} ({s})", .{ item_idx + 1, self.itemName(item_id) });
-                try self.tree.setText(self.catalog_row_label_nodes[r], row_txt);
+                try self.rt_ui.tree.setText(self.catalog_row_label_nodes[r], row_txt);
                 const price_txt = try std.fmt.bufPrint(&buf, "{d} CR", .{cost});
-                try self.tree.setText(self.catalog_row_price_nodes[r], price_txt);
-                self.tree.nodes.items[self.catalog_row_nodes[r]].user_tag = @intCast(cost);
+                try self.rt_ui.tree.setText(self.catalog_row_price_nodes[r], price_txt);
+                self.rt_ui.tree.nodes.items[self.catalog_row_nodes[r]].user_tag = @intCast(cost);
             }
         }
 
         const msg_key = if ((self.message_page % 2) == 0) "msg.welcome" else "msg.hint";
         var lines: std.ArrayList([]const u8) = .empty;
         defer lines.deinit(self.allocator);
-        try self.tree.wrapText(self.allocator, self.loc.lookup(msg_key), 650.0, 1.55, &lines);
+        try self.rt_ui.tree.wrapText(self.allocator, self.loc.lookup(msg_key), 650.0, 1.55, &lines);
         var joined: std.Io.Writer.Allocating = .init(self.allocator);
         defer joined.deinit();
         for (lines.items, 0..) |ln, li| {
             if (li > 0) try joined.writer.writeByte('\n');
             try joined.writer.writeAll(ln);
         }
-        try self.tree.setText(self.message_text_idx, joined.written());
-        try self.tree.setText(self.modal_motion_idx, if (self.transitions.reduced_motion) "Reduced Motion: ON" else "Reduced Motion: OFF");
+        try self.rt_ui.tree.setText(self.message_text_idx, joined.written());
+    }
+
+    fn switchScene(self: *UiShowcaseState, next_idx: usize) !void {
+        self.drag_drop.cancelDrag();
+        self.tooltip.update(null, 0, 0, 0, 0, 0, 1280, 720);
+        self.active_scene = next_idx % scene_loader.SCENE_COUNT;
+
+        // Clean up all children of stage_root atomically across all UiRuntime subsystems.
+        const stage_children = self.rt_ui.tree.nodes.items[self.stage_root_idx].children.items;
+        while (stage_children.len > 0) {
+            const c_idx = stage_children[stage_children.len - 1];
+            self.rt_ui.destroySubtree(c_idx);
+        }
+        while (self.rt_ui.router.pop(&self.rt_ui.tree) != null) {}
+        self.rt_ui.tree.sanitizeFocus();
+
+        // Update top scene pill highlights.
+        for (0..scene_loader.SCENE_COUNT) |i| {
+            const btn = &self.rt_ui.tree.nodes.items[self.scene_tab_btns[i]];
+            const active = (i == self.active_scene);
+            btn.style.bg_color = if (active) .{ .r = 0.12, .g = 0.34, .b = 0.24, .a = 1.0 } else c_surface_inset;
+            btn.style.border_color = if (active) c_emerald_bright else c_surface_border;
+            btn.style.text_color = if (active) c_text_primary else c_text_muted;
+        }
+
+        const meta = try scene_loader.loadSceneIntoStage(
+            self.allocator,
+            self.active_scene,
+            &self.rt_ui.tree,
+            self.stage_root_idx,
+            .{
+                .canvas_cb = renderTelemetryCanvas,
+                .canvas_ctx = self,
+                .attach_behavior = attachSceneBehavior,
+                .behavior_ctx = self,
+            },
+            &self.scene_title_buf,
+            &self.scene_subtitle_buf,
+        );
+        try self.rt_ui.tree.setText(self.scene_header_lbl_idx, meta.title);
+
+        if (self.active_scene == 0) {
+            try self.buildScene01Inventory();
+            try self.refreshScene01Texts();
+        } else if (self.active_scene == 3) {
+            try self.setupScene04Events();
+        } else if (self.active_scene == 6) {
+            if (self.rt_ui.tree.findById("s7_screen_a")) |sa| {
+                if (self.rt_ui.tree.idOf(sa)) |sid| try self.rt_ui.router.push(&self.rt_ui.tree, sid);
+            }
+        } else if (self.active_scene == 7) {
+            try self.updateScene08Snapshot();
+        }
+
+        var toast_buf: [128]u8 = undefined;
+        const t_msg = try std.fmt.bufPrint(&toast_buf, "Scene {d}/{d}: {s}", .{
+            self.active_scene + 1,
+            scene_loader.SCENE_COUNT,
+            meta.title,
+        });
+        _ = try self.rt_ui.toasts.push(t_msg, 2.5, 1);
+        self.rt_ui.tree.markLayoutDirty();
+    }
+
+    fn setupScene04Events(self: *UiShowcaseState) !void {
+        if (self.rt_ui.tree.findById("s4_right")) |right_idx| {
+            if (self.rt_ui.tree.idOf(right_idx)) |rid| {
+                try self.rt_ui.events.on(rid, .click, true, onS4Capture, self);
+                try self.rt_ui.events.on(rid, .click, false, onS4Bubble, self);
+            }
+        }
+        if (self.rt_ui.tree.findById("s4_dispatch_btn")) |btn_idx| {
+            if (self.rt_ui.tree.idOf(btn_idx)) |bid| {
+                try self.rt_ui.events.on(bid, .click, false, onS4Target, self);
+            }
+        }
+    }
+
+    fn updateScene08Snapshot(self: *UiShowcaseState) !void {
+        var sem: std.ArrayList(ui_core.accessibility.SemanticNode) = .empty;
+        defer sem.deinit(self.allocator);
+        try ui_core.accessibility.buildSemanticSnapshot(self.allocator, &self.rt_ui.tree, &sem);
+
+        var out: std.Io.Writer.Allocating = .init(self.allocator);
+        defer out.deinit();
+        try out.writer.print("Live Semantic Nodes: {d}\n", .{sem.items.len});
+        const limit = @min(sem.items.len, 10);
+        for (sem.items[0..limit]) |sn| {
+            try out.writer.print("- [{s}] \"{s}\" (focused={}, disabled={})\n", .{
+                @tagName(sn.role),
+                sn.label[0..@min(sn.label.len, 24)],
+                sn.focused,
+                sn.disabled,
+            });
+        }
+        if (self.rt_ui.tree.findById("s8_a11y_dump")) |dump_idx| {
+            try self.rt_ui.tree.setText(dump_idx, out.written());
+        }
+    }
+
+    fn buildScene01Inventory(self: *UiShowcaseState) !void {
+        const tree = &self.rt_ui.tree;
+        const parent = self.stage_root_idx;
+
+        // Toolbar
+        const toolbar = try tree.createNode(parent, .{
+            .id = "toolbar",
+            .kind = .panel,
+            .style = .{
+                .position = .absolute,
+                .left = 20,
+                .top = 66,
+                .direction = .row,
+                .align_items = .center,
+                .gap = 12,
+                .padding_edges = ui_core.Edges.xy(14, 6),
+                .width_spec = .{ .px = 1240 },
+                .height_spec = .{ .px = 46 },
+                .min_height = 46,
+                .bg_color = c_surface,
+                .border_color = c_surface_border,
+                .border_widths = .{ 1, 1, 1, 1 },
+                .corner_radii = .{ 10, 10, 10, 10 },
+            },
+        });
+        _ = try tree.createNode(toolbar, .{
+            .id = "cr_icon",
+            .kind = .panel,
+            .paint_extra = .{ .image = .{ .texture_id = self.icons.credits, .width = 24, .height = 24 } },
+            .style = .{ .width_spec = .{ .px = 26 }, .height_spec = .{ .px = 26 }, .min_height = 26, .padding = 0, .bg_color = c_clear },
+        });
+        self.hud_status_idx = try tree.createNode(toolbar, .{
+            .id = "hud_status",
+            .kind = .label,
+            .style = .{ .width_spec = .{ .px = 148 }, .height_spec = .{ .px = 28 }, .min_height = 28, .padding = 0, .bg_color = c_clear, .font_scale = 1.75, .text_color = c_text_primary },
+        });
+        self.stamina_label_idx = try tree.createNode(toolbar, .{
+            .id = "sta_label",
+            .kind = .label,
+            .style = .{ .width_spec = .{ .px = 82 }, .height_spec = .{ .px = 28 }, .min_height = 28, .padding = 0, .bg_color = c_clear, .font_scale = 1.55, .text_align = .right, .text_color = c_text_muted },
+        });
+        const stamina_track = try tree.createNode(toolbar, .{
+            .id = "sta_track",
+            .kind = .panel,
+            .style = .{ .width_spec = .{ .px = 130 }, .height_spec = .{ .px = 16 }, .min_height = 16, .padding = 2, .bg_color = c_surface_inset, .border_color = c_surface_border, .border_widths = .{ 1, 1, 1, 1 }, .corner_radii = .{ 8, 8, 8, 8 } },
+        });
+        self.stamina_fill_idx = try tree.createNode(stamina_track, .{
+            .id = "sta_fill",
+            .kind = .panel,
+            .paint_extra = .{ .gradient = .{ .kind = .linear_horizontal, .stops = .{ c_emerald, c_emerald_bright, c_emerald_bright, c_emerald } } },
+            .style = .{ .width_spec = .{ .px = STAMINA_TRACK_INNER_W }, .height_spec = .{ .px = 10 }, .min_height = 10, .padding = 0, .bg_color = c_clear, .corner_radii = .{ 5, 5, 5, 5 } },
+        });
+        _ = try tree.createNode(toolbar, .{
+            .id = "btn_add_item",
+            .kind = .button,
+            .text = "+ Add Item (I)",
+            .action = "hud.add_item",
+            .focusable = true,
+            .style = .{
+                .width_spec = .{ .px = 158 },
+                .height_spec = .{ .px = 32 },
+                .min_height = 32,
+                .text_align = .center,
+                .font_scale = 1.5,
+                .bg_color = .{ .r = 0.13, .g = 0.34, .b = 0.24, .a = 1.0 },
+                .hover_bg_color = .{ .r = 0.18, .g = 0.46, .b = 0.33, .a = 1.0 },
+                .pressed_bg_color = .{ .r = 0.09, .g = 0.25, .b = 0.17, .a = 1.0 },
+                .pressed_offset_y = 1.5,
+                .border_color = c_emerald,
+                .hover_border_color = c_emerald_bright,
+                .border_widths = .{ 1, 1, 1, 1 },
+                .corner_radii = .{ 8, 8, 8, 8 },
+            },
+        });
+        self.top_preset_btn_idx = try tree.createNode(toolbar, .{
+            .id = "hud_lang",
+            .kind = .button,
+            .action = "hud.toggle_lang",
+            .focusable = true,
+            .style = .{
+                .width_spec = .{ .px = 175 },
+                .height_spec = .{ .px = 32 },
+                .min_height = 32,
+                .text_align = .center,
+                .font_scale = 1.5,
+                .bg_color = c_surface_inset,
+                .hover_bg_color = .{ .r = 0.12, .g = 0.16, .b = 0.23, .a = 1.0 },
+                .border_color = c_surface_border,
+                .border_widths = .{ 1, 1, 1, 1 },
+                .corner_radii = .{ 7, 7, 7, 7 },
+            },
+        });
+
+        // Search input via ui_markup reparented into stage_root
+        const before_mk = tree.roots.items.len;
+        try ui_markup.parseIntoTree(self.allocator,
+            \\<panel id="markup_box">
+            \\  <text-input id="search_input">Type filter...</text-input>
+            \\</panel>
+        , tree);
+        if (before_mk < tree.roots.items.len) {
+            try tree.reparent(tree.roots.items[before_mk], parent);
+        }
+        if (tree.findById("markup_box")) |mb| {
+            tree.nodes.items[mb].style.position = .absolute;
+            tree.nodes.items[mb].style.left = 835;
+            tree.nodes.items[mb].style.top = 72;
+            tree.nodes.items[mb].style.width_spec = .{ .px = 410 };
+            tree.nodes.items[mb].style.height_spec = .{ .px = 34 };
+            tree.nodes.items[mb].style.min_height = 34;
+            tree.nodes.items[mb].style.padding = 0;
+            tree.nodes.items[mb].style.bg_color = c_clear;
+        }
+        if (tree.findById("search_input")) |si| {
+            const s_node = &tree.nodes.items[si];
+            s_node.style.height_spec = .{ .px = 34 };
+            s_node.style.min_height = 34;
+            s_node.style.padding_edges = ui_core.Edges.xy(12, 7);
+            s_node.style.font_scale = 1.5;
+            s_node.style.bg_color = c_surface_inset;
+            s_node.style.hover_bg_color = .{ .r = 0.07, .g = 0.09, .b = 0.14, .a = 1.0 };
+            s_node.style.border_color = c_surface_border;
+            s_node.style.hover_border_color = c_emerald;
+            s_node.style.border_widths = .{ 1, 1, 1, 1 };
+            s_node.style.corner_radii = .{ 8, 8, 8, 8 };
+        }
+
+        // Left Card: Inventory 8x5 Grid & Quick Bags
+        const inv_panel = try tree.createNode(parent, .{
+            .id = "inv_panel",
+            .kind = .panel,
+            .style = .{
+                .position = .absolute,
+                .left = 20,
+                .top = 122,
+                .width_spec = .{ .px = 600 },
+                .height_spec = .{ .px = 416 },
+                .padding = 14,
+                .gap = 8,
+                .bg_color = c_surface,
+                .border_color = c_surface_border,
+                .border_widths = .{ 1, 1, 1, 1 },
+                .corner_radii = .{ 12, 12, 12, 12 },
+                .shadow = .{ .offset_x = 0, .offset_y = 6, .spread = 2, .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.40 } },
+            },
+        });
+        _ = try tree.createNode(inv_panel, .{
+            .id = "inv_title",
+            .kind = .label,
+            .text = "Inventory (8x5 Grid)  -  Click & Drag Icons",
+            .style = .{ .min_height = 22, .padding = 0, .bg_color = c_clear, .font_scale = 1.75, .text_color = c_text_primary },
+        });
+        const inv_grid = try tree.createNode(inv_panel, .{
+            .id = "inv_grid",
+            .kind = .panel,
+            .style = .{
+                .layout_mode = .grid,
+                .grid = .{ .columns = 8, .column_gap = 5, .row_gap = 5, .cell_width = 66, .cell_height = 49 },
+                .width_spec = .{ .px = 572 },
+                .height_spec = .{ .px = 268 },
+                .padding = 0,
+                .bg_color = c_clear,
+            },
+        });
+        for (0..INVENTORY_SLOTS) |i| {
+            var name_buf: [24]u8 = undefined;
+            const name = try std.fmt.bufPrint(&name_buf, "slot_{d}", .{i});
+            self.slot_nodes[i] = try tree.createNode(inv_grid, .{
+                .id = name,
+                .kind = .button,
+                .focusable = true,
+                .style = .{ .min_height = 49, .font_scale = 1.4, .text_align = .center, .border_widths = .{ 1, 1, 1, 1 }, .corner_radii = .{ 7, 7, 7, 7 } },
+            });
+        }
+        _ = try tree.createNode(inv_panel, .{
+            .id = "container_title",
+            .kind = .label,
+            .text = "Quick Containers / Swap Zones",
+            .style = .{ .min_height = 18, .padding = 0, .bg_color = c_clear, .font_scale = 1.4, .text_color = c_text_muted },
+        });
+        const container_row = try tree.createNode(inv_panel, .{
+            .id = "container_row",
+            .kind = .panel,
+            .style = .{ .direction = .row, .gap = 8, .width_spec = .{ .px = 572 }, .height_spec = .{ .px = 46 }, .padding = 0, .bg_color = c_clear },
+        });
+        for (0..CONTAINER_SLOTS) |i| {
+            var name_buf: [24]u8 = undefined;
+            const name = try std.fmt.bufPrint(&name_buf, "box_{d}", .{i});
+            self.container_nodes[i] = try tree.createNode(container_row, .{
+                .id = name,
+                .kind = .button,
+                .focusable = true,
+                .style = .{
+                    .direction = .row,
+                    .align_items = .center,
+                    .gap = 6,
+                    .padding_edges = ui_core.Edges.xy(10, 4),
+                    .width_spec = .{ .px = 136 },
+                    .height_spec = .{ .px = 44 },
+                    .min_height = 44,
+                    .font_scale = 1.45,
+                    .text_align = .center,
+                    .border_widths = .{ 1, 1, 1, 1 },
+                    .corner_radii = .{ 8, 8, 8, 8 },
+                },
+            });
+            self.container_icon_nodes[i] = try tree.createNode(self.container_nodes[i], .{
+                .id = "box_ic",
+                .kind = .panel,
+                .pickable = false,
+                .style = .{ .width_spec = .{ .px = 24 }, .height_spec = .{ .px = 24 }, .min_height = 24, .padding = 0, .bg_color = c_clear },
+            });
+        }
+
+        // Right Card: Virtual Catalog
+        const catalog_panel = try tree.createNode(parent, .{
+            .id = "catalog_panel",
+            .kind = .panel,
+            .style = .{
+                .position = .absolute,
+                .left = 636,
+                .top = 122,
+                .width_spec = .{ .px = 624 },
+                .height_spec = .{ .px = 416 },
+                .padding = 14,
+                .gap = 8,
+                .bg_color = c_surface,
+                .border_color = c_surface_border,
+                .border_widths = .{ 1, 1, 1, 1 },
+                .corner_radii = .{ 12, 12, 12, 12 },
+                .shadow = .{ .offset_x = 0, .offset_y = 6, .spread = 2, .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.40 } },
+            },
+        });
+        self.catalog_title_idx = try tree.createNode(catalog_panel, .{
+            .id = "catalog_title",
+            .kind = .label,
+            .style = .{ .min_height = 26, .padding = 0, .bg_color = c_clear, .font_scale = 1.75, .text_color = c_text_primary },
+        });
+        for (0..CATALOG_VISIBLE_ROWS) |r| {
+            var id_buf: [24]u8 = undefined;
+            var act_buf: [24]u8 = undefined;
+            const id_s = try std.fmt.bufPrint(&id_buf, "cat_row_{d}", .{r});
+            const act_s = try std.fmt.bufPrint(&act_buf, "catalog.buy.{d}", .{r});
+            self.catalog_row_nodes[r] = try tree.createNode(catalog_panel, .{
+                .id = id_s,
+                .kind = .button,
+                .action = act_s,
+                .focusable = true,
+                .style = .{
+                    .direction = .row,
+                    .align_items = .center,
+                    .gap = 10,
+                    .padding_edges = ui_core.Edges.xy(10, 4),
+                    .min_height = 46,
+                    .height_spec = .{ .px = 46 },
+                    .bg_color = .{ .r = 0.105, .g = 0.135, .b = 0.195, .a = 1.0 },
+                    .hover_bg_color = .{ .r = 0.15, .g = 0.21, .b = 0.30, .a = 1.0 },
+                    .border_color = c_surface_border,
+                    .hover_border_color = c_emerald,
+                    .border_widths = .{ 1, 1, 1, 1 },
+                    .corner_radii = .{ 8, 8, 8, 8 },
+                },
+            });
+            self.catalog_row_icon_nodes[r] = try tree.createNode(self.catalog_row_nodes[r], .{
+                .id = "cat_ic",
+                .kind = .panel,
+                .pickable = false,
+                .style = .{ .width_spec = .{ .px = 30 }, .height_spec = .{ .px = 30 }, .min_height = 30, .padding = 0, .bg_color = c_clear },
+            });
+            self.catalog_row_label_nodes[r] = try tree.createNode(self.catalog_row_nodes[r], .{
+                .id = "cat_lbl",
+                .kind = .label,
+                .pickable = false,
+                .style = .{ .width_spec = .{ .px = 410 }, .height_spec = .{ .px = 24 }, .min_height = 24, .padding = 0, .bg_color = c_clear, .font_scale = 1.45, .text_color = c_text_primary, .text_overflow = .ellipsis },
+            });
+            _ = try tree.createNode(self.catalog_row_nodes[r], .{
+                .id = "cat_cr_ic",
+                .kind = .panel,
+                .pickable = false,
+                .paint_extra = .{ .image = .{ .texture_id = self.icons.credits, .width = 18, .height = 18 } },
+                .style = .{ .width_spec = .{ .px = 20 }, .height_spec = .{ .px = 20 }, .min_height = 20, .padding = 0, .bg_color = c_clear },
+            });
+            self.catalog_row_price_nodes[r] = try tree.createNode(self.catalog_row_nodes[r], .{
+                .id = "cat_price",
+                .kind = .label,
+                .pickable = false,
+                .style = .{ .width_spec = .{ .px = 78 }, .height_spec = .{ .px = 24 }, .min_height = 24, .padding = 0, .bg_color = c_clear, .font_scale = 1.45, .text_align = .right, .text_color = c_emerald_bright },
+            });
+        }
+
+        // Bottom Tips Banner
+        const msg_panel = try tree.createNode(parent, .{
+            .id = "msg_panel",
+            .kind = .panel,
+            .style = .{
+                .position = .absolute,
+                .left = 20,
+                .top = 552,
+                .direction = .row,
+                .align_items = .center,
+                .gap = 14,
+                .width_spec = .{ .px = 1240 },
+                .height_spec = .{ .px = 150 },
+                .padding = 14,
+                .bg_color = c_surface,
+                .border_color = c_surface_border,
+                .border_widths = .{ 1, 1, 1, 1 },
+                .corner_radii = .{ 12, 12, 12, 12 },
+                .shadow = .{ .offset_x = 0, .offset_y = 6, .spread = 2, .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.40 } },
+            },
+        });
+        const tip_badge = try tree.createNode(msg_panel, .{
+            .id = "tip_badge",
+            .kind = .panel,
+            .style = .{ .width_spec = .{ .px = 52 }, .height_spec = .{ .px = 52 }, .min_height = 52, .padding = 10, .bg_color = .{ .r = 0.10, .g = 0.24, .b = 0.18, .a = 1.0 }, .border_color = c_emerald, .border_widths = .{ 1, 1, 1, 1 }, .corner_radii = .{ 26, 26, 26, 26 } },
+        });
+        _ = try tree.createNode(tip_badge, .{
+            .id = "tip_ic",
+            .kind = .panel,
+            .paint_extra = .{ .image = .{ .texture_id = self.icons.lightbulb, .width = 28, .height = 28 } },
+            .style = .{ .width_spec = .{ .px = 30 }, .height_spec = .{ .px = 30 }, .min_height = 30, .padding = 0, .bg_color = c_clear },
+        });
+        const msg_body = try tree.createNode(msg_panel, .{
+            .id = "msg_body",
+            .kind = .panel,
+            .style = .{ .width_spec = .{ .px = 920 }, .height_spec = .{ .px = 120 }, .padding = 0, .gap = 6, .bg_color = c_clear },
+        });
+        _ = try tree.createNode(msg_body, .{
+            .id = "msg_hdr_lbl",
+            .kind = .label,
+            .text = "Interactive [color=#57EB9C]System Tips[/color]  (Tab: Next Scene | F1: Inspector)",
+            .rich_text = true,
+            .style = .{ .height_spec = .{ .px = 24 }, .min_height = 24, .padding = 0, .bg_color = c_clear, .font_scale = 1.7, .text_color = c_text_primary, .text_shadow = .{ .offset_x = 1, .offset_y = 1 } },
+        });
+        self.message_text_idx = try tree.createNode(msg_body, .{
+            .id = "msg_text",
+            .kind = .label,
+            .style = .{ .min_height = 82, .padding = 10, .font_scale = 1.55, .bg_color = c_surface_inset, .border_color = c_surface_border, .border_widths = .{ 1, 1, 1, 1 }, .corner_radii = .{ 8, 8, 8, 8 } },
+        });
+        _ = try tree.createNode(msg_panel, .{
+            .id = "msg_next",
+            .kind = .button,
+            .text = "Next Message",
+            .action = "msg.next",
+            .focusable = true,
+            .style = .{
+                .width_spec = .{ .px = 200 },
+                .height_spec = .{ .px = 42 },
+                .min_height = 42,
+                .text_align = .center,
+                .font_scale = 1.55,
+                .bg_color = .{ .r = 0.13, .g = 0.34, .b = 0.24, .a = 1.0 },
+                .hover_bg_color = .{ .r = 0.18, .g = 0.48, .b = 0.34, .a = 1.0 },
+                .pressed_bg_color = .{ .r = 0.09, .g = 0.25, .b = 0.17, .a = 1.0 },
+                .pressed_offset_y = 1.5,
+                .border_color = c_emerald,
+                .hover_border_color = c_emerald_bright,
+                .border_widths = .{ 1, 1, 1, 1 },
+                .corner_radii = .{ 8, 8, 8, 8 },
+            },
+        });
     }
 
     fn toggleModal(self: *UiShowcaseState) !void {
         self.modal_open = !self.modal_open;
-        self.tree.setVisibility(self.modal_backdrop_idx, self.modal_open);
+        self.rt_ui.tree.setVisibility(self.modal_backdrop_idx, self.modal_open);
         if (self.modal_open) {
-            const prev_focus = if (self.tree.focused_node) |fi| self.tree.idOf(fi) else null;
-            try self.focus_stack.pushModal(self.allocator, self.tree.idOf(self.modal_root_idx).?, prev_focus);
-            self.tree.setVisibility(self.modal_root_idx, true);
-            self.tree.setFocus(self.modal_resume_idx, false);
-
-            try self.transitions.start(.{
-                .node = self.tree.idOf(self.modal_backdrop_idx).?,
+            const prev_focus = if (self.rt_ui.tree.focused_node) |fi| self.rt_ui.tree.idOf(fi) else null;
+            try self.focus_stack.pushModal(self.allocator, self.rt_ui.tree.idOf(self.modal_root_idx).?, prev_focus);
+            self.rt_ui.tree.setVisibility(self.modal_root_idx, true);
+            self.rt_ui.tree.setFocus(self.modal_resume_idx, false);
+            try self.rt_ui.transitions.start(.{
+                .node = self.rt_ui.tree.idOf(self.modal_backdrop_idx).?,
                 .duration_s = 0.22,
                 .from_alpha = 0.0,
                 .to_alpha = 0.74,
                 .from_color = .{ .r = 0.02, .g = 0.03, .b = 0.06, .a = 0.0 },
                 .to_color = .{ .r = 0.02, .g = 0.03, .b = 0.06, .a = 0.74 },
             });
-            try self.transitions.start(.{
-                .node = self.tree.idOf(self.modal_root_idx).?,
+            try self.rt_ui.transitions.start(.{
+                .node = self.rt_ui.tree.idOf(self.modal_root_idx).?,
                 .duration_s = 0.25,
                 .from_alpha = 0.0,
                 .to_alpha = 0.98,
@@ -304,19 +767,102 @@ const UiShowcaseState = struct {
                 .to_color = .{ .r = 0.075, .g = 0.098, .b = 0.142, .a = 0.98 },
             });
         } else {
-            self.tree.setVisibility(self.modal_root_idx, false);
+            self.rt_ui.tree.setVisibility(self.modal_root_idx, false);
             var restored_idx: ?usize = null;
             if (self.focus_stack.popModal()) |prev_id| {
-                restored_idx = self.tree.resolveId(prev_id);
+                restored_idx = self.rt_ui.tree.resolveId(prev_id);
             }
-            self.tree.setFocus(restored_idx, false);
+            self.rt_ui.tree.setFocus(restored_idx, false);
         }
     }
 };
 
+fn attachSceneBehavior(ctx: ?*anyopaque, node_idx: usize, tag: []const u8) anyerror!void {
+    const st: *UiShowcaseState = @ptrCast(@alignCast(ctx.?));
+    if (std.mem.eql(u8, tag, "knob")) {
+        if (st.rt_ui.tree.idOf(node_idx)) |nid| {
+            _ = try st.rt_ui.behaviors.attach(KnobState, nid, knob_behavior, KnobState{ .value = 50 });
+        }
+    }
+}
+
+fn renderTelemetryCanvas(
+    ctx: ?*anyopaque,
+    rect: ui_core.Rect,
+    out_cmds: *std.ArrayList(graphics.DrawCommand),
+    allocator: std.mem.Allocator,
+) anyerror!void {
+    const st: *UiShowcaseState = @ptrCast(@alignCast(ctx.?));
+    var cv = ui_core.canvas.UiCanvas.init(allocator, out_cmds);
+    try cv.save();
+    defer cv.restore() catch {};
+
+    // Grid background lines
+    const grid_col = graphics.Color{ .r = 0.14, .g = 0.19, .b = 0.28, .a = 0.7 };
+    var gx: f32 = 40.0;
+    while (gx < rect.width) : (gx += 80.0) {
+        try cv.drawLine(rect.x + gx, rect.y + 16, rect.x + gx, rect.y + rect.height - 16, 1.0, grid_col);
+    }
+
+    // Animated Arc Gauge
+    const sweep = 1.2 + (@sin(st.elapsed_s * 1.5) * 0.5 + 0.5) * 4.2;
+    try cv.drawCircle(rect.x + 190, rect.y + 210, 105, 36, .{ .r = 0.08, .g = 0.12, .b = 0.18, .a = 1.0 });
+    try cv.drawArc(rect.x + 190, rect.y + 210, 96, -std.math.pi * 0.5, -std.math.pi * 0.5 + sweep, 40, 12.0, c_emerald_bright);
+
+    // Quadratic Bezier Curve
+    const cy_off = @sin(st.elapsed_s * 2.2) * 90.0;
+    try cv.drawBezierQuadratic(
+        rect.x + 360,
+        rect.y + 300,
+        rect.x + 580,
+        rect.y + 150 + cy_off,
+        rect.x + 780,
+        rect.y + 260,
+        36,
+        4.0,
+        .{ .r = 0.38, .g = 0.72, .b = 0.98, .a = 1.0 },
+    );
+
+    // Live Bar Chart
+    for (0..8) |bi| {
+        const phase = st.elapsed_s * 2.4 + @as(f32, @floatFromInt(bi)) * 0.65;
+        const h = 60.0 + (@sin(phase) * 0.5 + 0.5) * 240.0;
+        const bx = rect.x + 830.0 + @as(f32, @floatFromInt(bi)) * 42.0;
+        const by = rect.y + 360.0 - h;
+        try cv.fillRoundedRect(bx, by, 28.0, h, 4.0, if (bi % 2 == 0) c_emerald else .{ .r = 0.32, .g = 0.62, .b = 0.96, .a = 1.0 });
+    }
+}
+
+fn onS4Capture(ctx: ?*anyopaque, ev: *ui_core.event_router.UiEvent) void {
+    const st: *UiShowcaseState = @ptrCast(@alignCast(ctx.?));
+    const prefix = "[1] Capture (s4_right)\n";
+    @memcpy(st.s4_trace_buf[0..prefix.len], prefix);
+    st.s4_trace_len = prefix.len;
+    if (st.s4_stop_prop) {
+        ev.stopPropagation();
+        const stopped = "  -> stopPropagation() called! Target & Bubble skipped.\n";
+        @memcpy(st.s4_trace_buf[st.s4_trace_len..][0..stopped.len], stopped);
+        st.s4_trace_len += stopped.len;
+    }
+}
+
+fn onS4Target(ctx: ?*anyopaque, _: *ui_core.event_router.UiEvent) void {
+    const st: *UiShowcaseState = @ptrCast(@alignCast(ctx.?));
+    const msg = "[2] Target (s4_dispatch_btn)\n";
+    @memcpy(st.s4_trace_buf[st.s4_trace_len..][0..msg.len], msg);
+    st.s4_trace_len += msg.len;
+}
+
+fn onS4Bubble(ctx: ?*anyopaque, _: *ui_core.event_router.UiEvent) void {
+    const st: *UiShowcaseState = @ptrCast(@alignCast(ctx.?));
+    const msg = "[3] Bubble (s4_right)\n";
+    @memcpy(st.s4_trace_buf[st.s4_trace_len..][0..msg.len], msg);
+    st.s4_trace_len += msg.len;
+}
+
 fn validateItemDrop(ctx: ?*anyopaque, payload: ui_core.drag_drop.DragPayload, target_id: ui_core.UiNodeId) bool {
     const st: *UiShowcaseState = @ptrCast(@alignCast(ctx.?));
-    const target_idx = st.tree.resolveId(target_id) orelse return false;
+    const target_idx = st.rt_ui.tree.resolveId(target_id) orelse return false;
 
     for (0..CONTAINER_SLOTS) |ci| {
         if (st.container_nodes[ci] == target_idx and st.container_items[ci] == 0) {
@@ -345,68 +891,158 @@ fn validateItemDrop(ctx: ?*anyopaque, payload: ui_core.drag_drop.DragPayload, ta
 
 fn onUiAction(user_ctx: ?*anyopaque, ev: engine.EventEnvelope) void {
     const st: *UiShowcaseState = @ptrCast(@alignCast(user_ctx orelse return));
-    if (std.mem.eql(u8, ev.payload, "hud.toggle_lang")) {
+    if (std.mem.startsWith(u8, ev.payload, "scene.select.")) {
+        const idx = std.fmt.parseInt(usize, ev.payload["scene.select.".len..], 10) catch return;
+        st.switchScene(idx) catch {};
+    } else if (std.mem.eql(u8, ev.payload, "scene.next")) {
+        st.switchScene(st.active_scene + 1) catch {};
+    } else if (std.mem.eql(u8, ev.payload, "hud.toggle_lang")) {
         st.compact_locale = !st.compact_locale;
         st.loc.setLocale(if (st.compact_locale) "en-compact" else "en") catch {};
-        _ = st.toasts.push(if (st.compact_locale) "Preset: Compact" else "Preset: Full", 2.2, 0) catch {};
-        st.refreshAllTexts() catch {};
+        _ = st.rt_ui.toasts.push(if (st.compact_locale) "Preset: Compact" else "Preset: Full", 2.0, 0) catch {};
+        st.refreshScene01Texts() catch {};
     } else if (std.mem.eql(u8, ev.payload, "hud.add_item")) {
         st.addSampleItem() catch {};
-        _ = st.toasts.push("Added item to inventory", 2.0, 1) catch {};
+        _ = st.rt_ui.toasts.push("Added item to inventory", 2.0, 1) catch {};
     } else if (std.mem.eql(u8, ev.payload, "hud.pause") or std.mem.eql(u8, ev.payload, "modal.resume")) {
         st.toggleModal() catch {};
     } else if (std.mem.eql(u8, ev.payload, "modal.motion")) {
-        st.transitions.reduced_motion = !st.transitions.reduced_motion;
-        st.refreshAllTexts() catch {};
+        st.rt_ui.transitions.reduced_motion = !st.rt_ui.transitions.reduced_motion;
+        st.rt_ui.tree.setText(st.modal_motion_idx, if (st.rt_ui.transitions.reduced_motion) "Reduced Motion: ON" else "Reduced Motion: OFF") catch {};
     } else if (std.mem.eql(u8, ev.payload, "msg.next")) {
         st.message_page += 1;
-        st.refreshAllTexts() catch {};
+        st.refreshScene01Texts() catch {};
     } else if (std.mem.startsWith(u8, ev.payload, "catalog.buy.")) {
         const idx = std.fmt.parseInt(usize, ev.payload["catalog.buy.".len..], 10) catch return;
         if (idx < CATALOG_VISIBLE_ROWS) {
-            const cost: i64 = @intCast(st.tree.nodes.items[st.catalog_row_nodes[idx]].user_tag);
+            const cost: i64 = @intCast(st.rt_ui.tree.nodes.items[st.catalog_row_nodes[idx]].user_tag);
             if (st.credits >= cost) {
                 st.credits -= cost;
                 st.stamina = @min(@as(i64, 100), st.stamina + 2);
                 st.addSampleItem() catch {};
-                st.refreshAllTexts() catch {};
+                st.refreshScene01Texts() catch {};
             }
         }
+    } else if (std.mem.eql(u8, ev.payload, "s2.width.320") or std.mem.eql(u8, ev.payload, "s2.width.560")) {
+        const w: f32 = if (std.mem.endsWith(u8, ev.payload, "320")) 320.0 else 560.0;
+        if (st.rt_ui.tree.findById("s2_wrap_box")) |wb| {
+            st.rt_ui.tree.nodes.items[wb].style.width_spec = .{ .px = w };
+            st.rt_ui.tree.markLayoutDirty();
+        }
+    } else if (std.mem.eql(u8, ev.payload, "s4.knob_a") or std.mem.eql(u8, ev.payload, "s4.knob_b")) {
+        const id_str = if (std.mem.endsWith(u8, ev.payload, "a")) "s4_knob_a" else "s4_knob_b";
+        if (st.rt_ui.tree.findById(id_str)) |kidx| {
+            if (st.rt_ui.tree.idOf(kidx)) |kid| {
+                if (st.rt_ui.behaviors.getState(KnobState, kid)) |ks| {
+                    ks.value = @mod(ks.value + 15, 105);
+                    var b: [32]u8 = undefined;
+                    const txt = std.fmt.bufPrint(&b, "Knob: {d}%", .{ks.value}) catch return;
+                    st.rt_ui.tree.setText(kidx, txt) catch {};
+                }
+            }
+        }
+    } else if (std.mem.eql(u8, ev.payload, "s4.toggle_stop")) {
+        st.s4_stop_prop = !st.s4_stop_prop;
+        if (st.rt_ui.tree.findById("s4_stop_btn")) |bi| {
+            st.rt_ui.tree.setText(bi, if (st.s4_stop_prop) "stopPropagation: ON (Click to toggle)" else "stopPropagation: OFF (Click to toggle)") catch {};
+        }
+    } else if (std.mem.eql(u8, ev.payload, "s4.dispatch")) {
+        if (st.rt_ui.tree.findById("s4_dispatch_btn")) |bi| {
+            if (st.rt_ui.tree.idOf(bi)) |bid| {
+                var uev = ui_core.event_router.UiEvent{ .kind = .click, .target = bid, .current_target = bid };
+                st.rt_ui.events.dispatch(&st.rt_ui.tree, bi, &uev) catch {};
+                if (st.rt_ui.tree.findById("s4_trace_lbl")) |tl| {
+                    st.rt_ui.tree.setText(tl, st.s4_trace_buf[0..st.s4_trace_len]) catch {};
+                }
+            }
+        }
+    } else if (std.mem.startsWith(u8, ev.payload, "s5.theme.")) {
+        const th = if (std.mem.endsWith(u8, ev.payload, "light"))
+            ui_core.theme.UiTheme.light()
+        else if (std.mem.endsWith(u8, ev.payload, "hc"))
+            ui_core.theme.UiTheme.highContrast()
+        else
+            ui_core.theme.UiTheme.dark();
+        if (st.rt_ui.tree.findById("s5_card")) |ci| th.applyPanelStyle(&st.rt_ui.tree.nodes.items[ci].style);
+        if (st.rt_ui.tree.findById("s5_preview_card")) |pi| {
+            th.applyPanelStyle(&st.rt_ui.tree.nodes.items[pi].style);
+            st.rt_ui.tree.nodes.items[pi].style.bg_color = th.bg_inset;
+        }
+        if (st.rt_ui.tree.findById("s5_hdr")) |hi| st.rt_ui.tree.nodes.items[hi].style.text_color = th.text_primary;
+        if (st.rt_ui.tree.findById("s5_preview_title")) |ti| st.rt_ui.tree.nodes.items[ti].style.text_color = th.text_primary;
+        if (st.rt_ui.tree.findById("s5_preview_desc")) |di| st.rt_ui.tree.nodes.items[di].style.text_color = th.text_muted;
+        st.rt_ui.tree.markPaintDirty();
+    } else if (std.mem.eql(u8, ev.payload, "s7.push")) {
+        if (st.rt_ui.tree.findById("s7_screen_b")) |sb| {
+            if (st.rt_ui.tree.idOf(sb)) |sid| st.rt_ui.router.push(&st.rt_ui.tree, sid) catch {};
+        }
+    } else if (std.mem.eql(u8, ev.payload, "s7.pop")) {
+        _ = st.rt_ui.router.pop(&st.rt_ui.tree);
+    } else if (std.mem.eql(u8, ev.payload, "s7.animate")) {
+        if (st.rt_ui.tree.findById("s7_a_box")) |bi| {
+            if (st.rt_ui.tree.idOf(bi)) |bid| {
+                st.rt_ui.transitions.start(.{
+                    .node = bid,
+                    .duration_s = 0.55,
+                    .ping_pong = true,
+                    .repeat_count = 1,
+                    .from_offset_x = 0.0,
+                    .to_offset_x = 180.0,
+                    .from_scale = 1.0,
+                    .to_scale = 1.15,
+                }) catch {};
+            }
+        }
+    } else if (std.mem.eql(u8, ev.payload, "s7.spring")) {
+        st.spring.velocity = 900.0;
+        st.spring.target = if (st.spring.target < 100.0) 220.0 else 0.0;
     }
 }
 
 fn uiUpdateSystem(ctx: *engine.SystemContext) !void {
     const st = ctx.resources.get(UiShowcaseState) orelse return;
     const dt: f32 = @floatCast(ctx.dt);
+    st.elapsed_s += dt;
 
     if (st.input.wasKeyPressed(58)) { // F1
         st.show_inspector = !st.show_inspector;
-        _ = st.toasts.push(if (st.show_inspector) "UI Inspector: ON (F1)" else "UI Inspector: OFF (F1)", 2.0, 0) catch {};
+        _ = st.rt_ui.toasts.push(if (st.show_inspector) "UI Inspector: ON (F1)" else "UI Inspector: OFF (F1)", 2.0, 0) catch {};
     }
     if (st.input.wasKeyPressed(41)) { // Esc
-        try st.toggleModal();
-    }
-    if (!ui_core.focus.inputConsumed(st.tree)) {
-        if (st.input.wasKeyPressed(15)) { // L
-            st.compact_locale = !st.compact_locale;
-            try st.loc.setLocale(if (st.compact_locale) "en-compact" else "en");
-            try st.refreshAllTexts();
+        if (st.drag_drop.handleKeyCancel(true)) {
+            st.rt_ui.tree.setVisibility(st.drag_badge_idx, false);
+        } else {
+            try st.toggleModal();
         }
-        if (st.input.wasKeyPressed(12)) { // I
-            try st.addSampleItem();
+    }
+    if (!ui_core.focus.inputConsumed(&st.rt_ui.tree)) {
+        if (st.input.wasKeyPressed(43)) { // Tab
+            const shift = st.input.isKeyDown(225) or st.input.isKeyDown(229);
+            const next = if (shift) (st.active_scene + scene_loader.SCENE_COUNT - 1) % scene_loader.SCENE_COUNT else (st.active_scene + 1) % scene_loader.SCENE_COUNT;
+            try st.switchScene(next);
+        }
+        if (st.active_scene == 0) {
+            if (st.input.wasKeyPressed(15)) { // L
+                st.compact_locale = !st.compact_locale;
+                try st.loc.setLocale(if (st.compact_locale) "en-compact" else "en");
+                try st.refreshScene01Texts();
+            }
+            if (st.input.wasKeyPressed(12)) { // I
+                try st.addSampleItem();
+            }
         }
     }
 
     if (st.input.last_text_len > 0) {
-        _ = try st.tree.handleTextInput(st.input.last_text[0..st.input.last_text_len]);
+        _ = try st.rt_ui.tree.handleTextInput(st.input.last_text[0..st.input.last_text_len]);
     }
     if (st.input.wasKeyPressed(42)) { // Backspace
-        _ = try st.tree.handleBackspace();
+        _ = try st.rt_ui.tree.handleBackspace();
     }
 
-    if (!ui_core.focus.inputConsumed(st.tree) and st.input.scroll_y != 0.0) {
+    if (st.active_scene == 0 and !ui_core.focus.inputConsumed(&st.rt_ui.tree) and st.input.scroll_y != 0.0) {
         st.catalog_scroll_y = std.math.clamp(st.catalog_scroll_y - st.input.scroll_y * 46.0, 0.0, 46.0 * @as(f32, @floatFromInt(CATALOG_TOTAL_ITEMS - CATALOG_VISIBLE_ROWS)));
-        try st.refreshAllTexts();
+        try st.refreshScene01Texts();
     }
 
     const dir_opt: ?ui_core.focus.FocusDirection = if (st.input.wasKeyPressed(79))
@@ -420,9 +1056,8 @@ fn uiUpdateSystem(ctx: *engine.SystemContext) !void {
     else
         null;
     if (dir_opt) |dir| {
-        if (ui_core.focus.navigateDirectional(st.tree, st.tree.focused_node, dir)) |next_idx| {
-            st.tree.setFocus(next_idx, true);
-            st.tree.markPaintDirty();
+        if (ui_core.focus.navigateDirectional(&st.rt_ui.tree, st.rt_ui.tree.focused_node, dir)) |next_idx| {
+            st.rt_ui.tree.setFocus(next_idx, true);
         }
     }
 
@@ -431,11 +1066,11 @@ fn uiUpdateSystem(ctx: *engine.SystemContext) !void {
     const log_w: f32 = if (px) |p| @as(f32, @floatFromInt(p.width)) / dpi else 1280.0;
     const log_h: f32 = if (px) |p| @as(f32, @floatFromInt(p.height)) / dpi else 720.0;
 
-    const backdrop = &st.tree.nodes.items[st.modal_backdrop_idx];
+    const backdrop = &st.rt_ui.tree.nodes.items[st.modal_backdrop_idx];
     backdrop.style.width_spec = .{ .px = log_w };
     backdrop.style.height_spec = .{ .px = log_h };
 
-    _ = st.tree.updatePointer(
+    _ = st.rt_ui.tree.updatePointer(
         st.input.mouse_x,
         st.input.mouse_y,
         st.input.isMouseDown(.left),
@@ -443,47 +1078,41 @@ fn uiUpdateSystem(ctx: *engine.SystemContext) !void {
         st.input.wasMouseReleased(.left),
     );
 
-    const hit = st.tree.hitTest(st.input.mouse_x, st.input.mouse_y);
-    const hovered_id = if (hit) |h_idx| st.tree.idOf(h_idx) else null;
+    const hit = st.rt_ui.tree.hitTest(st.input.mouse_x, st.input.mouse_y);
+    const hovered_id = if (hit) |h_idx| st.rt_ui.tree.idOf(h_idx) else null;
 
     if (st.input.wasMouseClicked(.left)) {
         if (hit) |h_idx| {
             var started_drag = false;
-            for (0..INVENTORY_SLOTS) |bi| {
-                if (st.slot_nodes[bi] == h_idx and st.inventory_items[bi] != 0) {
-                    st.drag_drop.beginDrag(st.tree.idOf(h_idx).?, .{
-                        .source_slot = @intCast(bi),
-                        .item_id = st.inventory_items[bi],
-                        .user_data = 0,
-                    }, st.input.mouse_x, st.input.mouse_y);
-                    started_drag = true;
-                    break;
-                }
-            }
-            if (!started_drag) {
-                for (0..CONTAINER_SLOTS) |ci| {
-                    if (st.container_nodes[ci] == h_idx and st.container_items[ci] != 0) {
-                        st.drag_drop.beginDrag(st.tree.idOf(h_idx).?, .{
-                            .source_slot = @intCast(ci),
-                            .item_id = st.container_items[ci],
-                            .user_data = 1,
-                        }, st.input.mouse_x, st.input.mouse_y);
+            if (st.active_scene == 0) {
+                for (0..INVENTORY_SLOTS) |bi| {
+                    if (st.slot_nodes[bi] == h_idx and st.inventory_items[bi] != 0) {
+                        st.drag_drop.beginDrag(st.rt_ui.tree.idOf(h_idx).?, .{ .source_slot = @intCast(bi), .item_id = st.inventory_items[bi], .user_data = 0 }, st.input.mouse_x, st.input.mouse_y);
                         started_drag = true;
                         break;
                     }
                 }
+                if (!started_drag) {
+                    for (0..CONTAINER_SLOTS) |ci| {
+                        if (st.container_nodes[ci] == h_idx and st.container_items[ci] != 0) {
+                            st.drag_drop.beginDrag(st.rt_ui.tree.idOf(h_idx).?, .{ .source_slot = @intCast(ci), .item_id = st.container_items[ci], .user_data = 1 }, st.input.mouse_x, st.input.mouse_y);
+                            started_drag = true;
+                            break;
+                        }
+                    }
+                }
             }
             if (!started_drag) {
-                _ = st.tree.handlePointerClick(st.input.mouse_x, st.input.mouse_y, ctx.events);
+                _ = st.rt_ui.tree.handlePointerClick(st.input.mouse_x, st.input.mouse_y, ctx.events);
             }
         }
     } else if (st.drag_drop.active) {
         st.drag_drop.updateDrag(st.input.mouse_x, st.input.mouse_y, hovered_id);
-        st.drag_drop.validateAlive(st.tree);
+        st.drag_drop.validateAlive(&st.rt_ui.tree);
         if (st.input.wasMouseReleased(.left)) {
             if (hovered_id) |tgt_id| {
-                if (st.drag_drop.drop(st.tree, tgt_id, validateItemDrop, st)) {
-                    try st.refreshAllTexts();
+                if (st.drag_drop.drop(&st.rt_ui.tree, tgt_id, validateItemDrop, st)) {
+                    try st.refreshScene01Texts();
                 }
             } else {
                 st.drag_drop.cancelDrag();
@@ -491,25 +1120,27 @@ fn uiUpdateSystem(ctx: *engine.SystemContext) !void {
         }
     }
 
-    st.tree.setVisibility(st.drag_badge_idx, st.drag_drop.active);
-    if (st.drag_drop.active) {
-        const badge = &st.tree.nodes.items[st.drag_badge_idx];
-        const new_left = st.drag_drop.pointer_x + 12.0;
-        const new_top = st.drag_drop.pointer_y + 12.0;
-        if (badge.style.left != new_left or badge.style.top != new_top) {
-            badge.style.left = new_left;
-            badge.style.top = new_top;
-            st.tree.markLayoutDirty();
+    const badge = &st.rt_ui.tree.nodes.items[st.drag_badge_idx];
+    const show_badge = st.drag_drop.active and st.drag_drop.threshold_met;
+    if (badge.style.visible != show_badge) st.rt_ui.tree.setVisibility(st.drag_badge_idx, show_badge);
+    if (show_badge) {
+        const bx = st.drag_drop.pointer_x + 12.0;
+        const by = st.drag_drop.pointer_y + 12.0;
+        if (badge.style.left != bx or badge.style.top != by) {
+            badge.style.left = bx;
+            badge.style.top = by;
+            st.rt_ui.tree.markLayoutDirty();
         }
-        st.tree.nodes.items[st.drag_badge_icon_idx].paint_extra = .{
+        st.rt_ui.tree.nodes.items[st.drag_badge_icon_idx].paint_extra = .{
             .image = .{ .texture_id = st.itemTex(st.drag_drop.payload.item_id), .width = 24, .height = 24 },
         };
-        try st.tree.setText(st.drag_badge_idx, st.itemName(st.drag_drop.payload.item_id));
+        try st.rt_ui.tree.setText(st.drag_badge_idx, st.itemName(st.drag_drop.payload.item_id));
     }
 
     var tip_hover_id: ?ui_core.UiNodeId = null;
     var tip_item: u64 = 0;
-    if (hit) |h_idx| {
+    if (st.active_scene == 0 and hit != null) {
+        const h_idx = hit.?;
         for (0..INVENTORY_SLOTS) |bi| {
             if (st.slot_nodes[bi] == h_idx and st.inventory_items[bi] != 0) {
                 tip_hover_id = hovered_id;
@@ -517,55 +1148,68 @@ fn uiUpdateSystem(ctx: *engine.SystemContext) !void {
                 break;
             }
         }
-        if (tip_hover_id == null) {
-            for (0..CONTAINER_SLOTS) |ci| {
-                if (st.container_nodes[ci] == h_idx and st.container_items[ci] != 0) {
-                    tip_hover_id = hovered_id;
-                    tip_item = st.container_items[ci];
-                    break;
-                }
-            }
-        }
     }
     st.tooltip.update(tip_hover_id, dt, st.input.mouse_x, st.input.mouse_y, 240.0, 36.0, log_w, log_h);
-    const tip_visible = st.tooltip.visible and !st.drag_drop.active and !st.modal_open;
-    st.tree.setVisibility(st.tooltip_idx, tip_visible);
-    if (tip_visible) {
-        const tip_node = &st.tree.nodes.items[st.tooltip_idx];
+    const tip_node = &st.rt_ui.tree.nodes.items[st.tooltip_idx];
+    const show_tip = st.tooltip.visible and !st.drag_drop.active and !st.modal_open;
+    if (tip_node.style.visible != show_tip) st.rt_ui.tree.setVisibility(st.tooltip_idx, show_tip);
+    if (show_tip) {
         if (tip_node.style.left != st.tooltip.x or tip_node.style.top != st.tooltip.y) {
             tip_node.style.left = st.tooltip.x;
             tip_node.style.top = st.tooltip.y;
-            st.tree.markLayoutDirty();
+            st.rt_ui.tree.markLayoutDirty();
         }
-        try st.tree.setText(st.tooltip_idx, UiShowcaseState.itemFullTitle(tip_item));
+        try st.rt_ui.tree.setText(st.tooltip_idx, UiShowcaseState.itemFullTitle(tip_item));
     }
 
-    if (st.modal_open and !st.transitions.reduced_motion) {
+    if (st.active_scene == 2) {
+        if (st.rt_ui.tree.findById("s3_canvas")) |_| st.rt_ui.tree.markPaintDirty();
+    } else if (st.active_scene == 6) {
+        const sx = st.spring.step(dt);
+        if (st.rt_ui.tree.findById("s7_sp_box")) |sbi| {
+            st.rt_ui.tree.setTransform(sbi, .{ .translate_x = sx });
+        }
+    } else if (st.active_scene == 7) {
+        const id_m = [16]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+        const wx = @cos(st.elapsed_s * 1.1) * 1.4;
+        const wy = @sin(st.elapsed_s * 0.8) * 1.2;
+        const clamped = ui_core.world_anchor.projectWorldAnchorClamped(id_m, .{ wx, wy, 0.5 }, log_w, log_h, 24.0);
+        if (st.rt_ui.tree.findById("s8_wa_status")) |wi| {
+            var wb: [128]u8 = undefined;
+            const ws = try std.fmt.bufPrint(&wb, "WorldAnchor: ({d:.0}, {d:.0}) on_screen={} clamped={} angle={d:.2}", .{
+                clamped.x,
+                clamped.y,
+                clamped.on_screen,
+                clamped.clamped,
+                clamped.arrow_angle_rad,
+            });
+            try st.rt_ui.tree.setText(wi, ws);
+        }
+    }
+
+    if (st.modal_open and !st.rt_ui.transitions.reduced_motion) {
         st.wheel_hue = @mod(st.wheel_hue + dt * 45.0, 360.0);
-        st.tree.nodes.items[st.modal_wheel_idx].paint_extra = .{
+        st.rt_ui.tree.nodes.items[st.modal_wheel_idx].paint_extra = .{
             .color_wheel = .{ .hue_deg = st.wheel_hue, .ring_width = 10.0 },
         };
-        st.tree.markPaintDirty();
+        st.rt_ui.tree.markPaintDirty();
     }
 
-    st.toasts.step(dt);
-    if (st.toasts.items.items.len > 0) {
-        const latest = st.toasts.items.items[st.toasts.items.items.len - 1];
-        st.tree.setVisibility(st.toast_banner_idx, true);
+    st.rt_ui.step(dt, dt, log_w, log_h, dpi);
+
+    const toast_node = &st.rt_ui.tree.nodes.items[st.toast_banner_idx];
+    if (st.rt_ui.toasts.items.items.len > 0) {
+        const latest = st.rt_ui.toasts.items.items[st.rt_ui.toasts.items.items.len - 1];
+        if (!toast_node.style.visible) st.rt_ui.tree.setVisibility(st.toast_banner_idx, true);
         const new_op = std.math.clamp(latest.remaining_s * 1.5, 0.0, 1.0);
-        const toast_node = &st.tree.nodes.items[st.toast_banner_idx];
-        if (toast_node.style.opacity != new_op) {
+        if (@abs(toast_node.style.opacity - new_op) > 0.001) {
             toast_node.style.opacity = new_op;
-            st.tree.markPaintDirty();
+            st.rt_ui.tree.markPaintDirty();
         }
-        try st.tree.setText(st.toast_banner_idx, latest.message);
-    } else {
-        st.tree.setVisibility(st.toast_banner_idx, false);
+        try st.rt_ui.tree.setText(st.toast_banner_idx, latest.message);
+    } else if (toast_node.style.visible) {
+        st.rt_ui.tree.setVisibility(st.toast_banner_idx, false);
     }
-
-    st.transitions.step(st.tree, dt);
-    st.tree.setViewport(log_w, log_h, dpi);
-    st.tree.layoutIfDirty(log_w, log_h);
 }
 
 fn uiRenderSystem(ctx: *engine.SystemContext) !void {
@@ -575,51 +1219,15 @@ fn uiRenderSystem(ctx: *engine.SystemContext) !void {
 
     var cmds: std.ArrayList(graphics.DrawCommand) = .empty;
     try cmds.append(frame_alloc, .{ .clear = c_canvas });
-    try st.tree.paint(frame_alloc, &cmds);
+    try st.rt_ui.paint(frame_alloc, &cmds);
     if (st.show_inspector) {
-        try st.tree.paintInspector(frame_alloc, &cmds);
+        try st.rt_ui.tree.paintInspector(frame_alloc, &cmds);
     }
-    st.tree.clearDirtyFlags();
+    st.rt_ui.tree.clearDirtyFlags();
 
     try st.gfx.beginFrame(st.rt);
     try st.gfx.submitDrawCommands(st.rt, cmds.items);
     _ = try st.gfx.present(st.rt);
-}
-
-fn addSidebarRow(tree: *ui_core.UiTree, parent: usize, id: []const u8, label: []const u8, icon_kind: graphics.IconKind, active: bool) !void {
-    const row = try tree.createNode(parent, .{
-        .id = id,
-        .kind = .button,
-        .focusable = true,
-        .style = .{
-            .direction = .row,
-            .align_items = .center,
-            .gap = 10,
-            .height_spec = .{ .px = 34 },
-            .min_height = 34,
-            .padding_edges = ui_core.Edges.xy(10, 6),
-            .bg_color = if (active) .{ .r = 0.11, .g = 0.25, .b = 0.19, .a = 1.0 } else c_clear,
-            .hover_bg_color = .{ .r = 0.12, .g = 0.17, .b = 0.24, .a = 1.0 },
-            .border_color = if (active) c_emerald else c_clear,
-            .hover_border_color = c_surface_border,
-            .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = .{ 8, 8, 8, 8 },
-        },
-    });
-    _ = try tree.createNode(row, .{
-        .id = "sb_ic",
-        .kind = .panel,
-        .pickable = false,
-        .paint_extra = .{ .icon = .{ .kind = icon_kind, .size = 16, .color = if (active) c_emerald_bright else c_text_muted } },
-        .style = .{ .width_spec = .{ .px = 18 }, .height_spec = .{ .px = 18 }, .min_height = 18, .padding = 0, .bg_color = c_clear },
-    });
-    _ = try tree.createNode(row, .{
-        .id = "sb_lbl",
-        .kind = .label,
-        .text = label,
-        .pickable = false,
-        .style = .{ .height_spec = .{ .px = 22 }, .min_height = 22, .padding = 0, .bg_color = c_clear, .font_scale = 1.5, .text_color = if (active) c_text_primary else c_text_muted },
-    });
 }
 
 pub fn main() !void {
@@ -638,7 +1246,7 @@ pub fn main() !void {
     });
 
     try app.resources.insert(window_sdl3.WindowConfig, .{
-        .title = "Zengy - Visual UI Framework Showcase",
+        .title = "Zengy - Universal UI Framework Gallery (Tab to switch scenes)",
         .width = 1280,
         .height = 720,
         .resizable = true,
@@ -653,8 +1261,6 @@ pub fn main() !void {
     const input: *window.InputService = @ptrCast(@alignCast(@constCast(i_entry.api_ptr)));
     const g_entry = try app.services.getService("engine.graphics.device", 1);
     const gfx: *graphics.GraphicsDeviceService = @ptrCast(@alignCast(@constCast(g_entry.api_ptr)));
-    const u_entry = try app.services.getService("engine.ui.tree", 1);
-    const tree: *ui_core.UiTree = @ptrCast(@alignCast(@constCast(u_entry.api_ptr)));
 
     var icons = IconTextures{};
     icons.items[0] = try uploadEmbeddedPng(&app, allocator, "assets/items/apple_64.png");
@@ -675,722 +1281,173 @@ pub fn main() !void {
     icons.lightbulb = try uploadEmbeddedPng(&app, allocator, "assets/ui/lightbulb_accent_64.png");
 
     var loc = try ui_core.localization.LocalizationTable.init(allocator, "en", "en");
-    var loc_transferred = false;
-    defer if (!loc_transferred) loc.deinit();
+    defer loc.deinit();
     try loc.put("en", "hud.credits", "Credits");
     try loc.put("en-compact", "hud.credits", "CR");
     try loc.put("en", "catalog.title", "Virtual Catalog");
     try loc.put("en-compact", "catalog.title", "Catalog");
-    try loc.put("en", "msg.welcome", "Drag items between the 8x5 Inventory Grid and Bag zones, click catalog rows to purchase, scroll the 10k virtual list, or press Esc for Settings.");
-    try loc.put("en-compact", "msg.welcome", "Drag Grid -> Bag | Scroll 10k catalog | Esc: modal overlay.");
-    try loc.put("en", "msg.hint", "Use arrow keys for directional focus navigation, hover slots for tooltips, press I to add an item, and L to toggle presets.");
-    try loc.put("en-compact", "msg.hint", "Arrows: focus | Hover: tooltip | I: add | L: preset.");
+    try loc.put("en", "msg.welcome", "Press Tab / Shift+Tab to cycle 8 JSON scenes! Drag items between the 8x5 Grid and Bag zones, click catalog rows, or press Esc for Settings.");
+    try loc.put("en-compact", "msg.welcome", "Tab: 8 JSON scenes | Drag Grid -> Bag | Esc: modal.");
+    try loc.put("en", "msg.hint", "Use arrow keys for directional focus, hover slots for tooltips, press F1 for live UI Inspector, I to add item, and L to toggle preset.");
+    try loc.put("en-compact", "msg.hint", "Tab: scenes | F1: inspector | I: add | L: preset.");
 
-    // 1. Left Navigation Sidebar
-    const sidebar = try tree.createNode(null, .{
-        .id = "sidebar",
+    var rt_ui = ui_core.runtime.UiRuntime.init(allocator);
+
+    // Persistent Top Scene Switcher Bar
+    const scene_bar = try rt_ui.tree.createNode(null, .{
+        .id = "scene_bar",
         .kind = .panel,
         .style = .{
             .position = .absolute,
-            .left = 0,
-            .top = 0,
-            .width_spec = .{ .px = 200 },
-            .height_spec = .{ .px = 720 },
-            .padding = 14,
-            .gap = 6,
-            .bg_color = c_sidebar,
-            .border_color = c_surface_border,
-            .border_widths = .{ 0, 1, 0, 0 },
-        },
-    });
-    const brand_row = try tree.createNode(sidebar, .{
-        .id = "brand",
-        .kind = .panel,
-        .style = .{ .direction = .row, .align_items = .center, .gap = 10, .height_spec = .{ .px = 42 }, .min_height = 42, .padding = 4, .bg_color = c_clear },
-    });
-    _ = try tree.createNode(brand_row, .{
-        .id = "brand_ic",
-        .kind = .panel,
-        .paint_extra = .{ .icon = .{ .kind = .grid_2x2, .size = 22, .color = c_emerald_bright } },
-        .style = .{ .width_spec = .{ .px = 26 }, .height_spec = .{ .px = 26 }, .min_height = 26, .padding = 0, .bg_color = c_clear },
-    });
-    _ = try tree.createNode(brand_row, .{
-        .id = "brand_title",
-        .kind = .label,
-        .text = "Zengy UI",
-        .style = .{ .height_spec = .{ .px = 26 }, .min_height = 26, .padding = 0, .bg_color = c_clear, .font_scale = 2.0, .text_color = c_text_primary },
-    });
-    try addSidebarRow(tree, sidebar, "sb_items", "Items", .grid_2x2, true);
-    try addSidebarRow(tree, sidebar, "sb_cats", "Categories", .list_bullet, false);
-    try addSidebarRow(tree, sidebar, "sb_tags", "Tags", .sliders_horizontal, false);
-    try addSidebarRow(tree, sidebar, "sb_recipes", "Recipes", .file, false);
-    try addSidebarRow(tree, sidebar, "sb_rules", "Rules", .settings, false);
-    _ = try tree.createNode(sidebar, .{
-        .id = "sb_col_hdr",
-        .kind = .label,
-        .text = "Collections",
-        .style = .{ .min_height = 24, .padding_edges = ui_core.Edges.xy(8, 6), .bg_color = c_clear, .font_scale = 1.4, .text_color = c_text_muted },
-    });
-    try addSidebarRow(tree, sidebar, "col_tools", "Tools", .folder, false);
-    try addSidebarRow(tree, sidebar, "col_res", "Resources", .folder, false);
-    try addSidebarRow(tree, sidebar, "col_cons", "Consumables", .folder, false);
-
-    // 2. Top Tab Header
-    const top_tabs = try tree.createNode(null, .{
-        .id = "top_tabs",
-        .kind = .panel,
-        .style = .{
-            .position = .absolute,
-            .left = 216,
+            .left = 20,
             .top = 12,
             .direction = .row,
             .align_items = .center,
-            .gap = 10,
-            .width_spec = .{ .px = 620 },
-            .height_spec = .{ .px = 42 },
-            .min_height = 42,
-            .padding = 4,
-            .bg_color = c_surface,
+            .gap = 8,
+            .padding_edges = ui_core.Edges.xy(12, 6),
+            .width_spec = .{ .px = 1240 },
+            .height_spec = .{ .px = 44 },
+            .min_height = 44,
+            .bg_color = c_sidebar,
             .border_color = c_surface_border,
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = .{ 10, 10, 10, 10 },
         },
     });
-    _ = try tree.createNode(top_tabs, .{
-        .id = "tab_inv",
-        .kind = .button,
-        .text = "Inventory",
-        .focusable = true,
-        .style = .{
-            .width_spec = .{ .px = 136 },
-            .height_spec = .{ .px = 32 },
-            .min_height = 32,
-            .text_align = .center,
-            .font_scale = 1.55,
-            .bg_color = .{ .r = 0.12, .g = 0.30, .b = 0.22, .a = 1.0 },
-            .hover_bg_color = .{ .r = 0.16, .g = 0.40, .b = 0.29, .a = 1.0 },
-            .border_color = c_emerald,
-            .hover_border_color = c_emerald_bright,
-            .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = .{ 7, 7, 7, 7 },
-        },
+    var scene_tab_btns: [scene_loader.SCENE_COUNT]usize = undefined;
+    for (0..scene_loader.SCENE_COUNT) |i| {
+        var id_buf: [20]u8 = undefined;
+        var lbl_buf: [8]u8 = undefined;
+        var act_buf: [24]u8 = undefined;
+        const id_s = try std.fmt.bufPrint(&id_buf, "sc_btn_{d}", .{i});
+        const lbl_s = try std.fmt.bufPrint(&lbl_buf, "0{d}", .{i + 1});
+        const act_s = try std.fmt.bufPrint(&act_buf, "scene.select.{d}", .{i});
+        scene_tab_btns[i] = try rt_ui.tree.createNode(scene_bar, .{
+            .id = id_s,
+            .kind = .button,
+            .text = lbl_s,
+            .action = act_s,
+            .focusable = true,
+            .style = .{ .width_spec = .{ .px = 42 }, .height_spec = .{ .px = 30 }, .min_height = 30, .text_align = .center, .font_scale = 1.45, .border_widths = .{ 1, 1, 1, 1 }, .corner_radii = .{ 6, 6, 6, 6 } },
+        });
+    }
+    const scene_header_lbl_idx = try rt_ui.tree.createNode(scene_bar, .{
+        .id = "scene_hdr",
+        .kind = .label,
+        .style = .{ .width_spec = .{ .px = 480 }, .height_spec = .{ .px = 28 }, .min_height = 28, .padding = 0, .bg_color = c_clear, .font_scale = 1.6, .text_color = c_text_primary },
     });
-    _ = try tree.createNode(top_tabs, .{
-        .id = "tab_cat",
+    _ = try rt_ui.tree.createNode(scene_bar, .{
+        .id = "btn_next_scene",
         .kind = .button,
-        .text = "Catalog",
+        .text = "Next Scene (Tab)",
+        .action = "scene.next",
         .focusable = true,
-        .style = .{
-            .width_spec = .{ .px = 130 },
-            .height_spec = .{ .px = 32 },
-            .min_height = 32,
-            .text_align = .center,
-            .font_scale = 1.55,
-            .bg_color = c_clear,
-            .hover_bg_color = .{ .r = 0.12, .g = 0.16, .b = 0.23, .a = 1.0 },
-            .corner_radii = .{ 7, 7, 7, 7 },
-        },
+        .style = .{ .width_spec = .{ .px = 175 }, .height_spec = .{ .px = 30 }, .min_height = 30, .text_align = .center, .font_scale = 1.45, .bg_color = .{ .r = 0.13, .g = 0.34, .b = 0.24, .a = 1.0 }, .hover_bg_color = .{ .r = 0.18, .g = 0.46, .b = 0.33, .a = 1.0 }, .border_color = c_emerald, .border_widths = .{ 1, 1, 1, 1 }, .corner_radii = .{ 6, 6, 6, 6 } },
     });
-    const top_preset_btn_idx = try tree.createNode(top_tabs, .{
-        .id = "hud_lang",
-        .kind = .button,
-        .action = "hud.toggle_lang",
-        .focusable = true,
-        .style = .{
-            .width_spec = .{ .px = 175 },
-            .height_spec = .{ .px = 32 },
-            .min_height = 32,
-            .text_align = .center,
-            .font_scale = 1.5,
-            .bg_color = c_clear,
-            .hover_bg_color = .{ .r = 0.12, .g = 0.16, .b = 0.23, .a = 1.0 },
-            .corner_radii = .{ 7, 7, 7, 7 },
-        },
-    });
-    _ = try tree.createNode(top_tabs, .{
+    _ = try rt_ui.tree.createNode(scene_bar, .{
         .id = "hud_pause",
         .kind = .button,
         .text = "Settings (Esc)",
         .action = "hud.pause",
         .focusable = true,
-        .style = .{
-            .width_spec = .{ .px = 148 },
-            .height_spec = .{ .px = 32 },
-            .min_height = 32,
-            .text_align = .center,
-            .font_scale = 1.5,
-            .bg_color = .{ .r = 0.22, .g = 0.16, .b = 0.34, .a = 1.0 },
-            .hover_bg_color = .{ .r = 0.32, .g = 0.23, .b = 0.48, .a = 1.0 },
-            .border_color = .{ .r = 0.44, .g = 0.32, .b = 0.62, .a = 0.85 },
-            .hover_border_color = .{ .r = 0.68, .g = 0.52, .b = 0.92, .a = 1.0 },
-            .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = .{ 7, 7, 7, 7 },
-        },
+        .style = .{ .width_spec = .{ .px = 148 }, .height_spec = .{ .px = 30 }, .min_height = 30, .text_align = .center, .font_scale = 1.45, .bg_color = .{ .r = 0.22, .g = 0.16, .b = 0.34, .a = 1.0 }, .hover_bg_color = .{ .r = 0.32, .g = 0.23, .b = 0.48, .a = 1.0 }, .border_color = .{ .r = 0.44, .g = 0.32, .b = 0.62, .a = 0.85 }, .border_widths = .{ 1, 1, 1, 1 }, .corner_radii = .{ 6, 6, 6, 6 } },
     });
 
-    // 3. Status & Action Toolbar
-    const toolbar = try tree.createNode(null, .{
-        .id = "toolbar",
+    // Swappable Scene Stage Root
+    const stage_root_idx = try rt_ui.tree.createNode(null, .{
+        .id = "stage_root",
         .kind = .panel,
-        .style = .{
-            .position = .absolute,
-            .left = 216,
-            .top = 64,
-            .direction = .row,
-            .align_items = .center,
-            .gap = 12,
-            .padding_edges = ui_core.Edges.xy(14, 6),
-            .width_spec = .{ .px = 1048 },
-            .height_spec = .{ .px = 46 },
-            .min_height = 46,
-            .bg_color = c_surface,
-            .border_color = c_surface_border,
-            .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = .{ 10, 10, 10, 10 },
-        },
-    });
-    _ = try tree.createNode(toolbar, .{
-        .id = "cr_icon",
-        .kind = .panel,
-        .paint_extra = .{ .image = .{ .texture_id = icons.credits, .width = 24, .height = 24 } },
-        .style = .{ .width_spec = .{ .px = 26 }, .height_spec = .{ .px = 26 }, .min_height = 26, .padding = 0, .bg_color = c_clear },
-    });
-    const hud_status_idx = try tree.createNode(toolbar, .{
-        .id = "hud_status",
-        .kind = .label,
-        .style = .{ .width_spec = .{ .px = 148 }, .height_spec = .{ .px = 28 }, .min_height = 28, .padding = 0, .bg_color = c_clear, .font_scale = 1.75, .text_color = c_text_primary },
-    });
-    const stamina_label_idx = try tree.createNode(toolbar, .{
-        .id = "sta_label",
-        .kind = .label,
-        .style = .{ .width_spec = .{ .px = 82 }, .height_spec = .{ .px = 28 }, .min_height = 28, .padding = 0, .bg_color = c_clear, .font_scale = 1.55, .text_align = .right, .text_color = c_text_muted },
-    });
-    const stamina_track = try tree.createNode(toolbar, .{
-        .id = "sta_track",
-        .kind = .panel,
-        .style = .{
-            .width_spec = .{ .px = 130 },
-            .height_spec = .{ .px = 16 },
-            .min_height = 16,
-            .padding = 2,
-            .bg_color = c_surface_inset,
-            .border_color = c_surface_border,
-            .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = .{ 8, 8, 8, 8 },
-        },
-    });
-    const stamina_fill_idx = try tree.createNode(stamina_track, .{
-        .id = "sta_fill",
-        .kind = .panel,
-        .paint_extra = .{ .gradient = .{
-            .kind = .linear_horizontal,
-            .stops = .{ c_emerald, c_emerald_bright, c_emerald_bright, c_emerald },
-        } },
-        .style = .{ .width_spec = .{ .px = STAMINA_TRACK_INNER_W }, .height_spec = .{ .px = 10 }, .min_height = 10, .padding = 0, .bg_color = c_clear, .corner_radii = .{ 5, 5, 5, 5 } },
-    });
-    _ = try tree.createNode(toolbar, .{
-        .id = "btn_add_item",
-        .kind = .button,
-        .text = "+ Add Item (I)",
-        .action = "hud.add_item",
-        .focusable = true,
-        .style = .{
-            .width_spec = .{ .px = 158 },
-            .height_spec = .{ .px = 32 },
-            .min_height = 32,
-            .text_align = .center,
-            .font_scale = 1.5,
-            .bg_color = .{ .r = 0.13, .g = 0.34, .b = 0.24, .a = 1.0 },
-            .hover_bg_color = .{ .r = 0.18, .g = 0.46, .b = 0.33, .a = 1.0 },
-            .pressed_bg_color = .{ .r = 0.09, .g = 0.25, .b = 0.17, .a = 1.0 },
-            .pressed_offset_y = 1.5,
-            .border_color = c_emerald,
-            .hover_border_color = c_emerald_bright,
-            .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = .{ 8, 8, 8, 8 },
-        },
+        .pickable = false,
+        .style = .{ .position = .absolute, .left = 0, .top = 0, .width_spec = .{ .px = 1280 }, .height_spec = .{ .px = 720 }, .padding = 0, .bg_color = c_clear, .pointer_events = .children_only },
     });
 
-    try ui_markup.parseIntoTree(allocator,
-        \\<panel id="markup_box">
-        \\  <text-input id="search_input">Type filter...</text-input>
-        \\</panel>
-    , tree);
-    if (tree.findById("markup_box")) |mb| {
-        tree.nodes.items[mb].style.position = .absolute;
-        tree.nodes.items[mb].style.left = 835;
-        tree.nodes.items[mb].style.top = 70;
-        tree.nodes.items[mb].style.width_spec = .{ .px = 414 };
-        tree.nodes.items[mb].style.height_spec = .{ .px = 34 };
-        tree.nodes.items[mb].style.min_height = 34;
-        tree.nodes.items[mb].style.padding = 0;
-        tree.nodes.items[mb].style.bg_color = c_clear;
-    }
-    if (tree.findById("search_input")) |si| {
-        const s_node = &tree.nodes.items[si];
-        s_node.style.height_spec = .{ .px = 34 };
-        s_node.style.min_height = 34;
-        s_node.style.padding_edges = ui_core.Edges.xy(12, 7);
-        s_node.style.font_scale = 1.5;
-        s_node.style.bg_color = c_surface_inset;
-        s_node.style.hover_bg_color = .{ .r = 0.07, .g = 0.09, .b = 0.14, .a = 1.0 };
-        s_node.style.border_color = c_surface_border;
-        s_node.style.hover_border_color = c_emerald;
-        s_node.style.border_widths = .{ 1, 1, 1, 1 };
-        s_node.style.corner_radii = .{ 8, 8, 8, 8 };
-    }
-
-    // 4. Left Workspace Card: Inventory (8x5 Grid) & Quick Bags
-    const inv_panel = try tree.createNode(null, .{
-        .id = "inv_panel",
-        .kind = .panel,
-        .style = .{
-            .position = .absolute,
-            .left = 216,
-            .top = 122,
-            .width_spec = .{ .px = 568 },
-            .height_spec = .{ .px = 416 },
-            .padding = 14,
-            .gap = 8,
-            .bg_color = c_surface,
-            .border_color = c_surface_border,
-            .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = .{ 12, 12, 12, 12 },
-            .shadow = .{ .offset_x = 0, .offset_y = 6, .spread = 2, .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.40 } },
-        },
-    });
-    _ = try tree.createNode(inv_panel, .{
-        .id = "inv_title",
-        .kind = .label,
-        .text = "Inventory (8x5 Grid)  -  Click & Drag Icons",
-        .style = .{ .min_height = 22, .padding = 0, .bg_color = c_clear, .font_scale = 1.75, .text_color = c_text_primary },
-    });
-    const inv_grid = try tree.createNode(inv_panel, .{
-        .id = "inv_grid",
-        .kind = .panel,
-        .style = .{
-            .layout_mode = .grid,
-            .grid = .{ .columns = 8, .column_gap = 5, .row_gap = 5, .cell_width = 63, .cell_height = 49 },
-            .width_spec = .{ .px = 540 },
-            .height_spec = .{ .px = 268 },
-            .padding = 0,
-            .bg_color = c_clear,
-        },
-    });
-    var slot_nodes: [INVENTORY_SLOTS]usize = undefined;
-    for (0..INVENTORY_SLOTS) |i| {
-        var name_buf: [24]u8 = undefined;
-        const name = try std.fmt.bufPrint(&name_buf, "slot_{d}", .{i});
-        slot_nodes[i] = try tree.createNode(inv_grid, .{
-            .id = name,
-            .kind = .button,
-            .focusable = true,
-            .style = .{
-                .min_height = 49,
-                .font_scale = 1.4,
-                .text_align = .center,
-                .border_widths = .{ 1, 1, 1, 1 },
-                .corner_radii = .{ 7, 7, 7, 7 },
-            },
-        });
-    }
-    _ = try tree.createNode(inv_panel, .{
-        .id = "container_title",
-        .kind = .label,
-        .text = "Quick Containers / Swap Zones",
-        .style = .{ .min_height = 18, .padding = 0, .bg_color = c_clear, .font_scale = 1.4, .text_color = c_text_muted },
-    });
-    const container_row = try tree.createNode(inv_panel, .{
-        .id = "container_row",
-        .kind = .panel,
-        .style = .{ .direction = .row, .gap = 8, .width_spec = .{ .px = 540 }, .height_spec = .{ .px = 46 }, .padding = 0, .bg_color = c_clear },
-    });
-    var container_nodes: [CONTAINER_SLOTS]usize = undefined;
-    var container_icon_nodes: [CONTAINER_SLOTS]usize = undefined;
-    for (0..CONTAINER_SLOTS) |i| {
-        var name_buf: [24]u8 = undefined;
-        const name = try std.fmt.bufPrint(&name_buf, "box_{d}", .{i});
-        container_nodes[i] = try tree.createNode(container_row, .{
-            .id = name,
-            .kind = .button,
-            .focusable = true,
-            .style = .{
-                .direction = .row,
-                .align_items = .center,
-                .gap = 6,
-                .padding_edges = ui_core.Edges.xy(10, 4),
-                .width_spec = .{ .px = 129 },
-                .height_spec = .{ .px = 44 },
-                .min_height = 44,
-                .font_scale = 1.45,
-                .text_align = .center,
-                .border_widths = .{ 1, 1, 1, 1 },
-                .corner_radii = .{ 8, 8, 8, 8 },
-            },
-        });
-        container_icon_nodes[i] = try tree.createNode(container_nodes[i], .{
-            .id = "box_ic",
-            .kind = .panel,
-            .pickable = false,
-            .style = .{ .width_spec = .{ .px = 24 }, .height_spec = .{ .px = 24 }, .min_height = 24, .padding = 0, .bg_color = c_clear },
-        });
-    }
-
-    // 5. Right Workspace Card: Virtualized Catalog (10,000 Logical Items)
-    const catalog_panel = try tree.createNode(null, .{
-        .id = "catalog_panel",
-        .kind = .panel,
-        .style = .{
-            .position = .absolute,
-            .left = 798,
-            .top = 122,
-            .width_spec = .{ .px = 466 },
-            .height_spec = .{ .px = 416 },
-            .padding = 14,
-            .gap = 8,
-            .bg_color = c_surface,
-            .border_color = c_surface_border,
-            .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = .{ 12, 12, 12, 12 },
-            .shadow = .{ .offset_x = 0, .offset_y = 6, .spread = 2, .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.40 } },
-        },
-    });
-    const catalog_title_idx = try tree.createNode(catalog_panel, .{
-        .id = "catalog_title",
-        .kind = .label,
-        .style = .{ .min_height = 26, .padding = 0, .bg_color = c_clear, .font_scale = 1.75, .text_color = c_text_primary },
-    });
-    var catalog_row_nodes: [CATALOG_VISIBLE_ROWS]usize = undefined;
-    var catalog_row_icon_nodes: [CATALOG_VISIBLE_ROWS]usize = undefined;
-    var catalog_row_label_nodes: [CATALOG_VISIBLE_ROWS]usize = undefined;
-    var catalog_row_price_nodes: [CATALOG_VISIBLE_ROWS]usize = undefined;
-    for (0..CATALOG_VISIBLE_ROWS) |r| {
-        var id_buf: [24]u8 = undefined;
-        var act_buf: [24]u8 = undefined;
-        const id_s = try std.fmt.bufPrint(&id_buf, "cat_row_{d}", .{r});
-        const act_s = try std.fmt.bufPrint(&act_buf, "catalog.buy.{d}", .{r});
-        catalog_row_nodes[r] = try tree.createNode(catalog_panel, .{
-            .id = id_s,
-            .kind = .button,
-            .action = act_s,
-            .focusable = true,
-            .style = .{
-                .direction = .row,
-                .align_items = .center,
-                .gap = 10,
-                .padding_edges = ui_core.Edges.xy(10, 4),
-                .min_height = 46,
-                .height_spec = .{ .px = 46 },
-                .bg_color = .{ .r = 0.105, .g = 0.135, .b = 0.195, .a = 1.0 },
-                .hover_bg_color = .{ .r = 0.15, .g = 0.21, .b = 0.30, .a = 1.0 },
-                .border_color = c_surface_border,
-                .hover_border_color = c_emerald,
-                .border_widths = .{ 1, 1, 1, 1 },
-                .corner_radii = .{ 8, 8, 8, 8 },
-            },
-        });
-        catalog_row_icon_nodes[r] = try tree.createNode(catalog_row_nodes[r], .{
-            .id = "cat_ic",
-            .kind = .panel,
-            .pickable = false,
-            .style = .{ .width_spec = .{ .px = 30 }, .height_spec = .{ .px = 30 }, .min_height = 30, .padding = 0, .bg_color = c_clear },
-        });
-        catalog_row_label_nodes[r] = try tree.createNode(catalog_row_nodes[r], .{
-            .id = "cat_lbl",
-            .kind = .label,
-            .pickable = false,
-            .style = .{ .width_spec = .{ .px = 260 }, .height_spec = .{ .px = 24 }, .min_height = 24, .padding = 0, .bg_color = c_clear, .font_scale = 1.45, .text_color = c_text_primary, .text_overflow = .ellipsis },
-        });
-        _ = try tree.createNode(catalog_row_nodes[r], .{
-            .id = "cat_cr_ic",
-            .kind = .panel,
-            .pickable = false,
-            .paint_extra = .{ .image = .{ .texture_id = icons.credits, .width = 18, .height = 18 } },
-            .style = .{ .width_spec = .{ .px = 20 }, .height_spec = .{ .px = 20 }, .min_height = 20, .padding = 0, .bg_color = c_clear },
-        });
-        catalog_row_price_nodes[r] = try tree.createNode(catalog_row_nodes[r], .{
-            .id = "cat_price",
-            .kind = .label,
-            .pickable = false,
-            .style = .{ .width_spec = .{ .px = 78 }, .height_spec = .{ .px = 24 }, .min_height = 24, .padding = 0, .bg_color = c_clear, .font_scale = 1.45, .text_align = .right, .text_color = c_emerald_bright },
-        });
-    }
-
-    // 6. Bottom Interactive System Tips Banner
-    const msg_panel = try tree.createNode(null, .{
-        .id = "msg_panel",
-        .kind = .panel,
-        .style = .{
-            .position = .absolute,
-            .left = 216,
-            .top = 552,
-            .direction = .row,
-            .align_items = .center,
-            .gap = 14,
-            .width_spec = .{ .px = 1048 },
-            .height_spec = .{ .px = 152 },
-            .padding = 14,
-            .bg_color = c_surface,
-            .border_color = c_surface_border,
-            .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = .{ 12, 12, 12, 12 },
-            .shadow = .{ .offset_x = 0, .offset_y = 6, .spread = 2, .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.40 } },
-        },
-    });
-    const tip_badge = try tree.createNode(msg_panel, .{
-        .id = "tip_badge",
-        .kind = .panel,
-        .style = .{
-            .width_spec = .{ .px = 52 },
-            .height_spec = .{ .px = 52 },
-            .min_height = 52,
-            .padding = 10,
-            .bg_color = .{ .r = 0.10, .g = 0.24, .b = 0.18, .a = 1.0 },
-            .border_color = c_emerald,
-            .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = .{ 26, 26, 26, 26 },
-        },
-    });
-    _ = try tree.createNode(tip_badge, .{
-        .id = "tip_ic",
-        .kind = .panel,
-        .paint_extra = .{ .image = .{ .texture_id = icons.lightbulb, .width = 28, .height = 28 } },
-        .style = .{ .width_spec = .{ .px = 30 }, .height_spec = .{ .px = 30 }, .min_height = 30, .padding = 0, .bg_color = c_clear },
-    });
-    const msg_body = try tree.createNode(msg_panel, .{
-        .id = "msg_body",
-        .kind = .panel,
-        .style = .{ .width_spec = .{ .px = 735 }, .height_spec = .{ .px = 122 }, .padding = 0, .gap = 6, .bg_color = c_clear },
-    });
-    _ = try tree.createNode(msg_body, .{
-        .id = "msg_hdr_lbl",
-        .kind = .label,
-        .text = "Interactive [color=#57EB9C]System Tips[/color]  (F1: Inspector)",
-        .rich_text = true,
-        .style = .{ .height_spec = .{ .px = 24 }, .min_height = 24, .padding = 0, .bg_color = c_clear, .font_scale = 1.7, .text_color = c_text_primary, .text_shadow = .{ .offset_x = 1, .offset_y = 1 } },
-    });
-    const message_text_idx = try tree.createNode(msg_body, .{
-        .id = "msg_text",
-        .kind = .label,
-        .style = .{
-            .min_height = 84,
-            .padding = 10,
-            .font_scale = 1.55,
-            .bg_color = c_surface_inset,
-            .border_color = c_surface_border,
-            .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = .{ 8, 8, 8, 8 },
-        },
-    });
-    _ = try tree.createNode(msg_panel, .{
-        .id = "msg_next",
-        .kind = .button,
-        .text = "Next Message",
-        .action = "msg.next",
-        .focusable = true,
-        .style = .{
-            .width_spec = .{ .px = 195 },
-            .height_spec = .{ .px = 42 },
-            .min_height = 42,
-            .text_align = .center,
-            .font_scale = 1.55,
-            .bg_color = .{ .r = 0.13, .g = 0.34, .b = 0.24, .a = 1.0 },
-            .hover_bg_color = .{ .r = 0.18, .g = 0.48, .b = 0.34, .a = 1.0 },
-            .border_color = c_emerald,
-            .hover_border_color = c_emerald_bright,
-            .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = .{ 8, 8, 8, 8 },
-        },
-    });
-
-    // 7. Fullscreen Dimmed Backdrop Scrim + Pause Modal (`UiLayer.modal`)
-    const modal_backdrop_idx = try tree.createNode(null, .{
+    // Modal Backdrop + Pause Modal
+    const modal_backdrop_idx = try rt_ui.tree.createNode(null, .{
         .id = "modal_backdrop",
         .kind = .panel,
         .pickable = true,
-        .style = .{
-            .position = .absolute,
-            .layer = .modal,
-            .visible = false,
-            .left = 0,
-            .top = 0,
-            .width_spec = .{ .px = 1280 },
-            .height_spec = .{ .px = 720 },
-            .padding = 0,
-            .bg_color = .{ .r = 0.02, .g = 0.03, .b = 0.06, .a = 0.74 },
-        },
+        .style = .{ .position = .absolute, .layer = .modal, .visible = false, .left = 0, .top = 0, .width_spec = .{ .px = 1280 }, .height_spec = .{ .px = 720 }, .padding = 0, .bg_color = .{ .r = 0.02, .g = 0.03, .b = 0.06, .a = 0.74 } },
     });
-    const modal_root_idx = try tree.createNode(null, .{
+    const modal_root_idx = try rt_ui.tree.createNode(null, .{
         .id = "pause_modal",
         .kind = .panel,
-        .style = .{
-            .position = .absolute,
-            .layer = .modal,
-            .anchor = .center,
-            .visible = false,
-            .width_spec = .{ .px = 420 },
-            .height_spec = .{ .px = 330 },
-            .padding = 20,
-            .gap = 12,
-            .bg_color = c_surface,
-            .border_color = c_emerald,
-            .border_widths = .{ 1.5, 1.5, 1.5, 1.5 },
-            .corner_radii = .{ 14, 14, 14, 14 },
-        },
+        .style = .{ .position = .absolute, .layer = .modal, .anchor = .center, .visible = false, .width_spec = .{ .px = 420 }, .height_spec = .{ .px = 330 }, .padding = 20, .gap = 12, .bg_color = c_surface, .border_color = c_emerald, .border_widths = .{ 1.5, 1.5, 1.5, 1.5 }, .corner_radii = .{ 14, 14, 14, 14 }, .shadow = .{ .offset_x = 0, .offset_y = 6, .spread = 2, .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.45 } } },
     });
-    const modal_hdr = try tree.createNode(modal_root_idx, .{
+    const modal_hdr = try rt_ui.tree.createNode(modal_root_idx, .{
         .id = "modal_hdr",
         .kind = .panel,
         .style = .{ .direction = .row, .align_items = .center, .justify_content = .center, .gap = 10, .height_spec = .{ .px = 32 }, .min_height = 32, .padding = 0, .bg_color = c_clear },
     });
-    _ = try tree.createNode(modal_hdr, .{
+    _ = try rt_ui.tree.createNode(modal_hdr, .{
         .id = "modal_icon",
         .kind = .panel,
         .paint_extra = .{ .icon = .{ .kind = .settings, .size = 20, .color = c_emerald_bright } },
         .style = .{ .width_spec = .{ .px = 22 }, .height_spec = .{ .px = 22 }, .min_height = 22, .padding = 0, .bg_color = c_clear },
     });
-    _ = try tree.createNode(modal_hdr, .{
+    _ = try rt_ui.tree.createNode(modal_hdr, .{
         .id = "modal_title",
         .kind = .label,
         .text = "Pause & Settings",
         .style = .{ .width_spec = .{ .px = 220 }, .height_spec = .{ .px = 28 }, .min_height = 28, .padding = 0, .bg_color = c_clear, .font_scale = 2.0, .text_align = .center, .text_color = c_text_primary },
     });
-    const modal_resume_idx = try tree.createNode(modal_root_idx, .{
+    const modal_resume_idx = try rt_ui.tree.createNode(modal_root_idx, .{
         .id = "modal_resume",
         .kind = .button,
         .text = "Resume (Esc)",
         .action = "modal.resume",
         .focusable = true,
-        .style = .{
-            .min_height = 42,
-            .text_align = .center,
-            .font_scale = 1.65,
-            .bg_color = .{ .r = 0.13, .g = 0.34, .b = 0.24, .a = 1.0 },
-            .hover_bg_color = .{ .r = 0.18, .g = 0.48, .b = 0.34, .a = 1.0 },
-            .border_color = c_emerald,
-            .hover_border_color = c_emerald_bright,
-            .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = .{ 8, 8, 8, 8 },
-        },
+        .style = .{ .min_height = 42, .text_align = .center, .font_scale = 1.65, .bg_color = .{ .r = 0.13, .g = 0.34, .b = 0.24, .a = 1.0 }, .hover_bg_color = .{ .r = 0.18, .g = 0.48, .b = 0.34, .a = 1.0 }, .border_color = c_emerald, .border_widths = .{ 1, 1, 1, 1 }, .corner_radii = .{ 8, 8, 8, 8 } },
     });
-    const modal_motion_idx = try tree.createNode(modal_root_idx, .{
+    const modal_motion_idx = try rt_ui.tree.createNode(modal_root_idx, .{
         .id = "modal_motion",
         .kind = .button,
+        .text = "Reduced Motion: OFF",
         .action = "modal.motion",
         .focusable = true,
-        .style = .{
-            .min_height = 42,
-            .text_align = .center,
-            .font_scale = 1.65,
-            .bg_color = .{ .r = 0.16, .g = 0.22, .b = 0.34, .a = 1.0 },
-            .hover_bg_color = .{ .r = 0.22, .g = 0.30, .b = 0.46, .a = 1.0 },
-            .border_color = c_surface_border,
-            .hover_border_color = c_emerald,
-            .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = .{ 8, 8, 8, 8 },
-        },
+        .style = .{ .min_height = 42, .text_align = .center, .font_scale = 1.65, .bg_color = .{ .r = 0.16, .g = 0.22, .b = 0.34, .a = 1.0 }, .hover_bg_color = .{ .r = 0.22, .g = 0.30, .b = 0.46, .a = 1.0 }, .border_color = c_surface_border, .border_widths = .{ 1, 1, 1, 1 }, .corner_radii = .{ 8, 8, 8, 8 } },
     });
-    const modal_wheel_row = try tree.createNode(modal_root_idx, .{
+    const modal_wheel_row = try rt_ui.tree.createNode(modal_root_idx, .{
         .id = "modal_wheel_row",
         .kind = .panel,
-        .style = .{
-            .direction = .row,
-            .align_items = .center,
-            .justify_content = .center,
-            .gap = 14,
-            .height_spec = .{ .px = 104 },
-            .min_height = 104,
-            .padding = 10,
-            .bg_color = c_surface_inset,
-            .border_color = c_surface_border,
-            .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = .{ 10, 10, 10, 10 },
-        },
+        .style = .{ .direction = .row, .align_items = .center, .justify_content = .center, .gap = 14, .height_spec = .{ .px = 104 }, .min_height = 104, .padding = 10, .bg_color = c_surface_inset, .border_color = c_surface_border, .border_widths = .{ 1, 1, 1, 1 }, .corner_radii = .{ 10, 10, 10, 10 } },
     });
-    const modal_wheel_idx = try tree.createNode(modal_wheel_row, .{
+    const modal_wheel_idx = try rt_ui.tree.createNode(modal_wheel_row, .{
         .id = "modal_wheel",
         .kind = .panel,
         .paint_extra = .{ .color_wheel = .{ .hue_deg = 155.0, .ring_width = 10.0 } },
         .style = .{ .width_spec = .{ .px = 80 }, .height_spec = .{ .px = 80 }, .min_height = 80, .padding = 0, .bg_color = c_clear },
     });
-    _ = try tree.createNode(modal_wheel_row, .{
+    _ = try rt_ui.tree.createNode(modal_wheel_row, .{
         .id = "modal_wheel_lbl",
         .kind = .label,
         .text = "HSL Color Wheel\nLive Overlay",
         .style = .{ .width_spec = .{ .px = 230 }, .height_spec = .{ .px = 46 }, .min_height = 46, .padding = 0, .bg_color = c_clear, .font_scale = 1.5, .text_color = c_text_muted },
     });
 
-    // 8. Floating Tooltip & Drag Ghost Badge (`UiLayer.overlay`)
-    const tooltip_idx = try tree.createNode(null, .{
+    // Floating Overlays (Tooltip, Drag Badge, Toast Banner)
+    const tooltip_idx = try rt_ui.tree.createNode(null, .{
         .id = "tooltip",
         .kind = .panel,
         .pickable = false,
-        .style = .{
-            .position = .absolute,
-            .layer = .overlay,
-            .visible = false,
-            .width_spec = .{ .px = 240 },
-            .height_spec = .{ .px = 36 },
-            .min_height = 36,
-            .text_align = .center,
-            .font_scale = 1.45,
-            .bg_color = .{ .r = 0.04, .g = 0.055, .b = 0.09, .a = 0.96 },
-            .border_color = .{ .r = 0.88, .g = 0.72, .b = 0.30, .a = 1.0 },
-            .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = .{ 6, 6, 6, 6 },
-        },
+        .style = .{ .position = .absolute, .layer = .overlay, .visible = false, .width_spec = .{ .px = 240 }, .height_spec = .{ .px = 36 }, .min_height = 36, .text_align = .center, .font_scale = 1.45, .bg_color = .{ .r = 0.04, .g = 0.055, .b = 0.09, .a = 0.96 }, .border_color = .{ .r = 0.88, .g = 0.72, .b = 0.30, .a = 1.0 }, .border_widths = .{ 1, 1, 1, 1 }, .corner_radii = .{ 6, 6, 6, 6 } },
     });
-    const drag_badge_idx = try tree.createNode(null, .{
+    const drag_badge_idx = try rt_ui.tree.createNode(null, .{
         .id = "drag_badge",
         .kind = .panel,
         .pickable = false,
-        .style = .{
-            .position = .absolute,
-            .layer = .overlay,
-            .visible = false,
-            .direction = .row,
-            .align_items = .center,
-            .gap = 6,
-            .padding_edges = ui_core.Edges.xy(8, 4),
-            .width_spec = .{ .px = 148 },
-            .height_spec = .{ .px = 36 },
-            .min_height = 36,
-            .text_align = .center,
-            .font_scale = 1.5,
-            .bg_color = .{ .r = 0.13, .g = 0.34, .b = 0.24, .a = 0.96 },
-            .border_color = c_emerald_bright,
-            .border_widths = .{ 1.5, 1.5, 1.5, 1.5 },
-            .corner_radii = .{ 8, 8, 8, 8 },
-        },
+        .style = .{ .position = .absolute, .layer = .overlay, .visible = false, .direction = .row, .align_items = .center, .gap = 6, .padding_edges = ui_core.Edges.xy(8, 4), .width_spec = .{ .px = 148 }, .height_spec = .{ .px = 36 }, .min_height = 36, .text_align = .center, .font_scale = 1.5, .bg_color = .{ .r = 0.13, .g = 0.34, .b = 0.24, .a = 0.96 }, .border_color = c_emerald_bright, .border_widths = .{ 1.5, 1.5, 1.5, 1.5 }, .corner_radii = .{ 8, 8, 8, 8 } },
     });
-    const drag_badge_icon_idx = try tree.createNode(drag_badge_idx, .{
+    const drag_badge_icon_idx = try rt_ui.tree.createNode(drag_badge_idx, .{
         .id = "drag_badge_ic",
         .kind = .panel,
         .pickable = false,
         .style = .{ .width_spec = .{ .px = 24 }, .height_spec = .{ .px = 24 }, .min_height = 24, .padding = 0, .bg_color = c_clear },
     });
-    const toast_banner_idx = try tree.createNode(null, .{
+    const toast_banner_idx = try rt_ui.tree.createNode(null, .{
         .id = "toast_banner",
         .kind = .panel,
         .pickable = false,
-        .style = .{
-            .position = .absolute,
-            .layer = .overlay,
-            .anchor = .top_right,
-            .top = 12,
-            .right = 16,
-            .visible = false,
-            .width_spec = .{ .px = 260 },
-            .height_spec = .{ .px = 38 },
-            .min_height = 38,
-            .text_align = .center,
-            .font_scale = 1.5,
-            .bg_color = .{ .r = 0.11, .g = 0.27, .b = 0.20, .a = 0.96 },
-            .border_color = c_emerald_bright,
-            .border_widths = .{ 1, 1, 1, 1 },
-            .corner_radii = .{ 8, 8, 8, 8 },
-            .shadow = .{ .offset_x = 0, .offset_y = 4, .spread = 1, .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.45 } },
-        },
+        .style = .{ .position = .absolute, .layer = .overlay, .anchor = .top_right, .top = 64, .right = 16, .visible = false, .width_spec = .{ .px = 310 }, .height_spec = .{ .px = 38 }, .min_height = 38, .text_align = .center, .font_scale = 1.45, .bg_color = .{ .r = 0.11, .g = 0.27, .b = 0.20, .a = 0.96 }, .border_color = c_emerald_bright, .border_widths = .{ 1, 1, 1, 1 }, .corner_radii = .{ 8, 8, 8, 8 }, .shadow = .{ .offset_x = 0, .offset_y = 4, .spread = 1, .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.45 } } },
     });
 
     const px = window_sdl3.pixelSize(&app);
@@ -1401,26 +1458,14 @@ pub fn main() !void {
         .app = &app,
         .gfx = gfx,
         .input = input,
-        .tree = tree,
+        .rt_ui = rt_ui,
         .rt = rt,
         .frame_arena = std.heap.ArenaAllocator.init(allocator),
         .loc = loc,
-        .bindings = ui_core.binding.BindingStore.init(allocator),
-        .transitions = ui_core.transitions.TransitionManager.init(allocator),
-        .toasts = ui_core.router.ToastQueue.init(allocator),
         .icons = icons,
-        .slot_nodes = slot_nodes,
-        .container_nodes = container_nodes,
-        .container_icon_nodes = container_icon_nodes,
-        .catalog_row_nodes = catalog_row_nodes,
-        .catalog_row_icon_nodes = catalog_row_icon_nodes,
-        .catalog_row_label_nodes = catalog_row_label_nodes,
-        .catalog_row_price_nodes = catalog_row_price_nodes,
-        .hud_status_idx = hud_status_idx,
-        .stamina_label_idx = stamina_label_idx,
-        .stamina_fill_idx = stamina_fill_idx,
-        .top_preset_btn_idx = top_preset_btn_idx,
-        .message_text_idx = message_text_idx,
+        .scene_tab_btns = scene_tab_btns,
+        .scene_header_lbl_idx = scene_header_lbl_idx,
+        .stage_root_idx = stage_root_idx,
         .tooltip_idx = tooltip_idx,
         .drag_badge_idx = drag_badge_idx,
         .drag_badge_icon_idx = drag_badge_icon_idx,
@@ -1429,30 +1474,25 @@ pub fn main() !void {
         .modal_resume_idx = modal_resume_idx,
         .modal_motion_idx = modal_motion_idx,
         .modal_wheel_idx = modal_wheel_idx,
-        .catalog_title_idx = catalog_title_idx,
         .toast_banner_idx = toast_banner_idx,
     };
-    state.inventory_items[0] = 1; // Apple
-    state.inventory_items[1] = 2; // Wood
-    state.inventory_items[2] = 3; // Stone
-    state.inventory_items[8] = 8; // Torch
-    state.inventory_items[12] = 9; // Medkit
-    state.inventory_items[18] = 6; // Crystal
-    state.inventory_items[21] = 7; // Potion
-    state.inventory_items[26] = 11; // Keycard
+    state.inventory_items[0] = 1;
+    state.inventory_items[1] = 2;
+    state.inventory_items[2] = 3;
+    state.inventory_items[8] = 8;
+    state.inventory_items[12] = 9;
+    state.inventory_items[18] = 6;
+    state.inventory_items[21] = 7;
+    state.inventory_items[26] = 11;
 
     try app.resources.insert(UiShowcaseState, state);
-    loc_transferred = true;
     const st_ptr = app.resources.get(UiShowcaseState).?;
     defer {
         st_ptr.frame_arena.deinit();
         st_ptr.focus_stack.deinit(allocator);
-        st_ptr.bindings.deinit();
-        st_ptr.transitions.deinit();
-        st_ptr.toasts.deinit();
-        st_ptr.loc.deinit();
+        st_ptr.rt_ui.deinit();
     }
-    try st_ptr.refreshAllTexts();
+    try st_ptr.switchScene(0);
     _ = try app.events.subscribe(9002, "ui.action", onUiAction, st_ptr);
 
     try window_sdl3.runVisualLoop(&app);
