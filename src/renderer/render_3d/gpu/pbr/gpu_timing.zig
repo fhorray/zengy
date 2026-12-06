@@ -11,12 +11,27 @@ const gpu = graphics.gpu;
 /// Pass groups reported to the profiler. A consumer maps them by name onto its own category enum.
 pub const Category = enum { shadow, ssao, volumetric, forward_plus, bloom, postfx, taa, motion_blur, depth_of_field, screen_transport };
 
+/// CPU-side submission counts for a completed PBR lit pass.
+pub const SubmissionStats = struct {
+    /// Objects queued for the visible lit pass.
+    visible_objects: u32 = 0,
+    /// Indexed draw calls recorded by the lit pass.
+    recorded_draw_calls: u32 = 0,
+    /// Compatible opaque groups recorded with instancing.
+    instanced_batches: u32 = 0,
+    /// Objects submitted across instanced groups.
+    instanced_objects: u32 = 0,
+    /// Capacity of the reusable instance-transform storage buffer.
+    instance_buffer_bytes: u64 = 0,
+};
+
 /// Receives one completed frame of GPU timings. `frame_ns` is the wall-clock frame interval.
 pub const Sink = struct {
     ctx: *anyopaque,
     begin_frame: *const fn (ctx: *anyopaque) void,
     record: *const fn (ctx: *anyopaque, name: []const u8, category: Category, duration_ns: u64) void,
     end_frame: *const fn (ctx: *anyopaque, frame_ns: u64) void,
+    submission: ?*const fn (ctx: *anyopaque, stats: SubmissionStats) void = null,
 };
 
 const Span = struct { name: []const u8, category: Category };

@@ -61,6 +61,20 @@ pub const FrameTimingSnapshot = struct {
     }
 };
 
+/// Most recent CPU-side renderer submission counters for the active GPU backend.
+pub const FrameSubmissionStats = struct {
+    /// Objects queued for the visible lit pass.
+    visible_objects: u32 = 0,
+    /// Indexed draw calls recorded by the lit pass.
+    recorded_draw_calls: u32 = 0,
+    /// Compatible opaque groups recorded with instancing.
+    instanced_batches: u32 = 0,
+    /// Objects submitted across instanced groups.
+    instanced_objects: u32 = 0,
+    /// Capacity of the reusable instance-transform storage buffer.
+    instance_buffer_bytes: u64 = 0,
+};
+
 /// Collects per-pass timings and rolling frame-time metrics.
 pub const FrameProfilerService = struct {
     enabled: bool = true,
@@ -70,6 +84,8 @@ pub const FrameProfilerService = struct {
     current_passes: [MAX_PASSES]PassTiming = @splat(.{}),
     current_pass_count: usize = 0,
     latest_snapshot: FrameTimingSnapshot = .{},
+    /// Submission counters for the most recently recorded lit pass.
+    submission: FrameSubmissionStats = .{},
     history: [HISTORY_CAP]f64 = @splat(0.0),
     history_head: usize = 0,
     history_len: usize = 0,
@@ -155,12 +171,24 @@ pub const FrameProfilerService = struct {
         return self.ema_by_category[@backingInt(category)];
     }
 
+    /// Returns a percentile of the retained frame-duration history, with `percentile` clamped to [0, 1].
+    pub fn frameTimePercentileMs(self: *const FrameProfilerService, percentile: f64) f64 {
+        if (self.history_len == 0 or !std.math.isFinite(percentile)) return 0;
+        var samples: [HISTORY_CAP]f64 = undefined;
+        @memcpy(samples[0..self.history_len], self.history[0..self.history_len]);
+        std.mem.sort(f64, samples[0..self.history_len], {}, frameTimeLess);
+        const p = std.math.clamp(percentile, 0.0, 1.0);
+        const index: usize = @intFromFloat(@ceil(p * @as(f64, @floatFromInt(self.history_len - 1))));
+        return samples[index];
+    }
+
     /// Clears recorded pass history and counters.
     pub fn reset(self: *FrameProfilerService) void {
         self.frame_active = false;
         self.frame_counter = 0;
         self.current_pass_count = 0;
         self.latest_snapshot = .{};
+        self.submission = .{};
         @memset(&self.history, 0.0);
         self.history_head = 0;
         self.history_len = 0;
@@ -168,6 +196,10 @@ pub const FrameProfilerService = struct {
         @memset(&self.ema_by_category, 0.0);
     }
 };
+
+fn frameTimeLess(_: void, a: f64, b: f64) bool {
+    return a < b;
+}
 
 fn buildModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
