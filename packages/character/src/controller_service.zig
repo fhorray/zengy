@@ -59,6 +59,7 @@ pub const ProfileSnapshot = struct {
     collision_layer: u32,
     collision_mask: u32,
 
+    /// Captures backend-owned configuration fields from `p`.
     pub fn fromProfile(p: CharacterProfile) ProfileSnapshot {
         return .{
             .capsule_radius = p.capsule_radius,
@@ -70,6 +71,7 @@ pub const ProfileSnapshot = struct {
         };
     }
 
+    /// Returns `true` when both snapshots have identical backend configuration fields.
     pub fn eql(a: ProfileSnapshot, b: ProfileSnapshot) bool {
         return a.capsule_radius == b.capsule_radius and
             a.capsule_half_height == b.capsule_half_height and
@@ -79,6 +81,7 @@ pub const ProfileSnapshot = struct {
             a.collision_mask == b.collision_mask;
     }
 
+    /// Computes a 64-bit Wyhash digest over all snapshot fields.
     pub fn hash(self: ProfileSnapshot) u64 {
         var h = std.hash.Wyhash.init(0);
         h.update(std.mem.asBytes(&self.capsule_radius));

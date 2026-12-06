@@ -29,6 +29,17 @@
 - **English only**: Keep all repository code, comments, docstrings, documentation, skills, and commit messages in English.
 - **Doc comments on public declarations**: Add concise `///` doc comments above `pub const` types, constants, and public functions (brief by default, expanding when contracts, ownership, or invariants warrant detail), plus short inline comments for non-obvious _why_ decisions.
 
+## Public SDK Documentation
+
+- Add or update meaningful English doc comments (`///` / `//!`) whenever changing a public SDK declaration or its observable behavior.
+- Review the implementation, callers, and relevant tests before describing a contract. Do not infer guarantees solely from a signature.
+- Document ownership, lifetime, scheduler access, thread safety, units, errors, backend capabilities, and unsupported behavior where applicable.
+- Never document a proposal or an untested guarantee as implemented behavior.
+- Keep examples tied to executable tests and use the exact supported imports.
+- Keep hand-written tutorials and extension guides current when workflows change.
+- Do not duplicate generated signatures in hand-written reference pages.
+- Run `zig build docs -Dzengy-profile=headless` and `zig build docs-check -Dzengy-profile=headless` before submitting a public SDK change.
+
 ## Toolchain & Verification
 
 - Use **Zig `0.17.1`** for all builds and tests.

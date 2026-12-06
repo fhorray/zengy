@@ -51,6 +51,7 @@ pub const Transform3D = struct {
     rotation_euler: [3]f32 = .{ 0, 0, 0 },
     scale: [3]f32 = .{ 1, 1, 1 },
 
+    /// Converts local position, Euler rotation (`Y * X` order), and scale into a 4x4 model matrix.
     pub fn toModelMatrix(self: Transform3D) math3d.Mat4 {
         const t = math3d.Mat4.translation(self.position[0], self.position[1], self.position[2]);
         const ry = math3d.Mat4.rotationY(self.rotation_euler[1]);
@@ -124,6 +125,7 @@ pub const Render3DService = struct {
     view_proj: math3d.Mat4,
     viewport_aspect: f32,
 
+    /// Initializes an empty `Render3DService` with a default 16:9 viewport aspect ratio.
     pub fn init(allocator: std.mem.Allocator) Render3DService {
         return .{
             .allocator = allocator,
@@ -135,6 +137,7 @@ pub const Render3DService = struct {
         };
     }
 
+    /// Releases extracted draw/light lists and frees any queued asset event strings.
     pub fn deinit(self: *Render3DService) void {
         self.extracted_draws.deinit(self.allocator);
         self.shadow_casters.deinit(self.allocator);
@@ -192,12 +195,14 @@ pub const Render3DService = struct {
         self.gltf_bridge = bridge;
     }
 
+    /// Updates the viewport aspect ratio when both `width` and `height` are positive.
     pub fn setViewportSize(self: *Render3DService, width: f32, height: f32) void {
         if (width > 0.0 and height > 0.0) {
             self.viewport_aspect = width / height;
         }
     }
 
+    /// Returns the number of extracted 3D mesh draws recorded for the current frame.
     pub fn drawCount(self: *const Render3DService) usize {
         return self.extracted_draws.items.len;
     }
@@ -1245,6 +1250,7 @@ fn stopModule(raw_app: *anyopaque) void {
     }
 }
 
+/// Returns the `official.render.3d` `engine.Module` descriptor providing `"engine.render.3d/1"`.
 pub fn module() engine.Module {
     return .{
         .descriptor = .{

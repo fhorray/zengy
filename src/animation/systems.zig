@@ -39,6 +39,7 @@ pub const SkeletonBinding = struct {
     rest_poses: std.ArrayList(pose_mod.BonePose) = .empty,
     topo_order: std.ArrayListUnmanaged(usize) = .empty,
 
+    /// Releases all maps and lists backing this `SkeletonBinding`.
     pub fn deinit(self: *SkeletonBinding, allocator: std.mem.Allocator) void {
         self.target_map.deinit(allocator);
         self.entities.deinit(allocator);
@@ -47,6 +48,7 @@ pub const SkeletonBinding = struct {
         self.topo_order.deinit(allocator);
     }
 
+    /// Looks up the bone slot index for `target_id` in O(1), or returns `null` if unbound.
     pub fn findBone(self: *const SkeletonBinding, target_id: clip_mod.TargetId) ?usize {
         return self.target_map.get(target_id);
     }
@@ -67,6 +69,7 @@ pub const AnimationService = struct {
         ref_count: u32 = 1,
     };
 
+    /// Per-entity runtime pose buffers, skeleton binding, and layer transition state for `Animator` evaluation.
     pub const AnimatorRuntime = struct {
         pose_buffer: pose_mod.PoseBuffer,
         layer_pose: pose_mod.PoseBuffer,
@@ -80,6 +83,7 @@ pub const AnimationService = struct {
         initialized_controller_id: u64 = 0,
         root_extractors: [assets_mod.Animator.MAX_LAYERS]root_motion_mod.RootMotionExtractor = @splat(.{}),
 
+        /// Initializes an empty `AnimatorRuntime` with pose buffers backed by `allocator`.
         pub fn init(allocator: std.mem.Allocator) AnimatorRuntime {
             return .{
                 .pose_buffer = .{ .allocator = allocator },
@@ -91,6 +95,7 @@ pub const AnimationService = struct {
             };
         }
 
+        /// Frees all pose buffers, interrupted-pose snapshots, and the skeleton binding.
         pub fn deinit(self: *AnimatorRuntime, allocator: std.mem.Allocator) void {
             self.pose_buffer.deinit();
             self.layer_pose.deinit();
@@ -107,6 +112,7 @@ pub const AnimationService = struct {
             self.binding.deinit(allocator);
         }
 
+        /// Resizes all working pose buffers to accommodate `count` bones.
         pub fn ensureBoneCount(self: *AnimatorRuntime, count: usize) !void {
             try self.pose_buffer.resize(count);
             try self.layer_pose.resize(count);
@@ -116,6 +122,7 @@ pub const AnimationService = struct {
             try self.blend_pose_b.resize(count);
         }
 
+        /// Saves a copy of `composite_pose` for `layer_idx` so an interrupted transition can blend smoothly from the current pose.
         pub fn snapshotInterruptedPose(
             self: *AnimatorRuntime,
             allocator: std.mem.Allocator,
@@ -143,10 +150,12 @@ pub const AnimationService = struct {
     animator_runtimes: std.AutoHashMapUnmanaged(u64, AnimatorRuntime) = .empty,
     scratch_gather: std.AutoHashMapUnmanaged(u64, std.ArrayList(TargetGatherEntry)) = .empty,
 
+    /// Initializes an empty `AnimationService` backed by `allocator`.
     pub fn init(allocator: std.mem.Allocator) AnimationService {
         return .{ .allocator = allocator };
     }
 
+    /// Releases all animator runtimes, controller arenas, registered clips, and scratch gather buffers.
     pub fn deinit(self: *AnimationService) void {
         var rit = self.animator_runtimes.valueIterator();
         while (rit.next()) |rt| rt.deinit(self.allocator);
@@ -177,6 +186,7 @@ pub const AnimationService = struct {
         return id;
     }
 
+    /// Returns a borrowed pointer to the registered clip for `clip_id`, or `null` if not found.
     pub fn getClip(self: *const AnimationService, clip_id: u64) ?*const clip_mod.AnimationClip {
         if (self.clips.getPtr(clip_id)) |e| return &e.clip;
         return null;
@@ -408,6 +418,7 @@ pub const AnimationService = struct {
         return self.releaseController(id);
     }
 
+    /// Returns the `AnimatorRuntime` for `entity`, creating and initializing one if absent.
     pub fn getOrCreateAnimatorRuntime(self: *AnimationService, entity: engine.EntityHandle) !*AnimatorRuntime {
         const key: u64 = @bitCast(entity);
         const gop = try self.animator_runtimes.getOrPut(self.allocator, key);
@@ -417,23 +428,27 @@ pub const AnimationService = struct {
         return gop.value_ptr;
     }
 
+    /// Returns a read-only pointer to `entity`'s `AnimatorRuntime`, or `null` if none exists.
     pub fn getAnimatorRuntime(self: *const AnimationService, entity: engine.EntityHandle) ?*const AnimatorRuntime {
         const key: u64 = @bitCast(entity);
         return self.animator_runtimes.getPtr(key);
     }
 
+    /// Returns `true` if `entity` currently holds a snapshotted interrupted pose for `layer_idx`.
     pub fn hasInterruptedPose(self: *const AnimationService, entity: engine.EntityHandle, layer_idx: usize) bool {
         if (layer_idx >= assets_mod.Animator.MAX_LAYERS) return false;
         const rt = self.getAnimatorRuntime(entity) orelse return false;
         return rt.has_interrupted_pose[layer_idx];
     }
 
+    /// Returns a read-only pointer to `entity`'s evaluated `PoseBuffer`, or `null` if no runtime exists.
     pub fn getAnimatorPose(self: *const AnimationService, entity: engine.EntityHandle) ?*const pose_mod.PoseBuffer {
         const key: u64 = @bitCast(entity);
         if (self.animator_runtimes.getPtr(key)) |rt| return &rt.pose_buffer;
         return null;
     }
 
+    /// Destroys `entity`'s `AnimatorRuntime` and scratch gather buffer, releasing any retained controller reference.
     pub fn removeAnimatorRuntime(self: *AnimationService, entity: engine.EntityHandle) void {
         const key: u64 = @bitCast(entity);
         if (self.animator_runtimes.fetchRemove(key)) |kv| {
@@ -741,6 +756,7 @@ pub const LoadedControllerAsset = struct {
     controller_id: u64 = 0,
     registered: bool = false,
 
+    /// Releases the controller reference in `AnimationService` (if registered) and frees the staged asset arena.
     pub fn deinit(self: *LoadedControllerAsset) void {
         if (self.registered) {
             _ = self.anim_svc.releaseController(self.controller_id);
@@ -1180,18 +1196,22 @@ fn applyClock(ctx: *engine.SystemContext, clock: player_mod.AnimationClock) !voi
     }
 }
 
+/// Advances `.frame`-clock animation players and state machines by `ctx.dt` seconds.
 pub fn animationAdvanceFrameSystem(ctx: *engine.SystemContext) !void {
     try advanceClock(ctx, .frame, ctx.dt);
 }
 
+/// Evaluates and applies `.frame`-clock animations onto target `LocalTransform3D` components.
 pub fn animationApplyFrameSystem(ctx: *engine.SystemContext) !void {
     try applyClock(ctx, .frame);
 }
 
+/// Advances `.fixed`-clock animation players and state machines by `ctx.fixedDeltaSeconds()` seconds.
 pub fn animationAdvanceFixedSystem(ctx: *engine.SystemContext) !void {
     try advanceClock(ctx, .fixed, ctx.fixedDeltaSeconds());
 }
 
+/// Evaluates and applies `.fixed`-clock animations onto target `LocalTransform3D` components.
 pub fn animationApplyFixedSystem(ctx: *engine.SystemContext) !void {
     try applyClock(ctx, .fixed);
 }

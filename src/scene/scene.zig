@@ -7,6 +7,7 @@
 const std = @import("std");
 const engine = @import("engine");
 
+/// Stable module owner identifier used when registering scene services and systems.
 pub const MODULE_OWNER_ID: u64 = 2007;
 
 /// Parent/child index and reparenting operations (see `graph.zig`).
@@ -54,6 +55,7 @@ pub const SceneSnapshot = struct {
     allocator: std.mem.Allocator,
     records: std.ArrayList(SceneEntityRecord),
 
+    /// Initializes an empty `SceneSnapshot` backed by `allocator`.
     pub fn init(allocator: std.mem.Allocator) SceneSnapshot {
         return .{
             .allocator = allocator,
@@ -61,6 +63,7 @@ pub const SceneSnapshot = struct {
         };
     }
 
+    /// Releases the snapshot's entity record buffer.
     pub fn deinit(self: *SceneSnapshot) void {
         self.records.deinit(self.allocator);
     }
@@ -337,6 +340,7 @@ fn buildModule(raw_app: *anyopaque) !void {
     });
 }
 
+/// Returns the `official.scene` `engine.Module` descriptor providing `"engine.scene.2d/1"`.
 pub fn module() engine.Module {
     return .{
         .descriptor = .{

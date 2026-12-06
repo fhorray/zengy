@@ -25,6 +25,7 @@ pub const NativeLib = if (builtin.os.tag == .windows) struct {
     extern "kernel32" fn GetProcAddress(hModule: std.os.windows.HMODULE, lpProcName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
     extern "kernel32" fn FreeLibrary(hLibModule: std.os.windows.HMODULE) callconv(.winapi) std.os.windows.BOOL;
 
+    /// Opens a dynamic library from a UTF-8 file path.
     pub fn open(path: []const u8) !NativeLib {
         var buf: [4096]u16 = undefined;
         const len = std.unicode.utf8ToUtf16Le(&buf, path) catch return error.InvalidUtf8;
@@ -34,21 +35,27 @@ pub const NativeLib = if (builtin.os.tag == .windows) struct {
         return .{ .handle = h };
     }
 
+    /// Resolves a NUL-terminated exported symbol and casts it to `T`, or returns `null` if absent.
     pub fn lookup(self: *NativeLib, comptime T: type, name: [:0]const u8) ?T {
         const sym = GetProcAddress(self.handle, name.ptr) orelse return null;
         return @ptrCast(@alignCast(sym));
     }
 
+    /// Releases the underlying OS dynamic library handle.
     pub fn close(self: *NativeLib) void {
         _ = FreeLibrary(self.handle);
     }
 } else std.DynLib;
 
+/// Current major C ABI version; mismatched plugins are rejected before callbacks run.
 pub const ABI_MAJOR: u32 = 1;
+/// Current minor C ABI version for append-only backwards-compatible additions.
 pub const ABI_MINOR: u32 = 0;
 
+/// Opaque 64-bit generational handle passed across the C ABI boundary.
 pub const AEHandle = u64;
 
+/// Fixed-width status codes returned across the C ABI boundary (matches `AEStatus` in `engine_extension.h`).
 pub const AEStatus = enum(i32) {
     ok = 0,
     err = 1,
@@ -59,14 +66,17 @@ pub const AEStatus = enum(i32) {
     busy = 6,
 };
 
+/// Non-owning UTF-8 string slice passed across the C ABI; not guaranteed to be NUL-terminated.
 pub const AEStringView = extern struct {
     data: ?[*]const u8,
     length: usize,
 
+    /// Wraps a Zig byte slice as a non-owning `AEStringView`.
     pub fn fromSlice(s: []const u8) AEStringView {
         return .{ .data = s.ptr, .length = s.len };
     }
 
+    /// Returns the viewed byte slice, or an empty slice if `data` is `null`.
     pub fn toSlice(self: AEStringView) []const u8 {
         if (self.data) |ptr| {
             return ptr[0..self.length];
@@ -75,6 +85,7 @@ pub const AEStringView = extern struct {
     }
 };
 
+/// C ABI host capability table passed to `AEPluginApi.load` for logging and service lookup.
 pub const AEHostApi = extern struct {
     struct_size: u32,
     abi_major: u32,
@@ -90,6 +101,7 @@ pub const AEHostApi = extern struct {
     ) callconv(.c) i32,
 };
 
+/// C ABI plugin entrypoint descriptor (`load` -> `start` -> `stop` -> `unload`).
 pub const AEPluginApi = extern struct {
     struct_size: u32,
     abi_major: u32,
@@ -101,6 +113,7 @@ pub const AEPluginApi = extern struct {
     unload: ?*const fn (state: ?*anyopaque) callconv(.c) void,
 };
 
+/// C ABI v1 function table for ECS world operations (`engine.world/1`).
 pub const AEWorldApiV1 = extern struct {
     struct_size: u32,
     abi_major: u32,
@@ -111,6 +124,7 @@ pub const AEWorldApiV1 = extern struct {
     entity_count: ?*const fn (world_context: ?*anyopaque) callconv(.c) usize,
 };
 
+/// C ABI v1 function table for posting events to the host `EventBus` (`engine.events/1`).
 pub const AEEventsApiV1 = extern struct {
     struct_size: u32,
     abi_major: u32,
@@ -118,11 +132,13 @@ pub const AEEventsApiV1 = extern struct {
     post: ?*const fn (events_context: ?*anyopaque, name: AEStringView, payload: AEStringView, entity: AEHandle) callconv(.c) i32,
 };
 
+/// C ABI reflection field descriptor passed to `AEReflectionApiV1.register_component_schema`.
 pub const AEFieldDescriptor = extern struct {
     name: AEStringView,
     field_type: u32,
 };
 
+/// C ABI v1 function table for plugin-owned component schema registration (`engine.reflection/1`).
 pub const AEReflectionApiV1 = extern struct {
     struct_size: u32,
     abi_major: u32,
@@ -140,13 +156,16 @@ pub const AEReflectionApiV1 = extern struct {
     ) callconv(.c) i32,
 };
 
+/// Entrypoint function signature (`ae_plugin_entry`) exported by native plugins.
 pub const AEPluginEntryFn = *const fn () callconv(.c) ?*const AEPluginApi;
 
+/// Generational handle identifying a loaded plugin slot within a `PluginHost`.
 pub const PluginHandle = packed struct(u64) {
     index: u32,
     generation: u32,
 };
 
+/// Host-side bookkeeping record for a loaded native or statically linked plugin.
 pub const LoadedPlugin = struct {
     plugin_id: []const u8,
     owner_id: u64,
@@ -158,6 +177,7 @@ pub const LoadedPlugin = struct {
     active: bool,
 };
 
+/// Borrowed engine subsystems exposed to loaded C ABI plugins by `PluginHost`.
 pub const HostContext = struct {
     world: *world_mod.World,
     diagnostics: *diagnostics_mod.Diagnostics,
@@ -166,6 +186,7 @@ pub const HostContext = struct {
     reflection: *reflection_mod.TypeRegistry,
 };
 
+/// Manages C ABI plugin lifecycles, v1 host service tables, and owner-scoped cleanup on unload.
 pub const PluginHost = struct {
     allocator: std.mem.Allocator,
     host_ctx: HostContext,
@@ -176,6 +197,8 @@ pub const PluginHost = struct {
     plugins: std.ArrayList(LoadedPlugin),
     next_owner_id: u64,
 
+    /// Allocates a `PluginHost` and registers `engine.world`, `engine.events`, and `engine.reflection` v1 services.
+    /// Caller owns the returned pointer and must release it with `deinit()`.
     pub fn init(
         allocator: std.mem.Allocator,
         world: *world_mod.World,
@@ -386,6 +409,7 @@ pub const PluginHost = struct {
         return @intFromEnum(AEStatus.ok);
     }
 
+    /// Unloads all active plugins in reverse order, unregisters host C ABI services, and frees the `PluginHost`.
     pub fn deinit(self: *PluginHost) void {
         var i = self.plugins.items.len;
         while (i > 0) {
@@ -433,6 +457,7 @@ pub const PluginHost = struct {
         return @intFromEnum(AEStatus.ok);
     }
 
+    /// Validates `struct_size`, `abi_major`, and required lifecycle callbacks before invoking a plugin.
     pub fn validatePluginApi(api: *const AEPluginApi) AEStatus {
         // Check prefix size before dereferencing full struct
         if (api.struct_size < @sizeOf(AEPluginApi)) return .unsupported_abi;
@@ -455,6 +480,7 @@ pub const PluginHost = struct {
         return self.loadFromApi(api, lib);
     }
 
+    /// Converts a raw C ABI `i32` status code to `AEStatus`, mapping unknown codes to `.err`.
     pub fn statusFromInt(rc: i32) AEStatus {
         return switch (rc) {
             0 => .ok,
@@ -468,6 +494,8 @@ pub const PluginHost = struct {
         };
     }
 
+    /// Validates `api`, calls `api.load`, and registers the plugin (taking ownership of `lib` on success).
+    /// Returns `error.UnsupportedAbi` or `error.PluginLoadFailed` if validation or `load` fails.
     pub fn loadFromApi(self: *PluginHost, api: *const AEPluginApi, lib: ?NativeLib) !PluginHandle {
         const status = validatePluginApi(api);
         if (status != .ok) return error.UnsupportedAbi;
@@ -500,6 +528,7 @@ pub const PluginHost = struct {
         return .{ .index = idx, .generation = 1 };
     }
 
+    /// Invokes `api.start` for a loaded plugin; returns `.ok` if already started or `.invalid_handle` if stale.
     pub fn startPlugin(self: *PluginHost, handle: PluginHandle) AEStatus {
         const plugin = self.getPluginMut(handle) orelse return .invalid_handle;
         if (plugin.started) return .ok;
@@ -510,6 +539,7 @@ pub const PluginHost = struct {
         return .ok;
     }
 
+    /// Revokes plugin-owned event subscriptions, services, and schemas, then runs `stop` -> `unload` and closes `lib`.
     pub fn unloadPlugin(self: *PluginHost, handle: PluginHandle) AEStatus {
         const plugin = self.getPluginMut(handle) orelse return .invalid_handle;
 
@@ -539,6 +569,7 @@ pub const PluginHost = struct {
         return .ok;
     }
 
+    /// Resolves `handle` to a mutable `LoadedPlugin`, returning `null` if out of bounds, inactive, or stale.
     pub fn getPluginMut(self: *PluginHost, handle: PluginHandle) ?*LoadedPlugin {
         if (handle.index >= self.plugins.items.len) return null;
         const plugin = &self.plugins.items[handle.index];

@@ -39,17 +39,25 @@ pub const Status = enum(i32) {
     _,
 };
 
+/// C-ABI `i32` status code constant for `Status.ok`.
 pub const OK: i32 = @intFromEnum(Status.ok);
+/// C-ABI `i32` status code constant for `Status.failed`.
 pub const FAILED: i32 = @intFromEnum(Status.failed);
+/// C-ABI `i32` status code constant for `Status.unsupported`.
 pub const UNSUPPORTED: i32 = @intFromEnum(Status.unsupported);
+/// C-ABI `i32` status code constant for `Status.invalid_handle`.
 pub const INVALID_HANDLE: i32 = @intFromEnum(Status.invalid_handle);
+/// C-ABI `i32` status code constant for `Status.already_attached`.
 pub const ALREADY_ATTACHED: i32 = @intFromEnum(Status.already_attached);
+/// C-ABI `i32` status code constant for `Status.invalid_owner`.
 pub const INVALID_OWNER: i32 = @intFromEnum(Status.invalid_owner);
+/// C-ABI `i32` status code constant for `Status.incomplete_vtable`.
 pub const INCOMPLETE_VTABLE: i32 = @intFromEnum(Status.incomplete_vtable);
 
 /// Return code for `ZengyPhysicsApi.raycast` / `shape_cast` when no hit occurred (`0` = hit, `1` = miss, `< 0` = error).
 pub const QUERY_MISS: i32 = 1;
 
+/// C-ABI `extern struct` physics world configuration passed via `Slot` during backend handshake.
 pub const Config = extern struct {
     gravity: [3]f32 = .{ 0.0, -9.81, 0.0 },
     max_bodies: u32 = 16_384,
@@ -62,6 +70,7 @@ pub const Config = extern struct {
     sleeping: u8 = 1,
     reserved: [6]u8 = .{ 0, 0, 0, 0, 0, 0 },
 
+    /// Converts a Zig `PhysicsConfig` into its C-ABI `Config` layout (`worker_threads == null` maps to `0`).
     pub fn fromPhysicsConfig(cfg: config_mod.PhysicsConfig) Config {
         return .{
             .gravity = cfg.gravity,
@@ -76,6 +85,7 @@ pub const Config = extern struct {
         };
     }
 
+    /// Converts a C-ABI `Config` into a Zig `PhysicsConfig` (`worker_threads == 0` maps to `null`).
     pub fn toPhysicsConfig(self: Config) config_mod.PhysicsConfig {
         return .{
             .gravity = self.gravity,
@@ -91,22 +101,26 @@ pub const Config = extern struct {
     }
 };
 
+/// C-ABI `extern struct` world-space rigid-body pose with position and unit quaternion rotation.
 pub const Transform = extern struct {
     pos: [3]f32,
     /// Unit quaternion `(x, y, z, w)`.
     rot: [4]f32,
 };
 
+/// C-ABI `extern struct` world-space axis-aligned bounding box defined by `min` and `max` corners.
 pub const Aabb = extern struct {
     min: [3]f32,
     max: [3]f32,
 };
 
+/// C-ABI `extern struct` world-space linear (`m/s`) and angular (`rad/s`) velocity pair.
 pub const Velocity = extern struct {
     linear: [3]f32,
     angular: [3]f32,
 };
 
+/// C-ABI `extern struct` snapshot of a body's pose, velocity, sleep state, and enabled state (`0` or `1`).
 pub const BodyState = extern struct {
     pose: Transform,
     velocity: Velocity,
@@ -115,12 +129,14 @@ pub const BodyState = extern struct {
     reserved: [6]u8 = .{ 0, 0, 0, 0, 0, 0 },
 };
 
+/// C-ABI `extern struct` world-space debug wireframe line segment with RGBA color.
 pub const DebugLine = extern struct {
     start: [3]f32,
     end: [3]f32,
     color: [4]f32,
 };
 
+/// C-ABI `extern struct` primitive or shape-asset geometry descriptor (`shape_kind` 0..4).
 pub const ShapeDesc = extern struct {
     /// 0 = box, 1 = sphere, 2 = capsule, 3 = cylinder, 4 = asset.
     shape_kind: u8,
@@ -130,12 +146,14 @@ pub const ShapeDesc = extern struct {
     shape_asset_id: u64 = 0,
 };
 
+/// C-ABI `extern struct` child shape and body-local transform `(x, y, z)` / `(x, y, z, w)` for compound shapes.
 pub const CompoundChildDesc = extern struct {
     shape: ShapeDesc,
     local_translation: [3]f32,
     local_rotation: [4]f32,
 };
 
+/// C-ABI `extern struct` shape asset descriptor (`kind` 0..4) borrowing caller-owned geometry/child buffers.
 pub const ShapeAssetDesc = extern struct {
     /// 0 = convex_hull, 1 = triangle_mesh, 2 = heightfield, 3 = compound, 4 = custom.
     kind: u8,
@@ -155,6 +173,7 @@ pub const ShapeAssetDesc = extern struct {
     custom_data_len: usize = 0,
 };
 
+/// C-ABI `extern struct` collider creation descriptor with shape, local pose, material, and layer bitmasks.
 pub const ColliderDesc = extern struct {
     entity: u64 = @bitCast(engine.EntityHandle.invalid),
     /// 0 = box, 1 = sphere, 2 = capsule, 3 = cylinder, 4 = asset.
@@ -172,6 +191,7 @@ pub const ColliderDesc = extern struct {
     layer_filters: u32,
 };
 
+/// C-ABI `extern struct` collider update payload; `has_shape != 0` supplies an updated shape descriptor.
 pub const ColliderUpdate = extern struct {
     has_shape: u8,
     /// 0 = box, 1 = sphere, 2 = capsule, 3 = cylinder, 4 = asset.
@@ -188,6 +208,7 @@ pub const ColliderUpdate = extern struct {
     layer_filters: u32,
 };
 
+/// C-ABI `extern struct` body mass, local center of mass, and optional diagonal inertia (`has_inertia_diagonal != 0`).
 pub const MassProperties = extern struct {
     mass: f32,
     has_inertia_diagonal: u8 = 0,
@@ -196,6 +217,7 @@ pub const MassProperties = extern struct {
     inertia_diagonal: [3]f32 = .{ 0, 0, 0 },
 };
 
+/// C-ABI `extern struct` rigid-body creation descriptor including entity handle, pose, dynamics, and optional initial collider.
 pub const BodyDesc = extern struct {
     entity: u64,
     pose: Transform,
@@ -217,6 +239,7 @@ pub const BodyDesc = extern struct {
     initial_collider: ColliderDesc,
 };
 
+/// C-ABI `extern struct` rigid-body dynamics, mass, damping, and axis-lock update payload.
 pub const BodyUpdate = extern struct {
     /// 0 = dynamic, 1 = static, 2 = kinematic.
     body_type: u8,
@@ -233,6 +256,7 @@ pub const BodyUpdate = extern struct {
     gravity_scale: f32,
 };
 
+/// C-ABI `extern struct` spatial query filter with exclusions, body-type flags, layer bitmask, and optional C predicate.
 pub const QueryFilter = extern struct {
     exclude_entity: u64 = 0,
     exclude_collider: u64 = 0,
@@ -248,6 +272,7 @@ pub const QueryFilter = extern struct {
     predicate_ctx: ?*anyopaque = null,
 };
 
+/// C-ABI `extern struct` raycast query parameters (`origin`, unit `direction`, `max_distance`) and inline filter flags.
 pub const RaycastDesc = extern struct {
     origin: [3]f32,
     direction: [3]f32,
@@ -264,6 +289,7 @@ pub const RaycastDesc = extern struct {
     layers: u32,
 };
 
+/// C-ABI `extern struct` raycast hit result containing hit entity/collider handles, distance, world point, and surface normal.
 pub const RaycastHit = extern struct {
     entity: u64,
     collider_entity: u64 = 0,
@@ -272,6 +298,7 @@ pub const RaycastHit = extern struct {
     normal: [3]f32,
 };
 
+/// C-ABI `extern struct` swept-shape cast descriptor with shape, start pose, sweep direction, max distance, and filter.
 pub const ShapeCastDesc = extern struct {
     shape: ShapeDesc,
     origin: [3]f32,
@@ -281,6 +308,7 @@ pub const ShapeCastDesc = extern struct {
     filter: QueryFilter,
 };
 
+/// C-ABI `extern struct` shape-cast hit result containing hit entity/collider handles, sweep distance, point, and normal.
 pub const ShapeCastHit = extern struct {
     entity: u64,
     collider_entity: u64 = 0,
@@ -289,6 +317,7 @@ pub const ShapeCastHit = extern struct {
     normal: [3]f32,
 };
 
+/// C-ABI `extern struct` overlap and proximity query filter without a callback predicate.
 pub const OverlapFilter = extern struct {
     exclude_entity: u64,
     exclude_collider: u64 = 0,
@@ -302,11 +331,13 @@ pub const OverlapFilter = extern struct {
     layers: u32,
 };
 
+/// C-ABI `extern struct` overlap query hit identifying the overlapping body `entity` and `collider_entity`.
 pub const OverlapHit = extern struct {
     entity: u64,
     collider_entity: u64 = 0,
 };
 
+/// C-ABI `extern struct` posed shape-overlap query descriptor (`position` and unit quaternion `rotation`).
 pub const OverlapShapeDesc = extern struct {
     shape: ShapeDesc,
     position: [3]f32,
@@ -314,6 +345,7 @@ pub const OverlapShapeDesc = extern struct {
     filter: QueryFilter,
 };
 
+/// C-ABI `extern struct` closest-point query result with hit handles, world-space surface point/normal, distance, and containment flag.
 pub const ClosestPointResult = extern struct {
     entity: u64,
     collider_entity: u64 = 0,
@@ -324,6 +356,7 @@ pub const ClosestPointResult = extern struct {
     reserved: [3]u8 = .{ 0, 0, 0 },
 };
 
+/// C-ABI `extern struct` angular or linear joint limit range `[min, max]` with optional spring stiffness and damping.
 pub const JointLimit = extern struct {
     has_limit: u8 = 0,
     reserved: [3]u8 = .{ 0, 0, 0 },
@@ -333,6 +366,7 @@ pub const JointLimit = extern struct {
     damping: f32 = 0,
 };
 
+/// C-ABI `extern struct` joint motor drive configuration (`target_velocity`, `target_position`, `max_force`, `stiffness`, `damping`).
 pub const JointMotor = extern struct {
     has_motor: u8 = 0,
     enabled: u8 = 0,
@@ -344,6 +378,7 @@ pub const JointMotor = extern struct {
     damping: f32 = 0,
 };
 
+/// C-ABI `extern struct` constraint joint descriptor (`kind` 0..4) connecting native body IDs `body_a` and `body_b`.
 pub const JointDesc = extern struct {
     body_a: u64,
     body_b: u64,
@@ -371,6 +406,7 @@ pub const JointDesc = extern struct {
     damping: f32 = 0,
 };
 
+/// C-ABI `extern struct` physics event record (`kind` 0..3: contact, sleep, wake, or joint_broken) with optional contact/impulse data.
 pub const CollisionEvent = extern struct {
     entity_a: u64,
     entity_b: u64,
@@ -701,6 +737,7 @@ pub fn detachPlugin(slot: *Slot, owner_id: u64) bool {
 // Conversions between Zig contract types and C-ABI extern types.
 // ---------------------------------------------------------------------------------------------
 
+/// Converts a Zig `ColliderShape` into a C-ABI `ShapeDesc`.
 pub fn shapeToC(s: components.ColliderShape) ShapeDesc {
     return switch (s) {
         .box => |b| .{ .shape_kind = 0, .dims = .{ b.half_x, b.half_y, b.half_z } },
@@ -711,6 +748,7 @@ pub fn shapeToC(s: components.ColliderShape) ShapeDesc {
     };
 }
 
+/// Converts a C-ABI `ShapeDesc` into a Zig `ColliderShape`.
 pub fn shapeFromC(d: ShapeDesc) components.ColliderShape {
     return switch (d.shape_kind) {
         0 => .{ .box = .{ .half_x = d.dims[0], .half_y = d.dims[1], .half_z = d.dims[2] } },
@@ -721,6 +759,7 @@ pub fn shapeFromC(d: ShapeDesc) components.ColliderShape {
     };
 }
 
+/// Converts a Zig `interface.ColliderDesc` into a C-ABI `ColliderDesc`.
 pub fn colliderDescToC(c: interface.ColliderDesc) ColliderDesc {
     const cs = shapeToC(c.shape);
     return .{
@@ -738,6 +777,7 @@ pub fn colliderDescToC(c: interface.ColliderDesc) ColliderDesc {
     };
 }
 
+/// Converts a C-ABI `ColliderDesc` into a Zig `interface.ColliderDesc`.
 pub fn colliderDescFromC(d: ColliderDesc) interface.ColliderDesc {
     return .{
         .entity = @bitCast(d.entity),
@@ -754,6 +794,7 @@ pub fn colliderDescFromC(d: ColliderDesc) interface.ColliderDesc {
     };
 }
 
+/// Converts a Zig `interface.ColliderUpdate` into a C-ABI `ColliderUpdate`.
 pub fn colliderUpdateToC(u: interface.ColliderUpdate) ColliderUpdate {
     var out: ColliderUpdate = .{
         .has_shape = @intFromBool(u.shape != null),
@@ -776,6 +817,7 @@ pub fn colliderUpdateToC(u: interface.ColliderUpdate) ColliderUpdate {
     return out;
 }
 
+/// Converts a C-ABI `ColliderUpdate` into a Zig `interface.ColliderUpdate`.
 pub fn colliderUpdateFromC(u: ColliderUpdate) interface.ColliderUpdate {
     return .{
         .shape = if (u.has_shape != 0) shapeFromC(.{
@@ -813,6 +855,7 @@ fn lockAxesFromMask(m: u8) components.LockedAxes {
     };
 }
 
+/// Converts a Zig `interface.BodyDesc` into a C-ABI `BodyDesc`, populating a default collider when `initial_collider` is null.
 pub fn bodyDescToC(desc: interface.BodyDesc) BodyDesc {
     const empty_col: ColliderDesc = .{
         .shape_kind = 0,
@@ -850,6 +893,7 @@ pub fn bodyDescToC(desc: interface.BodyDesc) BodyDesc {
     };
 }
 
+/// Converts a C-ABI `BodyDesc` into a Zig `interface.BodyDesc`.
 pub fn bodyDescFromC(d: BodyDesc) interface.BodyDesc {
     return .{
         .entity = @bitCast(d.entity),
@@ -878,6 +922,7 @@ pub fn bodyDescFromC(d: BodyDesc) interface.BodyDesc {
     };
 }
 
+/// Converts a Zig `interface.BodyUpdate` into a C-ABI `BodyUpdate`.
 pub fn bodyUpdateToC(u: interface.BodyUpdate) BodyUpdate {
     return .{
         .body_type = switch (u.body_type) {
@@ -898,6 +943,7 @@ pub fn bodyUpdateToC(u: interface.BodyUpdate) BodyUpdate {
     };
 }
 
+/// Converts a C-ABI `BodyUpdate` into a Zig `interface.BodyUpdate`.
 pub fn bodyUpdateFromC(u: BodyUpdate) interface.BodyUpdate {
     return .{
         .body_type = switch (u.body_type) {
@@ -927,6 +973,7 @@ fn velocityFromC(v: Velocity) components.Velocity {
     return .{ .linear = v.linear, .angular = v.angular };
 }
 
+/// Converts a Zig `queries.QueryFilter` into a C-ABI `QueryFilter` (leaving `predicate` null across the ABI boundary).
 pub fn queryFilterToC(f: queries.QueryFilter) QueryFilter {
     return .{
         .exclude_entity = if (f.exclude_entity) |e| @bitCast(e) else 0,
@@ -943,6 +990,7 @@ pub fn queryFilterToC(f: queries.QueryFilter) QueryFilter {
     };
 }
 
+/// Converts a C-ABI `QueryFilter` into a Zig `queries.QueryFilter` (leaving `predicate` null).
 pub fn queryFilterFromC(f: QueryFilter) queries.QueryFilter {
     return .{
         .exclude_entity = if (f.has_exclude != 0) @bitCast(f.exclude_entity) else null,
@@ -957,6 +1005,7 @@ pub fn queryFilterFromC(f: QueryFilter) queries.QueryFilter {
     };
 }
 
+/// Converts a Zig `queries.QueryFilter` into a C-ABI `OverlapFilter`.
 pub fn overlapFilterToC(f: queries.QueryFilter) OverlapFilter {
     return .{
         .exclude_entity = if (f.exclude_entity) |e| @bitCast(e) else 0,
@@ -971,6 +1020,7 @@ pub fn overlapFilterToC(f: queries.QueryFilter) OverlapFilter {
     };
 }
 
+/// Converts a C-ABI `OverlapFilter` into a Zig `queries.QueryFilter`.
 pub fn overlapFilterFromC(f: OverlapFilter) queries.QueryFilter {
     return .{
         .exclude_entity = if (f.has_exclude != 0) @bitCast(f.exclude_entity) else null,
@@ -983,6 +1033,7 @@ pub fn overlapFilterFromC(f: OverlapFilter) queries.QueryFilter {
     };
 }
 
+/// Converts a Zig `queries.RaycastDesc` into a C-ABI `RaycastDesc`.
 pub fn raycastDescToC(desc: queries.RaycastDesc) RaycastDesc {
     return .{
         .origin = desc.origin,
@@ -1000,6 +1051,7 @@ pub fn raycastDescToC(desc: queries.RaycastDesc) RaycastDesc {
     };
 }
 
+/// Converts a C-ABI `RaycastDesc` into a Zig `queries.RaycastDesc`.
 pub fn raycastDescFromC(desc: RaycastDesc) queries.RaycastDesc {
     return .{
         .origin = desc.origin,
@@ -1017,6 +1069,7 @@ pub fn raycastDescFromC(desc: RaycastDesc) queries.RaycastDesc {
     };
 }
 
+/// Converts a Zig `components.Joint` and native body IDs into a C-ABI `JointDesc`.
 pub fn jointToC(body_a_id: u64, body_b_id: u64, j: components.Joint) JointDesc {
     var out: JointDesc = .{
         .body_a = body_a_id,
@@ -1098,6 +1151,7 @@ pub fn jointToC(body_a_id: u64, body_b_id: u64, j: components.Joint) JointDesc {
     return out;
 }
 
+/// Converts a C-ABI `JointDesc` into a Zig `components.Joint` with `EntityHandle.invalid` endpoints.
 pub fn jointFromC(d: JointDesc) components.Joint {
     const lim: ?components.JointLimit = if (d.limit.has_limit != 0) .{
         .min = d.limit.min,
@@ -1907,12 +1961,14 @@ fn checkedSlot(slot: *const Slot) ?struct { vt: *const Backend, ctx: *anyopaque 
     return .{ .vt = vt, .ctx = ctx };
 }
 
+/// Queries `BackendCapabilities` from the attached C-ABI `slot` (defaults to `.rigid_bodies = true` when `get_capabilities` is null).
 pub fn hostCapabilities(slot: *const Slot) capabilities.BackendCapabilities {
     const s = checkedSlot(slot) orelse return .{};
     const f = s.vt.get_capabilities orelse return .{ .rigid_bodies = true };
     return @bitCast(f(s.ctx));
 }
 
+/// Dispatches `create_body` through `slot`, returning the native backend body ID or a `PhysicsError`.
 pub fn hostCreateBody(slot: *const Slot, desc: interface.BodyDesc) capabilities.PhysicsError!u64 {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.create_body orelse return error.UnsupportedPhysicsCapability;
@@ -1922,11 +1978,13 @@ pub fn hostCreateBody(slot: *const Slot, desc: interface.BodyDesc) capabilities.
     return id;
 }
 
+/// Dispatches `destroy_body` for `body_id` through `slot` if compatible and bound.
 pub fn hostDestroyBody(slot: *const Slot, body_id: u64) void {
     const s = checkedSlot(slot) orelse return;
     if (s.vt.destroy_body) |f| f(s.ctx, body_id);
 }
 
+/// Dispatches `update_body` for `body_id` through `slot`.
 pub fn hostUpdateBody(slot: *const Slot, body_id: u64, update: interface.BodyUpdate) capabilities.PhysicsError!void {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.update_body orelse return error.UnsupportedPhysicsCapability;
@@ -1934,6 +1992,7 @@ pub fn hostUpdateBody(slot: *const Slot, body_id: u64, update: interface.BodyUpd
     f(s.ctx, body_id, &c_up);
 }
 
+/// Dispatches `create_collider` on `body_id` through `slot`, returning the native backend collider ID.
 pub fn hostCreateCollider(slot: *const Slot, body_id: u64, desc: interface.ColliderDesc) capabilities.PhysicsError!u64 {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.create_collider orelse return error.UnsupportedPhysicsCapability;
@@ -1943,11 +2002,13 @@ pub fn hostCreateCollider(slot: *const Slot, body_id: u64, desc: interface.Colli
     return id;
 }
 
+/// Dispatches `destroy_collider` for `collider_id` through `slot` if compatible and bound.
 pub fn hostDestroyCollider(slot: *const Slot, collider_id: u64) void {
     const s = checkedSlot(slot) orelse return;
     if (s.vt.destroy_collider) |f| f(s.ctx, collider_id);
 }
 
+/// Dispatches `update_collider` for `collider_id` through `slot`.
 pub fn hostUpdateCollider(slot: *const Slot, collider_id: u64, update: interface.ColliderUpdate) capabilities.PhysicsError!void {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.update_collider orelse return error.UnsupportedPhysicsCapability;
@@ -1955,6 +2016,7 @@ pub fn hostUpdateCollider(slot: *const Slot, collider_id: u64, update: interface
     if (f(s.ctx, collider_id, &c_up) != OK) return error.BackendFailed;
 }
 
+/// Marshals `ShapeAssetDesc` and dispatches `create_shape` through `slot`, returning the native backend shape ID.
 pub fn hostCreateShape(slot: *const Slot, desc: interface.ShapeAssetDesc) capabilities.PhysicsError!u64 {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.create_shape orelse return error.UnsupportedPhysicsCapability;
@@ -2014,11 +2076,13 @@ pub fn hostCreateShape(slot: *const Slot, desc: interface.ShapeAssetDesc) capabi
     return id;
 }
 
+/// Dispatches `destroy_shape` for `shape_id` through `slot` if compatible and bound.
 pub fn hostDestroyShape(slot: *const Slot, shape_id: u64) void {
     const s = checkedSlot(slot) orelse return;
     if (s.vt.destroy_shape) |f| f(s.ctx, shape_id);
 }
 
+/// Dispatches `set_pose` for `body_id` through `slot` if compatible and bound.
 pub fn hostSetPose(slot: *const Slot, body_id: u64, pose: interface.BodyPose) void {
     const s = checkedSlot(slot) orelse return;
     if (s.vt.set_pose) |f| {
@@ -2027,6 +2091,7 @@ pub fn hostSetPose(slot: *const Slot, body_id: u64, pose: interface.BodyPose) vo
     }
 }
 
+/// Dispatches `set_kinematic_target` through `slot`, falling back to `set_pose` when omitted.
 pub fn hostSetKinematicTarget(slot: *const Slot, body_id: u64, pose: interface.BodyPose, dt: f32) void {
     const s = checkedSlot(slot) orelse return;
     const xf: Transform = .{ .pos = pose.pos, .rot = pose.rot };
@@ -2037,6 +2102,7 @@ pub fn hostSetKinematicTarget(slot: *const Slot, body_id: u64, pose: interface.B
     }
 }
 
+/// Queries the world-space `BodyPose` for `body_id` through `slot`, returning `null` if unavailable or missing.
 pub fn hostGetPose(slot: *const Slot, body_id: u64) ?interface.BodyPose {
     const s = checkedSlot(slot) orelse return null;
     const f = s.vt.get_pose orelse return null;
@@ -2045,6 +2111,7 @@ pub fn hostGetPose(slot: *const Slot, body_id: u64) ?interface.BodyPose {
     return .{ .pos = out.pos, .rot = out.rot };
 }
 
+/// Dispatches `set_velocity` for `body_id` through `slot`.
 pub fn hostSetVelocity(slot: *const Slot, body_id: u64, vel: components.Velocity) capabilities.PhysicsError!void {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.set_velocity orelse return error.UnsupportedPhysicsCapability;
@@ -2052,6 +2119,7 @@ pub fn hostSetVelocity(slot: *const Slot, body_id: u64, vel: components.Velocity
     f(s.ctx, body_id, &v);
 }
 
+/// Queries the linear and angular `Velocity` for `body_id` through `slot`, returning `null` if unavailable or missing.
 pub fn hostGetVelocity(slot: *const Slot, body_id: u64) ?components.Velocity {
     const s = checkedSlot(slot) orelse return null;
     const f = s.vt.get_velocity orelse return null;
@@ -2060,36 +2128,42 @@ pub fn hostGetVelocity(slot: *const Slot, body_id: u64) ?components.Velocity {
     return velocityFromC(out);
 }
 
+/// Dispatches `apply_force` (linear force and torque) to `body_id` through `slot`.
 pub fn hostApplyForce(slot: *const Slot, body_id: u64, force: [3]f32, torque: [3]f32) capabilities.PhysicsError!void {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.apply_force orelse return error.UnsupportedPhysicsCapability;
     f(s.ctx, body_id, &force, &torque);
 }
 
+/// Dispatches `apply_impulse` (linear and angular impulse) to `body_id` through `slot`.
 pub fn hostApplyImpulse(slot: *const Slot, body_id: u64, impulse: [3]f32, angular_impulse: [3]f32) capabilities.PhysicsError!void {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.apply_impulse orelse return error.UnsupportedPhysicsCapability;
     f(s.ctx, body_id, &impulse, &angular_impulse);
 }
 
+/// Dispatches `apply_force_at_point` with world-space `force` and `point` to `body_id` through `slot`.
 pub fn hostApplyForceAtPoint(slot: *const Slot, body_id: u64, force: [3]f32, point: [3]f32) capabilities.PhysicsError!void {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.apply_force_at_point orelse return error.UnsupportedPhysicsCapability;
     f(s.ctx, body_id, &force, &point);
 }
 
+/// Dispatches `apply_impulse_at_point` with world-space `impulse` and `point` to `body_id` through `slot`.
 pub fn hostApplyImpulseAtPoint(slot: *const Slot, body_id: u64, impulse: [3]f32, point: [3]f32) capabilities.PhysicsError!void {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.apply_impulse_at_point orelse return error.UnsupportedPhysicsCapability;
     f(s.ctx, body_id, &impulse, &point);
 }
 
+/// Dispatches `apply_torque` to `body_id` through `slot`.
 pub fn hostApplyTorque(slot: *const Slot, body_id: u64, torque: [3]f32) capabilities.PhysicsError!void {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.apply_torque orelse return error.UnsupportedPhysicsCapability;
     f(s.ctx, body_id, &torque);
 }
 
+/// Queries the world-space velocity at `point` on `body_id` through `slot`.
 pub fn hostGetPointVelocity(slot: *const Slot, body_id: u64, point: [3]f32) capabilities.PhysicsError!?[3]f32 {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.get_point_velocity orelse return error.UnsupportedPhysicsCapability;
@@ -2098,6 +2172,7 @@ pub fn hostGetPointVelocity(slot: *const Slot, body_id: u64, point: [3]f32) capa
     return out;
 }
 
+/// Dispatches `set_mass_properties` for `body_id` through `slot`.
 pub fn hostSetMassProperties(slot: *const Slot, body_id: u64, mp: components.MassProperties) capabilities.PhysicsError!void {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.set_mass_properties orelse return error.UnsupportedPhysicsCapability;
@@ -2110,18 +2185,21 @@ pub fn hostSetMassProperties(slot: *const Slot, body_id: u64, mp: components.Mas
     f(s.ctx, body_id, &c_mp);
 }
 
+/// Dispatches `sleep` for `body_id` through `slot`.
 pub fn hostSleep(slot: *const Slot, body_id: u64) capabilities.PhysicsError!void {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.sleep orelse return error.UnsupportedPhysicsCapability;
     f(s.ctx, body_id);
 }
 
+/// Dispatches `wake_up` for `body_id` through `slot`.
 pub fn hostWakeUp(slot: *const Slot, body_id: u64) capabilities.PhysicsError!void {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.wake_up orelse return error.UnsupportedPhysicsCapability;
     f(s.ctx, body_id);
 }
 
+/// Queries whether `body_id` is currently sleeping through `slot`.
 pub fn hostIsSleeping(slot: *const Slot, body_id: u64) capabilities.PhysicsError!?bool {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.is_sleeping orelse return error.UnsupportedPhysicsCapability;
@@ -2130,6 +2208,7 @@ pub fn hostIsSleeping(slot: *const Slot, body_id: u64) capabilities.PhysicsError
     return out;
 }
 
+/// Queries the world-space `Aabb` for `body_id` through `slot`.
 pub fn hostGetBodyBounds(slot: *const Slot, body_id: u64) capabilities.PhysicsError!?interface.Aabb {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.get_body_bounds orelse return error.UnsupportedPhysicsCapability;
@@ -2138,12 +2217,14 @@ pub fn hostGetBodyBounds(slot: *const Slot, body_id: u64) capabilities.PhysicsEr
     return .{ .min = out.min, .max = out.max };
 }
 
+/// Dispatches `set_body_enabled` for `body_id` through `slot`.
 pub fn hostSetBodyEnabled(slot: *const Slot, body_id: u64, enabled: bool) capabilities.PhysicsError!void {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.set_body_enabled orelse return error.UnsupportedPhysicsCapability;
     f(s.ctx, body_id, enabled);
 }
 
+/// Queries the combined `BodyState` (pose, velocity, sleep/enabled flags) for `body_id` through `slot`.
 pub fn hostGetBodyState(slot: *const Slot, body_id: u64) capabilities.PhysicsError!?interface.BodyState {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.get_body_state orelse return error.UnsupportedPhysicsCapability;
@@ -2157,12 +2238,14 @@ pub fn hostGetBodyState(slot: *const Slot, body_id: u64) capabilities.PhysicsErr
     };
 }
 
+/// Steps the C-ABI backend simulation by `dt` seconds under `gravity`.
 pub fn hostStep(slot: *const Slot, dt: f32, gravity: [3]f32) !void {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.step orelse return error.IncompleteBackendVTable;
     if (f(s.ctx, dt, &gravity) != OK) return error.BackendFailed;
 }
 
+/// Dispatches a single closest-hit `raycast` query through `slot`.
 pub fn hostRaycast(slot: *const Slot, desc: queries.RaycastDesc) capabilities.PhysicsError!?queries.RaycastHit {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.raycast orelse return error.UnsupportedPhysicsCapability;
@@ -2178,6 +2261,7 @@ pub fn hostRaycast(slot: *const Slot, desc: queries.RaycastDesc) capabilities.Ph
     };
 }
 
+/// Dispatches a multi-hit `raycast_all` query through `slot` into `out_hits`.
 pub fn hostRaycastAll(
     slot: *const Slot,
     desc: queries.RaycastDesc,
@@ -2213,6 +2297,7 @@ pub fn hostRaycastAll(
     return .{ .count = safe_count, .truncated = truncated };
 }
 
+/// Dispatches a single closest-hit `shape_cast` query through `slot`.
 pub fn hostShapeCast(slot: *const Slot, desc: queries.ShapeCastDesc) capabilities.PhysicsError!?queries.ShapeCastHit {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.shape_cast orelse return error.UnsupportedPhysicsCapability;
@@ -2235,6 +2320,7 @@ pub fn hostShapeCast(slot: *const Slot, desc: queries.ShapeCastDesc) capabilitie
     };
 }
 
+/// Dispatches a multi-hit `shape_cast_all` query through `slot` into `out_hits`.
 pub fn hostShapeCastAll(
     slot: *const Slot,
     desc: queries.ShapeCastDesc,
@@ -2288,6 +2374,7 @@ fn readOverlapHits(c_slice: []const OverlapHit, out_hits: []queries.OverlapHit, 
     return .{ .count = safe_count, .truncated = truncated };
 }
 
+/// Dispatches a sphere `overlap_sphere` query through `slot` into `out_hits`.
 pub fn hostOverlapSphere(
     slot: *const Slot,
     center: [3]f32,
@@ -2315,6 +2402,7 @@ pub fn hostOverlapSphere(
     return readOverlapHits(c_slice, out_hits, count, truncated);
 }
 
+/// Dispatches an oriented box `overlap_box` query through `slot` into `out_hits`.
 pub fn hostOverlapBox(
     slot: *const Slot,
     center: [3]f32,
@@ -2343,6 +2431,7 @@ pub fn hostOverlapBox(
     return readOverlapHits(c_slice, out_hits, count, truncated);
 }
 
+/// Dispatches an oriented capsule `overlap_capsule` query through `slot` into `out_hits`.
 pub fn hostOverlapCapsule(
     slot: *const Slot,
     center: [3]f32,
@@ -2372,6 +2461,7 @@ pub fn hostOverlapCapsule(
     return readOverlapHits(c_slice, out_hits, count, truncated);
 }
 
+/// Dispatches a general shape `overlap_shape` query through `slot` into `out_hits`.
 pub fn hostOverlapShape(
     slot: *const Slot,
     desc: queries.OverlapShapeDesc,
@@ -2402,6 +2492,7 @@ pub fn hostOverlapShape(
     return readOverlapHits(c_slice, out_hits, count, truncated);
 }
 
+/// Dispatches a `closest_point` proximity query through `slot`.
 pub fn hostClosestPoint(
     slot: *const Slot,
     point: [3]f32,
@@ -2423,6 +2514,7 @@ pub fn hostClosestPoint(
     };
 }
 
+/// Dispatches a boolean `intersects` overlap test through `slot`.
 pub fn hostIntersects(
     slot: *const Slot,
     shape: components.ColliderShape,
@@ -2437,6 +2529,7 @@ pub fn hostIntersects(
     return f(s.ctx, &c_shape, &c_xf, &c_filter);
 }
 
+/// Dispatches `create_joint` between `body_a_id` and `body_b_id` through `slot`, returning the native joint ID.
 pub fn hostCreateJoint(slot: *const Slot, body_a_id: u64, body_b_id: u64, joint: components.Joint) capabilities.PhysicsError!u64 {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.create_joint orelse return error.UnsupportedPhysicsCapability;
@@ -2446,11 +2539,13 @@ pub fn hostCreateJoint(slot: *const Slot, body_a_id: u64, body_b_id: u64, joint:
     return id;
 }
 
+/// Dispatches `destroy_joint` for `joint_id` through `slot` if compatible and bound.
 pub fn hostDestroyJoint(slot: *const Slot, joint_id: u64) void {
     const s = checkedSlot(slot) orelse return;
     if (s.vt.destroy_joint) |f| f(s.ctx, joint_id);
 }
 
+/// Dispatches `update_joint` for `joint_id` through `slot`.
 pub fn hostUpdateJoint(slot: *const Slot, joint_id: u64, body_a_id: u64, body_b_id: u64, joint: components.Joint) capabilities.PhysicsError!void {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.update_joint orelse return error.UnsupportedPhysicsCapability;
@@ -2458,6 +2553,7 @@ pub fn hostUpdateJoint(slot: *const Slot, joint_id: u64, body_a_id: u64, body_b_
     if (f(s.ctx, joint_id, &c_desc) != OK) return error.BackendFailed;
 }
 
+/// Queries whether `joint_id` has broken through `slot`.
 pub fn hostIsJointBroken(slot: *const Slot, joint_id: u64) capabilities.PhysicsError!?bool {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.is_joint_broken orelse return error.UnsupportedPhysicsCapability;
@@ -2466,6 +2562,7 @@ pub fn hostIsJointBroken(slot: *const Slot, joint_id: u64) capabilities.PhysicsE
     return out;
 }
 
+/// Drains pending `CollisionEvent` records from `slot` into `out_events`, returning the number written.
 pub fn hostDrainEvents(slot: *const Slot, out_events: []events.CollisionEvent) usize {
     const s = checkedSlot(slot) orelse return 0;
     const f = s.vt.drain_events orelse return 0;
@@ -2507,12 +2604,14 @@ pub fn hostDrainEvents(slot: *const Slot, out_events: []events.CollisionEvent) u
     return n;
 }
 
+/// Clears pending backend events via `slot`, returning the dropped count if supported.
 pub fn hostClearEvents(slot: *const Slot) ?usize {
     const s = checkedSlot(slot) orelse return null;
     const f = s.vt.clear_events orelse return null;
     return f(s.ctx);
 }
 
+/// Collects debug wireframe `DebugLine` segments from `slot` into `out_lines`, returning the number written.
 pub fn hostDebugDraw(slot: *const Slot, out_lines: []interface.DebugLine) capabilities.PhysicsError!usize {
     const s = checkedSlot(slot) orelse return error.MissingPhysicsBackend;
     const f = s.vt.debug_draw orelse return error.UnsupportedPhysicsCapability;

@@ -34,6 +34,7 @@ pub const ResourceRegistry = struct {
     /// (which may reference earlier ones) go first, deterministically.
     order: std.ArrayList(u64) = .empty,
 
+    /// Initializes an empty `ResourceRegistry` backed by `allocator`.
     pub fn init(allocator: std.mem.Allocator) ResourceRegistry {
         return .{
             .allocator = allocator,
@@ -41,6 +42,7 @@ pub const ResourceRegistry = struct {
         };
     }
 
+    /// Destroys all registered resources in reverse insertion order and frees registry storage.
     pub fn deinit(self: *ResourceRegistry) void {
         var i = self.order.items.len;
         while (i > 0) {

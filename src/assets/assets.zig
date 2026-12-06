@@ -648,6 +648,7 @@ pub const AssetService = struct {
     hot_reload_cursor: usize = 0,
     owner_task_groups: std.AutoHashMapUnmanaged(u64, OwnerTaskGroup),
 
+    /// Initializes an empty `AssetService` and its source, loader, processor, and codec registries.
     pub fn init(allocator: std.mem.Allocator) AssetService {
         return .{
             .allocator = allocator,
@@ -686,6 +687,7 @@ pub const AssetService = struct {
         return self.event_queue.dropped_events;
     }
 
+    /// Frees retired event-string buffers and retired typed asset values deferred during reloads or unloads.
     pub fn collectGarbage(self: *AssetService) void {
         for (self.retired_allocs.items) |buf| {
             self.allocator.free(buf);
@@ -2028,6 +2030,7 @@ pub const AssetService = struct {
         return .{ .raw = raw };
     }
 
+    /// Returns a borrowed pointer to the decoded typed asset for `handle`, or `null` if missing, dead, or of a different type `T`.
     pub fn getTyped(self: *const AssetService, comptime T: type, handle: AssetHandle) ?*const T {
         if (handle.index >= self.assets.items.len) return null;
         const slot = &self.assets.items[handle.index];
@@ -3054,6 +3057,7 @@ pub const AssetService = struct {
     // Queries & Internal Helpers
     // -------------------------------------------------------------------------
 
+    /// Returns the borrowed raw byte slice stored for `handle`, or `null` if the handle is invalid or dead.
     pub fn getBytes(self: *const AssetService, handle: AssetHandle) ?[]const u8 {
         if (handle.index >= self.assets.items.len) return null;
         const slot = &self.assets.items[handle.index];
@@ -3061,6 +3065,7 @@ pub const AssetService = struct {
         return slot.bytes;
     }
 
+    /// Returns the current asset revision counter for `handle`, or `null` if the handle is invalid or dead.
     pub fn getVersion(self: *const AssetService, handle: AssetHandle) ?u32 {
         if (handle.index >= self.assets.items.len) return null;
         const slot = &self.assets.items[handle.index];
@@ -3117,6 +3122,7 @@ fn stopModule(raw_app: *anyopaque) void {
     _ = app.resources.remove(AssetService);
 }
 
+/// Returns the `official.assets` `engine.Module` descriptor providing `"engine.assets/1"`.
 pub fn module() engine.Module {
     return .{
         .descriptor = .{

@@ -20,6 +20,7 @@ const examples = @import("build/examples.zig");
 const tools = @import("build/tools.zig");
 const apps = @import("build/apps.zig");
 const tests = @import("build/tests.zig");
+const docs = @import("build/docs.zig");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -30,4 +31,5 @@ pub fn build(b: *std.Build) void {
     tools.add(b, target, optimize, mods);
     apps.add(b, target, optimize, mods);
     tests.add(b, target, optimize, mods, example_steps);
+    docs.add(b, mods);
 }

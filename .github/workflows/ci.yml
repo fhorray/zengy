@@ -17,6 +17,25 @@ jobs:
       - name: Check dependency boundaries
         run: python3 tools/ci/check_architecture.py
 
+  docs:
+    name: API Documentation (Headless Autodoc & AI Index)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Generate and validate API docs
+        run: |
+          zig build docs -Dzengy-profile=headless
+          zig build docs-check -Dzengy-profile=headless
+      - name: Upload docs preview artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zengy-api-docs-headless
+          path: zig-out/docs/
+          retention-days: 7
+
   test:
     name: Build & Test (${{ matrix.optimize }})
     runs-on: ubuntu-24.04

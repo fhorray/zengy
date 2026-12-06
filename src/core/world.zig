@@ -39,19 +39,23 @@ pub const EntityHandle = packed struct(u64) {
     index: u32,
     generation: u32,
 
+    /// Sentinel handle (`index == maxInt(u32)`, `generation == 0`) representing no entity.
     pub const invalid: EntityHandle = .{
         .index = std.math.maxInt(u32),
         .generation = 0,
     };
 
+    /// Returns `true` if this handle is neither the sentinel index nor generation `0`.
     pub fn isValid(self: EntityHandle) bool {
         return self.index != std.math.maxInt(u32) and self.generation != 0;
     }
 
+    /// Bit-casts the packed `(index, generation)` handle into a raw `u64`.
     pub fn toU64(self: EntityHandle) u64 {
         return @bitCast(self);
     }
 
+    /// Bit-casts a raw `u64` back into an `EntityHandle`.
     pub fn fromU64(raw: u64) EntityHandle {
         return @bitCast(raw);
     }
@@ -282,6 +286,7 @@ const ComponentPool = struct {
         return self.dense_bytes.items[start .. start + self.elem_size];
     }
 
+    /// Returns an immutable byte slice for `entity`'s component, or `null` if absent.
     pub fn getBytesConst(self: *const ComponentPool, entity: EntityHandle) ?[]const u8 {
         if (!self.has(entity)) return null;
         const dense_idx = self.sparse.items[entity.index];
@@ -421,6 +426,7 @@ pub const World = struct {
     /// running system's previous run tick; outside systems it is 0 (everything counts as new).
     query_since: u64 = 0,
 
+    /// Initializes an empty `World` tagged with `id.index & 0xFF` and starting at tick `1`.
     pub fn init(allocator: std.mem.Allocator, id: WorldId) World {
         return .{
             .allocator = allocator,
@@ -442,6 +448,7 @@ pub const World = struct {
         };
     }
 
+    /// Destroys all live entities (invoking hooks and observers) and frees all pools and bookkeeping.
     pub fn deinit(self: *World) void {
         self.destroyEntities();
         std.debug.assert(self.despawn_observer_dispatch_depth == 0);
@@ -604,6 +611,7 @@ pub const World = struct {
         self.next_guid = (@as(u128, namespace) << 64) | 1;
     }
 
+    /// Computes the deterministic `ComponentTypeId` hash from `@typeName(T)`.
     pub fn comptimeTypeId(comptime T: type) ComponentTypeId {
         return dynamicTypeId(@typeName(T));
     }
@@ -626,14 +634,18 @@ pub const World = struct {
         };
     }
 
+    /// Computes a deterministic `ComponentTypeId` hash from a runtime component name.
     pub fn dynamicTypeId(name: []const u8) ComponentTypeId {
         return std.hash.Wyhash.hash(0x9e3779b97f4a7c15, name);
     }
 
+    /// Registers Zig component type `T` and returns its `ComponentTypeId` (idempotent if layout matches).
     pub fn registerComponent(self: *World, comptime T: type) !ComponentTypeId {
         return self.registerComponentDesc(componentDescriptor(T));
     }
 
+    /// Registers or validates a component pool from `desc`, rejecting invalid alignments,
+    /// layout/hook mismatches, or new pool allocation during queries/parallel phases.
     pub fn registerComponentDesc(self: *World, desc: ComponentDescriptor) !ComponentTypeId {
         const tid = dynamicTypeId(desc.name);
         const safe_align = if (desc.alignment == 0) 1 else desc.alignment;
@@ -683,6 +695,7 @@ pub const World = struct {
         return tid;
     }
 
+    /// Registers a runtime-sized component pool with default 16-byte alignment and schema version 1.
     pub fn registerDynamicComponent(self: *World, name: []const u8, size: usize) !ComponentTypeId {
         return self.registerComponentDesc(.{
             .name = name,
@@ -810,6 +823,7 @@ pub const World = struct {
         since: u64,
         pos: usize = 0,
 
+        /// Returns the next stale `EntityHandle` removed after `since`, or `null` when exhausted.
         pub fn next(self: *RemovedIterator) ?EntityHandle {
             while (self.pos < self.records.len) {
                 const r = self.records[self.pos];
@@ -849,6 +863,8 @@ pub const World = struct {
         }
     }
 
+    /// Allocates a live entity (reusing a free slot when available) with a fresh `EntityGuid`.
+    /// Fails if structural mutations are currently disallowed.
     pub fn spawn(self: *World) !EntityHandle {
         try self.checkMutable();
         try self.rebuildFreeIndicesIfNeeded();
@@ -879,6 +895,8 @@ pub const World = struct {
         return .{ .index = idx, .generation = self.gen_tag | 1 };
     }
 
+    /// Runs removal/despawn hooks and despawn observers, erases components, bumps generation, and
+    /// recycles the entity slot; returns `false` if `entity` is not alive.
     pub fn despawn(self: *World, entity: EntityHandle) !bool {
         try self.checkMutable();
         if (!self.isAlive(entity)) return false;
@@ -928,6 +946,7 @@ pub const World = struct {
         return true;
     }
 
+    /// Returns `true` if `entity` is valid, alive, and matches this world's generation tag.
     pub fn isAlive(self: *const World, entity: EntityHandle) bool {
         if (!entity.isValid()) return false;
         if (entity.index >= self.generations.items.len) return false;
@@ -935,11 +954,14 @@ pub const World = struct {
             self.generations.items[entity.index] == entity.generation;
     }
 
+    /// Returns the persistent `EntityGuid` of a live entity, or `null` if dead or invalid.
     pub fn getGuid(self: *const World, entity: EntityHandle) ?EntityGuid {
         if (!self.isAlive(entity)) return null;
         return self.guids.items[entity.index];
     }
 
+    /// Sets component `T` (and any missing `T.required_components` defaults) on a live entity,
+    /// firing lifecycle hooks and marking tracked pools changed.
     pub fn set(self: *World, entity: EntityHandle, comptime T: type, value: T) !void {
         try self.checkMutable();
         if (!self.isAlive(entity)) return error.InvalidEntity;
@@ -1119,6 +1141,8 @@ pub const World = struct {
         self.next_guid = old_next_guid;
     }
 
+    /// Writes raw component bytes for `tid` on a live entity, routing through typed setters when
+    /// available to enforce required components and invoking lifecycle hooks.
     pub fn setRaw(self: *World, entity: EntityHandle, tid: ComponentTypeId, bytes: []const u8) !void {
         try self.checkMutable();
         if (!self.isAlive(entity)) return error.InvalidEntity;
@@ -1137,6 +1161,8 @@ pub const World = struct {
         try self.storeBytesWithHooks(entity, pool, bytes);
     }
 
+    /// Returns a mutable pointer to `T` on `entity` (marking tracked components changed at `self.tick`),
+    /// or `null` if dead or missing; pointer invalidates on the next structural mutation.
     pub fn get(self: *World, entity: EntityHandle, comptime T: type) ?*T {
         return self.getAtTick(entity, T, self.tick);
     }
@@ -1150,6 +1176,7 @@ pub const World = struct {
         return @ptrCast(@alignCast(bytes.ptr));
     }
 
+    /// Returns a read-only pointer to `T` on `entity` without triggering change tracking, or `null` if absent.
     pub fn getConst(self: *const World, entity: EntityHandle, comptime T: type) ?*const T {
         if (!self.isAlive(entity)) return null;
         const pool = self.pools.get(comptimeTypeId(T)) orelse return null;
@@ -1157,6 +1184,8 @@ pub const World = struct {
         return @ptrCast(@alignCast(bytes.ptr));
     }
 
+    /// Returns a mutable byte slice for component `tid` on `entity` (marking tracked components changed),
+    /// or `null` if dead or absent.
     pub fn getRaw(self: *World, entity: EntityHandle, tid: ComponentTypeId) ?[]u8 {
         return self.getRawAtTick(entity, tid, self.tick);
     }
@@ -1176,6 +1205,7 @@ pub const World = struct {
         return pool.getBytes(entity);
     }
 
+    /// Returns `true` if `entity` is alive and holds component `T`.
     pub fn has(self: *const World, entity: EntityHandle, comptime T: type) bool {
         if (!self.isAlive(entity)) return false;
         const pool = self.pools.get(comptimeTypeId(T)) orelse return false;
@@ -1189,6 +1219,7 @@ pub const World = struct {
         return pool.has(entity);
     }
 
+    /// Removes component `T` from `entity`, firing `onRemove` and logging tracked removals; returns `false` if absent.
     pub fn remove(self: *World, entity: EntityHandle, comptime T: type) !bool {
         try self.checkMutable();
         if (!self.isAlive(entity)) return false;
@@ -1213,6 +1244,8 @@ pub const World = struct {
         return true;
     }
 
+    /// Opens a `Query(spec)` scoped to `self.query_since` .. `self.tick`; caller must call `deinit()`
+    /// before structurally mutating the world. Fails with `error.QueryDuringDespawnObserver` inside despawn observers.
     pub fn query(self: *World, comptime spec: anytype) !Query(spec) {
         if (self.despawn_observer_dispatch_depth > 0) return error.QueryDuringDespawnObserver;
         return Query(spec).init(self);
@@ -1385,6 +1418,8 @@ const ComponentWritePlan = struct {
     }
 };
 
+/// Builds an ECS query iterator type over `spec` (`write`, `read`, `without`, `added`, `changed`, `optional`, `any_of`).
+/// Active queries increment `World.active_queries` until `deinit()`, blocking structural world mutations.
 pub fn Query(comptime spec: anytype) type {
     const write_types = if (@hasField(@TypeOf(spec), "write")) spec.write else .{};
     const read_types = if (@hasField(@TypeOf(spec), "read")) spec.read else .{};
@@ -1403,12 +1438,14 @@ pub fn Query(comptime spec: anytype) type {
     return struct {
         const Self = @This();
 
+        /// Matched entity row returned by `next()`, `single()`, or `getMany()`.
         pub const Row = struct {
             query_ptr: *const Self,
             entity: EntityHandle,
             w_dense: [write_types.len]u32,
             r_dense: [read_types.len]u32,
 
+            /// Returns a read-only pointer to component `T` declared in `read` or `write`.
             pub fn read(self: Row, comptime T: type) *const T {
                 inline for (read_types, 0..) |RT, idx| {
                     if (RT == T) {
@@ -1457,6 +1494,7 @@ pub fn Query(comptime spec: anytype) type {
                 @compileError("Component type not declared as optional in Query spec");
             }
 
+            /// Returns a mutable pointer to component `T` declared in `write`, stamping `write_tick` if tracked.
             pub fn write(self: Row, comptime T: type) *T {
                 inline for (write_types, 0..) |WT, idx| {
                     if (WT == T) {
@@ -1507,6 +1545,7 @@ pub fn Query(comptime spec: anytype) type {
         active: bool = true,
         any_of_pool_cursor: usize = 0,
 
+        /// Opens a query using `world`'s current `query_since` and `tick`. Caller must call `deinit()`.
         pub fn init(world: *World) !Self {
             return initWith(world, world.query_since, world.tick);
         }
@@ -1847,6 +1886,7 @@ pub fn Query(comptime spec: anytype) type {
             _ = @atomicRmw(u32, &self.world.active_queries, .Sub, 1, .acq_rel);
         }
 
+        /// Advances the cursor and returns the next matching `Row`, or `null` when exhausted or inactive.
         pub fn next(self: *Self) ?Row {
             if (!self.active) return null;
             if (total_terms == 0) {

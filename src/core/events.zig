@@ -12,11 +12,13 @@
 
 const std = @import("std");
 
+/// Policy applied when an `EventBus` or `EventPostBuffer` reaches capacity.
 pub const OverflowPolicy = enum {
     drop_newest,
     drop_oldest,
 };
 
+/// Language-neutral event envelope with borrowed name/payload slices and optional world/entity ids.
 pub const EventEnvelope = struct {
     name: []const u8,
     payload: []const u8,
@@ -24,8 +26,10 @@ pub const EventEnvelope = struct {
     entity_handle: u64 = 0,
 };
 
+/// Callback invoked by `EventBus.drain()` for each matching event.
 pub const EventCallback = *const fn (user_data: ?*anyopaque, event: EventEnvelope) void;
 
+/// Unique identifier returned by `EventBus.subscribe()`.
 pub const SubscriptionId = u64;
 
 const INLINE_NAME_CAP = 64;
@@ -200,6 +204,7 @@ pub const EventPostBuffer = struct {
     }
 };
 
+/// Bounded ring-buffer event queue supporting named and wildcard (`"*"`) subscriptions and owner cleanup.
 pub const EventBus = struct {
     allocator: std.mem.Allocator,
     max_queue_len: usize,
@@ -222,6 +227,7 @@ pub const EventBus = struct {
     prepared_skip_prefix: usize = 0,
     prepared_retain_limit: usize = 0,
 
+    /// Initializes an `EventBus` with ring capacity `max_queue_len` (at least 1) and `overflow_policy`.
     pub fn init(allocator: std.mem.Allocator, max_queue_len: usize, overflow_policy: OverflowPolicy) EventBus {
         const cap = if (max_queue_len == 0) 1 else max_queue_len;
         const ring: []QueuedEvent = allocator.alloc(QueuedEvent, cap) catch &[_]QueuedEvent{};
@@ -263,6 +269,7 @@ pub const EventBus = struct {
         };
     }
 
+    /// Discards prepared posts and frees owned ring storage, heap payloads, and subscription records.
     pub fn deinit(self: *EventBus) void {
         self.discardPreparedPosts();
         self.prepared_posts.deinit(self.allocator);
@@ -281,6 +288,8 @@ pub const EventBus = struct {
         self.subscriptions.deinit(self.allocator);
     }
 
+    /// Registers `callback` for `event_name` (or `"*"` for all events) under `owner_id`.
+    /// Fails with `error.ParallelEventWriterCannotSubscribe` on post-only worker views.
     pub fn subscribe(
         self: *EventBus,
         owner_id: u64,
@@ -308,6 +317,7 @@ pub const EventBus = struct {
         return id;
     }
 
+    /// Cancels `sub_id` (deferred via tombstone if called during `drain()`); returns `false` if absent or post-only.
     pub fn unsubscribe(self: *EventBus, sub_id: SubscriptionId) bool {
         if (self.post_buffer != null) return false;
         for (self.subscriptions.items, 0..) |*sub, idx| {
@@ -324,6 +334,7 @@ pub const EventBus = struct {
         return false;
     }
 
+    /// Cancels all subscriptions owned by `owner_id` (tombstoned during dispatch) and returns the count removed.
     pub fn unsubscribeByOwner(self: *EventBus, owner_id: u64) usize {
         if (self.post_buffer != null) return 0;
         var removed: usize = 0;
@@ -362,6 +373,7 @@ pub const EventBus = struct {
         }
     }
 
+    /// Copies `envelope` into the queue (or attached `EventPostBuffer`), applying `overflow_policy` if full.
     pub fn post(self: *EventBus, envelope: EventEnvelope) !void {
         if (self.post_buffer) |buffer| return buffer.post(envelope);
         if (self.queue.len == 0 or (self.queue_len >= self.queue.len and self.overflow_policy == .drop_newest)) {
@@ -489,6 +501,8 @@ pub const EventBus = struct {
         buffer.dropped_events = 0;
     }
 
+    /// Dispatches queued events in FIFO order to matching subscribers, sweeps tombstones, and returns the drained count.
+    /// Returns `0` on post-only views or reentrant calls during an active drain.
     pub fn drain(self: *EventBus) usize {
         if (self.post_buffer != null) return 0;
         if (self.dispatch_depth > 0) return 0;
@@ -529,11 +543,13 @@ pub const EventBus = struct {
         return count;
     }
 
+    /// Returns the number of queued events awaiting `drain()` (or buffered in an attached `EventPostBuffer`).
     pub fn pendingCount(self: *const EventBus) usize {
         if (self.post_buffer) |buffer| return buffer.len;
         return self.queue_len;
     }
 
+    /// Returns the number of active subscriptions (excluding those pending removal during dispatch).
     pub fn subscriptionCount(self: *const EventBus) usize {
         var active: usize = 0;
         for (self.subscriptions.items) |sub| {

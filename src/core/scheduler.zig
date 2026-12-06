@@ -34,6 +34,7 @@ pub const Stage = enum(usize) {
     render_extract = 5,
     shutdown = 6,
 
+    /// Total number of `Stage` variants.
     pub const count = 7;
 };
 
@@ -63,18 +64,22 @@ pub const SystemContext = struct {
     /// `.added`/`.changed` threshold: the tick at which this system last ran.
     query_since: u64 = 0,
 
+    /// Returns the step's delta time in seconds (`fixed_dt` during `.fixed_update`).
     pub fn deltaSeconds(self: *const SystemContext) f32 {
         return self.dt;
     }
 
+    /// Returns the scheduler's configured fixed timestep in seconds.
     pub fn fixedDeltaSeconds(self: *const SystemContext) f32 {
         return self.fixed_dt;
     }
 
+    /// Returns the fixed-step accumulator interpolation factor in `[0, 1]`.
     pub fn fixedAlpha(self: *const SystemContext) f32 {
         return self.fixed_alpha;
     }
 
+    /// Opens a `World.Query` scoped to this system's change-detection window (`query_since` .. `tick`).
     pub fn query(self: *SystemContext, comptime spec: anytype) !world_mod.Query(spec) {
         // Inside a scheduled run `tick != 0` and the system's own change-detection state applies.
         if (self.tick != 0) return world_mod.Query(spec).initWith(self.world, self.query_since, self.tick);
@@ -235,6 +240,7 @@ pub const Scheduler = struct {
     /// Cached `parallelBatches` plan per stage, rebuilt whenever the stage's schedule changes.
     batch_plans: [Stage.count]?BatchPlan = @splat(null),
 
+    /// Initializes a `Scheduler` with `fixed_dt = 1/60` s, `max_fixed_steps = 8`, and serial execution.
     pub fn init(allocator: std.mem.Allocator) Scheduler {
         var self = Scheduler{
             .allocator = allocator,
@@ -276,6 +282,7 @@ pub const Scheduler = struct {
         allocator.free(slice);
     }
 
+    /// Frees all cached batch plans, execution orders, and copied system metadata.
     pub fn deinit(self: *Scheduler) void {
         for (&self.batch_plans) |*p| {
             if (p.*) |*plan| plan.deinit();
@@ -297,6 +304,8 @@ pub const Scheduler = struct {
         }
     }
 
+    /// Registers a system in `desc.stage` (copying all slices) and marks that stage dirty.
+    /// Returns `error.DuplicateSystem` if `desc.name` is already registered in any stage.
     pub fn addSystem(self: *Scheduler, desc: SystemDescriptor) !void {
         if (self.hasSystem(desc.name)) return error.DuplicateSystem;
         const s_idx = @backingInt(desc.stage);
@@ -502,6 +511,8 @@ pub const Scheduler = struct {
         return false;
     }
 
+    /// Topologically sorts `stage` systems using Kahn's algorithm (preserving insertion order on ties).
+    /// Rejects self, cross-stage, unknown, or cyclic dependencies (`error.DependencyCycle`).
     pub fn buildStageSchedule(self: *Scheduler, stage: Stage) !void {
         const s_idx = @backingInt(stage);
         const systems = self.stages[s_idx].items;
@@ -629,12 +640,14 @@ pub const Scheduler = struct {
         return error.UnknownSystemSet;
     }
 
+    /// Builds sorted execution schedules for all stages.
     pub fn buildAll(self: *Scheduler) !void {
         for (0..Stage.count) |i| {
             try self.buildStageSchedule(@fromBackingInt(@intCast(i)));
         }
     }
 
+    /// Returns `true` if `a` and `b` cannot run concurrently due to exclusivity, observers, or read/write key overlap.
     pub fn hasWriteConflict(a: SystemDescriptor, b: SystemDescriptor) bool {
         if (a.exclusive or b.exclusive or a.triggers_observers or b.triggers_observers) return true;
         for (a.writes) |wa| {
@@ -664,11 +677,13 @@ pub const Scheduler = struct {
         /// Exclusive end offset of each batch within `order`.
         batch_ends: []usize,
 
+        /// Frees the planned `order` and `batch_ends` slices.
         pub fn deinit(self: *BatchPlan) void {
             self.allocator.free(self.order);
             self.allocator.free(self.batch_ends);
         }
 
+        /// Returns the number of parallelizable batches in this plan.
         pub fn batchCount(self: *const BatchPlan) usize {
             return self.batch_ends.len;
         }
@@ -748,6 +763,7 @@ pub const Scheduler = struct {
         allocator: std.mem.Allocator,
         stages: [Stage.count]std.ArrayList(StoredSystem),
 
+        /// Frees all cloned system descriptors stored in this checkpoint.
         pub fn deinit(self: *Checkpoint) void {
             for (&self.stages) |*stage| {
                 for (stage.items) |system| freeStoredSystem(self.allocator, system);
@@ -757,6 +773,7 @@ pub const Scheduler = struct {
         }
     };
 
+    /// Captures a deep snapshot of all stage systems, enabled flags, and `last_run_tick` cursors.
     pub fn checkpoint(self: *const Scheduler) !Checkpoint {
         var cp = Checkpoint{ .allocator = self.allocator, .stages = undefined };
         for (&cp.stages) |*stage| stage.* = .empty;
@@ -965,6 +982,8 @@ pub const Scheduler = struct {
         for (0..n) |k| try ctx.events.mergePostBuffer(&event_buffers[k]);
     }
 
+    /// Rebuilds `stage` if dirty, runs enabled systems (serially or via `io`), applies `ctx.commands`,
+    /// advances world ticks, and prunes stale removal records.
     pub fn runStage(self: *Scheduler, stage: Stage, ctx: *SystemContext) !void {
         if (stage == .render_extract and !self.render_extract_enabled) {
             self.advanceSkippedStage(stage, ctx.world.tick);
@@ -1025,6 +1044,8 @@ pub const Scheduler = struct {
         _ = ctx.events.drain();
     }
 
+    /// Advances one frame (`pre_update`, clamped `.fixed_update` ticks from `frame_dt`, `update`,
+    /// `post_update`, optional `render_extract`), drains `ctx.events`, and returns the fixed step count.
     pub fn stepFrame(self: *Scheduler, frame_dt: f64, ctx: *SystemContext) !u32 {
         if (!std.math.isFinite(frame_dt) or frame_dt < 0.0) {
             return error.InvalidDeltaTime;
