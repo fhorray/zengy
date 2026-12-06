@@ -29,6 +29,8 @@ pub const world_anchor = @import("world_anchor.zig");
 pub const router = @import("router.zig");
 /// Semantic design tokens and runtime theme presets (`UiTheme`).
 pub const theme = @import("theme.zig");
+/// Headless UI testing harness (`UiTestHarness`).
+pub const test_harness = @import("test_harness.zig");
 
 fn measureTextSimple(txt: []const u8, scale: f32) struct { width: f32, height: f32 } {
     const s = if (scale > 0.0) scale else 1.0;
@@ -179,6 +181,14 @@ pub const TextAlign = enum {
     right,
 };
 
+/// Text overflow policy when text exceeds the node's inner width.
+pub const TextOverflow = enum {
+    clip,
+    ellipsis,
+    wrap,
+    shrink_to_fit,
+};
+
 /// Paint and hit-test layer priority.
 pub const UiLayer = enum(u8) {
     base = 0,
@@ -249,6 +259,13 @@ pub const PaintExtra = union(enum) {
         v1: f32 = 1.0,
         tint: graphics.Color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
     },
+    viewport: struct {
+        texture_id: u64,
+        u0: f32 = 0.0,
+        v0: f32 = 0.0,
+        u1: f32 = 1.0,
+        v1: f32 = 1.0,
+    },
 };
 
 /// Generational node reference safe across node removal and slot reuse.
@@ -310,7 +327,12 @@ pub const UiStyle = struct {
     corner_radii: [4]f32 = .{ 0, 0, 0, 0 },
     focus_ring_color: graphics.Color = .{ .r = 0.25, .g = 0.58, .b = 0.96, .a = 0.70 },
     font_scale: f32 = 2.0,
+    font_id: u32 = 0,
+    font_size_px: ?f32 = null,
     text_align: TextAlign = .left,
+    text_overflow: TextOverflow = .clip,
+    text_shadow: ?ShadowSpec = null,
+    shader_effect_id: u32 = 0,
     layout_mode: LayoutMode = .flex,
     grid: GridSpec = .{},
     radial: RadialSpec = .{},
@@ -340,6 +362,14 @@ pub const Rect = struct {
     }
 };
 
+/// Custom per-node vector/canvas draw callback invoked during `UiTree.paint`.
+pub const CustomRenderFn = *const fn (
+    ctx: ?*anyopaque,
+    rect: Rect,
+    out_cmds: *std.ArrayList(graphics.DrawCommand),
+    allocator: std.mem.Allocator,
+) anyerror!void;
+
 /// Descriptor passed to `UiTree.createNode`.
 pub const UiNodeDescriptor = struct {
     id: []const u8,
@@ -356,6 +386,10 @@ pub const UiNodeDescriptor = struct {
     tab_index: i32 = 0,
     user_tag: u64 = 0,
     paint_extra: PaintExtra = .none,
+    rich_text: bool = false,
+    mask_char: ?u8 = null,
+    on_render: ?CustomRenderFn = null,
+    on_render_ctx: ?*anyopaque = null,
 };
 
 /// Retained node stored inside `UiTree`.
@@ -378,6 +412,10 @@ pub const UiNode = struct {
     disabled: bool = false,
     checked: bool = false,
     selected: bool = false,
+    rich_text: bool = false,
+    mask_char: ?u8 = null,
+    on_render: ?CustomRenderFn = null,
+    on_render_ctx: ?*anyopaque = null,
     expanded: bool = false,
     focusable: bool = false,
     scrollable: bool = false,
@@ -416,6 +454,8 @@ pub const UiTree = struct {
     measure_text_ctx: ?*anyopaque = null,
     dirty: DirtyFlags = .{},
     dpi_scale: f32 = 1.0,
+    /// Global UI scale multiplier applied on top of `dpi_scale`.
+    ui_scale: f32 = 1.0,
     viewport_width: f32 = 1280.0,
     viewport_height: f32 = 720.0,
 
@@ -648,6 +688,10 @@ pub const UiTree = struct {
             .tab_index = desc.tab_index,
             .user_tag = desc.user_tag,
             .paint_extra = desc.paint_extra,
+            .rich_text = desc.rich_text,
+            .mask_char = desc.mask_char,
+            .on_render = desc.on_render,
+            .on_render_ctx = desc.on_render_ctx,
         };
         if (reused != null) self.nodes.items[idx] = fresh else self.nodes.appendAssumeCapacity(fresh);
 
@@ -1490,6 +1534,25 @@ pub const UiTree = struct {
         return true;
     }
 
+    /// Selects all text in the currently focused `.textbox` node.
+    pub fn selectAll(self: *UiTree) bool {
+        const idx = self.focused_node orelse return false;
+        if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return false;
+        if (self.nodes.items[idx].kind != .textbox or self.nodes.items[idx].disabled) return false;
+        self.nodes.items[idx].selected = true;
+        self.text_cursor = self.nodes.items[idx].text.len;
+        return true;
+    }
+
+    /// Returns a newly allocated copy of the focused `.textbox` text when selected, or `null`.
+    pub fn copySelection(self: *const UiTree, allocator: std.mem.Allocator) !?[]u8 {
+        const idx = self.focused_node orelse return null;
+        if (idx >= self.nodes.items.len or !self.nodes.items[idx].alive) return null;
+        const node = &self.nodes.items[idx];
+        if (node.kind != .textbox or !node.selected or node.text.len == 0) return null;
+        return try allocator.dupe(u8, node.text);
+    }
+
     /// Moves `text_cursor` by `delta` code points (`< 0` left, `> 0` right) on the focused `.textbox`.
     pub fn moveTextCursor(self: *UiTree, delta: isize) void {
         const idx = self.focused_node orelse return;
@@ -1759,6 +1822,26 @@ pub const UiTree = struct {
                     });
                 }
             },
+            .viewport => |vp| {
+                if (vp.texture_id != 0) {
+                    try out_cmds.append(allocator, .{
+                        .image = .{
+                            .x = draw_rect.x,
+                            .y = draw_rect.y,
+                            .width = draw_rect.width,
+                            .height = draw_rect.height,
+                            .texture_id = vp.texture_id,
+                            .u0 = vp.u0,
+                            .v0 = vp.v0,
+                            .u1 = vp.u1,
+                            .v1 = vp.v1,
+                        },
+                    });
+                }
+            },
+        }
+        if (node.on_render) |cb| {
+            try cb(node.on_render_ctx, draw_rect, out_cmds, allocator);
         }
 
         const clip_text = (node.kind == .textbox or node.scrollable) and (node.text.len > 0 or (node.kind == .textbox and node.focused));
@@ -1815,21 +1898,99 @@ pub const UiTree = struct {
         }
 
         if (node.text.len > 0) {
-            try out_cmds.append(allocator, .{
-                .text = .{
-                    .x = draw_rect.x + pad_txt.left,
-                    .y = base_tx_y,
-                    .content = node.text,
-                    .color = effective_text,
-                    .scale = node.style.font_scale,
-                    .align_mode = switch (node.style.text_align) {
-                        .left => .left,
-                        .center => .center,
-                        .right => .right,
+            if (node.rich_text) {
+                var spans: std.ArrayList(rich_text.RichTextSpan) = .empty;
+                defer spans.deinit(allocator);
+                try rich_text.parseRichText(allocator, node.text, &spans);
+                var rx = draw_rect.x + pad_txt.left;
+                var ry = base_tx_y;
+                for (spans.items) |sp| switch (sp) {
+                    .line_break => {
+                        rx = draw_rect.x + pad_txt.left;
+                        ry += line_step_txt;
                     },
-                    .box_width = inner_w_txt,
-                },
-            });
+                    .text => |t| {
+                        if (t.slice.len == 0) continue;
+                        try out_cmds.append(allocator, .{
+                            .text = .{
+                                .x = rx,
+                                .y = ry,
+                                .content = t.slice,
+                                .color = withOpacity(t.color orelse effective_text, eff_opacity),
+                                .scale = node.style.font_scale,
+                                .align_mode = .left,
+                                .box_width = 0,
+                            },
+                        });
+                        rx += self.measureTextWidth(t.slice, s_txt);
+                    },
+                    .icon => {
+                        rx += line_h_txt;
+                    },
+                };
+            } else {
+                const raw_text = if (node.mask_char) |mc| blk: {
+                    const m_buf = try allocator.alloc(u8, node.text.len);
+                    @memset(m_buf, mc);
+                    break :blk m_buf;
+                } else node.text;
+
+                var eff_scale = node.style.font_scale;
+                var display_text = raw_text;
+                if (inner_w_txt > 8.0) {
+                    const full_w = self.measureTextWidth(raw_text, eff_scale);
+                    if (full_w > inner_w_txt) {
+                        switch (node.style.text_overflow) {
+                            .shrink_to_fit => {
+                                eff_scale = @max(@as(f32, 0.75), eff_scale * (inner_w_txt / full_w));
+                            },
+                            .ellipsis => {
+                                const ell_w = self.measureTextWidth("...", eff_scale);
+                                var cut = raw_text.len;
+                                while (cut > 0 and self.measureTextWidth(raw_text[0..cut], eff_scale) + ell_w > inner_w_txt) {
+                                    cut -= 1;
+                                }
+                                display_text = try std.fmt.allocPrint(allocator, "{s}...", .{raw_text[0..cut]});
+                            },
+                            else => {},
+                        }
+                    }
+                }
+
+                if (node.style.text_shadow) |tsh| {
+                    try out_cmds.append(allocator, .{
+                        .text = .{
+                            .x = draw_rect.x + pad_txt.left + tsh.offset_x,
+                            .y = base_tx_y + tsh.offset_y,
+                            .content = display_text,
+                            .color = withOpacity(tsh.color, eff_opacity),
+                            .scale = eff_scale,
+                            .align_mode = switch (node.style.text_align) {
+                                .left => .left,
+                                .center => .center,
+                                .right => .right,
+                            },
+                            .box_width = inner_w_txt,
+                        },
+                    });
+                }
+
+                try out_cmds.append(allocator, .{
+                    .text = .{
+                        .x = draw_rect.x + pad_txt.left,
+                        .y = base_tx_y,
+                        .content = display_text,
+                        .color = effective_text,
+                        .scale = eff_scale,
+                        .align_mode = switch (node.style.text_align) {
+                            .left => .left,
+                            .center => .center,
+                            .right => .right,
+                        },
+                        .box_width = inner_w_txt,
+                    },
+                });
+            }
         } else if (node.kind == .textbox and node.placeholder.len > 0) {
             try out_cmds.append(allocator, .{
                 .text = .{
@@ -1921,6 +2082,57 @@ pub const UiTree = struct {
         }
         if (clips) {
             try out_cmds.append(allocator, .{ .clip_pop = {} });
+        }
+        if ((node.scrollable or node.kind == .virtual_list) and node.content_height > node.layout.height + 1.0 and node.layout.height > 8.0) {
+            const track_w: f32 = 6.0;
+            const track_x = draw_rect.x + draw_rect.width - track_w - 2.0;
+            const track_y = draw_rect.y + 2.0;
+            const track_h = draw_rect.height - 4.0;
+            const ratio = std.math.clamp(node.layout.height / node.content_height, 0.08, 1.0);
+            const thumb_h = @max(@as(f32, 14.0), track_h * ratio);
+            const max_scroll = @max(@as(f32, 1.0), node.content_height - node.layout.height);
+            const scroll_t = std.math.clamp(node.scroll_y / max_scroll, 0.0, 1.0);
+            const thumb_y = track_y + (track_h - thumb_h) * scroll_t;
+            try out_cmds.append(allocator, .{ .rounded_rect = .{
+                .x = track_x,
+                .y = track_y,
+                .width = track_w,
+                .height = track_h,
+                .color = withOpacity(.{ .r = 0.05, .g = 0.07, .b = 0.10, .a = 0.55 }, eff_opacity),
+                .corner_radii = .{ 3, 3, 3, 3 },
+            } });
+            try out_cmds.append(allocator, .{ .rounded_rect = .{
+                .x = track_x,
+                .y = thumb_y,
+                .width = track_w,
+                .height = thumb_h,
+                .color = withOpacity(.{ .r = 0.42, .g = 0.55, .b = 0.72, .a = 0.85 }, eff_opacity),
+                .corner_radii = .{ 3, 3, 3, 3 },
+            } });
+        }
+    }
+
+    /// Emits debug bounding boxes for all visible nodes, highlighting hovered and focused nodes.
+    pub fn paintInspector(self: *const UiTree, allocator: std.mem.Allocator, out_cmds: *std.ArrayList(graphics.DrawCommand)) !void {
+        for (self.nodes.items, 0..) |node, idx| {
+            if (!node.alive or !self.isEffectivelyVisible(idx)) continue;
+            const col: graphics.Color = if (self.focused_node == idx)
+                .{ .r = 1.0, .g = 0.75, .b = 0.2, .a = 0.9 }
+            else if (self.hovered_node == idx)
+                .{ .r = 0.2, .g = 0.85, .b = 1.0, .a = 0.9 }
+            else
+                .{ .r = 0.4, .g = 0.6, .b = 0.9, .a = 0.35 };
+            try out_cmds.append(allocator, .{
+                .rounded_rect = .{
+                    .x = node.layout.x,
+                    .y = node.layout.y,
+                    .width = node.layout.width,
+                    .height = node.layout.height,
+                    .color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+                    .border_color = col,
+                    .border_widths = .{ 1, 1, 1, 1 },
+                },
+            });
         }
     }
 };

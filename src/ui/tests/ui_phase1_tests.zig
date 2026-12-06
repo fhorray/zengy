@@ -546,3 +546,141 @@ test "world_anchor: projectWorldAnchorClamped clamps off-screen anchors" {
     try std.testing.expect(off_right.clamped);
     try std.testing.expectApproxEqAbs(@as(f32, 1280.0 - 24.0), off_right.x, 1.0);
 }
+
+fn customCanvasDraw(
+    _: ?*anyopaque,
+    rect: ui_core.Rect,
+    out_cmds: *std.ArrayList(graphics.DrawCommand),
+    allocator: std.mem.Allocator,
+) anyerror!void {
+    try out_cmds.append(allocator, .{
+        .rect = .{
+            .x = rect.x + 2,
+            .y = rect.y + 2,
+            .width = rect.width - 4,
+            .height = 4,
+            .color = .{ .r = 0.2, .g = 0.9, .b = 0.5, .a = 1.0 },
+        },
+    });
+}
+
+test "UiTree: rich_text spans, on_render callback, and UiTestHarness" {
+    var h = ui_core.test_harness.UiTestHarness.init(std.testing.allocator, 800, 600);
+    defer h.deinit();
+
+    _ = try h.tree.createNode(null, .{
+        .id = "rich_lbl",
+        .kind = .label,
+        .text = "HP: [color=#FF0000]100[/color]",
+        .rich_text = true,
+        .on_render = customCanvasDraw,
+        .style = .{ .position = .absolute, .left = 10, .top = 10, .width_spec = .{ .px = 200 }, .height_spec = .{ .px = 40 } },
+    });
+
+    try h.assertVisible("rich_lbl");
+    try h.hoverId("rich_lbl");
+
+    var cmds: std.ArrayList(graphics.DrawCommand) = .empty;
+    defer cmds.deinit(std.testing.allocator);
+    try h.paint(&cmds);
+
+    var text_cmds: usize = 0;
+    var custom_rect = false;
+    for (cmds.items) |cmd| {
+        if (cmd == .text) text_cmds += 1;
+        if (cmd == .rect and cmd.rect.color.g > 0.85 and cmd.rect.height == 4) custom_rect = true;
+    }
+    try std.testing.expectEqual(@as(usize, 2), text_cmds);
+    try std.testing.expect(custom_rect);
+}
+
+test "UiTree: scrollbar emission, mask_char, and paintInspector" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var tree = ui_core.UiTree.init(alloc);
+    defer tree.deinit();
+
+    const scroll = try tree.createNode(null, .{
+        .id = "scroll_box",
+        .kind = .panel,
+        .scrollable = true,
+        .style = .{ .position = .absolute, .left = 0, .top = 0, .width_spec = .{ .px = 200 }, .height_spec = .{ .px = 80 } },
+    });
+    _ = try tree.createNode(scroll, .{
+        .id = "pw",
+        .kind = .textbox,
+        .text = "secret",
+        .mask_char = '*',
+        .style = .{ .height_spec = .{ .px = 160 }, .min_height = 160 },
+    });
+
+    tree.layoutTree(800, 600);
+    var cmds: std.ArrayList(graphics.DrawCommand) = .empty;
+    try tree.paint(alloc, &cmds);
+
+    var masked = false;
+    for (cmds.items) |cmd| {
+        if (cmd == .text and std.mem.eql(u8, cmd.text.content, "******")) masked = true;
+    }
+    try std.testing.expect(masked);
+    try std.testing.expect(cmds.items.len >= 4);
+
+    cmds.clearRetainingCapacity();
+    try tree.paintInspector(alloc, &cmds);
+    try std.testing.expectEqual(@as(usize, 2), cmds.items.len);
+}
+
+test "UiTree: TextOverflow ellipsis/shrink_to_fit, text_shadow, viewport, and selectAll/copySelection" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var tree = ui_core.UiTree.init(alloc);
+    defer tree.deinit();
+
+    _ = try tree.createNode(null, .{
+        .id = "ell",
+        .kind = .label,
+        .text = "VeryLongTitleThatShouldEllipsize",
+        .style = .{
+            .position = .absolute,
+            .left = 0,
+            .top = 0,
+            .width_spec = .{ .px = 100 },
+            .height_spec = .{ .px = 30 },
+            .text_overflow = .ellipsis,
+            .text_shadow = .{ .offset_x = 1, .offset_y = 1 },
+        },
+    });
+    _ = try tree.createNode(null, .{
+        .id = "vp",
+        .kind = .panel,
+        .paint_extra = .{ .viewport = .{ .texture_id = 77 } },
+        .style = .{ .position = .absolute, .left = 0, .top = 40, .width_spec = .{ .px = 128 }, .height_spec = .{ .px = 128 } },
+    });
+    const tb = try tree.createNode(null, .{
+        .id = "tb",
+        .kind = .textbox,
+        .text = "hello",
+        .focusable = true,
+    });
+    tree.setFocus(tb, true);
+    try std.testing.expect(tree.selectAll());
+    const copied = (try tree.copySelection(alloc)).?;
+    try std.testing.expectEqualStrings("hello", copied);
+
+    tree.layoutTree(800, 600);
+    var cmds: std.ArrayList(graphics.DrawCommand) = .empty;
+    try tree.paint(alloc, &cmds);
+
+    var saw_ellipsis = false;
+    var saw_vp = false;
+    for (cmds.items) |cmd| {
+        if (cmd == .text and std.mem.endsWith(u8, cmd.text.content, "...")) saw_ellipsis = true;
+        if (cmd == .image and cmd.image.texture_id == 77) saw_vp = true;
+    }
+    try std.testing.expect(saw_ellipsis);
+    try std.testing.expect(saw_vp);
+}
