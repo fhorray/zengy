@@ -135,3 +135,26 @@ pub const TransitionManager = struct {
         }
     }
 };
+
+/// Damped harmonic spring state for interruptible UI motion.
+pub const SpringSpec = struct {
+    value: f32 = 0.0,
+    target: f32 = 0.0,
+    velocity: f32 = 0.0,
+    stiffness: f32 = 240.0,
+    damping: f32 = 22.0,
+
+    /// Advances the spring by `dt` seconds using semi-implicit Euler integration.
+    pub fn step(self: *SpringSpec, dt_raw: f32) f32 {
+        const dt = std.math.clamp(dt_raw, 0.0, 0.05);
+        const force = (self.target - self.value) * self.stiffness;
+        const damp = -self.velocity * self.damping;
+        self.velocity += (force + damp) * dt;
+        self.value += self.velocity * dt;
+        if (@abs(self.target - self.value) < 0.001 and @abs(self.velocity) < 0.001) {
+            self.value = self.target;
+            self.velocity = 0.0;
+        }
+        return self.value;
+    }
+};

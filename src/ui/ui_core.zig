@@ -25,6 +25,10 @@ pub const localization = @import("localization.zig");
 pub const transitions = @import("transitions.zig");
 /// World-space 3D anchor to 2D screen indicator projection.
 pub const world_anchor = @import("world_anchor.zig");
+/// Stack-based screen router (`UiRouter`) and auto-expiring notification queue (`ToastQueue`).
+pub const router = @import("router.zig");
+/// Semantic design tokens and runtime theme presets (`UiTheme`).
+pub const theme = @import("theme.zig");
 
 fn measureTextSimple(txt: []const u8, scale: f32) struct { width: f32, height: f32 } {
     const s = if (scale > 0.0) scale else 1.0;
@@ -93,6 +97,14 @@ pub const PositionMode = enum {
 pub const LayoutMode = enum {
     flex,
     grid,
+    radial,
+};
+
+/// Configuration for radial/pie containers (`LayoutMode.radial`).
+pub const RadialSpec = struct {
+    radius: f32 = 80.0,
+    start_angle_rad: f32 = -std.math.pi * 0.5,
+    sweep_angle_rad: f32 = std.math.pi * 2.0,
 };
 
 /// Configuration for grid containers (`LayoutMode.grid`).
@@ -142,6 +154,22 @@ pub const DirtyFlags = struct {
     layout: bool = true,
     paint: bool = true,
     input: bool = true,
+};
+
+/// Drop-shadow specification rendered behind a `UiNode`.
+pub const ShadowSpec = struct {
+    offset_x: f32 = 0,
+    offset_y: f32 = 4,
+    spread: f32 = 2,
+    color: graphics.Color = .{ .r = 0, .g = 0, .b = 0, .a = 0.35 },
+};
+
+/// Per-node 2D local transform applied during painting and inverse-mapped in `hitTest`.
+pub const UiTransform2D = struct {
+    translate_x: f32 = 0,
+    translate_y: f32 = 0,
+    scale_x: f32 = 1.0,
+    scale_y: f32 = 1.0,
 };
 
 /// Horizontal text alignment within a node's inner box.
@@ -256,10 +284,28 @@ pub const UiStyle = struct {
     bg_color: graphics.Color = .{ .r = 0.08, .g = 0.10, .b = 0.13, .a = 1.0 },
     /// Optional background fill color used when the node is hovered and enabled.
     hover_bg_color: ?graphics.Color = null,
+    /// Optional background fill color used when the node is pressed and enabled.
+    pressed_bg_color: ?graphics.Color = null,
+    /// Optional background fill color used when the node is disabled.
+    disabled_bg_color: ?graphics.Color = null,
     text_color: graphics.Color = .{ .r = 0.90, .g = 0.92, .b = 0.94, .a = 1.0 },
+    /// Optional text color used when the node is disabled.
+    disabled_text_color: ?graphics.Color = null,
     border_color: graphics.Color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
     /// Optional border stroke color used when the node is hovered and enabled.
     hover_border_color: ?graphics.Color = null,
+    /// Optional border stroke color used when the node is pressed and enabled.
+    pressed_border_color: ?graphics.Color = null,
+    /// Optional border stroke color used when the node is disabled.
+    disabled_border_color: ?graphics.Color = null,
+    /// Hierarchical opacity multiplier `[0..1]` applied to this node and its subtree.
+    opacity: f32 = 1.0,
+    /// Optional drop-shadow rendered behind the node.
+    shadow: ?ShadowSpec = null,
+    /// Vertical pixel offset applied when the node is pressed and enabled.
+    pressed_offset_y: f32 = 0.0,
+    /// Local 2D transform applied during painting and hit-testing.
+    transform: UiTransform2D = .{},
     border_widths: [4]f32 = .{ 0, 0, 0, 0 },
     corner_radii: [4]f32 = .{ 0, 0, 0, 0 },
     focus_ring_color: graphics.Color = .{ .r = 0.25, .g = 0.58, .b = 0.96, .a = 0.70 },
@@ -267,6 +313,7 @@ pub const UiStyle = struct {
     text_align: TextAlign = .left,
     layout_mode: LayoutMode = .flex,
     grid: GridSpec = .{},
+    radial: RadialSpec = .{},
     col_span: u16 = 1,
     row_span: u16 = 1,
     anchor: Anchor = .none,
@@ -885,6 +932,34 @@ pub const UiTree = struct {
                     cur_row_h = 0;
                 }
             }
+        } else if (style.layout_mode == .radial) {
+            const center_x = x + pad.left + inner_w * 0.5;
+            const center_y = y + pad.top + inner_h * 0.5;
+            var r_idx: usize = 0;
+            for (0..children_len) |ci| {
+                const c_idx = self.nodes.items[idx].children.items[ci];
+                const c_node = &self.nodes.items[c_idx];
+                if (!c_node.alive or !c_node.style.visible or c_node.style.position == .absolute) continue;
+
+                const t: f32 = if (rel_count > 1) @as(f32, @floatFromInt(r_idx)) / @as(f32, @floatFromInt(rel_count)) else 0.0;
+                const angle = style.radial.start_angle_rad + t * style.radial.sweep_angle_rad;
+                const cw = if (c_node.style.width_spec) |ws| switch (ws) {
+                    .px => |v| v,
+                    else => 40.0,
+                } else (c_node.style.width orelse 40.0);
+                const ch = if (c_node.style.height_spec) |hs| switch (hs) {
+                    .px => |v| v,
+                    else => 40.0,
+                } else (c_node.style.height orelse 40.0);
+
+                const cx = center_x + @cos(angle) * style.radial.radius - cw * 0.5;
+                const cy = center_y + @sin(angle) * style.radial.radius - ch * 0.5;
+                self.layoutNode(c_idx, cx, cy, cw, ch);
+                const c_rect = self.nodes.items[c_idx].layout;
+                if (c_rect.x + c_rect.width > max_child_right) max_child_right = c_rect.x + c_rect.width;
+                if (c_rect.y + c_rect.height > max_child_bottom) max_child_bottom = c_rect.y + c_rect.height;
+                r_idx += 1;
+            }
         } else {
             var rel_seen: usize = 0;
             for (0..children_len) |ci| {
@@ -1081,9 +1156,16 @@ pub const UiTree = struct {
         return null;
     }
 
-    fn hitTestNode(self: *const UiTree, idx: usize, px: f32, py: f32) ?usize {
+    fn hitTestNode(self: *const UiTree, idx: usize, px_raw: f32, py_raw: f32) ?usize {
         const node = &self.nodes.items[idx];
         if (!node.alive or !node.style.visible) return null;
+        const tr = node.style.transform;
+        const sx = if (@abs(tr.scale_x) > 1e-5) tr.scale_x else 1.0;
+        const sy = if (@abs(tr.scale_y) > 1e-5) tr.scale_y else 1.0;
+        const cx = node.layout.x + node.layout.width * 0.5;
+        const cy = node.layout.y + node.layout.height * 0.5;
+        const px = cx + (px_raw - tr.translate_x - cx) / sx;
+        const py = cy + (py_raw - tr.translate_y - cy) / sy;
         if (!node.layout.contains(px, py)) return null;
 
         var i = node.children.items.len;
@@ -1480,30 +1562,127 @@ pub const UiTree = struct {
             for (self.roots.items) |root_idx| {
                 const root = &self.nodes.items[root_idx];
                 if (!root.alive or !root.style.visible or root.style.layer != layer) continue;
-                try self.paintNode(allocator, root_idx, out_cmds);
+                try self.paintNode(allocator, root_idx, 1.0, out_cmds);
             }
         }
     }
 
-    fn paintNode(self: *const UiTree, allocator: std.mem.Allocator, idx: usize, out_cmds: *std.ArrayList(graphics.DrawCommand)) !void {
+    fn withOpacity(c: graphics.Color, opacity: f32) graphics.Color {
+        return .{ .r = c.r, .g = c.g, .b = c.b, .a = c.a * opacity };
+    }
+
+    fn paintNineSlice(
+        allocator: std.mem.Allocator,
+        rect: Rect,
+        ns: NineSlice,
+        reg: TextureRegion,
+        tint: graphics.Color,
+        out_cmds: *std.ArrayList(graphics.DrawCommand),
+    ) !void {
+        if (reg.texture_id == 0 or ns.tex_w <= 0 or ns.tex_h <= 0) return;
+        const u_span = reg.u1 - reg.u0;
+        const v_span = reg.v1 - reg.v0;
+        const u_l = reg.u0 + u_span * (ns.left / ns.tex_w);
+        const u_r = reg.u1 - u_span * (ns.right / ns.tex_w);
+        const v_t = reg.v0 + v_span * (ns.top / ns.tex_h);
+        const v_b = reg.v1 - v_span * (ns.bottom / ns.tex_h);
+
+        const xs = [4]f32{ rect.x, rect.x + ns.left, rect.x + @max(ns.left, rect.width - ns.right), rect.x + rect.width };
+        const ys = [4]f32{ rect.y, rect.y + ns.top, rect.y + @max(ns.top, rect.height - ns.bottom), rect.y + rect.height };
+        const us = [4]f32{ reg.u0, u_l, u_r, reg.u1 };
+        const vs = [4]f32{ reg.v0, v_t, v_b, reg.v1 };
+
+        for (0..3) |row| {
+            const h = ys[row + 1] - ys[row];
+            if (h <= 0) continue;
+            for (0..3) |col| {
+                const w = xs[col + 1] - xs[col];
+                if (w <= 0) continue;
+                try out_cmds.append(allocator, .{
+                    .image = .{
+                        .x = xs[col],
+                        .y = ys[row],
+                        .width = w,
+                        .height = h,
+                        .texture_id = reg.texture_id,
+                        .u0 = us[col],
+                        .v0 = vs[row],
+                        .u1 = us[col + 1],
+                        .v1 = vs[row + 1],
+                        .tint = tint,
+                    },
+                });
+            }
+        }
+    }
+
+    fn paintNode(self: *const UiTree, allocator: std.mem.Allocator, idx: usize, parent_opacity: f32, out_cmds: *std.ArrayList(graphics.DrawCommand)) !void {
         const node = &self.nodes.items[idx];
         if (!node.alive or !node.style.visible) return;
+
+        const eff_opacity = std.math.clamp(parent_opacity * node.style.opacity, 0.0, 1.0);
+        if (eff_opacity <= 0.0) return;
+
+        const tr = node.style.transform;
+        const press_dy: f32 = if (node.pressed and !node.disabled) node.style.pressed_offset_y else 0.0;
+        const scaled_w = node.layout.width * tr.scale_x;
+        const scaled_h = node.layout.height * tr.scale_y;
+        const draw_rect = Rect{
+            .x = node.layout.x + (node.layout.width - scaled_w) * 0.5 + tr.translate_x,
+            .y = node.layout.y + (node.layout.height - scaled_h) * 0.5 + tr.translate_y + press_dy,
+            .width = scaled_w,
+            .height = scaled_h,
+        };
+
+        if (node.style.shadow) |sh| {
+            try out_cmds.append(allocator, .{
+                .rounded_rect = .{
+                    .x = draw_rect.x + sh.offset_x - sh.spread,
+                    .y = draw_rect.y + sh.offset_y - sh.spread,
+                    .width = draw_rect.width + sh.spread * 2.0,
+                    .height = draw_rect.height + sh.spread * 2.0,
+                    .color = withOpacity(sh.color, eff_opacity),
+                    .corner_radii = node.style.corner_radii,
+                },
+            });
+        }
 
         const has_rounded_or_border = (node.style.corner_radii[0] > 0 or node.style.corner_radii[1] > 0 or
             node.style.corner_radii[2] > 0 or node.style.corner_radii[3] > 0 or
             node.style.border_widths[0] > 0 or node.style.border_widths[1] > 0 or
             node.style.border_widths[2] > 0 or node.style.border_widths[3] > 0);
 
-        const effective_bg = if (node.hovered and !node.disabled) (node.style.hover_bg_color orelse node.style.bg_color) else node.style.bg_color;
-        const effective_border = if (node.hovered and !node.disabled) (node.style.hover_border_color orelse node.style.border_color) else node.style.border_color;
+        const base_bg = if (node.disabled)
+            (node.style.disabled_bg_color orelse node.style.bg_color)
+        else if (node.pressed)
+            (node.style.pressed_bg_color orelse node.style.hover_bg_color orelse node.style.bg_color)
+        else if (node.hovered)
+            (node.style.hover_bg_color orelse node.style.bg_color)
+        else
+            node.style.bg_color;
 
-        if (has_rounded_or_border) {
+        const base_border = if (node.disabled)
+            (node.style.disabled_border_color orelse node.style.border_color)
+        else if (node.pressed)
+            (node.style.pressed_border_color orelse node.style.hover_border_color orelse node.style.border_color)
+        else if (node.hovered)
+            (node.style.hover_border_color orelse node.style.border_color)
+        else
+            node.style.border_color;
+
+        const effective_bg = withOpacity(base_bg, eff_opacity);
+        const effective_border = withOpacity(base_border, eff_opacity);
+        const effective_text = withOpacity(if (node.disabled) (node.style.disabled_text_color orelse node.style.text_color) else node.style.text_color, eff_opacity);
+
+        if (node.style.nine_slice != null and node.style.texture_region != null) {
+            try paintNineSlice(allocator, draw_rect, node.style.nine_slice.?, node.style.texture_region.?, withOpacity(.{ .r = 1, .g = 1, .b = 1, .a = 1 }, eff_opacity), out_cmds);
+        } else if (has_rounded_or_border) {
             try out_cmds.append(allocator, .{
                 .rounded_rect = .{
-                    .x = node.layout.x,
-                    .y = node.layout.y,
-                    .width = node.layout.width,
-                    .height = node.layout.height,
+                    .x = draw_rect.x,
+                    .y = draw_rect.y,
+                    .width = draw_rect.width,
+                    .height = draw_rect.height,
                     .color = effective_bg,
                     .border_color = effective_border,
                     .border_widths = node.style.border_widths,
@@ -1513,10 +1692,10 @@ pub const UiTree = struct {
         } else if (effective_bg.a > 0.0) {
             try out_cmds.append(allocator, .{
                 .rect = .{
-                    .x = node.layout.x,
-                    .y = node.layout.y,
-                    .width = node.layout.width,
-                    .height = node.layout.height,
+                    .x = draw_rect.x,
+                    .y = draw_rect.y,
+                    .width = draw_rect.width,
+                    .height = draw_rect.height,
                     .color = effective_bg,
                 },
             });
@@ -1638,10 +1817,10 @@ pub const UiTree = struct {
         if (node.text.len > 0) {
             try out_cmds.append(allocator, .{
                 .text = .{
-                    .x = node.layout.x + pad_txt.left,
+                    .x = draw_rect.x + pad_txt.left,
                     .y = base_tx_y,
                     .content = node.text,
-                    .color = node.style.text_color,
+                    .color = effective_text,
                     .scale = node.style.font_scale,
                     .align_mode = switch (node.style.text_align) {
                         .left => .left,
@@ -1738,7 +1917,7 @@ pub const UiTree = struct {
             });
         }
         for (node.children.items) |c_idx| {
-            try self.paintNode(allocator, c_idx, out_cmds);
+            try self.paintNode(allocator, c_idx, eff_opacity, out_cmds);
         }
         if (clips) {
             try out_cmds.append(allocator, .{ .clip_pop = {} });

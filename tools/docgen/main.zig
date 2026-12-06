@@ -66,6 +66,8 @@ pub const CURATED_ROOTS = [_]RootSpec{
     .{ .domain = "ui", .module_id = "ui_core.localization", .import_path = "ui_core.localization", .file_path = "src/ui/localization.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
     .{ .domain = "ui", .module_id = "ui_core.transitions", .import_path = "ui_core.transitions", .file_path = "src/ui/transitions.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
     .{ .domain = "ui", .module_id = "ui_core.world_anchor", .import_path = "ui_core.world_anchor", .file_path = "src/ui/world_anchor.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
+    .{ .domain = "ui", .module_id = "ui_core.router", .import_path = "ui_core.router", .file_path = "src/ui/router.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
+    .{ .domain = "ui", .module_id = "ui_core.theme", .import_path = "ui_core.theme", .file_path = "src/ui/theme.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
     .{ .domain = "audio", .module_id = "audio", .import_path = "audio", .file_path = "src/audio/audio.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
     // Packages
     .{ .domain = "packages/character", .module_id = "character", .import_path = "character", .file_path = "packages/character/src/root.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },

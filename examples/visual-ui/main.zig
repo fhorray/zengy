@@ -84,6 +84,7 @@ const UiShowcaseState = struct {
     loc: ui_core.localization.LocalizationTable,
     bindings: ui_core.binding.BindingStore,
     transitions: ui_core.transitions.TransitionManager,
+    toasts: ui_core.router.ToastQueue,
     icons: IconTextures,
 
     inventory_items: [INVENTORY_SLOTS]u64 = @splat(0),
@@ -119,6 +120,7 @@ const UiShowcaseState = struct {
     modal_motion_idx: usize = 0,
     modal_wheel_idx: usize = 0,
     catalog_title_idx: usize = 0,
+    toast_banner_idx: usize = 0,
 
     fn itemName(self: *const UiShowcaseState, id: u64) []const u8 {
         return switch (id) {
@@ -349,9 +351,11 @@ fn onUiAction(user_ctx: ?*anyopaque, ev: engine.EventEnvelope) void {
     if (std.mem.eql(u8, ev.payload, "hud.toggle_lang")) {
         st.compact_locale = !st.compact_locale;
         st.loc.setLocale(if (st.compact_locale) "en-compact" else "en") catch {};
+        _ = st.toasts.push(if (st.compact_locale) "Preset: Compact" else "Preset: Full", 2.2, 0) catch {};
         st.refreshAllTexts() catch {};
     } else if (std.mem.eql(u8, ev.payload, "hud.add_item")) {
         st.addSampleItem() catch {};
+        _ = st.toasts.push("Added item to inventory", 2.0, 1) catch {};
     } else if (std.mem.eql(u8, ev.payload, "hud.pause") or std.mem.eql(u8, ev.payload, "modal.resume")) {
         st.toggleModal() catch {};
     } else if (std.mem.eql(u8, ev.payload, "modal.motion")) {
@@ -534,6 +538,17 @@ fn uiUpdateSystem(ctx: *engine.SystemContext) !void {
         st.tree.nodes.items[st.modal_wheel_idx].paint_extra = .{
             .color_wheel = .{ .hue_deg = st.wheel_hue, .ring_width = 10.0 },
         };
+    }
+
+    st.toasts.step(dt);
+    const toast_node = &st.tree.nodes.items[st.toast_banner_idx];
+    if (st.toasts.items.items.len > 0) {
+        const latest = st.toasts.items.items[st.toasts.items.items.len - 1];
+        toast_node.style.visible = true;
+        toast_node.style.opacity = std.math.clamp(latest.remaining_s * 1.5, 0.0, 1.0);
+        try st.tree.setText(st.toast_banner_idx, latest.message);
+    } else {
+        toast_node.style.visible = false;
     }
 
     st.transitions.step(st.tree, dt);
@@ -869,6 +884,8 @@ pub fn main() !void {
             .font_scale = 1.5,
             .bg_color = .{ .r = 0.13, .g = 0.34, .b = 0.24, .a = 1.0 },
             .hover_bg_color = .{ .r = 0.18, .g = 0.46, .b = 0.33, .a = 1.0 },
+            .pressed_bg_color = .{ .r = 0.09, .g = 0.25, .b = 0.17, .a = 1.0 },
+            .pressed_offset_y = 1.5,
             .border_color = c_emerald,
             .hover_border_color = c_emerald_bright,
             .border_widths = .{ 1, 1, 1, 1 },
@@ -921,6 +938,7 @@ pub fn main() !void {
             .border_color = c_surface_border,
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = .{ 12, 12, 12, 12 },
+            .shadow = .{ .offset_x = 0, .offset_y = 6, .spread = 2, .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.40 } },
         },
     });
     _ = try tree.createNode(inv_panel, .{
@@ -1016,6 +1034,7 @@ pub fn main() !void {
             .border_color = c_surface_border,
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = .{ 12, 12, 12, 12 },
+            .shadow = .{ .offset_x = 0, .offset_y = 6, .spread = 2, .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.40 } },
         },
     });
     const catalog_title_idx = try tree.createNode(catalog_panel, .{
@@ -1097,6 +1116,7 @@ pub fn main() !void {
             .border_color = c_surface_border,
             .border_widths = .{ 1, 1, 1, 1 },
             .corner_radii = .{ 12, 12, 12, 12 },
+            .shadow = .{ .offset_x = 0, .offset_y = 6, .spread = 2, .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.40 } },
         },
     });
     const tip_badge = try tree.createNode(msg_panel, .{
@@ -1330,6 +1350,29 @@ pub fn main() !void {
         .pickable = false,
         .style = .{ .width_spec = .{ .px = 24 }, .height_spec = .{ .px = 24 }, .min_height = 24, .padding = 0, .bg_color = c_clear },
     });
+    const toast_banner_idx = try tree.createNode(null, .{
+        .id = "toast_banner",
+        .kind = .panel,
+        .pickable = false,
+        .style = .{
+            .position = .absolute,
+            .layer = .overlay,
+            .anchor = .top_right,
+            .top = 12,
+            .right = 16,
+            .visible = false,
+            .width_spec = .{ .px = 260 },
+            .height_spec = .{ .px = 38 },
+            .min_height = 38,
+            .text_align = .center,
+            .font_scale = 1.5,
+            .bg_color = .{ .r = 0.11, .g = 0.27, .b = 0.20, .a = 0.96 },
+            .border_color = c_emerald_bright,
+            .border_widths = .{ 1, 1, 1, 1 },
+            .corner_radii = .{ 8, 8, 8, 8 },
+            .shadow = .{ .offset_x = 0, .offset_y = 4, .spread = 1, .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.45 } },
+        },
+    });
 
     const px = window_sdl3.pixelSize(&app);
     const rt = try gfx.createSurface(1, if (px) |p| p.width else 1280, if (px) |p| p.height else 720);
@@ -1345,6 +1388,7 @@ pub fn main() !void {
         .loc = loc,
         .bindings = ui_core.binding.BindingStore.init(allocator),
         .transitions = ui_core.transitions.TransitionManager.init(allocator),
+        .toasts = ui_core.router.ToastQueue.init(allocator),
         .icons = icons,
         .slot_nodes = slot_nodes,
         .container_nodes = container_nodes,
@@ -1367,6 +1411,7 @@ pub fn main() !void {
         .modal_motion_idx = modal_motion_idx,
         .modal_wheel_idx = modal_wheel_idx,
         .catalog_title_idx = catalog_title_idx,
+        .toast_banner_idx = toast_banner_idx,
     };
     state.inventory_items[0] = 1; // Apple
     state.inventory_items[1] = 2; // Wood
@@ -1384,6 +1429,7 @@ pub fn main() !void {
         st_ptr.focus_stack.deinit(allocator);
         st_ptr.bindings.deinit();
         st_ptr.transitions.deinit();
+        st_ptr.toasts.deinit();
     }
     try st_ptr.refreshAllTexts();
     _ = try app.events.subscribe(9002, "ui.action", onUiAction, st_ptr);

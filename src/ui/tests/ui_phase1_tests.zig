@@ -347,3 +347,202 @@ test "Integrated UI fixture: HUD, 40-slot inventory grid + container drag/drop, 
     try tree.paint(std.testing.allocator, &cmds);
     try std.testing.expect(cmds.items.len > 40);
 }
+
+
+test "UiTree: pressed/disabled states, hierarchical opacity, shadow, and transform hit-testing" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    const parent = try tree.createNode(null, .{
+        .id = "card",
+        .kind = .panel,
+        .style = .{
+            .position = .absolute,
+            .left = 10,
+            .top = 10,
+            .width_spec = .{ .px = 200 },
+            .height_spec = .{ .px = 100 },
+            .opacity = 0.5,
+            .shadow = .{ .offset_x = 2, .offset_y = 4, .spread = 1, .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.8 } },
+        },
+    });
+    const btn = try tree.createNode(parent, .{
+        .id = "btn",
+        .kind = .button,
+        .text = "Go",
+        .style = .{
+            .width_spec = .{ .px = 80 },
+            .height_spec = .{ .px = 40 },
+            .min_height = 40,
+            .bg_color = .{ .r = 0.1, .g = 0.2, .b = 0.3, .a = 1.0 },
+            .pressed_bg_color = .{ .r = 0.9, .g = 0.1, .b = 0.1, .a = 1.0 },
+            .disabled_bg_color = .{ .r = 0.4, .g = 0.4, .b = 0.4, .a = 1.0 },
+            .opacity = 0.5,
+            .pressed_offset_y = 2.0,
+            .transform = .{ .translate_x = 50.0, .translate_y = 0.0 },
+        },
+    });
+
+    tree.layoutTree(800, 600);
+
+    // Hit-test should account for translate_x = 50.
+    const btn_layout = tree.nodes.items[btn].layout;
+    try std.testing.expectEqual(@as(?usize, btn), tree.hitTest(btn_layout.x + 50.0 + 10.0, btn_layout.y + 10.0));
+
+    tree.nodes.items[btn].pressed = true;
+    var cmds: std.ArrayList(graphics.DrawCommand) = .empty;
+    defer cmds.deinit(std.testing.allocator);
+    try tree.paint(std.testing.allocator, &cmds);
+
+    // Expect shadow rounded_rect + card rect + btn rect (pressed color * 0.25 opacity).
+    var saw_pressed = false;
+    for (cmds.items) |cmd| {
+        if (cmd == .rect and cmd.rect.color.r > 0.85) {
+            try std.testing.expectApproxEqAbs(@as(f32, 0.25), cmd.rect.color.a, 0.01);
+            saw_pressed = true;
+        }
+    }
+    try std.testing.expect(saw_pressed);
+
+    tree.nodes.items[btn].disabled = true;
+    cmds.clearRetainingCapacity();
+    try tree.paint(std.testing.allocator, &cmds);
+    var saw_disabled = false;
+    for (cmds.items) |cmd| {
+        if (cmd == .rect and @abs(cmd.rect.color.r - 0.4) < 0.01) {
+            saw_disabled = true;
+        }
+    }
+    try std.testing.expect(saw_disabled);
+}
+
+test "UiTree: nine-slice emits 9 image quads" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    _ = try tree.createNode(null, .{
+        .id = "panel_9s",
+        .kind = .panel,
+        .style = .{
+            .position = .absolute,
+            .left = 0,
+            .top = 0,
+            .width_spec = .{ .px = 120 },
+            .height_spec = .{ .px = 80 },
+            .nine_slice = .{ .left = 8, .top = 8, .right = 8, .bottom = 8, .tex_w = 32, .tex_h = 32 },
+            .texture_region = .{ .texture_id = 42, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1 },
+        },
+    });
+    tree.layoutTree(800, 600);
+
+    var cmds: std.ArrayList(graphics.DrawCommand) = .empty;
+    defer cmds.deinit(std.testing.allocator);
+    try tree.paint(std.testing.allocator, &cmds);
+
+    var img_count: usize = 0;
+    for (cmds.items) |cmd| {
+        if (cmd == .image and cmd.image.texture_id == 42) img_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 9), img_count);
+}
+
+test "SpringSpec: converges to target" {
+    var spring = ui_core.transitions.SpringSpec{ .value = 0.0, .target = 100.0 };
+    for (0..180) |_| {
+        _ = spring.step(1.0 / 60.0);
+    }
+    try std.testing.expectApproxEqAbs(@as(f32, 100.0), spring.value, 0.05);
+}
+
+test "UiRouter and ToastQueue: screen stack push/pop and toast expiration" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    const s1 = try tree.createNode(null, .{ .id = "screen_main", .kind = .panel, .style = .{ .visible = true } });
+    const btn1 = try tree.createNode(s1, .{ .id = "btn_main", .kind = .button, .focusable = true });
+    const s2 = try tree.createNode(null, .{ .id = "screen_sub", .kind = .panel, .style = .{ .visible = false } });
+
+    var rtr = ui_core.router.UiRouter.init(std.testing.allocator);
+    defer rtr.deinit();
+
+    try rtr.push(&tree, tree.idOf(s1).?);
+    tree.setFocus(btn1, true);
+    try rtr.push(&tree, tree.idOf(s2).?);
+    try std.testing.expect(!tree.nodes.items[s1].style.visible);
+    try std.testing.expect(tree.nodes.items[s2].style.visible);
+
+    _ = rtr.pop(&tree);
+    try std.testing.expect(tree.nodes.items[s1].style.visible);
+    try std.testing.expect(!tree.nodes.items[s2].style.visible);
+    try std.testing.expectEqual(@as(?usize, btn1), tree.focused_node);
+
+    var toasts = ui_core.router.ToastQueue.init(std.testing.allocator);
+    defer toasts.deinit();
+    _ = try toasts.push("Saved!", 1.0, 1);
+    _ = try toasts.push("Item added", 2.5, 0);
+    try std.testing.expectEqual(@as(usize, 2), toasts.items.items.len);
+    toasts.step(1.2);
+    try std.testing.expectEqual(@as(usize, 1), toasts.items.items.len);
+}
+
+test "LayoutMode.radial: arranges children around circle" {
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    const radial = try tree.createNode(null, .{
+        .id = "wheel",
+        .kind = .panel,
+        .style = .{
+            .position = .absolute,
+            .left = 0,
+            .top = 0,
+            .width_spec = .{ .px = 300 },
+            .height_spec = .{ .px = 300 },
+            .padding = 0,
+            .layout_mode = .radial,
+            .radial = .{ .radius = 100.0, .start_angle_rad = 0.0, .sweep_angle_rad = std.math.pi * 2.0 },
+        },
+    });
+    const c0 = try tree.createNode(radial, .{ .id = "c0", .kind = .button, .style = .{ .width_spec = .{ .px = 20 }, .height_spec = .{ .px = 20 }, .min_height = 20 } });
+    const c1 = try tree.createNode(radial, .{ .id = "c1", .kind = .button, .style = .{ .width_spec = .{ .px = 20 }, .height_spec = .{ .px = 20 }, .min_height = 20 } });
+
+    tree.layoutTree(300, 300);
+    // c0 at angle 0 -> center (250, 150) => x = 240
+    try std.testing.expectApproxEqAbs(@as(f32, 240.0), tree.nodes.items[c0].layout.x, 1.0);
+    // c1 at angle pi -> center (50, 150) => x = 40
+    try std.testing.expectApproxEqAbs(@as(f32, 40.0), tree.nodes.items[c1].layout.x, 1.0);
+}
+
+test "UiTheme: presets apply semantic panel and button styles" {
+    const dark = ui_core.theme.UiTheme.dark();
+    const light = ui_core.theme.UiTheme.light();
+    const hc = ui_core.theme.UiTheme.highContrast();
+
+    var panel_style: ui_core.UiStyle = .{};
+    dark.applyPanelStyle(&panel_style);
+    try std.testing.expectEqual(dark.bg_surface.r, panel_style.bg_color.r);
+
+    var btn_style: ui_core.UiStyle = .{};
+    light.applyButtonStyle(&btn_style);
+    try std.testing.expectEqual(light.accent.r, btn_style.bg_color.r);
+    try std.testing.expectEqual(light.accent_hover.r, btn_style.hover_bg_color.?.r);
+
+    try std.testing.expectEqual(@as(f32, 1.0), hc.border.r);
+}
+
+test "world_anchor: projectWorldAnchorClamped clamps off-screen anchors" {
+    const id_mat = [16]f32{
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1,
+    };
+    const in_view = ui_core.world_anchor.projectWorldAnchorClamped(id_mat, .{ 0.0, 0.0, 0.5 }, 1280, 720, 24);
+    try std.testing.expect(in_view.on_screen);
+    try std.testing.expect(!in_view.clamped);
+
+    const off_right = ui_core.world_anchor.projectWorldAnchorClamped(id_mat, .{ 3.0, 0.0, 0.5 }, 1280, 720, 24);
+    try std.testing.expect(!off_right.on_screen);
+    try std.testing.expect(off_right.clamped);
+    try std.testing.expectApproxEqAbs(@as(f32, 1280.0 - 24.0), off_right.x, 1.0);
+}
