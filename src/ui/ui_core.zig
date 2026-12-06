@@ -211,6 +211,16 @@ pub const PaintExtra = union(enum) {
         size: f32,
         color: graphics.Color,
     },
+    image: struct {
+        texture_id: u64,
+        width: f32 = 0,
+        height: f32 = 0,
+        u0: f32 = 0.0,
+        v0: f32 = 0.0,
+        u1: f32 = 1.0,
+        v1: f32 = 1.0,
+        tint: graphics.Color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
+    },
 };
 
 /// Generational node reference safe across node removal and slot reuse.
@@ -1549,6 +1559,26 @@ pub const UiTree = struct {
                         .color = ic.color,
                     },
                 });
+            },
+            .image => |im| {
+                if (im.texture_id != 0) {
+                    const w = if (im.width > 0) im.width else node.layout.width;
+                    const h = if (im.height > 0) im.height else node.layout.height;
+                    try out_cmds.append(allocator, .{
+                        .image = .{
+                            .x = node.layout.x + (node.layout.width - w) * 0.5,
+                            .y = node.layout.y + (node.layout.height - h) * 0.5,
+                            .width = w,
+                            .height = h,
+                            .texture_id = im.texture_id,
+                            .u0 = im.u0,
+                            .v0 = im.v0,
+                            .u1 = im.u1,
+                            .v1 = im.v1,
+                            .tint = im.tint,
+                        },
+                    });
+                }
             },
         }
 
