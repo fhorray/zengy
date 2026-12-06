@@ -26,6 +26,7 @@ pub const Modules = struct {
     toml_format_mod: *std.Build.Module,
     json_format_mod: *std.Build.Module,
     persistence_mod: *std.Build.Module,
+    navigation_mod: *std.Build.Module,
     file_watcher_mod: *std.Build.Module,
     testing_sdk_mod: *std.Build.Module,
     scripting_lua_mod: *std.Build.Module,
@@ -245,6 +246,12 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .optimize = optimize,
     });
     persistence_mod.addImport("engine", engine_mod);
+
+    const navigation_mod = b.createModule(.{
+        .root_source_file = b.path("src/navigation/navigation.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
 
     const file_watcher_mod = b.createModule(.{
         .root_source_file = b.path("src/platform/filesystem/file_watcher.zig"),
@@ -692,6 +699,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     zengy_mod.addImport("toml_format", toml_format_mod);
     zengy_mod.addImport("json_format", json_format_mod);
     zengy_mod.addImport("persistence", persistence_mod);
+    zengy_mod.addImport("navigation", navigation_mod);
     zengy_mod.addImport("input", input_mod);
     zengy_mod.addImport("input_haptics", input_haptics_mod);
     zengy_mod.addImport("camera", camera_mod);
@@ -743,6 +751,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .toml_format_mod = toml_format_mod,
         .json_format_mod = json_format_mod,
         .persistence_mod = persistence_mod,
+        .navigation_mod = navigation_mod,
         .file_watcher_mod = file_watcher_mod,
         .testing_sdk_mod = testing_sdk_mod,
         .scripting_lua_mod = scripting_lua_mod,

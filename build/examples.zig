@@ -49,6 +49,11 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const wgpu_present = mods.wgpu_present;
     const wgpu_missing = mods.wgpu_missing;
 
+    // Let the optional package own its Recast module and native dependency wiring.
+    const run_village = b.addSystemCommand(&.{ "zig", "build", "run-village" });
+    run_village.setCwd(b.path("packages/navigation"));
+    b.step("run-village", "Run the headless village navigation example").dependOn(&run_village.step);
+
     const fog_of_war_mod = b.createModule(.{
         .root_source_file = b.path("examples/plugins/fog-of-war/plugin.zig"),
         .target = target,

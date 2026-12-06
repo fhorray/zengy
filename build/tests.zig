@@ -336,6 +336,8 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "engine", .mod = engine_mod },
     }, null);
 
+    addModuleTest(b, test_step, "src/navigation/navigation.zig", target, optimize, false, &.{}, null);
+
     addModuleTest(b, test_step, "src/serialization/json/tests/json_tests.zig", target, optimize, true, &.{
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "json_format", .mod = json_format_mod },

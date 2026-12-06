@@ -1,0 +1,11 @@
+.{
+    .name = .navigation_jolt_smoke,
+    .version = "0.1.0",
+    .fingerprint = 0x80c84efe8db964cd,
+    .dependencies = .{
+        .zengy = .{ .path = "../../.." },
+        .navigation_recast = .{ .path = "../../../packages/navigation" },
+        .physics_jolt = .{ .path = "../../../packages/physics/jolt" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "README.md" },
+}

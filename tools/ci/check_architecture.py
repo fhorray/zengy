@@ -180,6 +180,7 @@ SHIPPED_LAYERS = {"src", "packages", "apps", "third_party"}
 # contract, so an accidentally restored engine subsystem fails CI immediately.
 ALLOWED_PACKAGE_ROOTS = {
     "packages/character",
+    "packages/navigation",
     "packages/physics/jolt",
     "packages/physics/rapier",
     "packages/scripting/lua",

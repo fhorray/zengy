@@ -16,6 +16,8 @@ Outputs are written to `zig-out/docs/api/{headless,desktop}/index.html`, `zig-ou
 
 ## Contents
 
+- [Navigation](navigation.md) — zengy.navigation
+
 - [SDK and profiles](sdk.md) — `@import("zengy")`
 - [Application](app.md) — `zengy.App`, `zengy.AppConfig`
 - [World and entities](world.md) — `zengy.World`, `zengy.EntityHandle`
