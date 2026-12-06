@@ -666,7 +666,8 @@ pub fn main() !void {
     icons.lightbulb = try uploadEmbeddedPng(&app, allocator, "assets/ui/lightbulb_accent_64.png");
 
     var loc = try ui_core.localization.LocalizationTable.init(allocator, "en", "en");
-    defer loc.deinit();
+    var loc_transferred = false;
+    defer if (!loc_transferred) loc.deinit();
     try loc.put("en", "hud.credits", "Credits");
     try loc.put("en-compact", "hud.credits", "CR");
     try loc.put("en", "catalog.title", "Virtual Catalog");
@@ -1432,6 +1433,7 @@ pub fn main() !void {
     state.inventory_items[26] = 11; // Keycard
 
     try app.resources.insert(UiShowcaseState, state);
+    loc_transferred = true;
     const st_ptr = app.resources.get(UiShowcaseState).?;
     defer {
         st_ptr.cmds.deinit(allocator);
@@ -1439,6 +1441,7 @@ pub fn main() !void {
         st_ptr.bindings.deinit();
         st_ptr.transitions.deinit();
         st_ptr.toasts.deinit();
+        st_ptr.loc.deinit();
     }
     try st_ptr.refreshAllTexts();
     _ = try app.events.subscribe(9002, "ui.action", onUiAction, st_ptr);
