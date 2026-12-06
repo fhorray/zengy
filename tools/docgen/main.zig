@@ -59,6 +59,13 @@ pub const CURATED_ROOTS = [_]RootSpec{
     .{ .domain = "rendering", .module_id = "prism", .import_path = "prism", .file_path = "src/renderer/prism/prism.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
     // UI & Audio
     .{ .domain = "ui", .module_id = "ui_core", .import_path = "ui_core", .file_path = "src/ui/ui_core.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
+    .{ .domain = "ui", .module_id = "ui_core.drag_drop", .import_path = "ui_core.drag_drop", .file_path = "src/ui/drag_drop.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
+    .{ .domain = "ui", .module_id = "ui_core.focus", .import_path = "ui_core.focus", .file_path = "src/ui/focus.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
+    .{ .domain = "ui", .module_id = "ui_core.binding", .import_path = "ui_core.binding", .file_path = "src/ui/binding.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
+    .{ .domain = "ui", .module_id = "ui_core.rich_text", .import_path = "ui_core.rich_text", .file_path = "src/ui/rich_text.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
+    .{ .domain = "ui", .module_id = "ui_core.localization", .import_path = "ui_core.localization", .file_path = "src/ui/localization.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
+    .{ .domain = "ui", .module_id = "ui_core.transitions", .import_path = "ui_core.transitions", .file_path = "src/ui/transitions.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
+    .{ .domain = "ui", .module_id = "ui_core.world_anchor", .import_path = "ui_core.world_anchor", .file_path = "src/ui/world_anchor.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
     .{ .domain = "audio", .module_id = "audio", .import_path = "audio", .file_path = "src/audio/audio.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
     // Packages
     .{ .domain = "packages/character", .module_id = "character", .import_path = "character", .file_path = "packages/character/src/root.zig", .profiles = &.{ "headless", "desktop" }, .status = "public" },
