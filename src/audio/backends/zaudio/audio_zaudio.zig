@@ -37,7 +37,8 @@ const ZaudioState = struct {
     sources: std.AutoHashMapUnmanaged(u64, SourceEntry) = .empty,
     playbacks: std.AutoHashMapUnmanaged(u64, PlaybackEntry) = .empty,
 
-    fn deinit(self: *ZaudioState) void {
+    /// Release all decoder, playback, engine and provider allocations through ResourceRegistry.
+    pub fn deinit(self: *ZaudioState) void {
         var pb_it = self.playbacks.valueIterator();
         while (pb_it.next()) |pb| {
             pb.sound.stop() catch {};
