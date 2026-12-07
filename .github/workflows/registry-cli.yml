@@ -2,7 +2,7 @@ name: Registry CLI validation
 on:
   push:
     branches: [refac/registry-cli, refac/repository-and-ecosystem]
-    paths: ['.github/workflows/registry-cli.yml']
+    paths: ['.github/workflows/registry-cli.yml', 'tools/ci/migrate_registry_cli.py']
   workflow_dispatch:
 permissions:
   contents: write
