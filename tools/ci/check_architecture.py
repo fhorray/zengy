@@ -182,8 +182,6 @@ ALLOWED_PACKAGE_ROOTS = {
     "packages/character",
     "packages/navigation",
     "packages/physics/jolt",
-    "packages/physics/rapier",
-    "packages/scripting/lua",
     "packages/scripting/python",
     "packages/ui/markup",
     "packages/remote",
@@ -230,7 +228,7 @@ def check_paths(root, mods, errors):
 
 
 CLASSES = {"sdk", "installable", "source", "internal"}
-PLUGIN_ONLY_CATALOG = {"physics-jolt", "physics-rapier"}
+PLUGIN_ONLY_CATALOG = {"physics-jolt"}
 
 
 def check_classification(root, build_text, errors):

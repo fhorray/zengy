@@ -26,7 +26,6 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const json_format_mod = mods.json_format_mod;
     const file_watcher_mod = mods.file_watcher_mod;
     const testing_sdk_mod = mods.testing_sdk_mod;
-    const scripting_lua_mod = mods.scripting_lua_mod;
     const scripting_python_mod = mods.scripting_python_mod;
     const input_mod = mods.input_mod;
     const input_haptics_mod = mods.input_haptics_mod;
@@ -363,16 +362,9 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "testing_sdk", .mod = testing_sdk_mod },
     }, null);
 
-    addModuleTest(b, test_step, "packages/scripting/lua/tests/scripting_lua_tests.zig", target, optimize, true, &.{
-        .{ .name = "engine", .mod = engine_mod },
-        .{ .name = "scripting_host", .mod = scripting_host_mod },
-        .{ .name = "scripting_lua", .mod = scripting_lua_mod },
-    }, null);
-
     addModuleTest(b, test_step, "packages/scripting/python/tests/scripting_python_tests.zig", target, optimize, true, &.{
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "scripting_host", .mod = scripting_host_mod },
-        .{ .name = "scripting_lua", .mod = scripting_lua_mod },
         .{ .name = "scripting_python", .mod = scripting_python_mod },
     }, null);
 

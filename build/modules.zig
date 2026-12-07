@@ -29,7 +29,6 @@ pub const Modules = struct {
     navigation_mod: *std.Build.Module,
     file_watcher_mod: *std.Build.Module,
     testing_sdk_mod: *std.Build.Module,
-    scripting_lua_mod: *std.Build.Module,
     scripting_python_mod: *std.Build.Module,
     input_mod: *std.Build.Module,
     input_haptics_mod: *std.Build.Module,
@@ -273,39 +272,6 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     testing_sdk_mod.addImport("graphics", graphics_mod);
     testing_sdk_mod.addImport("ui_core", ui_core_mod);
     testing_sdk_mod.addImport("toml_format", toml_format_mod);
-
-    const lua_c_dep = b.dependency("lua_c", .{});
-    const translate_lua = b.addTranslateC(.{
-        .root_source_file = b.path("packages/scripting/lua/src/lua_bundle.h"),
-        .target = target,
-        .optimize = optimize,
-    });
-    translate_lua.addIncludePath(lua_c_dep.path("."));
-    const lua_c_mod = translate_lua.createModule();
-    lua_c_mod.addIncludePath(lua_c_dep.path("."));
-    lua_c_mod.addCSourceFiles(.{
-        .root = lua_c_dep.path("."),
-        .files = &.{
-            "lapi.c",     "lauxlib.c", "lbaselib.c", "lcode.c",   "lcorolib.c",
-            "lctype.c",   "ldblib.c",  "ldebug.c",   "ldo.c",     "ldump.c",
-            "lfunc.c",    "lgc.c",     "linit.c",    "liolib.c",  "llex.c",
-            "lmathlib.c", "lmem.c",    "loadlib.c",  "lobject.c", "lopcodes.c",
-            "loslib.c",   "lparser.c", "lstate.c",   "lstring.c", "lstrlib.c",
-            "ltable.c",   "ltablib.c", "ltm.c",      "lundump.c", "lutf8lib.c",
-            "lvm.c",      "lzio.c",
-        },
-        .flags = &.{"-std=c99"},
-    });
-
-    const scripting_lua_mod = b.createModule(.{
-        .root_source_file = b.path("packages/scripting/lua/src/scripting_lua.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    scripting_lua_mod.addImport("engine", engine_mod);
-    scripting_lua_mod.addImport("scripting_host", scripting_host_mod);
-    scripting_lua_mod.addImport("lua_c", lua_c_mod);
 
     // PocketPy v2.2.0 (MIT) vendored inside packages/scripting/python/third_party/pocketpy.
     const pocketpy_c_mod = blk: {
@@ -696,7 +662,6 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     zengy_mod.addImport("ui_widgets", ui_widgets_mod);
     zengy_mod.addImport("ui_plume", ui_plume_mod);
     zengy_mod.addImport("scripting_host", scripting_host_mod);
-    zengy_mod.addImport("scripting_lua", scripting_lua_mod);
     zengy_mod.addImport("scripting_python", scripting_python_mod);
     zengy_mod.addImport("toml_format", toml_format_mod);
     zengy_mod.addImport("json_format", json_format_mod);
@@ -756,7 +721,6 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .navigation_mod = navigation_mod,
         .file_watcher_mod = file_watcher_mod,
         .testing_sdk_mod = testing_sdk_mod,
-        .scripting_lua_mod = scripting_lua_mod,
         .scripting_python_mod = scripting_python_mod,
         .input_mod = input_mod,
         .input_haptics_mod = input_haptics_mod,

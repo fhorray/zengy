@@ -25,7 +25,6 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         runtime_mod.addImport("ui_markup", mods.ui_markup_mod);
         runtime_mod.addImport("scripting_host", mods.scripting_host_mod);
         runtime_mod.addImport("scripting_python", mods.scripting_python_mod);
-        runtime_mod.addImport("scripting_lua", mods.scripting_lua_mod);
         runtime_mod.addImport("toml_format", mods.toml_format_mod);
     }
     if (target.result.os.tag == .linux) runtime_mod.addRPathSpecial("$ORIGIN");

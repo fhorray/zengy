@@ -29,7 +29,7 @@ Zengy exposes an integrated Zig SDK for ECS, scenes, rendering, input, audio, UI
 
 This documentation describes the source revision `1ca549e` (`feat/physics`), whose package manifest declares 0.3.0 and minimum Zig 0.17.1. This is not a claim that a matching public release exists. Older releases may use the former `zigeng` name. See [compatibility](docs/getting-started/installation.md) and the [release page](https://github.com/fhorray/zengy/releases).
 
-Zig applications have the broadest API access today. Embedded Python and Lua expose smaller APIs. Physics features depend on the installed solver; game export and a general-purpose editor are not yet CLI features.
+Zig applications have the broadest API access today. Embedded Python exposes a smaller API. Physics features depend on the installed solver; game export and a general-purpose editor are not yet CLI features.
 
 ## License
 

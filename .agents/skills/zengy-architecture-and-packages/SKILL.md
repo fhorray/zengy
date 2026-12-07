@@ -11,8 +11,8 @@ description: >-
 
 On `refac/integrated-engine-architecture`, source compatibility with the former package namespaces and paths is not required. Do not add aliases, forwarding modules, wrappers, or duplicate implementations. Migrate first-party consumers to `@import("zengy")` and the canonical domain namespaces. Keep fundamental engine systems in `src/`; retain only the approved optional integrations in `packages/`:
 
-- `physics/jolt`, `physics/rapier`
-- `scripting/lua`, `scripting/python`
+- `physics/jolt`
+- `scripting/python`
 - `ui/markup`
 - `remote`
 

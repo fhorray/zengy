@@ -7,7 +7,7 @@
 - **Backward compatibility is intentionally not required** for old SDK namespace layout, package paths, or internal package boundaries.
 - **Do not add aliases, wrappers, forwarding modules, or duplicated implementations** to preserve the previous architecture.
 - **Migrate consumers to the new integrated structure** under `src/` (apps, examples, tests, benchmarks, tools, docs) instead of preserving legacy paths.
-- Keep `packages/` only for optional independently distributable integrations (currently targeted: physics-jolt, physics-rapier, scripting-lua, scripting-python, ui-markup, remote).
+- Keep `packages/` only for optional independently distributable integrations (currently targeted: physics-jolt, scripting-python, ui-markup, remote).
 - Preserve behavior, determinism, lifecycle ordering, and plugin ABI compatibility where applicable; breaking architecture is authorized, silent functional regressions are not.
 
 ## Core Architecture Rules

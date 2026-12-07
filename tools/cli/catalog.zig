@@ -13,7 +13,6 @@ pub const OfficialPackageInfo = struct {
 /// the integrated SDK and are intentionally absent from this catalog.
 pub const OFFICIAL_PACKAGES = [_]OfficialPackageInfo{
     .{ .name = "physics-jolt", .entry = "src/physics_jolt.zig", .summary = "JoltPhysics v5.7.0 3D solver backend" },
-    .{ .name = "physics-rapier", .entry = "src/physics_rapier.zig", .summary = "Rapier3D (Rust) solver backend (requires cargo/rustc)" },
 };
 
 pub fn findOfficialPackage(name: []const u8) ?OfficialPackageInfo {
@@ -26,7 +25,6 @@ pub fn findOfficialPackage(name: []const u8) ?OfficialPackageInfo {
 /// Directory of an official plugin package below `packages/`.
 pub fn packageDir(name: []const u8) []const u8 {
     if (std.mem.eql(u8, name, "physics-jolt")) return "physics/jolt";
-    if (std.mem.eql(u8, name, "physics-rapier")) return "physics/rapier";
     return name;
 }
 

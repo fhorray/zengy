@@ -94,8 +94,6 @@ pub const plugins = struct {
 pub const scripting = struct {
     /// Language host contracts.
     pub const host = @import("scripting_host");
-    /// Lua provider.
-    pub const lua = @import("scripting_lua");
     /// Python provider.
     pub const python = @import("scripting_python");
 };

@@ -8,7 +8,7 @@ pub fn add(b: *std.Build, mods: Modules) void {
     const profile = if (mods.desktop_profile) "desktop" else "headless";
 
     // Use a static library compile step rather than `addObject` so transitive C
-    // translation units (Lua, PocketPy, yyjson, stb_truetype) archive cleanly on COFF/ELF/Mach-O.
+    // translation units (PocketPy, yyjson, stb_truetype) archive cleanly on COFF/ELF/Mach-O.
     const docs_object = b.addLibrary(.{
         .name = "zengy-sdk-docs",
         .linkage = .static,

@@ -1,26 +1,19 @@
-//! PocketPy + Lua Coexistence Tests (`packages/scripting/python/tests/scripting_python_tests.zig`).
-//!
-//! Validates `official.script.python` (PocketPy v2.2.0, vendored) and proves
-//! Section 7.8: Lua and PocketPy coexist in the same `App`, spawning ECS
-//! entities and exchanging events through `ScriptingHost` with zero Core branches.
+//! PocketPy integration tests: ECS, events, errors, drawing and scripting APIs.
 
 const std = @import("std");
 const testing = std.testing;
 const engine = @import("engine");
 const scripting_host = @import("scripting_host");
-const scripting_lua = @import("scripting_lua");
 const scripting_python = @import("scripting_python");
 
-test "PocketPy and Lua coexist in one App, spawn entities, and exchange events" {
+test "PocketPy spawns entities, posts events, and isolates exceptions" {
     var app = engine.App.init(testing.allocator, .{});
     defer app.deinit();
 
     const Catcher = struct {
-        lua_seen: bool = false,
         py_seen: bool = false,
         fn onEv(raw: ?*anyopaque, ev: engine.EventEnvelope) void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
-            if (std.mem.eql(u8, ev.name, "lua.event")) self.lua_seen = true;
             if (std.mem.eql(u8, ev.name, "py.event")) self.py_seen = true;
         }
     };
@@ -28,23 +21,12 @@ test "PocketPy and Lua coexist in one App, spawn entities, and exchange events" 
     _ = try app.events.subscribe(1, "*", Catcher.onEv, &catcher);
 
     try app.registerModule(scripting_host.module());
-    try app.registerModule(scripting_lua.module());
     try app.registerModule(scripting_python.module());
     try app.initialize();
 
     const host = app.resources.get(scripting_host.ScriptingHost).?;
 
-    // Runtime 0 = Lua, Runtime 1 = PocketPy
-    const lua_mod = try host.loadScript(0, "a.lua",
-        \\local M = {}
-        \\function M.run(arg)
-        \\    engine.spawn_entity()
-        \\    engine.post_event("lua.event", arg)
-        \\end
-        \\return M
-    );
-
-    const py_mod = try host.loadScript(1, "b.py",
+    const py_mod = try host.loadScript(0, "b.py",
         \\import zengy
         \\def run(arg):
         \\    zengy.log("python: " + arg)
@@ -54,7 +36,6 @@ test "PocketPy and Lua coexist in one App, spawn entities, and exchange events" 
         \\    raise ValueError("intentional python error")
     );
 
-    try testing.expect(host.invokeScript(lua_mod, "run", "from_lua").ok);
     try testing.expect(host.invokeScript(py_mod, "run", "from_python").ok);
 
     // Python exception is isolated and does not crash host
@@ -64,8 +45,7 @@ test "PocketPy and Lua coexist in one App, spawn entities, and exchange events" 
     try app.commands.apply(&app.world, &app.events);
     _ = app.events.drain();
 
-    try testing.expectEqual(@as(usize, 2), app.world.entity_count);
-    try testing.expect(catcher.lua_seen);
+    try testing.expectEqual(@as(usize, 1), app.world.entity_count);
     try testing.expect(catcher.py_seen);
 }
 
