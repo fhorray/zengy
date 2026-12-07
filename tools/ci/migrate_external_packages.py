@@ -112,7 +112,7 @@ shutil.move("packages/README.md", "build/module-classification.md")
 edit("build/module-classification.md", lambda s: "# Public SDK module classification\n\n" + s[s.index("## Module classification"):])
 def architecture(s):
     s = replace(s, '    rp = os.path.join(root, "packages/README.md")', '    rp = os.path.join(root, "build/module-classification.md")\n    if not os.path.isfile(rp):\n        rp = os.path.join(root, "packages/README.md")')
-    s = replace(s, '    if not os.path.isfile(p):\n        return\n    text = open(p, encoding="utf-8").read()\n    dirs =', '    if not os.path.isfile(p):\n        return\n    text = open(p, encoding="utf-8").read()\n    if "repository = " in text:\n        return  # External catalog validated against the pinned registry in CI.\n    dirs =')
+    s = replace(s, '    if not os.path.isfile(p):\n        return\n    text = open(p, encoding="utf-8").read()\n    dirs =', '    if not os.path.isfile(p):\n        return\n    text = open(p, encoding="utf-8").read()\n    if "https://github.com/zengyengine/" in text:\n        return  # External catalog validated against the pinned registry in CI.\n    dirs =')
     # Model external source roots as package layer; never treat an unknown dependency as core.
     s = replace(s, '        if r:\n            mods[m.group(1)] = r.group(1)', '''        if r:
             mods[m.group(1)] = r.group(1)
