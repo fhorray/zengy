@@ -1,0 +1,42 @@
+name: Official registry installation smoke test
+
+on:
+  push:
+    branches: [refac/registry-cli]
+    paths: ['.github/workflows/registry-install-smoke.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.17.1'
+      - name: Build CLI and runtime
+        run: zig build -Doptimize=ReleaseSafe --summary all
+      - name: Verify registry package resolution and installed plugin
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$GITHUB_WORKSPACE"
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          "$root/zig-out/bin/zengy" add --fork="$root" physics-jolt
+          test -n "$(find .zengy/plugins -maxdepth 1 -type f -name '*.so' -print -quit)"
+          "$root/zig-out/bin/zengy" add --fork="$root" physics-jolt
+          cat > game.toml <<'EOF'
+          [game]
+          title = "Registry smoke"
+          width = 1280
+          height = 720
+          mode = "headless"
+          plugins = ["physics-jolt"]
+          EOF
+          "$root/zig-out/bin/zengy" install --fork="$root"
+          "$root/zig-out/bin/zengy" run --headless --ticks 5
