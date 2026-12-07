@@ -1,0 +1,35 @@
+name: Registry CLI validation
+on:
+  push:
+    branches: [refac/registry-cli, refac/repository-and-ecosystem]
+    paths: ['.github/workflows/registry-cli.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  migrate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.17.1'
+      - name: Generate CLI from pinned official registry
+        run: |
+          git clone --no-checkout https://github.com/zengyengine/registry.git "$RUNNER_TEMP/zengy-registry"
+          git -C "$RUNNER_TEMP/zengy-registry" show 777b0cc8243297e73d3b74e224d2cc8dbe144c9c:registry.json > "$RUNNER_TEMP/zengy-registry.json"
+          python3 tools/ci/migrate_registry_cli.py "$RUNNER_TEMP/zengy-registry.json" 777b0cc8243297e73d3b74e224d2cc8dbe144c9c
+          zig fmt tools/cli/catalog.zig tools/cli/install.zig tools/cli/main.zig
+      - name: Test catalog and CLI
+        run: |
+          zig test tools/cli/catalog.zig
+          zig build cli -Doptimize=ReleaseSafe
+          zig build run-cli -Dcli-cmd=list-official
+      - name: Commit validated CLI integration
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add tools/cli tests/projects
+          git diff --cached --check
+          git commit -m "feat(cli): resolve official packages through pinned registry metadata"
+          git push origin "HEAD:$GITHUB_REF"
