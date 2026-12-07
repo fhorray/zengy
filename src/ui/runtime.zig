@@ -23,8 +23,23 @@ pub const UiRuntime = struct {
     router: ui_core.router.UiRouter,
     /// Auto-expiring notification toast queue.
     toasts: ui_core.router.ToastQueue,
+    /// Scoped component template registry.
+    components: ui_core.template.ComponentRegistry,
     /// Active drag-and-drop transaction state.
     drag_drop: ui_core.drag_drop.DragDropState = .{},
+    /// Node that received a valid, non-prevented `.pointer_down` for the active press sequence.
+    pressed_pointer_target: ?ui_core.UiNodeId = null,
+    /// Pointer button index associated with `pressed_pointer_target`.
+    pressed_pointer_button: u8 = 0,
+
+    /// Granular per-device input consumption flags returned by `UiRuntime.stepWithInputDetailed`.
+    pub const UiInputConsumption = struct {
+        pointer: bool = false,
+        wheel: bool = false,
+        keyboard: bool = false,
+        text: bool = false,
+        gamepad: bool = false,
+    };
 
     /// Backend-neutral input snapshot consumed by `UiRuntime.stepWithInput`.
     pub const UiInputSnapshot = struct {
@@ -73,12 +88,14 @@ pub const UiRuntime = struct {
             .transitions = ui_core.transitions.TransitionManager.init(allocator),
             .router = ui_core.router.UiRouter.init(allocator),
             .toasts = ui_core.router.ToastQueue.init(allocator),
+            .components = ui_core.template.ComponentRegistry.init(allocator),
             .drag_drop = .{},
         };
     }
 
     /// Releases all resources owned by the UI runtime subsystems.
     pub fn deinit(self: *UiRuntime) void {
+        self.components.deinit(&self.tree);
         self.tree.hook_ctx = null;
         self.tree.measure_hook = null;
         self.tree.arrange_hook = null;
@@ -143,10 +160,17 @@ pub const UiRuntime = struct {
 
     fn onDestroyHook(ctx: ?*anyopaque, node_id: ui_core.UiNodeId) void {
         const self: *UiRuntime = @ptrCast(@alignCast(ctx orelse return));
+        self.components.onDestroyNode(&self.tree, node_id);
         _ = self.behaviors.detach(node_id);
         self.events.offNode(node_id);
         self.bindings.unsubscribeNode(node_id);
         self.transitions.cancel(node_id);
+        if (self.pressed_pointer_target) |pt| {
+            if (pt == node_id) {
+                self.pressed_pointer_target = null;
+                self.pressed_pointer_button = 0;
+            }
+        }
         if (self.drag_drop.active) {
             if (self.drag_drop.source_node) |src| {
                 if (src == node_id) self.drag_drop.cancelDrag();
@@ -166,24 +190,22 @@ pub const UiRuntime = struct {
         widget_user_data: ?*anyopaque,
     ) !void {
         const target_id = self.tree.idOf(target_idx) orelse return;
-        const init_pt = self.tree.screenToUi(ev.pointer_x, ev.pointer_y);
-        const init_rect = self.tree.nodes.items[target_idx].layout;
+        const init_local = self.tree.screenToLocal(target_idx, ev.pointer_x, ev.pointer_y);
         ev.phase = .target;
         ev.target = target_id;
         ev.current_target = target_id;
-        ev.local_x = init_pt.x - init_rect.x;
-        ev.local_y = init_pt.y - init_rect.y;
+        ev.local_x = init_local.x;
+        ev.local_y = init_local.y;
 
         try self.events.dispatch(&self.tree, target_idx, ev);
 
         // Re-resolve in case a listener destroyed or moved the target node, and restore target-phase metadata.
         const resolved_idx = self.tree.resolveId(target_id) orelse return;
-        const rect = self.tree.nodes.items[resolved_idx].layout;
-        const ui_pt = self.tree.screenToUi(ev.pointer_x, ev.pointer_y);
+        const resolved_local = self.tree.screenToLocal(resolved_idx, ev.pointer_x, ev.pointer_y);
         ev.phase = .target;
         ev.current_target = target_id;
-        ev.local_x = ui_pt.x - rect.x;
-        ev.local_y = ui_pt.y - rect.y;
+        ev.local_x = resolved_local.x;
+        ev.local_y = resolved_local.y;
 
         if (self.behaviors.dispatchEvent(&self.tree, target_id, ev)) {
             ev.preventDefault();
@@ -194,6 +216,57 @@ pub const UiRuntime = struct {
                 _ = wfn(widgets, &self.tree, w_idx, ev, widget_user_data);
             }
         }
+    }
+
+    fn clearPointerCapture(self: *UiRuntime) void {
+        if (self.tree.pressed_node) |p| {
+            if (p < self.tree.nodes.items.len) self.tree.nodes.items[p].pressed = false;
+        }
+        self.tree.pressed_node = null;
+        self.tree.pointer_capture_node = null;
+    }
+
+    fn computeConsumption(
+        self: *const UiRuntime,
+        pointer_interacted: bool,
+        wheel_interacted: bool,
+        keyboard_interacted: bool,
+        text_interacted: bool,
+        gamepad_interacted: bool,
+    ) UiInputConsumption {
+        var c = UiInputConsumption{
+            .pointer = pointer_interacted,
+            .wheel = wheel_interacted,
+            .keyboard = keyboard_interacted,
+            .text = text_interacted,
+            .gamepad = gamepad_interacted,
+        };
+        if (self.tree.pointer_capture_node) |pc_idx| {
+            if (pc_idx < self.tree.nodes.items.len and self.tree.nodes.items[pc_idx].alive) {
+                c.pointer = true;
+            }
+        }
+        if (self.pressed_pointer_target != null) {
+            c.pointer = true;
+        }
+        if (self.tree.focused_node) |f_idx| {
+            if (f_idx < self.tree.nodes.items.len and self.tree.nodes.items[f_idx].alive and self.tree.nodes.items[f_idx].kind == .textbox) {
+                c.keyboard = true;
+                c.text = true;
+            }
+        }
+        for (self.tree.roots.items) |r_idx| {
+            const r = &self.tree.nodes.items[r_idx];
+            if (r.alive and r.style.visible and r.style.layer == .modal) {
+                c.pointer = true;
+                c.wheel = true;
+                c.keyboard = true;
+                c.text = true;
+                c.gamepad = true;
+                break;
+            }
+        }
+        return c;
     }
 
     /// Processes an optional `UiInputSnapshot` through `EventRouter`, `BehaviorHost`, and an
@@ -210,23 +283,60 @@ pub const UiRuntime = struct {
         viewport_h: f32,
         dpi_scale: f32,
     ) !bool {
+        const c = try self.stepWithInputDetailed(input, widgets, widget_dispatch_fn, widget_user_data, dt_s, viewport_w, viewport_h, dpi_scale);
+        return c.pointer or c.wheel or c.keyboard or c.text or c.gamepad;
+    }
+
+    /// Processes an optional `UiInputSnapshot` in canonical frame order (layout-if-dirty ->
+    /// hit-test & hover -> event dispatch & capture -> behaviors/transitions/toasts -> layout-if-dirty)
+    /// and returns granular per-device consumption flags.
+    pub fn stepWithInputDetailed(
+        self: *UiRuntime,
+        input: ?UiInputSnapshot,
+        widgets: ?*anyopaque,
+        widget_dispatch_fn: ?WidgetDispatchFn,
+        widget_user_data: ?*anyopaque,
+        dt_s: f32,
+        viewport_w: f32,
+        viewport_h: f32,
+        dpi_scale: f32,
+    ) !UiInputConsumption {
         self.bindTreeHooks();
 
         const inp = input orelse {
             self.step(dt_s, dt_s, viewport_w, viewport_h, dpi_scale);
-            return ui_core.focus.inputConsumed(&self.tree);
+            return self.computeConsumption(false, false, false, false, false);
         };
 
         self.tree.frame_dt_s = dt_s;
+        // Canonical order: resolve pending layout changes before hit-testing and event dispatch.
+        self.tree.setViewport(viewport_w, viewport_h, dpi_scale);
+        self.tree.layoutIfDirty(viewport_w, viewport_h);
+
+        if (self.tree.focused_node != null) {
+            self.tree.caret_phase = @mod(self.tree.caret_phase + self.tree.frame_dt_s, 1.0);
+        }
 
         const prev_hovered_id = if (self.tree.hovered_node) |idx| self.tree.idOf(idx) else null;
+        if (self.tree.hovered_node) |prev_h| {
+            if (prev_h < self.tree.nodes.items.len) self.tree.nodes.items[prev_h].hovered = false;
+        }
         const hit_opt = self.tree.hitTest(inp.mouse_x, inp.mouse_y);
         const hit_id = if (hit_opt) |idx| self.tree.idOf(idx) else null;
+        if (hit_opt) |h| {
+            if (!self.tree.nodes.items[h].disabled) {
+                self.tree.nodes.items[h].hovered = true;
+                self.tree.hovered_node = h;
+            } else {
+                self.tree.hovered_node = null;
+            }
+        } else {
+            self.tree.hovered_node = null;
+        }
+        const new_hovered_id = if (self.tree.hovered_node) |idx| self.tree.idOf(idx) else null;
+
         const ptr_target_opt = self.tree.pointer_capture_node orelse hit_opt;
         const ptr_target_id = if (ptr_target_opt) |idx| self.tree.idOf(idx) else null;
-
-        _ = self.tree.updatePointer(inp.mouse_x, inp.mouse_y, inp.left_down, inp.left_clicked, inp.left_released);
-        const new_hovered_id = if (self.tree.hovered_node) |idx| self.tree.idOf(idx) else null;
 
         if (prev_hovered_id != new_hovered_id) {
             if (prev_hovered_id) |leave_id| {
@@ -259,6 +369,7 @@ pub const UiRuntime = struct {
             }
         }
 
+        var pointer_interacted = false;
         if (ptr_target_id) |tid| {
             if (self.tree.resolveId(tid)) |t_idx| {
                 var move_ev = ui_core.event_router.UiEvent{
@@ -272,7 +383,12 @@ pub const UiRuntime = struct {
                 };
                 try self.dispatchToNode(t_idx, &move_ev, widgets, widget_dispatch_fn, widget_user_data);
 
+                if (inp.left_down and self.tree.pointer_capture_node != null) {
+                    pointer_interacted = true;
+                }
+
                 if (inp.left_clicked) {
+                    pointer_interacted = true;
                     if (self.tree.resolveId(tid)) |cur_idx| {
                         var ev = ui_core.event_router.UiEvent{
                             .kind = .pointer_down,
@@ -285,9 +401,28 @@ pub const UiRuntime = struct {
                             .timestamp_s = inp.timestamp_s,
                         };
                         try self.dispatchToNode(cur_idx, &ev, widgets, widget_dispatch_fn, widget_user_data);
+                        if (!ev.default_prevented) {
+                            if (self.tree.resolveId(tid)) |cap_idx| {
+                                if (!self.tree.nodes.items[cap_idx].disabled) {
+                                    self.tree.focus_visible = false;
+                                    self.tree.pressed_node = cap_idx;
+                                    self.tree.pointer_capture_node = cap_idx;
+                                    self.tree.nodes.items[cap_idx].pressed = true;
+                                }
+                                self.pressed_pointer_target = tid;
+                                self.pressed_pointer_button = 0;
+                            }
+                        }
                     }
                 }
                 if (inp.left_released) {
+                    pointer_interacted = true;
+                    const pressed_tid = self.pressed_pointer_target;
+                    const pressed_btn = self.pressed_pointer_button;
+                    self.pressed_pointer_target = null;
+                    self.pressed_pointer_button = 0;
+                    self.clearPointerCapture();
+
                     if (self.tree.resolveId(tid)) |cur_idx| {
                         var ev = ui_core.event_router.UiEvent{
                             .kind = .pointer_up,
@@ -301,7 +436,7 @@ pub const UiRuntime = struct {
                         };
                         try self.dispatchToNode(cur_idx, &ev, widgets, widget_dispatch_fn, widget_user_data);
 
-                        if (hit_id != null and hit_id.? == tid) {
+                        if (pressed_tid != null and pressed_btn == 0 and pressed_tid.? == tid and hit_id != null and hit_id.? == tid) {
                             if (self.tree.resolveId(tid)) |click_idx| {
                                 var click_ev = ui_core.event_router.UiEvent{
                                     .kind = .click,
@@ -319,6 +454,7 @@ pub const UiRuntime = struct {
                     }
                 }
                 if (inp.right_clicked) {
+                    pointer_interacted = true;
                     if (self.tree.resolveId(tid)) |cur_idx| {
                         var ev = ui_core.event_router.UiEvent{
                             .kind = .pointer_down,
@@ -334,6 +470,7 @@ pub const UiRuntime = struct {
                     }
                 }
                 if (inp.right_released) {
+                    pointer_interacted = true;
                     if (self.tree.resolveId(tid)) |cur_idx| {
                         var ev = ui_core.event_router.UiEvent{
                             .kind = .pointer_up,
@@ -349,6 +486,7 @@ pub const UiRuntime = struct {
                     }
                 }
                 if (inp.middle_clicked) {
+                    pointer_interacted = true;
                     if (self.tree.resolveId(tid)) |cur_idx| {
                         var ev = ui_core.event_router.UiEvent{
                             .kind = .pointer_down,
@@ -364,6 +502,7 @@ pub const UiRuntime = struct {
                     }
                 }
                 if (inp.middle_released) {
+                    pointer_interacted = true;
                     if (self.tree.resolveId(tid)) |cur_idx| {
                         var ev = ui_core.event_router.UiEvent{
                             .kind = .pointer_up,
@@ -380,33 +519,43 @@ pub const UiRuntime = struct {
                 }
             }
         }
+        if ((inp.left_released or !inp.left_down) and !inp.left_clicked) {
+            self.pressed_pointer_target = null;
+            self.pressed_pointer_button = 0;
+            self.clearPointerCapture();
+        }
 
+        var wheel_interacted = false;
         if (@abs(inp.wheel_dy) > 0.001 or @abs(inp.wheel_dx) > 0.001) {
             if (hit_id orelse ptr_target_id) |wid| {
                 if (self.tree.resolveId(wid)) |w_idx| {
-                var wheel_ev = ui_core.event_router.UiEvent{
-                    .kind = .wheel,
-                    .target = .{ .index = 0, .generation = 0 },
-                    .current_target = .{ .index = 0, .generation = 0 },
-                    .pointer_x = inp.mouse_x,
-                    .pointer_y = inp.mouse_y,
-                    .wheel_dx = inp.wheel_dx,
-                    .wheel_dy = inp.wheel_dy,
-                    .modifiers = inp.modifiers,
-                    .timestamp_s = inp.timestamp_s,
-                };
-                try self.dispatchToNode(w_idx, &wheel_ev, widgets, widget_dispatch_fn, widget_user_data);
-                if (!wheel_ev.default_prevented and @abs(inp.wheel_dy) > 0.001) {
-                    _ = self.tree.handleScroll(inp.mouse_x, inp.mouse_y, inp.wheel_dy);
-                }
+                    wheel_interacted = true;
+                    var wheel_ev = ui_core.event_router.UiEvent{
+                        .kind = .wheel,
+                        .target = .{ .index = 0, .generation = 0 },
+                        .current_target = .{ .index = 0, .generation = 0 },
+                        .pointer_x = inp.mouse_x,
+                        .pointer_y = inp.mouse_y,
+                        .wheel_dx = inp.wheel_dx,
+                        .wheel_dy = inp.wheel_dy,
+                        .modifiers = inp.modifiers,
+                        .timestamp_s = inp.timestamp_s,
+                    };
+                    try self.dispatchToNode(w_idx, &wheel_ev, widgets, widget_dispatch_fn, widget_user_data);
+                    if (!wheel_ev.default_prevented and @abs(inp.wheel_dy) > 0.001) {
+                        _ = self.tree.handleScroll(inp.mouse_x, inp.mouse_y, inp.wheel_dy);
+                    }
                 }
             }
         }
 
+        var keyboard_interacted = false;
+        var text_interacted = false;
         var key_target_opt = self.tree.focused_node;
         if (inp.tab_pressed) {
             var tab_prevented = false;
             if (key_target_opt) |k_idx| {
+                keyboard_interacted = true;
                 var tab_ev = ui_core.event_router.UiEvent{
                     .kind = .key_down,
                     .target = .{ .index = 0, .generation = 0 },
@@ -419,13 +568,16 @@ pub const UiRuntime = struct {
                 tab_prevented = tab_ev.default_prevented;
             }
             if (!tab_prevented) {
-                _ = self.tree.focusNext(inp.shift);
+                if (self.tree.focusNext(inp.shift) != null) {
+                    keyboard_interacted = true;
+                }
             }
             key_target_opt = self.tree.focused_node;
         }
 
         if (inp.escape_pressed) {
             if (key_target_opt) |k_idx| {
+                keyboard_interacted = true;
                 var esc_ev = ui_core.event_router.UiEvent{
                     .kind = .cancel,
                     .target = .{ .index = 0, .generation = 0 },
@@ -440,6 +592,7 @@ pub const UiRuntime = struct {
 
         if (inp.key_down_code != 0) {
             if (key_target_opt) |k_idx| {
+                keyboard_interacted = true;
                 var kd_ev = ui_core.event_router.UiEvent{
                     .kind = .key_down,
                     .target = .{ .index = 0, .generation = 0 },
@@ -454,6 +607,7 @@ pub const UiRuntime = struct {
 
         if (inp.key_up_code != 0) {
             if (key_target_opt) |k_idx| {
+                keyboard_interacted = true;
                 var ku_ev = ui_core.event_router.UiEvent{
                     .kind = .key_up,
                     .target = .{ .index = 0, .generation = 0 },
@@ -468,6 +622,7 @@ pub const UiRuntime = struct {
 
         if (inp.text.len > 0) {
             if (key_target_opt) |k_idx| {
+                text_interacted = true;
                 var txt_ev = ui_core.event_router.UiEvent{
                     .kind = .text_input,
                     .target = .{ .index = 0, .generation = 0 },
@@ -481,7 +636,7 @@ pub const UiRuntime = struct {
         }
 
         self.step(dt_s, dt_s, viewport_w, viewport_h, dpi_scale);
-        return ui_core.focus.inputConsumed(&self.tree) or (hit_opt != null);
+        return self.computeConsumption(pointer_interacted, wheel_interacted, keyboard_interacted, text_interacted, false);
     }
 
     /// Advances behaviors, transitions, and toasts, then updates viewport and layout if dirty.

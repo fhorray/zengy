@@ -205,21 +205,49 @@ pub const ComponentRegistry = struct {
     next_scope_id: u64 = 1,
     instances: std.AutoHashMapUnmanaged(u64, *ComponentInstance) = .empty,
     key_index: std.StringHashMapUnmanaged(u64) = .empty,
+    root_index: std.AutoHashMapUnmanaged(u64, u64) = .empty,
 
     /// Initializes an empty `ComponentRegistry`.
     pub fn init(allocator: std.mem.Allocator) ComponentRegistry {
         return .{ .allocator = allocator };
     }
 
-    /// Releases all tracked `ComponentInstance` scopes and registry tables.
-    pub fn deinit(self: *ComponentRegistry) void {
-        var it = self.instances.valueIterator();
-        while (it.next()) |inst_ptr| {
-            inst_ptr.*.deinit(self.allocator);
-            self.allocator.destroy(inst_ptr.*);
+    /// Unmounts and frees all tracked `ComponentInstance`s.
+    /// When `tree` is non-null, invokes `on_unmount` callbacks and removes each instance's subtree from `tree`.
+    pub fn unmountAll(self: *ComponentRegistry, tree: ?*ui_core.UiTree) void {
+        while (self.instances.count() > 0) {
+            var it = self.instances.iterator();
+            const entry = it.next().?;
+            const scope_id = entry.key_ptr.*;
+            const inst = entry.value_ptr.*;
+            _ = self.instances.remove(scope_id);
+            _ = self.root_index.remove(@bitCast(inst.root_id));
+            if (inst.stable_key) |key| {
+                _ = self.key_index.remove(key);
+            }
+            if (tree) |t| {
+                if (inst.mounted) {
+                    inst.mounted = false;
+                    if (inst.on_unmount) |unmount_fn| {
+                        unmount_fn(inst.hook_ctx, inst, t);
+                    }
+                }
+                if (t.resolveId(inst.root_id)) |root_idx| {
+                    t.removeSubtree(root_idx);
+                }
+            }
+            inst.deinit(self.allocator);
+            self.allocator.destroy(inst);
         }
+    }
+
+    /// Releases all tracked `ComponentInstance` scopes and registry tables.
+    /// When `tree` is non-null, invokes `on_unmount` callbacks during teardown.
+    pub fn deinit(self: *ComponentRegistry, tree: ?*ui_core.UiTree) void {
+        self.unmountAll(tree);
         self.instances.deinit(self.allocator);
         self.key_index.deinit(self.allocator);
+        self.root_index.deinit(self.allocator);
     }
 
     /// Instantiates `template` under `parent_idx` in `tree` (or as a root when `null`).
@@ -256,6 +284,14 @@ pub const ComponentRegistry = struct {
             inst.stable_key = try self.allocator.dupe(u8, key);
         }
 
+        // Pre-reserve registry tables before creating nodes or running `on_mount`
+        // so registration cannot fail after side effects occur.
+        try self.instances.ensureUnusedCapacity(self.allocator, 1);
+        try self.root_index.ensureUnusedCapacity(self.allocator, 1);
+        if (inst.stable_key != null) {
+            try self.key_index.ensureUnusedCapacity(self.allocator, 1);
+        }
+
         const root_idx = try self.buildSubtree(tree, parent_idx, &template.root, &inst.scope, options);
         errdefer tree.removeSubtree(root_idx);
 
@@ -265,10 +301,10 @@ pub const ComponentRegistry = struct {
             try mount_fn(template.hook_ctx, inst, tree, options.props);
         }
 
-        try self.instances.ensureUnusedCapacity(self.allocator, 1);
         if (inst.stable_key) |key_copy| {
-            try self.key_index.put(self.allocator, key_copy, scope_id);
+            self.key_index.putAssumeCapacity(key_copy, scope_id);
         }
+        self.root_index.putAssumeCapacity(@bitCast(inst.root_id), scope_id);
         self.instances.putAssumeCapacity(scope_id, inst);
         return inst;
     }
@@ -278,13 +314,17 @@ pub const ComponentRegistry = struct {
     pub fn unmount(self: *ComponentRegistry, tree: *ui_core.UiTree, scope_id: u64) bool {
         const kv = self.instances.fetchRemove(scope_id) orelse return false;
         const inst = kv.value;
+        _ = self.root_index.remove(@bitCast(inst.root_id));
 
         if (inst.stable_key) |key| {
             _ = self.key_index.remove(key);
         }
 
-        if (inst.on_unmount) |unmount_fn| {
-            unmount_fn(inst.hook_ctx, inst, tree);
+        if (inst.mounted) {
+            inst.mounted = false;
+            if (inst.on_unmount) |unmount_fn| {
+                unmount_fn(inst.hook_ctx, inst, tree);
+            }
         }
 
         if (tree.resolveId(inst.root_id)) |root_idx| {
@@ -294,6 +334,29 @@ pub const ComponentRegistry = struct {
         inst.deinit(self.allocator);
         self.allocator.destroy(inst);
         return true;
+    }
+
+    /// Cleans up a mounted `ComponentInstance` when its root node is destroyed via `UiTree.removeSubtree`.
+    pub fn onDestroyNode(self: *ComponentRegistry, tree: *ui_core.UiTree, node_id: ui_core.UiNodeId) void {
+        const root_key: u64 = @bitCast(node_id);
+        const scope_id = self.root_index.get(root_key) orelse return;
+        const kv = self.instances.fetchRemove(scope_id) orelse return;
+        const inst = kv.value;
+        _ = self.root_index.remove(root_key);
+
+        if (inst.stable_key) |key| {
+            _ = self.key_index.remove(key);
+        }
+
+        if (inst.mounted) {
+            inst.mounted = false;
+            if (inst.on_unmount) |unmount_fn| {
+                unmount_fn(inst.hook_ctx, inst, tree);
+            }
+        }
+
+        inst.deinit(self.allocator);
+        self.allocator.destroy(inst);
     }
 
     /// Unmounts the instance associated with `stable_key`. Returns `false` if not found.
@@ -370,6 +433,7 @@ pub const ComponentRegistry = struct {
             .disabled = resolved_disabled,
             .style = resolved_style,
         });
+        errdefer tree.removeSubtree(node_idx);
 
         const node_id = tree.idOf(node_idx) orelse return TemplateError.InvalidInstantiatedNode;
         try scope.put(self.allocator, desc.scoped_id, node_id);

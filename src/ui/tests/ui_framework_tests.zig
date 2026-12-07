@@ -2189,7 +2189,7 @@ test "ComponentTemplate scoped IDs across 100 instances, slots, props, and mount
     defer tree.deinit();
 
     var reg = ui_core.template.ComponentRegistry.init(std.testing.allocator);
-    defer reg.deinit();
+    defer reg.deinit(null);
 
     const list_root = try tree.createNode(null, .{ .id = "inventory_list", .kind = .panel });
 
@@ -2691,4 +2691,77 @@ test "UiTree setScale applies ui_scale consistently across paint, screenToUi, hi
     try std.testing.expectApproxEqAbs(@as(f32, 80.0), cmds.items[0].rect.height, 1e-4);
     try std.testing.expect(cmds.items[1] == .text);
     try std.testing.expectApproxEqAbs(@as(f32, 4.0), cmds.items[1].text.scale, 1e-4);
+}
+
+test "ComponentRegistry.instantiate rolls back transactionally on failing slot builder and OOM" {
+    const SlotFail = struct {
+        fn build(_: ?*anyopaque, tree: *ui_core.UiTree, slot_parent_idx: usize, _: []const ui_core.template.PropEntry) anyerror!void {
+            _ = try tree.createNode(slot_parent_idx, .{ .id = "", .kind = .label, .text = "Partial" });
+            return error.SlotBuildFailed;
+        }
+    };
+
+    const tmpl = ui_core.template.ComponentTemplate{
+        .name = "failing_card",
+        .root = .{
+            .scoped_id = "card",
+            .kind = .panel,
+            .children = &.{
+                .{ .scoped_id = "slot_box", .kind = .panel, .slot_name = "body" },
+            },
+        },
+    };
+
+    var tree = ui_core.UiTree.init(std.testing.allocator);
+    defer tree.deinit();
+    var reg = ui_core.template.ComponentRegistry.init(std.testing.allocator);
+    defer reg.deinit(&tree);
+
+    try std.testing.expectError(error.SlotBuildFailed, reg.instantiate(&tree, null, &tmpl, .{
+        .stable_key = "fail_key",
+        .slots = &.{.{ .name = "body", .builder = SlotFail.build }},
+    }));
+    try std.testing.expectEqual(@as(usize, 0), tree.nodeCount());
+    try std.testing.expect(reg.findByKey("fail_key") == null);
+
+    // Also verify OOM rollback with FailingAllocator on registry.
+    var fail_alloc = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 2 });
+    var oom_reg = ui_core.template.ComponentRegistry.init(fail_alloc.allocator());
+    defer oom_reg.deinit(&tree);
+
+    try std.testing.expectError(error.OutOfMemory, oom_reg.instantiate(&tree, null, &tmpl, .{
+        .stable_key = "oom_key",
+    }));
+    try std.testing.expectEqual(@as(usize, 0), tree.nodeCount());
+}
+
+test "ComponentRegistry.deinit and UiRuntime.onDestroyHook invoke on_unmount" {
+    const Hooks = struct {
+        unmounts: usize = 0,
+        fn onUnmount(ctx: ?*anyopaque, _: *ui_core.template.ComponentInstance, _: *ui_core.UiTree) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.unmounts += 1;
+        }
+    };
+    var hooks = Hooks{};
+    const tmpl = ui_core.template.ComponentTemplate{
+        .name = "auto_unmount",
+        .root = .{ .scoped_id = "root", .kind = .panel },
+        .on_unmount = Hooks.onUnmount,
+        .hook_ctx = &hooks,
+    };
+
+    var rt = ui_core.runtime.UiRuntime.init(std.testing.allocator);
+    defer rt.deinit();
+    rt.bindTreeHooks();
+
+    const inst1 = try rt.components.instantiate(&rt.tree, null, &tmpl, .{ .stable_key = "k1" });
+    const root1_idx = rt.tree.resolveId(inst1.root_id).?;
+    rt.tree.removeSubtree(root1_idx);
+    try std.testing.expectEqual(@as(usize, 1), hooks.unmounts);
+    try std.testing.expect(rt.components.findByKey("k1") == null);
+
+    _ = try rt.components.instantiate(&rt.tree, null, &tmpl, .{ .stable_key = "k2" });
+    rt.components.unmountAll(&rt.tree);
+    try std.testing.expectEqual(@as(usize, 2), hooks.unmounts);
 }

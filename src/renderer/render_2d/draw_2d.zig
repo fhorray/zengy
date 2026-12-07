@@ -142,3 +142,7 @@ test "Renderer2D: custom WGSL material_id != 0 produces distinct material Batch 
     try std.testing.expectApproxEqAbs(@as(f32, 0.25), mat_batch.material_tint.r, 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 0.9), mat_batch.material_tint.a, 1e-6);
 }
+
+test {
+    _ = renderer;
+}

@@ -48,6 +48,9 @@ const MaterialUniforms = extern struct {
 const MaterialEntry = struct {
     wgsl_owned: []u8,
     blend: MaterialBlendMode,
+    pending_wgsl: ?[]u8 = null,
+    pending_blend: ?MaterialBlendMode = null,
+    reload_failed: bool = false,
 };
 
 const MaterialGpuEntry = struct {
@@ -131,7 +134,10 @@ pub const Renderer2D = struct {
         self.material_gpu.deinit(self.allocator);
         self.material_uniform_pool.deinit(self.allocator);
         var mit = self.materials.valueIterator();
-        while (mit.next()) |mat| self.allocator.free(mat.wgsl_owned);
+        while (mit.next()) |mat| {
+            self.allocator.free(mat.wgsl_owned);
+            if (mat.pending_wgsl) |pw| self.allocator.free(pw);
+        }
         self.materials.deinit(self.allocator);
         self.queued.deinit(self.allocator);
         self.ndc_triangles.deinit(self.allocator);
@@ -157,25 +163,32 @@ pub const Renderer2D = struct {
         try self.extra_fonts.put(self.allocator, id, atlas);
     }
 
-    /// Registers or replaces a custom WGSL material shader under `id` (`id == 0` is reserved for default).
+    /// Registers or hot-reloads a custom WGSL material shader under `id` (`id == 0` is reserved for default).
+    /// When replacing an existing material, the new source is staged as `pending_wgsl` and compiled on the
+    /// next `ensureMaterialPipeline` call; the previous valid shader and pipeline remain active until the
+    /// replacement compiles and links a pipeline successfully.
     pub fn registerMaterial(self: *Renderer2D, id: u64, wgsl_source: []const u8, blend_mode: MaterialBlendMode) !void {
         if (id == 0) return error.ReservedMaterialId;
         const wgsl_owned = try self.allocator.dupe(u8, wgsl_source);
         errdefer self.allocator.free(wgsl_owned);
 
-        if (self.materials.fetchRemove(id)) |old| {
-            self.allocator.free(old.value.wgsl_owned);
-            if (self.material_gpu.fetchRemove(id)) |old_gpu| {
-                if (self.gpu_state) |gs| {
-                    if (old_gpu.value.pipeline) |p| gs.device.destroyRenderPipeline(p);
-                    if (old_gpu.value.shader) |s| gs.device.destroyShaderModule(s);
-                }
-            }
+        if (self.materials.getPtr(id)) |existing| {
+            if (existing.pending_wgsl) |old_pending| self.allocator.free(old_pending);
+            existing.pending_wgsl = wgsl_owned;
+            existing.pending_blend = blend_mode;
+            existing.reload_failed = false;
+            return;
         }
         try self.materials.put(self.allocator, id, .{
             .wgsl_owned = wgsl_owned,
             .blend = blend_mode,
         });
+    }
+
+    /// Returns `true` if the most recent hot-reload attempt for `id` failed shader or pipeline compilation.
+    pub fn lastMaterialReloadFailed(self: *const Renderer2D, id: u64) bool {
+        if (self.materials.getPtr(id)) |mat| return mat.reload_failed;
+        return false;
     }
 
     /// Measures UI text width in logical pixels, matching the width the renderer will draw.
@@ -354,10 +367,38 @@ pub const Renderer2D = struct {
         }
     }
 
-    fn ensureMaterialPipeline(self: *Renderer2D, gs: *const GpuState, material_id: u64, format: gpu.TextureFormat) !?gpu.RenderPipelineHandle {
+    fn buildMaterialPipeline(
+        gs: *const GpuState,
+        shader: gpu.ShaderModuleHandle,
+        format: gpu.TextureFormat,
+        blend: MaterialBlendMode,
+    ) !gpu.RenderPipelineHandle {
+        return gs.device.createRenderPipeline(.{
+            .label = "render2d material",
+            .layout = gs.pipeline_layout,
+            .shader = shader,
+            .vertex_buffers = &.{.{ .stride = vertex_stride, .attributes = &.{
+                .{ .format = .float32x2, .offset = @offsetOf(tess.Vertex2DTextured, "x"), .shader_location = 0 },
+                .{ .format = .float32x2, .offset = @offsetOf(tess.Vertex2DTextured, "u"), .shader_location = 1 },
+                .{ .format = .float32x4, .offset = @offsetOf(tess.Vertex2DTextured, "r"), .shader_location = 2 },
+            } }},
+            .color_targets = &.{.{ .format = format, .blend = blend.toBlendState() }},
+        });
+    }
+
+    /// Compiles and caches the GPU shader/pipeline for `material_id`, preserving any previous valid
+    /// shader and pipeline if a hot-reloaded `pending_wgsl` fails to compile or link.
+    pub fn ensureMaterialPipeline(self: *Renderer2D, gs: *const GpuState, material_id: u64, format: gpu.TextureFormat) !?gpu.RenderPipelineHandle {
         const cpu_mat = self.materials.getPtr(material_id) orelse return null;
         const gop = try self.material_gpu.getOrPut(self.allocator, material_id);
         if (!gop.found_existing) {
+            if (cpu_mat.pending_wgsl) |pw| {
+                self.allocator.free(cpu_mat.wgsl_owned);
+                cpu_mat.wgsl_owned = pw;
+                cpu_mat.blend = cpu_mat.pending_blend orelse cpu_mat.blend;
+                cpu_mat.pending_wgsl = null;
+                cpu_mat.pending_blend = null;
+            }
             const shader = gs.device.createShaderModule(.{
                 .label = "render2d material",
                 .wgsl = cpu_mat.wgsl_owned,
@@ -369,6 +410,7 @@ pub const Renderer2D = struct {
                     .blend = cpu_mat.blend,
                     .failed = true,
                 };
+                cpu_mat.reload_failed = true;
                 return null;
             };
             gop.value_ptr.* = .{
@@ -380,6 +422,46 @@ pub const Renderer2D = struct {
             };
         }
         const entry = gop.value_ptr;
+
+        // Transactional hot-reload: compile and link temporary handles before replacing the active ones.
+        if (cpu_mat.pending_wgsl) |pending_wgsl| {
+            const pending_blend = cpu_mat.pending_blend orelse cpu_mat.blend;
+            if (gs.device.createShaderModule(.{
+                .label = "render2d material",
+                .wgsl = pending_wgsl,
+            })) |new_shader| {
+                if (buildMaterialPipeline(gs, new_shader, format, pending_blend)) |new_pipeline| {
+                    if (entry.pipeline) |old_p| gs.device.destroyRenderPipeline(old_p);
+                    if (entry.shader) |old_s| gs.device.destroyShaderModule(old_s);
+                    self.allocator.free(cpu_mat.wgsl_owned);
+                    cpu_mat.wgsl_owned = pending_wgsl;
+                    cpu_mat.blend = pending_blend;
+                    cpu_mat.pending_wgsl = null;
+                    cpu_mat.pending_blend = null;
+                    cpu_mat.reload_failed = false;
+                    entry.* = .{
+                        .shader = new_shader,
+                        .pipeline = new_pipeline,
+                        .pipeline_format = format,
+                        .blend = pending_blend,
+                        .failed = false,
+                    };
+                    return new_pipeline;
+                } else |_| {
+                    gs.device.destroyShaderModule(new_shader);
+                    self.allocator.free(pending_wgsl);
+                    cpu_mat.pending_wgsl = null;
+                    cpu_mat.pending_blend = null;
+                    cpu_mat.reload_failed = true;
+                }
+            } else |_| {
+                self.allocator.free(pending_wgsl);
+                cpu_mat.pending_wgsl = null;
+                cpu_mat.pending_blend = null;
+                cpu_mat.reload_failed = true;
+            }
+        }
+
         if (entry.failed) return null;
         const shader = entry.shader orelse return null;
         if (entry.pipeline) |existing| {
@@ -388,17 +470,7 @@ pub const Renderer2D = struct {
             entry.pipeline = null;
             entry.pipeline_format = null;
         }
-        const pipeline = gs.device.createRenderPipeline(.{
-            .label = "render2d material",
-            .layout = gs.pipeline_layout,
-            .shader = shader,
-            .vertex_buffers = &.{.{ .stride = vertex_stride, .attributes = &.{
-                .{ .format = .float32x2, .offset = @offsetOf(tess.Vertex2DTextured, "x"), .shader_location = 0 },
-                .{ .format = .float32x2, .offset = @offsetOf(tess.Vertex2DTextured, "u"), .shader_location = 1 },
-                .{ .format = .float32x4, .offset = @offsetOf(tess.Vertex2DTextured, "r"), .shader_location = 2 },
-            } }},
-            .color_targets = &.{.{ .format = format, .blend = entry.blend.toBlendState() }},
-        }) catch {
+        const pipeline = buildMaterialPipeline(gs, shader, format, entry.blend) catch {
             entry.failed = true;
             return null;
         };
@@ -606,4 +678,184 @@ fn createGpuState(self: *Renderer2D, device: gpu.GpuDevice) !GpuState {
     errdefer destroyEntry(device, gs.font);
     gs.icons = try createTextureEntry(&gs, self.icons.width, self.icons.height, self.icons.rgba_pixels, .rgba8_unorm, sampler_linear);
     return gs;
+}
+
+test "Renderer2D: material hot-reload preserves last valid shader and pipeline on failure" {
+    const MockDevice = struct {
+        fail_shader: bool = false,
+        fail_pipeline: bool = false,
+        next_shader: u32 = 1,
+        next_pipeline: u32 = 1,
+        destroyed_shaders: u32 = 0,
+        destroyed_pipelines: u32 = 0,
+        caps: gpu.Capabilities = .{},
+
+        fn capabilities(ctx: *anyopaque) *const gpu.Capabilities {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return &self.caps;
+        }
+        fn createBuffer(_: *anyopaque, _: gpu.BufferDesc) anyerror!gpu.BufferHandle {
+            return error.Unsupported;
+        }
+        fn destroyBuffer(_: *anyopaque, _: gpu.BufferHandle) void {}
+        fn writeBuffer(_: *anyopaque, _: gpu.BufferHandle, _: u64, _: []const u8) anyerror!void {}
+        fn createTexture(_: *anyopaque, _: gpu.TextureDesc) anyerror!gpu.TextureHandle {
+            return error.Unsupported;
+        }
+        fn destroyTexture(_: *anyopaque, _: gpu.TextureHandle) void {}
+        fn writeTexture(_: *anyopaque, _: gpu.TextureCopyLocation, _: []const u8, _: gpu.BufferLayout, _: gpu.Extent3D) anyerror!void {}
+        fn createTextureView(_: *anyopaque, _: gpu.TextureViewDesc) anyerror!gpu.TextureViewHandle {
+            return error.Unsupported;
+        }
+        fn destroyTextureView(_: *anyopaque, _: gpu.TextureViewHandle) void {}
+        fn createSampler(_: *anyopaque, _: gpu.SamplerDesc) anyerror!gpu.SamplerHandle {
+            return error.Unsupported;
+        }
+        fn destroySampler(_: *anyopaque, _: gpu.SamplerHandle) void {}
+        fn createShaderModule(ctx: *anyopaque, _: gpu.ShaderModuleDesc) anyerror!gpu.ShaderModuleHandle {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail_shader) return error.ShaderCompileFailed;
+            const idx = self.next_shader;
+            self.next_shader += 1;
+            return .{ .index = idx, .generation = 1 };
+        }
+        fn destroyShaderModule(ctx: *anyopaque, _: gpu.ShaderModuleHandle) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.destroyed_shaders += 1;
+        }
+        fn createBindGroupLayout(_: *anyopaque, _: gpu.BindGroupLayoutDesc) anyerror!gpu.BindGroupLayoutHandle {
+            return error.Unsupported;
+        }
+        fn destroyBindGroupLayout(_: *anyopaque, _: gpu.BindGroupLayoutHandle) void {}
+        fn createBindGroup(_: *anyopaque, _: gpu.BindGroupDesc) anyerror!gpu.BindGroupHandle {
+            return error.Unsupported;
+        }
+        fn destroyBindGroup(_: *anyopaque, _: gpu.BindGroupHandle) void {}
+        fn createPipelineLayout(_: *anyopaque, _: gpu.PipelineLayoutDesc) anyerror!gpu.PipelineLayoutHandle {
+            return error.Unsupported;
+        }
+        fn destroyPipelineLayout(_: *anyopaque, _: gpu.PipelineLayoutHandle) void {}
+        fn createRenderPipeline(ctx: *anyopaque, _: gpu.RenderPipelineDesc) anyerror!gpu.RenderPipelineHandle {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail_pipeline) return error.PipelineLinkFailed;
+            const idx = self.next_pipeline;
+            self.next_pipeline += 1;
+            return .{ .index = idx, .generation = 1 };
+        }
+        fn destroyRenderPipeline(ctx: *anyopaque, _: gpu.RenderPipelineHandle) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.destroyed_pipelines += 1;
+        }
+        fn createComputePipeline(_: *anyopaque, _: gpu.ComputePipelineDesc) anyerror!gpu.ComputePipelineHandle {
+            return error.Unsupported;
+        }
+        fn destroyComputePipeline(_: *anyopaque, _: gpu.ComputePipelineHandle) void {}
+        fn createQuerySet(_: *anyopaque, _: gpu.QuerySetDesc) anyerror!gpu.QuerySetHandle {
+            return error.Unsupported;
+        }
+        fn destroyQuerySet(_: *anyopaque, _: gpu.QuerySetHandle) void {}
+        fn submit(_: *anyopaque, _: []const gpu.Command) anyerror!void {}
+        fn beginReadback(_: *anyopaque, _: gpu.BufferHandle, _: u64, _: u64) anyerror!gpu.ReadbackHandle {
+            return error.Unsupported;
+        }
+        fn pollReadback(_: *anyopaque, _: gpu.ReadbackHandle, _: []u8) anyerror!bool {
+            return false;
+        }
+        fn poll(_: *anyopaque, _: bool) void {}
+
+        const vtable: gpu.GpuDevice.VTable = .{
+            .capabilities = capabilities,
+            .create_buffer = createBuffer,
+            .destroy_buffer = destroyBuffer,
+            .write_buffer = writeBuffer,
+            .create_texture = createTexture,
+            .destroy_texture = destroyTexture,
+            .write_texture = writeTexture,
+            .create_texture_view = createTextureView,
+            .destroy_texture_view = destroyTextureView,
+            .create_sampler = createSampler,
+            .destroy_sampler = destroySampler,
+            .create_shader_module = createShaderModule,
+            .destroy_shader_module = destroyShaderModule,
+            .create_bind_group_layout = createBindGroupLayout,
+            .destroy_bind_group_layout = destroyBindGroupLayout,
+            .create_bind_group = createBindGroup,
+            .destroy_bind_group = destroyBindGroup,
+            .create_pipeline_layout = createPipelineLayout,
+            .destroy_pipeline_layout = destroyPipelineLayout,
+            .create_render_pipeline = createRenderPipeline,
+            .destroy_render_pipeline = destroyRenderPipeline,
+            .create_compute_pipeline = createComputePipeline,
+            .destroy_compute_pipeline = destroyComputePipeline,
+            .create_query_set = createQuerySet,
+            .destroy_query_set = destroyQuerySet,
+            .submit = submit,
+            .begin_readback = beginReadback,
+            .poll_readback = pollReadback,
+            .poll = poll,
+        };
+    };
+
+    var mock: MockDevice = .{};
+    const dev: gpu.GpuDevice = .{ .ctx = &mock, .vtable = &MockDevice.vtable };
+
+    var r2d = try Renderer2D.init(std.testing.allocator);
+    defer r2d.deinit();
+
+    const dummy_tex: TextureEntry = .{
+        .texture = .none,
+        .view = .none,
+        .bind_group = .none,
+    };
+    const gs: GpuState = .{
+        .device = dev,
+        .shader = .none,
+        .uniform_layout = .none,
+        .texture_layout = .none,
+        .pipeline_layout = .none,
+        .uniform_buffer = .none,
+        .uniform_group = .none,
+        .vertex_buffer = .none,
+        .vertex_capacity = 0,
+        .sampler_nearest = .none,
+        .sampler_linear = .none,
+        .white = dummy_tex,
+        .font = dummy_tex,
+        .icons = dummy_tex,
+    };
+
+    try r2d.registerMaterial(5, "// valid v1", .alpha);
+    const p1 = (try r2d.ensureMaterialPipeline(&gs, 5, .bgra8_unorm)).?;
+    try std.testing.expectEqual(@as(u32, 1), p1.index);
+    try std.testing.expect(!r2d.lastMaterialReloadFailed(5));
+
+    // Hot reload with broken shader: must keep p1 active and report reload failure.
+    mock.fail_shader = true;
+    try r2d.registerMaterial(5, "// broken v2", .additive);
+    const p_fallback = (try r2d.ensureMaterialPipeline(&gs, 5, .bgra8_unorm)).?;
+    try std.testing.expect(p_fallback.eql(p1));
+    try std.testing.expect(r2d.lastMaterialReloadFailed(5));
+    try std.testing.expectEqual(@as(u32, 0), mock.destroyed_shaders);
+    try std.testing.expectEqual(@as(u32, 0), mock.destroyed_pipelines);
+    try std.testing.expectEqualStrings("// valid v1", r2d.materials.get(5).?.wgsl_owned);
+
+    // Hot reload with valid shader but broken pipeline: must clean up temp shader and keep p1 active.
+    mock.fail_shader = false;
+    mock.fail_pipeline = true;
+    try r2d.registerMaterial(5, "// bad pipeline v3", .additive);
+    const p_fallback2 = (try r2d.ensureMaterialPipeline(&gs, 5, .bgra8_unorm)).?;
+    try std.testing.expect(p_fallback2.eql(p1));
+    try std.testing.expect(r2d.lastMaterialReloadFailed(5));
+    try std.testing.expectEqual(@as(u32, 1), mock.destroyed_shaders);
+    try std.testing.expectEqual(@as(u32, 0), mock.destroyed_pipelines);
+
+    // Hot reload with valid v4: must swap to p2 and destroy old shader and p1.
+    mock.fail_pipeline = false;
+    try r2d.registerMaterial(5, "// valid v4", .additive);
+    const p2 = (try r2d.ensureMaterialPipeline(&gs, 5, .bgra8_unorm)).?;
+    try std.testing.expect(!p2.eql(p1));
+    try std.testing.expect(!r2d.lastMaterialReloadFailed(5));
+    try std.testing.expectEqual(@as(u32, 2), mock.destroyed_shaders);
+    try std.testing.expectEqual(@as(u32, 1), mock.destroyed_pipelines);
+    try std.testing.expectEqualStrings("// valid v4", r2d.materials.get(5).?.wgsl_owned);
 }
