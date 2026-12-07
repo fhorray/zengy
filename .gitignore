@@ -30,6 +30,7 @@ target/
 .zengy/
 .tmp
 __pycache__/
+*.py[cod]
 # Downloaded native SDKs (wgpu-native, etc.)
 .deps/
 bench.txt
