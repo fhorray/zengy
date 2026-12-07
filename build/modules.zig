@@ -95,21 +95,21 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     const c_abi_mod = translate_c.createModule();
 
     // Optional packages (Phases 5-13)
-    const window_mod = b.createModule(.{
+    const window_mod = b.addModule("window", .{
         .root_source_file = b.path("src/platform/window/window.zig"),
         .target = target,
         .optimize = optimize,
     });
     window_mod.addImport("engine", engine_mod);
 
-    const graphics_mod = b.createModule(.{
+    const graphics_mod = b.addModule("graphics", .{
         .root_source_file = b.path("src/renderer/gpu/graphics.zig"),
         .target = target,
         .optimize = optimize,
     });
     graphics_mod.addImport("engine", engine_mod);
 
-    const ui_core_mod = b.createModule(.{
+    const ui_core_mod = b.addModule("ui_core", .{
         .root_source_file = b.path("src/ui/ui_core.zig"),
         .target = target,
         .optimize = optimize,
@@ -145,7 +145,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     ui_plume_mod.addImport("ui_core", ui_core_mod);
     ui_plume_mod.addImport("ui_widgets", ui_widgets_mod);
 
-    const scripting_host_mod = b.createModule(.{
+    const scripting_host_mod = b.addModule("scripting_host", .{
         .root_source_file = b.path("src/scripting/scripting_host.zig"),
         .target = target,
         .optimize = optimize,
@@ -159,7 +159,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     });
     assets_mod.addImport("engine", engine_mod);
 
-    const scene_mod = b.createModule(.{
+    const scene_mod = b.addModule("scene", .{
         .root_source_file = b.path("src/scene/scene.zig"),
         .target = target,
         .optimize = optimize,
@@ -392,14 +392,14 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     shapes_mod.addImport("engine", engine_mod);
     shapes_mod.addImport("render_3d", render_3d_mod);
 
-    const dev_tools_mod = b.createModule(.{
+    const dev_tools_mod = b.addModule("dev_tools", .{
         .root_source_file = b.path("src/diagnostics/dev_tools.zig"),
         .target = target,
         .optimize = optimize,
     });
     dev_tools_mod.addImport("engine", engine_mod);
 
-    const picking_mod = b.createModule(.{
+    const picking_mod = b.addModule("picking", .{
         .root_source_file = b.path("src/interaction/picking/picking.zig"),
         .target = target,
         .optimize = optimize,
@@ -414,7 +414,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .target = target,
         .optimize = optimize,
     });
-    const log_mod = b.createModule(.{
+    const log_mod = b.addModule("log", .{
         .root_source_file = b.path("src/diagnostics/logging/log.zig"),
         .target = target,
         .optimize = optimize,

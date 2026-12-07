@@ -26,7 +26,9 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const sdk_only = b.option(bool, "sdk-only", "Export SDK modules without maintainer tools, examples, tests, and runtime artifacts") orelse false;
     const mods = modules.create(b, target, optimize);
+    if (sdk_only) return;
     const example_steps = examples.add(b, target, optimize, mods);
     tools.add(b, target, optimize, mods);
     apps.add(b, target, optimize, mods);
