@@ -117,14 +117,6 @@ jobs:
               raise SystemExit("Forbidden tracked files:\n" + "\n".join(sorted(errors)))
           print("Repository hygiene check passed")
           PY
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path(".github/workflows/ci.yml")
-          data = p.read_text()
-          anchor = "      - name: Guard self-test"
-          assert anchor in data
-          p.write_text(data.replace(anchor, "      - name: Repository hygiene\n        run: python3 tools/ci/check_repository_hygiene.py\n" + anchor, 1))
-          PY
           git add -A
           python3 tools/ci/check_repository_hygiene.py
           python3 tools/ci/check_architecture.py
