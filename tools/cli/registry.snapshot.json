@@ -1,0 +1,95 @@
+{
+  "schema_version": 1,
+  "packages": [
+    {
+      "name": "character",
+      "kind": "zig-module",
+      "module": "character",
+      "description": "Backend-neutral character controller",
+      "repository": "https://github.com/zengyengine/character",
+      "status": "migration",
+      "releases": [],
+      "source": {
+        "commit": "d19aa4ef4af7611704b43c8b8614ea08d172b6fb",
+        "engine_version": "0.3.0",
+        "zig_hash": "character-0.1.0-nz3rAQ39AQB10vfThuAkndGNk38HM3ysxU9kbgGcFQdM",
+        "url": "https://github.com/zengyengine/character/archive/d19aa4ef4af7611704b43c8b8614ea08d172b6fb.tar.gz"
+      }
+    },
+    {
+      "name": "navigation",
+      "kind": "zig-module",
+      "module": "navigation_recast",
+      "description": "Recast and Detour navigation provider",
+      "repository": "https://github.com/zengyengine/navigation",
+      "status": "migration",
+      "releases": [],
+      "source": {
+        "commit": "653a64c632e03c9bdeb35a5a3c939e5c3f01df97",
+        "engine_version": "0.3.0",
+        "zig_hash": "navigation_recast-0.1.0-9ZaHqw8cMQC2EZvsMX5wm1Ih0SAzgusGKBW_OXKC5_xS",
+        "url": "https://github.com/zengyengine/navigation/archive/653a64c632e03c9bdeb35a5a3c939e5c3f01df97.tar.gz"
+      }
+    },
+    {
+      "name": "physics-jolt",
+      "kind": "native-plugin",
+      "module": "physics_jolt",
+      "description": "Jolt Physics backend",
+      "repository": "https://github.com/zengyengine/physics-jolt",
+      "status": "migration",
+      "releases": [],
+      "source": {
+        "commit": "59373d9d87b84a79b7b0aafea6b8a8a3755533bb",
+        "engine_version": "0.3.0",
+        "zig_hash": "physics_jolt-0.1.0-9bVLxH0BBQCfHDXirqBOVAa_fWleFMBcRjFLhhEp23fI",
+        "url": "https://github.com/zengyengine/physics-jolt/archive/59373d9d87b84a79b7b0aafea6b8a8a3755533bb.tar.gz"
+      }
+    },
+    {
+      "name": "scripting-python",
+      "kind": "runtime-provider",
+      "module": "scripting_python",
+      "description": "PocketPy scripting provider",
+      "repository": "https://github.com/zengyengine/scripting-python",
+      "status": "migration",
+      "releases": [],
+      "source": {
+        "commit": "9ca40968d24db7ce59160f19263761fb4dc3a569",
+        "engine_version": "0.3.0",
+        "zig_hash": "scripting_python-0.1.0-vcSWnGG-FACyQjUOKrFugJOiGQVnxrwOUJr6Ngdk3368",
+        "url": "https://github.com/zengyengine/scripting-python/archive/9ca40968d24db7ce59160f19263761fb4dc3a569.tar.gz"
+      }
+    },
+    {
+      "name": "ui-markup",
+      "kind": "zig-module",
+      "module": "ui_markup",
+      "description": "Declarative UI frontend",
+      "repository": "https://github.com/zengyengine/ui-markup",
+      "status": "migration",
+      "releases": [],
+      "source": {
+        "commit": "764ef125b460a658696448ea7a5ebb974eea9a78",
+        "engine_version": "0.3.0",
+        "zig_hash": "ui_markup-0.1.0-o1wDpU50AAAVoRz3b-t-5pPuOAVz7wNwDBO69x_IfJUZ",
+        "url": "https://github.com/zengyengine/ui-markup/archive/764ef125b460a658696448ea7a5ebb974eea9a78.tar.gz"
+      }
+    },
+    {
+      "name": "remote",
+      "kind": "zig-module",
+      "module": "remote",
+      "description": "Remote development and inspection",
+      "repository": "https://github.com/zengyengine/remote",
+      "status": "migration",
+      "releases": [],
+      "source": {
+        "commit": "4d370b80f7fed1692b63a6bd55b9e7c8ed69db0d",
+        "engine_version": "0.3.0",
+        "zig_hash": "remote-0.1.0-SsQfWrPrAAC96VNFWvDhFG7FRTcW4kiAAKnyJtBsq9K1",
+        "url": "https://github.com/zengyengine/remote/archive/4d370b80f7fed1692b63a6bd55b9e7c8ed69db0d.tar.gz"
+      }
+    }
+  ]
+}

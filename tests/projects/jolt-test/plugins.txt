@@ -1,2 +1,2 @@
 # plugins installed by `zengy add` before running
-../../packages/physics/jolt
+physics-jolt
