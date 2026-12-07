@@ -1,0 +1,35 @@
+name: Final ecosystem validation
+on:
+  push:
+    branches: [refac/repository-and-ecosystem]
+    paths: ['.github/workflows/finalize-ecosystem.yml', 'tools/ci/finalize_ecosystem.py']
+permissions:
+  contents: write
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.17.1'
+      - name: Resolve final SDK-independent sources
+        run: python3 tools/ci/finalize_ecosystem.py
+      - name: Validate SDK, CLI and integrated examples
+        run: |
+          git add -A
+          python3 tools/ci/check_architecture.py
+          python3 tools/ci/check_repository_hygiene.py
+          git diff --cached --check
+          zig test tools/cli/catalog.zig
+          zig build cli -Doptimize=ReleaseSafe
+          zig build test -Doptimize=ReleaseSafe --summary all
+          zig build run-village -Doptimize=ReleaseSafe
+          zig build docs-check -Dzengy-profile=headless
+          (cd tests/projects/navigation-jolt && zig build test -Doptimize=ReleaseSafe --summary all)
+      - name: Commit validated final configuration
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "build: finalize SDK source snapshots and external consumer fixture"
+          git push origin HEAD:refs/heads/refac/repository-and-ecosystem
