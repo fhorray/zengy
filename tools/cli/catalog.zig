@@ -70,7 +70,7 @@ fn validHash(hash: []const u8) bool {
 
 /// Resolve a published compatible release. Strings in the result are owned by the caller's arena.
 pub fn resolve(allocator: std.mem.Allocator, json: []const u8, info: OfficialPackageInfo) !OfficialPackageInfo {
-    const registry = try std.json.parseFromSliceLeaky(Registry, allocator, json, .{ .ignore_unknown_fields = true });
+    const registry = try std.json.parseFromSliceLeaky(Registry, allocator, json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
     if (registry.schema_version != 1) return error.UnsupportedRegistrySchema;
     var found: ?RegistryPackage = null;
     for (registry.packages) |entry| {
