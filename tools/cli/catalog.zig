@@ -1,104 +1,29 @@
-//! Official package catalog generated from the pinned zengyengine registry.
+//! Official package identities and registry release resolution.
 const std = @import("std");
 
 pub const PackageKind = enum { native_plugin, zig_module, runtime_provider };
+pub const engine_version = "0.3.0";
+pub const registry_url = "https://raw.githubusercontent.com/zengyengine/registry/main/registry.json";
 
 pub const OfficialPackageInfo = struct {
     name: []const u8,
     module: []const u8,
     summary: []const u8,
     repository: []const u8,
-    commit: []const u8,
-    zig_hash: []const u8,
-    url: []const u8,
-    engine_version: []const u8,
     kind: PackageKind,
     bundled: bool,
-    candidate: bool,
+    commit: []const u8 = "",
+    zig_hash: []const u8 = "",
+    url: []const u8 = "",
 };
 
-pub const registry_revision = "777b0cc8243297e73d3b74e224d2cc8dbe144c9c";
-pub const engine_version = "0.3.0";
-
 pub const OFFICIAL_PACKAGES = [_]OfficialPackageInfo{
-    .{
-        .name = "character",
-        .module = "character",
-        .summary = "Backend-neutral character controller",
-        .repository = "https://github.com/zengyengine/character",
-        .commit = "d19aa4ef4af7611704b43c8b8614ea08d172b6fb",
-        .zig_hash = "character-0.1.0-nz3rAQ39AQB10vfThuAkndGNk38HM3ysxU9kbgGcFQdM",
-        .url = "https://github.com/zengyengine/character/archive/d19aa4ef4af7611704b43c8b8614ea08d172b6fb.tar.gz",
-        .engine_version = "0.3.0",
-        .kind = .zig_module,
-        .bundled = true,
-        .candidate = true,
-    },
-    .{
-        .name = "navigation",
-        .module = "navigation_recast",
-        .summary = "Recast and Detour navigation provider",
-        .repository = "https://github.com/zengyengine/navigation",
-        .commit = "653a64c632e03c9bdeb35a5a3c939e5c3f01df97",
-        .zig_hash = "navigation_recast-0.1.0-9ZaHqw8cMQC2EZvsMX5wm1Ih0SAzgusGKBW_OXKC5_xS",
-        .url = "https://github.com/zengyengine/navigation/archive/653a64c632e03c9bdeb35a5a3c939e5c3f01df97.tar.gz",
-        .engine_version = "0.3.0",
-        .kind = .zig_module,
-        .bundled = false,
-        .candidate = true,
-    },
-    .{
-        .name = "physics-jolt",
-        .module = "physics_jolt",
-        .summary = "Jolt Physics backend",
-        .repository = "https://github.com/zengyengine/physics-jolt",
-        .commit = "59373d9d87b84a79b7b0aafea6b8a8a3755533bb",
-        .zig_hash = "physics_jolt-0.1.0-9bVLxH0BBQCfHDXirqBOVAa_fWleFMBcRjFLhhEp23fI",
-        .url = "https://github.com/zengyengine/physics-jolt/archive/59373d9d87b84a79b7b0aafea6b8a8a3755533bb.tar.gz",
-        .engine_version = "0.3.0",
-        .kind = .native_plugin,
-        .bundled = false,
-        .candidate = true,
-    },
-    .{
-        .name = "scripting-python",
-        .module = "scripting_python",
-        .summary = "PocketPy scripting provider",
-        .repository = "https://github.com/zengyengine/scripting-python",
-        .commit = "9ca40968d24db7ce59160f19263761fb4dc3a569",
-        .zig_hash = "scripting_python-0.1.0-vcSWnGG-FACyQjUOKrFugJOiGQVnxrwOUJr6Ngdk3368",
-        .url = "https://github.com/zengyengine/scripting-python/archive/9ca40968d24db7ce59160f19263761fb4dc3a569.tar.gz",
-        .engine_version = "0.3.0",
-        .kind = .runtime_provider,
-        .bundled = true,
-        .candidate = true,
-    },
-    .{
-        .name = "ui-markup",
-        .module = "ui_markup",
-        .summary = "Declarative UI frontend",
-        .repository = "https://github.com/zengyengine/ui-markup",
-        .commit = "764ef125b460a658696448ea7a5ebb974eea9a78",
-        .zig_hash = "ui_markup-0.1.0-o1wDpU50AAAVoRz3b-t-5pPuOAVz7wNwDBO69x_IfJUZ",
-        .url = "https://github.com/zengyengine/ui-markup/archive/764ef125b460a658696448ea7a5ebb974eea9a78.tar.gz",
-        .engine_version = "0.3.0",
-        .kind = .zig_module,
-        .bundled = true,
-        .candidate = true,
-    },
-    .{
-        .name = "remote",
-        .module = "remote",
-        .summary = "Remote development and inspection",
-        .repository = "https://github.com/zengyengine/remote",
-        .commit = "4d370b80f7fed1692b63a6bd55b9e7c8ed69db0d",
-        .zig_hash = "remote-0.1.0-SsQfWrPrAAC96VNFWvDhFG7FRTcW4kiAAKnyJtBsq9K1",
-        .url = "https://github.com/zengyengine/remote/archive/4d370b80f7fed1692b63a6bd55b9e7c8ed69db0d.tar.gz",
-        .engine_version = "0.3.0",
-        .kind = .zig_module,
-        .bundled = true,
-        .candidate = true,
-    },
+    .{ .name = "character", .module = "character", .summary = "Backend-neutral character controller", .repository = "https://github.com/zengyengine/character", .kind = .zig_module, .bundled = true },
+    .{ .name = "navigation", .module = "navigation_recast", .summary = "Recast and Detour navigation provider", .repository = "https://github.com/zengyengine/navigation", .kind = .zig_module, .bundled = false },
+    .{ .name = "physics-jolt", .module = "physics_jolt", .summary = "Jolt Physics backend", .repository = "https://github.com/zengyengine/physics-jolt", .kind = .native_plugin, .bundled = false },
+    .{ .name = "scripting-python", .module = "scripting_python", .summary = "PocketPy scripting provider", .repository = "https://github.com/zengyengine/scripting-python", .kind = .runtime_provider, .bundled = true },
+    .{ .name = "ui-markup", .module = "ui_markup", .summary = "Declarative UI frontend", .repository = "https://github.com/zengyengine/ui-markup", .kind = .zig_module, .bundled = true },
+    .{ .name = "remote", .module = "remote", .summary = "Remote development and inspection", .repository = "https://github.com/zengyengine/remote", .kind = .zig_module, .bundled = true },
 };
 
 pub fn findOfficialPackage(name: []const u8) ?OfficialPackageInfo {
@@ -108,15 +33,109 @@ pub fn findOfficialPackage(name: []const u8) ?OfficialPackageInfo {
     return null;
 }
 
-test "registry distinguishes native, bundled and source packages" {
+const Release = struct {
+    version: []const u8,
+    commit: []const u8,
+    engine_version: []const u8,
+    zig_hash: []const u8,
+    url: []const u8,
+    abi_version: ?u32 = null,
+};
+
+const RegistryPackage = struct {
+    name: []const u8,
+    repository: []const u8,
+    module: []const u8,
+    kind: []const u8,
+    status: []const u8,
+    releases: []const Release,
+};
+
+const Registry = struct {
+    schema_version: u32,
+    packages: []const RegistryPackage,
+};
+
+fn validCommit(commit: []const u8) bool {
+    if (commit.len != 40) return false;
+    for (commit) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return false;
+    return true;
+}
+
+fn validHash(hash: []const u8) bool {
+    if (hash.len < 32 or hash.len > 160) return false;
+    for (hash) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') return false;
+    return true;
+}
+
+/// Resolve a published compatible release. Strings in the result are owned by the caller's arena.
+pub fn resolve(allocator: std.mem.Allocator, json: []const u8, info: OfficialPackageInfo) !OfficialPackageInfo {
+    const registry = try std.json.parseFromSliceLeaky(Registry, allocator, json, .{ .ignore_unknown_fields = true });
+    if (registry.schema_version != 1) return error.UnsupportedRegistrySchema;
+    var found: ?RegistryPackage = null;
+    for (registry.packages) |entry| {
+        if (!std.mem.eql(u8, entry.name, info.name)) continue;
+        if (found != null) return error.DuplicateRegistryEntry;
+        found = entry;
+    }
+    const entry = found orelse return error.PackageNotPublished;
+    const kind = switch (info.kind) {
+        .native_plugin => "native-plugin",
+        .zig_module => "zig-module",
+        .runtime_provider => "runtime-provider",
+    };
+    if (!std.mem.eql(u8, entry.repository, info.repository) or !std.mem.eql(u8, entry.module, info.module) or !std.mem.eql(u8, entry.kind, kind)) return error.InvalidRegistryEntry;
+    if (!std.mem.eql(u8, entry.status, "available")) return error.PackageNotPublished;
+    var i = entry.releases.len;
+    while (i > 0) {
+        i -= 1;
+        const release = entry.releases[i];
+        if (!std.mem.eql(u8, release.engine_version, engine_version)) continue;
+        if (info.kind == .native_plugin and release.abi_version != 1) continue;
+        if (!validCommit(release.commit) or !validHash(release.zig_hash)) return error.InvalidRegistryEntry;
+        const expected_url = try std.fmt.allocPrint(allocator, "{s}/archive/{s}.tar.gz", .{ info.repository, release.commit });
+        if (!std.mem.eql(u8, release.url, expected_url)) return error.InvalidRegistryEntry;
+        var selected = info;
+        selected.commit = release.commit;
+        selected.zig_hash = release.zig_hash;
+        selected.url = expected_url;
+        return selected;
+    }
+    return error.NoCompatiblePackageRelease;
+}
+
+pub fn fetchRelease(allocator: std.mem.Allocator, io: std.Io, info: OfficialPackageInfo) !OfficialPackageInfo {
+    const result = try std.process.run(allocator, io, .{ .argv = &.{ "curl", "--fail", "--silent", "--show-error", "--location", "--max-time", "30", registry_url } });
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    switch (result.term) {
+        .exited => |code| if (code != 0) return error.RegistryDownloadFailed,
+        else => return error.RegistryDownloadFailed,
+    }
+    return resolve(allocator, result.stdout, info);
+}
+
+test "registry package identities" {
     try std.testing.expect(findOfficialPackage("camera") == null);
     try std.testing.expectEqual(PackageKind.native_plugin, findOfficialPackage("physics-jolt").?.kind);
     try std.testing.expect(findOfficialPackage("scripting-python").?.bundled);
-    try std.testing.expectEqual(PackageKind.zig_module, findOfficialPackage("navigation").?.kind);
     try std.testing.expect(!findOfficialPackage("navigation").?.bundled);
-    for (OFFICIAL_PACKAGES) |pkg| {
-        try std.testing.expectEqualStrings(engine_version, pkg.engine_version);
-        try std.testing.expectEqual(@as(usize, 40), pkg.commit.len);
-        try std.testing.expect(pkg.zig_hash.len > 0);
-    }
+}
+
+test "registry refuses unpublished packages and incompatible schema" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const pkg = findOfficialPackage("physics-jolt").?;
+    try std.testing.expectError(error.PackageNotPublished, resolve(arena.allocator(), "{\"schema_version\":1,\"packages\":[]}", pkg));
+    try std.testing.expectError(error.UnsupportedRegistrySchema, resolve(arena.allocator(), "{\"schema_version\":2,\"packages\":[]}", pkg));
+}
+
+test "registry accepts only the official immutable release URL and compatible ABI" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const json =
+        \\{"schema_version":1,"packages":[{"name":"physics-jolt","repository":"https://github.com/zengyengine/physics-jolt","module":"physics_jolt","kind":"native-plugin","status":"available","releases":[{"version":"0.1.0","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","engine_version":"0.3.0","zig_hash":"physics_jolt-0.1.0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","url":"https://github.com/zengyengine/physics-jolt/archive/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tar.gz","abi_version":1}]}]}
+    ;
+    const selected = try resolve(arena.allocator(), json, findOfficialPackage("physics-jolt").?);
+    try std.testing.expectEqualStrings("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", selected.commit);
 }

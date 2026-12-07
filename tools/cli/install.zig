@@ -59,14 +59,14 @@ fn installNativeOfficial(allocator: std.mem.Allocator, io: std.Io, pkg: Official
     try provisionPackageDir(allocator, io, cache_dir);
 }
 
-pub fn installOfficialPackage(allocator: std.mem.Allocator, io: std.Io, pkg: OfficialPackageInfo) !void {
-    if (pkg.bundled) {
-        std.debug.print("[zengy] '{s}' is already composed into this SDK from its official repository ({s}).\n", .{ pkg.name, pkg.commit });
+pub fn installOfficialPackage(allocator: std.mem.Allocator, io: std.Io, info: OfficialPackageInfo) !void {
+    if (info.bundled) {
+        std.debug.print("[zengy] '{s}' is already composed into this SDK from its official repository.\n", .{info.name});
         return;
     }
-    if (pkg.candidate) {
-        std.debug.print("[zengy] Using a pinned migration candidate for '{s}', not a published release.\n", .{pkg.name});
-    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const pkg = try @import("catalog.zig").fetchRelease(arena.allocator(), io, info);
     if (pkg.kind != .native_plugin and !cwdFileExists(io, "build.zig.zon")) {
         std.debug.print("'{s}' is a Zig source module and requires a Zig project; it is not a dynamic runtime plugin.\n", .{pkg.name});
         return error.ZigProjectRequired;
