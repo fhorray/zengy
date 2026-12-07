@@ -54,7 +54,7 @@ for package in registry["packages"]:
     assert selected is not None and selected["engine_version"] == engine_version, name
     assert re.fullmatch(r"[0-9a-f]{40}", selected["commit"])
     assert selected["url"] == package["repository"] + "/archive/" + selected["commit"] + ".tar.gz"
-    assert re.fullmatch(r"[A-Za-z0-9_-]+", selected["zig_hash"])
+    assert re.fullmatch(r"[A-Za-z0-9_.-]+", selected["zig_hash"])
     fields = {"name": name, "module": package["module"], "summary": package["description"], "repository": package["repository"], "commit": selected["commit"], "zig_hash": selected["zig_hash"], "url": selected["url"], "engine_version": engine_version}
     header += "    .{\n"
     for key, value in fields.items():
