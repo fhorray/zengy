@@ -14,7 +14,7 @@ for name in files:
     p = PurePosixPath(name)
     if set(p.parts) & forbidden_dirs or p.suffix.lower() in forbidden_suffixes or ".so." in p.name:
         errors.append(name)
-    elif p.parts[0] == "docs":
+    elif p.parts[0] in {"docs", "packages"}:
         errors.append(name)
 if errors:
     raise SystemExit("Forbidden tracked files:\n" + "\n".join(sorted(errors)))

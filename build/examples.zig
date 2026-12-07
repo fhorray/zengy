@@ -50,9 +50,31 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const wgpu_present = mods.wgpu_present;
     const wgpu_missing = mods.wgpu_missing;
 
-    // Let the optional package own its Recast module and native dependency wiring.
-    const run_village = b.addSystemCommand(&.{ "zig", "build", "run-village" });
-    run_village.setCwd(b.path("packages/navigation"));
+    const recast_dep = mods.navigation_dep.builder.dependency("zrecast", .{ .target = target, .optimize = optimize });
+    const village_navigation_mod = b.createModule(.{
+        .root_source_file = mods.navigation_dep.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    village_navigation_mod.addImport("engine", engine_mod);
+    village_navigation_mod.addImport("zengy", mods.zengy_mod);
+    village_navigation_mod.addImport("character", mods.character_mod);
+    village_navigation_mod.addImport("zrecast", recast_dep.module("zrecast"));
+    const village_mod = b.createModule(.{
+        .root_source_file = b.path("examples/navigation/village.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    village_mod.addImport("engine", engine_mod);
+    village_mod.addImport("zengy", mods.zengy_mod);
+    village_mod.addImport("character", mods.character_mod);
+    village_mod.addImport("navigation_recast", village_navigation_mod);
+    const village_exe = b.addExecutable(.{ .name = "village", .root_module = village_mod });
+    const run_village = b.addRunArtifact(village_exe);
     b.step("run-village", "Run the headless village navigation example").dependOn(&run_village.step);
 
     const fog_of_war_mod = b.createModule(.{

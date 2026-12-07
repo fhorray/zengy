@@ -7,7 +7,7 @@
 - **Backward compatibility is intentionally not required** for old SDK namespace layout, package paths, or internal package boundaries.
 - **Do not add aliases, wrappers, forwarding modules, or duplicated implementations** to preserve the previous architecture.
 - **Migrate consumers to the new integrated structure** under `src/` (apps, examples, tests, benchmarks, tools, docs) instead of preserving legacy paths.
-- Keep `packages/` only for optional independently distributable integrations (currently targeted: physics-jolt, scripting-python, ui-markup, remote).
+- Keep all independently distributable official integrations in their own zengyengine repositories. Do not restore an in-tree packages directory.
 - Preserve behavior, determinism, lifecycle ordering, and plugin ABI compatibility where applicable; breaking architecture is authorized, silent functional regressions are not.
 
 ## Core Architecture Rules
@@ -20,7 +20,7 @@
 
 ## Repository Layers
 
-- `src/` is the integrated engine; `packages/` contains optional integrations; `apps/runtime/` is the manifest-driven runtime; `tools/` contains developer automation (`cli`, `ci`); `examples/`, `benchmarks/`, and `tests/` contain demonstrations, performance workloads, fixtures, and integration sandboxes under `tests/projects/`. The integrated `@import("zengy")` facade and `zengy.bootstrap` are the recommended path for new Zig apps; `@import("engine")` remains available for custom composition. See the repository structure guide in the official website.
+- `src/` is the integrated engine; official integrations live in separate repositories; `apps/runtime/` is the manifest-driven runtime; `tools/` contains developer automation (`cli`, `ci`); `examples/`, `benchmarks/`, and `tests/` contain demonstrations, performance workloads, fixtures, and integration sandboxes under `tests/projects/`. The integrated `@import("zengy")` facade and `zengy.bootstrap` are the recommended path for new Zig apps; `@import("engine")` remains available for custom composition. See the repository structure guide in the official website.
 - **Forbidden reverse dependencies**: core never imports packages; packages never import `apps/`, `tools/`, `examples/` or tests; apps and tools never import each other's sources (launching an executable is fine). Application-specific UI, documents, selection and workflow stay in the application until a concrete reuse need exists; do not create a package just to split a file.
 - Run `python3 tools/ci/check_architecture.py` after moving files or changing module wiring in `build.zig`.
 

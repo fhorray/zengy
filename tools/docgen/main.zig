@@ -385,10 +385,15 @@ fn writeOutFile(io: std.Io, dir_path: []const u8, rel_path: []const u8, content:
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = full, .data = content });
 }
 
-fn collectAllSymbols(allocator: std.mem.Allocator, io: std.Io) !std.ArrayList(Symbol) {
+fn collectAllSymbols(allocator: std.mem.Allocator, io: std.Io, character_root: ?[]const u8) !std.ArrayList(Symbol) {
     var symbols: std.ArrayList(Symbol) = .empty;
     for (CURATED_ROOTS) |spec| {
-        const src_z = readFileZ(allocator, io, spec.file_path) catch continue;
+        const prefix = "packages/character/";
+        const source_path = if (std.mem.startsWith(u8, spec.file_path, prefix))
+            try std.fs.path.join(allocator, &.{ character_root orelse return error.MissingCharacterSource, spec.file_path[prefix.len..] })
+        else
+            spec.file_path;
+        const src_z = readFileZ(allocator, io, source_path) catch continue;
         defer allocator.free(src_z);
         try extractFromSource(allocator, src_z, spec, &symbols);
     }
@@ -407,10 +412,13 @@ pub fn main(init: std.process.Init) !void {
     var out_dir: []const u8 = "zig-out/docs";
     var mode: enum { export_all, report_missing, check } = .export_all;
     var strict_missing = false;
+    var character_root: ?[]const u8 = null;
 
     while (args_it.next()) |arg| {
         if (std.mem.eql(u8, arg, "--out")) {
             out_dir = args_it.next() orelse return error.MissingOutArg;
+        } else if (std.mem.eql(u8, arg, "--character-root")) {
+            character_root = args_it.next() orelse return error.MissingCharacterSource;
         } else if (std.mem.eql(u8, arg, "--report-missing")) {
             mode = .report_missing;
         } else if (std.mem.eql(u8, arg, "--strict-missing")) {
@@ -420,7 +428,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const symbols = try collectAllSymbols(allocator, init.io);
+    const symbols = try collectAllSymbols(allocator, init.io, character_root);
 
     switch (mode) {
         .report_missing => {

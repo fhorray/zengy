@@ -25,6 +25,30 @@
             .url = "https://github.com/zig-gamedev/zaudio/archive/refs/heads/main.tar.gz",
             .hash = "zaudio-0.11.0-dev-_M-91hV9QQDDAxcE4rPrEU90b3yiP25XYL1215u9M4sj",
         },
+        .character_pkg = .{
+            .url = "https://github.com/zengyengine/character/archive/d19aa4ef4af7611704b43c8b8614ea08d172b6fb.tar.gz",
+            .hash = "character-0.1.0-nz3rAQ39AQB10vfThuAkndGNk38HM3ysxU9kbgGcFQdM",
+        },
+        .navigation_pkg = .{
+            .url = "https://github.com/zengyengine/navigation/archive/653a64c632e03c9bdeb35a5a3c939e5c3f01df97.tar.gz",
+            .hash = "navigation_recast-0.1.0-9ZaHqw8cMQC2EZvsMX5wm1Ih0SAzgusGKBW_OXKC5_xS",
+        },
+        .physics_jolt_pkg = .{
+            .url = "https://github.com/zengyengine/physics-jolt/archive/59373d9d87b84a79b7b0aafea6b8a8a3755533bb.tar.gz",
+            .hash = "physics_jolt-0.1.0-9bVLxH0BBQCfHDXirqBOVAa_fWleFMBcRjFLhhEp23fI",
+        },
+        .python_pkg = .{
+            .url = "https://github.com/zengyengine/scripting-python/archive/9ca40968d24db7ce59160f19263761fb4dc3a569.tar.gz",
+            .hash = "scripting_python-0.1.0-vcSWnGG-FACyQjUOKrFugJOiGQVnxrwOUJr6Ngdk3368",
+        },
+        .markup_pkg = .{
+            .url = "https://github.com/zengyengine/ui-markup/archive/764ef125b460a658696448ea7a5ebb974eea9a78.tar.gz",
+            .hash = "ui_markup-0.1.0-o1wDpU50AAAVoRz3b-t-5pPuOAVz7wNwDBO69x_IfJUZ",
+        },
+        .remote_pkg = .{
+            .url = "https://github.com/zengyengine/remote/archive/4d370b80f7fed1692b63a6bd55b9e7c8ed69db0d.tar.gz",
+            .hash = "remote-0.1.0-SsQfWrPrAAC96VNFWvDhFG7FRTcW4kiAAKnyJtBsq9K1",
+        },
     },
     .paths = .{
         "build.zig",
@@ -32,7 +56,6 @@
         "build",
         "include",
         "src",
-        "packages",
         "third_party",
         "apps",
         "LICENSE",

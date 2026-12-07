@@ -31,13 +31,13 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     cli_mod.addImport("testing_sdk", testing_sdk_mod);
     cli_mod.addImport("toml_format", toml_format_mod);
     cli_mod.addAnonymousImport("py_zengy_init_pyi", .{
-        .root_source_file = b.path("packages/scripting/python/typings/zengy/__init__.pyi"),
+        .root_source_file = mods.python_dep.path("typings/zengy/__init__.pyi"),
     });
     cli_mod.addAnonymousImport("py_zengy_input_pyi", .{
-        .root_source_file = b.path("packages/scripting/python/typings/zengy/input.pyi"),
+        .root_source_file = mods.python_dep.path("typings/zengy/input.pyi"),
     });
     cli_mod.addAnonymousImport("py_zengy_key_pyi", .{
-        .root_source_file = b.path("packages/scripting/python/typings/zengy/Key.pyi"),
+        .root_source_file = mods.python_dep.path("typings/zengy/Key.pyi"),
     });
 
     const cli_exe = b.addExecutable(.{

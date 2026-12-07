@@ -5,6 +5,11 @@ const std = @import("std");
 
 /// Modules shared by the other build files. Field names match the local names used in `create`.
 pub const Modules = struct {
+    character_dep: *std.Build.Dependency,
+    python_dep: *std.Build.Dependency,
+    markup_dep: *std.Build.Dependency,
+    remote_dep: *std.Build.Dependency,
+    navigation_dep: *std.Build.Dependency,
     engine_mod: *std.Build.Module,
     zengy_mod: *std.Build.Module,
     bootstrap_runtime_mod: *std.Build.Module,
@@ -73,6 +78,12 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     const profile_options = b.addOptions();
     profile_options.addOption([]const u8, "compiled_profile", selected_profile_name);
 
+    const character_dep = b.dependency("character_pkg", .{ .@"source-only" = true });
+    const python_dep = b.dependency("python_pkg", .{ .@"source-only" = true });
+    const markup_dep = b.dependency("markup_pkg", .{ .@"source-only" = true });
+    const remote_dep = b.dependency("remote_pkg", .{ .@"source-only" = true });
+    const navigation_dep = b.dependency("navigation_pkg", .{ .@"source-only" = true });
+
     // Legacy headless core SDK module ("engine").
     const engine_mod = b.addModule("engine", .{
         .root_source_file = b.path("src/engine.zig"),
@@ -118,7 +129,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     ui_core_mod.addImport("graphics", graphics_mod);
 
     const ui_markup_mod = b.createModule(.{
-        .root_source_file = b.path("packages/ui/markup/src/ui_markup.zig"),
+        .root_source_file = markup_dep.path("src/ui_markup.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -193,7 +204,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     animation_mod.addImport("assets", assets_mod);
 
     const character_mod = b.addModule("character", .{
-        .root_source_file = b.path("packages/character/src/root.zig"),
+        .root_source_file = character_dep.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -273,18 +284,18 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     testing_sdk_mod.addImport("ui_core", ui_core_mod);
     testing_sdk_mod.addImport("toml_format", toml_format_mod);
 
-    // PocketPy v2.2.0 (MIT) vendored inside packages/scripting/python/third_party/pocketpy.
+    // PocketPy v2.2.0 (MIT) vendored in the official scripting-python package.
     const pocketpy_c_mod = blk: {
         const translate_pocketpy = b.addTranslateC(.{
-            .root_source_file = b.path("packages/scripting/python/src/pocketpy_bundle.h"),
+            .root_source_file = python_dep.path("src/pocketpy_bundle.h"),
             .target = target,
             .optimize = optimize,
         });
-        translate_pocketpy.addIncludePath(b.path("packages/scripting/python/third_party/pocketpy"));
+        translate_pocketpy.addIncludePath(python_dep.path("third_party/pocketpy"));
         const mod = translate_pocketpy.createModule();
-        mod.addIncludePath(b.path("packages/scripting/python/third_party/pocketpy"));
+        mod.addIncludePath(python_dep.path("third_party/pocketpy"));
         mod.addCSourceFile(.{
-            .file = b.path("packages/scripting/python/third_party/pocketpy/pocketpy.c"),
+            .file = python_dep.path("third_party/pocketpy/pocketpy.c"),
             .flags = &.{ "-std=c11", "-DPK_ENABLE_OS=0" },
         });
         // PocketPy's `socket` module uses Winsock on Windows.
@@ -293,7 +304,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     };
 
     const scripting_python_mod = b.createModule(.{
-        .root_source_file = b.path("packages/scripting/python/src/scripting_python.zig"),
+        .root_source_file = python_dep.path("src/scripting_python.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -410,7 +421,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     picking_mod.addImport("render_3d", render_3d_mod);
 
     const remote_mod = b.createModule(.{
-        .root_source_file = b.path("packages/remote/src/remote.zig"),
+        .root_source_file = remote_dep.path("src/remote.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -697,6 +708,11 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     }
 
     return .{
+        .character_dep = character_dep,
+        .python_dep = python_dep,
+        .markup_dep = markup_dep,
+        .remote_dep = remote_dep,
+        .navigation_dep = navigation_dep,
         .engine_mod = engine_mod,
         .zengy_mod = zengy_mod,
         .bootstrap_runtime_mod = bootstrap_runtime_mod,

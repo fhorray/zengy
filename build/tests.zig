@@ -60,7 +60,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         fn add(
             builder: *std.Build,
             step: *std.Build.Step,
-            path: []const u8,
+            path: anytype,
             tgt: std.Build.ResolvedTarget,
             opt: std.builtin.OptimizeMode,
             link_c: bool,
@@ -68,7 +68,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             dep_step: ?*std.Build.Step,
         ) void {
             const m = builder.createModule(.{
-                .root_source_file = builder.path(path),
+                .root_source_file = if (@TypeOf(path) == std.Build.LazyPath) path else builder.path(path),
                 .target = tgt,
                 .optimize = opt,
                 .link_libc = link_c,
@@ -159,7 +159,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "scene", .mod = mods.scene_mod },
         .{ .name = "animation", .mod = animation_mod },
     }, null);
-    addModuleTest(b, test_step, "packages/character/tests/character_tests.zig", target, optimize, false, &.{
+    addModuleTest(b, test_step, mods.character_dep.path("tests/character_tests.zig"), target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "scene", .mod = scene_mod },
         .{ .name = "animation", .mod = animation_mod },
@@ -218,7 +218,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "ui_core", .mod = ui_core_mod },
     }, null);
 
-    addModuleTest(b, test_step, "packages/ui/markup/tests/ui_frontends_tests.zig", target, optimize, false, &.{
+    addModuleTest(b, test_step, mods.markup_dep.path("tests/ui_frontends_tests.zig"), target, optimize, false, &.{
         .{ .name = "ui_core", .mod = ui_core_mod },
         .{ .name = "ui_markup", .mod = ui_markup_mod },
     }, null);
@@ -306,7 +306,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "picking", .mod = picking_mod },
     }, null);
 
-    addModuleTest(b, test_step, "packages/remote/tests/remote_tests.zig", target, optimize, false, &.{
+    addModuleTest(b, test_step, mods.remote_dep.path("tests/remote_tests.zig"), target, optimize, false, &.{
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "window", .mod = window_mod },
         .{ .name = "graphics", .mod = graphics_mod },
@@ -362,7 +362,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "testing_sdk", .mod = testing_sdk_mod },
     }, null);
 
-    addModuleTest(b, test_step, "packages/scripting/python/tests/scripting_python_tests.zig", target, optimize, true, &.{
+    addModuleTest(b, test_step, mods.python_dep.path("tests/scripting_python_tests.zig"), target, optimize, true, &.{
         .{ .name = "engine", .mod = engine_mod },
         .{ .name = "scripting_host", .mod = scripting_host_mod },
         .{ .name = "scripting_python", .mod = scripting_python_mod },

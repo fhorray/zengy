@@ -6,6 +6,7 @@ pub const OfficialPackageInfo = struct {
     name: []const u8,
     entry: []const u8,
     summary: []const u8,
+    repository: []const u8 = "https://github.com/zengyengine/physics-jolt",
     third_party: ?[]const u8 = null,
 };
 
