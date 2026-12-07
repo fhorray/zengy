@@ -137,6 +137,56 @@ const UiShowcaseState = struct {
     modal_open: bool = false,
     show_inspector: bool = false,
     message_page: usize = 0,
+    s8_behind_clicks: usize = 0,
+
+    fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+        if (needle.len == 0) return true;
+        if (needle.len > haystack.len) return false;
+        var i: usize = 0;
+        while (i + needle.len <= haystack.len) : (i += 1) {
+            if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+        }
+        return false;
+    }
+
+    const CatalogFilter = struct {
+        matched_offsets: [ITEM_KIND_COUNT]usize = undefined,
+        match_kind_count: usize = 0,
+        total_matches: usize = 0,
+
+        fn nthItemIndex(self: CatalogFilter, filtered_idx: usize) usize {
+            const block = filtered_idx / self.match_kind_count;
+            const rem = filtered_idx % self.match_kind_count;
+            return block * ITEM_KIND_COUNT + self.matched_offsets[rem];
+        }
+    };
+
+    fn computeCatalogFilter(self: *const UiShowcaseState) CatalogFilter {
+        var filter: CatalogFilter = .{};
+        var query: []const u8 = "";
+        if (self.rt_ui.tree.findById("search_input")) |si| {
+            const raw = self.rt_ui.tree.nodes.items[si].text;
+            if (!std.mem.eql(u8, raw, "Type filter...")) {
+                query = std.mem.trim(u8, raw, " \t\r\n");
+            }
+        }
+        for (0..ITEM_KIND_COUNT) |offset| {
+            if (containsIgnoreCase(itemFullTitle(offset + 1), query)) {
+                filter.matched_offsets[filter.match_kind_count] = offset;
+                filter.match_kind_count += 1;
+            }
+        }
+        if (filter.match_kind_count > 0) {
+            const full_blocks = CATALOG_TOTAL_ITEMS / ITEM_KIND_COUNT;
+            const tail = CATALOG_TOTAL_ITEMS % ITEM_KIND_COUNT;
+            var total = full_blocks * filter.match_kind_count;
+            for (filter.matched_offsets[0..filter.match_kind_count]) |off| {
+                if (off < tail) total += 1;
+            }
+            filter.total_matches = total;
+        }
+        return filter;
+    }
 
     fn itemName(self: *const UiShowcaseState, id: u64) []const u8 {
         return switch (id) {
@@ -249,16 +299,31 @@ const UiShowcaseState = struct {
             }
         }
 
-        const win = ui_core.binding.VirtualGridWindow.compute(CATALOG_TOTAL_ITEMS, 1, 46.0, self.catalog_scroll_y, 276.0, 0);
-        const cat_hdr = try std.fmt.bufPrint(&buf, "{s} (#{d}..#{d} / 10000)", .{
-            self.loc.lookup("catalog.title"),
-            win.start_index + 1,
-            @min(CATALOG_TOTAL_ITEMS, win.start_index + CATALOG_VISIBLE_ROWS),
-        });
+        const filter = self.computeCatalogFilter();
+        const max_scroll = if (filter.total_matches > CATALOG_VISIBLE_ROWS)
+            46.0 * @as(f32, @floatFromInt(filter.total_matches - CATALOG_VISIBLE_ROWS))
+        else
+            0.0;
+        self.catalog_scroll_y = std.math.clamp(self.catalog_scroll_y, 0.0, max_scroll);
+
+        const win = ui_core.binding.VirtualGridWindow.compute(filter.total_matches, 1, 46.0, self.catalog_scroll_y, 276.0, 0);
+        const cat_hdr = if (filter.total_matches == 0)
+            try std.fmt.bufPrint(&buf, "{s} (0 / 0)", .{self.loc.lookup("catalog.title")})
+        else
+            try std.fmt.bufPrint(&buf, "{s} (#{d}..#{d} / {d})", .{
+                self.loc.lookup("catalog.title"),
+                win.start_index + 1,
+                @min(filter.total_matches, win.start_index + CATALOG_VISIBLE_ROWS),
+                filter.total_matches,
+            });
         try self.rt_ui.tree.setText(self.catalog_title_idx, cat_hdr);
         for (0..CATALOG_VISIBLE_ROWS) |r| {
-            const item_idx = win.start_index + r;
-            if (item_idx < CATALOG_TOTAL_ITEMS) {
+            const filtered_idx = win.start_index + r;
+            if (filtered_idx < filter.total_matches) {
+                if (!self.rt_ui.tree.nodes.items[self.catalog_row_nodes[r]].style.visible) {
+                    self.rt_ui.tree.setVisibility(self.catalog_row_nodes[r], true);
+                }
+                const item_idx = filter.nthItemIndex(filtered_idx);
                 const cost = 15 + (item_idx % 20) * 5;
                 const item_id: u64 = (item_idx % ITEM_KIND_COUNT) + 1;
                 self.rt_ui.tree.nodes.items[self.catalog_row_icon_nodes[r]].paint_extra = .{
@@ -269,6 +334,10 @@ const UiShowcaseState = struct {
                 const price_txt = try std.fmt.bufPrint(&buf, "{d} CR", .{cost});
                 try self.rt_ui.tree.setText(self.catalog_row_price_nodes[r], price_txt);
                 self.rt_ui.tree.nodes.items[self.catalog_row_nodes[r]].user_tag = @intCast(cost);
+            } else {
+                if (self.rt_ui.tree.nodes.items[self.catalog_row_nodes[r]].style.visible) {
+                    self.rt_ui.tree.setVisibility(self.catalog_row_nodes[r], false);
+                }
             }
         }
 
@@ -288,6 +357,7 @@ const UiShowcaseState = struct {
     fn switchScene(self: *UiShowcaseState, next_idx: usize) !void {
         self.drag_drop.cancelDrag();
         self.tooltip.update(null, 0, 0, 0, 0, 0, 1280, 720);
+        self.s8_behind_clicks = 0;
         self.active_scene = next_idx % scene_loader.SCENE_COUNT;
 
         // Clean up all children of stage_root atomically across all UiRuntime subsystems.
@@ -487,7 +557,7 @@ const UiShowcaseState = struct {
         const before_mk = tree.roots.items.len;
         try ui_markup.parseIntoTree(self.allocator,
             \\<panel id="markup_box">
-            \\  <text-input id="search_input">Type filter...</text-input>
+            \\  <text-input id="search_input" focusable="true">Type filter...</text-input>
             \\</panel>
         , tree);
         if (before_mk < tree.roots.items.len) {
@@ -984,11 +1054,22 @@ fn onUiAction(user_ctx: ?*anyopaque, ev: engine.EventEnvelope) void {
         if (st.rt_ui.tree.findById("s5_preview_desc")) |di| st.rt_ui.tree.nodes.items[di].style.text_color = th.text_muted;
         st.rt_ui.tree.markPaintDirty();
     } else if (std.mem.eql(u8, ev.payload, "s7.push")) {
-        if (st.rt_ui.tree.findById("s7_screen_b")) |sb| {
-            if (st.rt_ui.tree.idOf(sb)) |sid| st.rt_ui.router.push(&st.rt_ui.tree, sid) catch {};
+        if (st.rt_ui.router.stack.items.len < 2) {
+            if (st.rt_ui.tree.findById("s7_screen_b")) |sb| {
+                if (st.rt_ui.tree.idOf(sb)) |sid| st.rt_ui.router.push(&st.rt_ui.tree, sid) catch {};
+            }
         }
     } else if (std.mem.eql(u8, ev.payload, "s7.pop")) {
-        _ = st.rt_ui.router.pop(&st.rt_ui.tree);
+        if (st.rt_ui.router.stack.items.len > 1) {
+            _ = st.rt_ui.router.pop(&st.rt_ui.tree);
+        }
+    } else if (std.mem.eql(u8, ev.payload, "s8.behind_click")) {
+        st.s8_behind_clicks += 1;
+        if (st.rt_ui.tree.findById("s8_pe_status")) |psi| {
+            var pb: [96]u8 = undefined;
+            const ps = std.fmt.bufPrint(&pb, "Clicks through PointerEvents.none overlay: {d}", .{st.s8_behind_clicks}) catch return;
+            st.rt_ui.tree.setText(psi, ps) catch {};
+        }
     } else if (std.mem.eql(u8, ev.payload, "s7.animate")) {
         if (st.rt_ui.tree.findById("s7_a_box")) |bi| {
             if (st.rt_ui.tree.idOf(bi)) |bid| {
@@ -1022,6 +1103,8 @@ fn uiUpdateSystem(ctx: *engine.SystemContext) !void {
     if (st.input.wasKeyPressed(41)) { // Esc
         if (st.drag_drop.handleKeyCancel(true)) {
             st.rt_ui.tree.setVisibility(st.drag_badge_idx, false);
+        } else if (ui_core.focus.inputConsumed(&st.rt_ui.tree)) {
+            st.rt_ui.tree.setFocus(null, false);
         } else {
             try st.toggleModal();
         }
@@ -1045,10 +1128,21 @@ fn uiUpdateSystem(ctx: *engine.SystemContext) !void {
     }
 
     if (st.input.last_text_len > 0) {
-        _ = try st.rt_ui.tree.handleTextInput(st.input.last_text[0..st.input.last_text_len]);
+        if (st.active_scene == 0) {
+            if (st.rt_ui.tree.findById("search_input")) |si| {
+                if (st.rt_ui.tree.focused_node == si and std.mem.eql(u8, st.rt_ui.tree.nodes.items[si].text, "Type filter...")) {
+                    try st.rt_ui.tree.setText(si, "");
+                }
+            }
+        }
+        if (try st.rt_ui.tree.handleTextInput(st.input.last_text[0..st.input.last_text_len]) and st.active_scene == 0) {
+            try st.refreshScene01Texts();
+        }
     }
     if (st.input.wasKeyPressed(42)) { // Backspace
-        _ = try st.rt_ui.tree.handleBackspace();
+        if (try st.rt_ui.tree.handleBackspace() and st.active_scene == 0) {
+            try st.refreshScene01Texts();
+        }
     }
 
     if (st.active_scene == 0 and !ui_core.focus.inputConsumed(&st.rt_ui.tree) and st.input.scroll_y != 0.0) {
@@ -1115,7 +1209,12 @@ fn uiUpdateSystem(ctx: *engine.SystemContext) !void {
             }
             if (!started_drag) {
                 _ = st.rt_ui.tree.handlePointerClick(st.input.mouse_x, st.input.mouse_y, ctx.events);
+                if (!st.rt_ui.tree.nodes.items[h_idx].focusable) {
+                    st.rt_ui.tree.setFocus(null, false);
+                }
             }
+        } else {
+            st.rt_ui.tree.setFocus(null, false);
         }
     } else if (st.drag_drop.active) {
         st.drag_drop.updateDrag(st.input.mouse_x, st.input.mouse_y, hovered_id);
@@ -1128,6 +1227,8 @@ fn uiUpdateSystem(ctx: *engine.SystemContext) !void {
             } else {
                 st.drag_drop.cancelDrag();
             }
+        } else if (!st.input.isMouseDown(.left)) {
+            st.drag_drop.cancelDrag();
         }
     }
 
@@ -1305,6 +1406,7 @@ pub fn main() !void {
     var rt_ui = ui_core.runtime.UiRuntime.init(allocator);
     if (draw_2d.rendererOf(&app)) |r2d| {
         rt_ui.tree.measure_text_fn = draw_2d.measureTextWidth;
+        rt_ui.tree.measure_text_with_font_fn = draw_2d.measureTextWidthWithFont;
         rt_ui.tree.measure_text_ctx = r2d;
     }
 

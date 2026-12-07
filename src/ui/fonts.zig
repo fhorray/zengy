@@ -138,6 +138,32 @@ pub const FontRegistry = struct {
         return null;
     }
 
+    /// Resolves a font descriptor by assigned `font_id` (`0` = built-in default), or `null` if not found.
+    pub fn resolveByFontId(self: *const FontRegistry, font_id: u64) ?FontDescriptor {
+        if (font_id == 0) return null;
+        for (self.entries.items) |entry| {
+            if (entry.font_id == font_id) {
+                return .{
+                    .name = entry.name_owned,
+                    .base_px = entry.base_px,
+                    .line_height = entry.line_height,
+                    .ttf_bytes = entry.ttf_bytes,
+                    .copy_ttf_bytes = entry.owned_bytes != null,
+                    .font_id = entry.font_id,
+                };
+            }
+        }
+        return null;
+    }
+
+    /// Computes the scale factor for `px` relative to the font with `font_id`,
+    /// falling back to `px / 16.0` when `font_id` is `0` or not found.
+    pub fn scaleForFontId(self: *const FontRegistry, font_id: u64, px: f32) f32 {
+        const base = if (self.resolveByFontId(font_id)) |desc| desc.base_px else 16.0;
+        if (base <= 0.0 or px <= 0.0) return 1.0;
+        return px / base;
+    }
+
     /// Computes the scale factor for `font_size_px` relative to the font's `base_px`,
     /// falling back to `font_size_px / 16.0` when `handle` is not found.
     pub fn scaleFor(self: *const FontRegistry, handle: FontHandle, font_size_px: f32) f32 {

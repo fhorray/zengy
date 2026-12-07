@@ -21,7 +21,7 @@ test "UiTheme contextual surface resolution and container hierarchy" {
     try app.registerModule(ui_plume.module());
     try app.initialize();
 
-    const tree = app.resources.get(ui_core.UiTree).?;
+    const tree = ui_core.treeOf(&app).?;
     const th = app.resources.get(ui_plume.UiTheme).?;
 
     // Highest surface (Group) lightens solid fills relative to Base.
@@ -56,7 +56,7 @@ test "Plume controls, menu popover, color wheel, vec3, and CaptureService golden
     try app.registerModule(testing_sdk.module());
     try app.initialize();
 
-    const tree = app.resources.get(ui_core.UiTree).?;
+    const tree = ui_core.treeOf(&app).?;
     const mgr = app.resources.get(ui_widgets.WidgetManager).?;
     const th = app.resources.get(ui_plume.UiTheme).?;
     const cap = app.resources.get(testing_sdk.CaptureService).?;
@@ -112,7 +112,7 @@ test "Accordion, Select, Dialog, TreeView, ColorInput, DockPanel, and VirtualKey
     try app.registerModule(ui_plume.module());
     try app.initialize();
 
-    const tree = app.resources.get(ui_core.UiTree).?;
+    const tree = ui_core.treeOf(&app).?;
     const mgr = app.resources.get(ui_widgets.WidgetManager).?;
     const th = app.resources.get(ui_plume.UiTheme).?;
     const input = @as(*window.InputService, @ptrCast(@alignCast(@constCast((try app.services.getService("engine.input", 1)).api_ptr))));
@@ -204,7 +204,7 @@ test "Feedback, Navigation, Data, and Advanced Input Widgets" {
     try app.registerModule(ui_plume.module());
     try app.initialize();
 
-    const tree = app.resources.get(ui_core.UiTree).?;
+    const tree = ui_core.treeOf(&app).?;
     const mgr = app.resources.get(ui_widgets.WidgetManager).?;
     const th = app.resources.get(ui_plume.UiTheme).?;
     const input = @as(*window.InputService, @ptrCast(@alignCast(@constCast((try app.services.getService("engine.input", 1)).api_ptr))));

@@ -22,9 +22,13 @@
       "children": [
         { "id": "s8_wa_hdr", "kind": "label", "text": "projectWorldAnchorClamped & PointerEvents Demo", "style": { "font_scale": 1.7, "min_height": 26, "transparent": true } },
         { "id": "s8_wa_status", "kind": "label", "text": "Anchor tracking simulated 3D target...", "style": { "min_height": 44, "padding": 10, "corner_radius": 8, "inset": true, "font_scale": 1.45 } },
-        { "id": "s8_pe_none", "kind": "panel", "style": { "height": 64, "padding": 10, "corner_radius": 8, "inset": true, "pointer_events": "none" }, "children": [
-          { "id": "s8_pe_lbl", "kind": "label", "text": "PointerEvents.none overlay (clicks pass through)", "style": { "transparent": true } }
-        ] }
+        { "id": "s8_pe_stage", "kind": "panel", "style": { "height": 64, "padding": 0, "transparent": true }, "children": [
+          { "id": "s8_behind_btn", "kind": "button", "text": "Behind Button (s8_behind_btn)", "action": "s8.behind_click", "focusable": true, "style": { "position": "absolute", "left": 0, "top": 0, "width": 568, "height": 64, "padding": 14, "corner_radius": 8, "text_align": "left", "accent": true } },
+          { "id": "s8_pe_none", "kind": "panel", "style": { "position": "absolute", "left": 0, "top": 0, "width": 568, "height": 64, "padding": 14, "corner_radius": 8, "pointer_events": "none", "transparent": true }, "children": [
+            { "id": "s8_pe_lbl", "kind": "label", "text": "[PointerEvents.none overlay]", "style": { "transparent": true, "text_align": "right" } }
+          ] }
+        ] },
+        { "id": "s8_pe_status", "kind": "label", "text": "Clicks through PointerEvents.none overlay: 0", "style": { "min_height": 44, "padding": 10, "corner_radius": 8, "inset": true, "font_scale": 1.45 } }
       ]
     },
     {

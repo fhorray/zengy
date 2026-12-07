@@ -31,7 +31,7 @@ test "UiTree 1000+ nodes layout, hit testing, focus, click action, and paint lis
     var catcher = ActionCatcher{};
     _ = try app.events.subscribe(999, "ui.action", ActionCatcher.onAction, &catcher);
 
-    const tree = app.resources.get(ui_core.UiTree).?;
+    const tree = ui_core.treeOf(&app).?;
     const panel = try tree.createNode(null, .{ .id = "root.panel", .kind = .panel });
     _ = try tree.createNode(panel, .{ .id = "lbl", .kind = .label, .text = "Console" });
     const btn = try tree.createNode(panel, .{
@@ -254,4 +254,157 @@ test "UiTree focus: skips hidden subtrees, traps Tab inside a modal, sanitizes s
     while (visited < 400) : (visited += 1) last = tree2.focusNext(false);
     try testing.expectEqual(@as(?usize, 400), last); // 400th button is node index 400 (root is 0)
     try testing.expectEqual(@as(?usize, 1), tree2.focusNext(false)); // wraps
+}
+
+test "official.ui.core provides single canonical UiTree shared with UiRuntime" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+
+    try app.registerModule(window.module());
+    try app.registerModule(graphics.module());
+    try app.registerModule(ui_core.module());
+    try app.initialize();
+
+    const tree = ui_core.treeOf(&app).?;
+    const rt = app.resources.get(ui_core.runtime.UiRuntime).?;
+    try testing.expectEqual(&rt.tree, tree);
+
+    const svc_tree = try app.services.getService("engine.ui.tree", 1);
+    try testing.expectEqual(@intFromPtr(tree), @intFromPtr(svc_tree.api_ptr));
+}
+
+test "UiTree.clear invokes destroy_hook for every alive node" {
+    var tree = ui_core.UiTree.init(testing.allocator);
+    defer tree.deinit();
+
+    const Counter = struct {
+        destroyed: usize = 0,
+        fn onDestroy(ctx: ?*anyopaque, _: ui_core.UiNodeId) void {
+            const c: *@This() = @ptrCast(@alignCast(ctx.?));
+            c.destroyed += 1;
+        }
+    };
+    var counter = Counter{};
+    tree.hook_ctx = &counter;
+    tree.destroy_hook = Counter.onDestroy;
+
+    const root = try tree.createNode(null, .{ .id = "r", .kind = .panel });
+    _ = try tree.createNode(root, .{ .id = "a", .kind = .label, .text = "A" });
+    _ = try tree.createNode(root, .{ .id = "b", .kind = .button, .text = "B" });
+
+    tree.clear();
+    try testing.expectEqual(@as(usize, 3), counter.destroyed);
+    try testing.expectEqual(@as(usize, 0), tree.nodeCount());
+}
+
+test "UiTree portal hitTest respects ancestor visibility, pointer_events, and transforms" {
+    var tree = ui_core.UiTree.init(testing.allocator);
+    defer tree.deinit();
+
+    const root = try tree.createNode(null, .{
+        .id = "root",
+        .kind = .panel,
+        .style = .{ .width = 200, .height = 200, .transform = .{ .translate_x = 40, .translate_y = 20 } },
+    });
+    const portal = try tree.createNode(root, .{
+        .id = "portal",
+        .kind = .button,
+        .style = .{ .is_portal = true, .width = 50, .height = 30 },
+    });
+    tree.layoutTree(400, 300);
+
+    // Portal is translated by ancestor (+40, +20), so hit at (10, 10) misses and (50, 30) hits.
+    try testing.expect(tree.hitTest(10, 10) == null);
+    try testing.expectEqual(@as(?usize, portal), tree.hitTest(50, 30));
+
+    // Ancestor pointer_events = .none blocks portal hit-testing.
+    tree.nodes.items[root].style.pointer_events = .none;
+    try testing.expect(tree.hitTest(50, 30) == null);
+    tree.nodes.items[root].style.pointer_events = .auto;
+
+    // Ancestor visible = false blocks portal hit-testing.
+    tree.nodes.items[root].style.visible = false;
+    try testing.expect(tree.hitTest(50, 30) == null);
+}
+
+test "UiTree ui_scale divides layout viewport and scales paint primitives" {
+    var tree = ui_core.UiTree.init(testing.allocator);
+    defer tree.deinit();
+    tree.setScale(2.0);
+
+    const root = try tree.createNode(null, .{
+        .id = "root",
+        .kind = .panel,
+        .style = .{
+            .width_spec = .{ .percent = 100 },
+            .height = 100,
+            .corner_radii = .{ 4, 4, 4, 4 },
+            .border_widths = .{ 1, 1, 1, 1 },
+            .shadow = .{ .offset_x = 2, .offset_y = 3, .spread = 1, .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.5 } },
+        },
+    });
+    tree.layoutTree(800, 600);
+    // 100% of 800 / 2.0 = 400 logical width.
+    try testing.expectApproxEqAbs(@as(f32, 400.0), tree.nodes.items[root].layout.width, 0.01);
+
+    var cmds: std.ArrayList(graphics.DrawCommand) = .empty;
+    defer cmds.deinit(testing.allocator);
+    try tree.paint(testing.allocator, &cmds);
+
+    // Shadow and rounded_rect should have scaled offsets, radii, and border widths.
+    try testing.expect(cmds.items.len >= 2);
+    const sh = cmds.items[0].rounded_rect;
+    try testing.expectApproxEqAbs(@as(f32, 2.0), sh.x, 0.01); // 0 + 2*2 - 1*2
+    try testing.expectApproxEqAbs(@as(f32, 4.0), sh.y, 0.01); // 0 + 3*2 - 1*2
+    try testing.expectApproxEqAbs(@as(f32, 8.0), sh.corner_radii[0], 0.01);
+
+    const rr = cmds.items[1].rounded_rect;
+    try testing.expectApproxEqAbs(@as(f32, 800.0), rr.width, 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 2.0), rr.border_widths[0], 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 8.0), rr.corner_radii[0], 0.01);
+}
+
+test "FontRegistry.scaleForFontId and font-aware TextMeasureFontFn" {
+    var reg = ui_core.fonts.FontRegistry.init(testing.allocator);
+    defer reg.deinit();
+
+    const fh = try reg.register(.{ .name = "Big", .base_px = 32.0 });
+    const fid = reg.fontIdFor(fh);
+    try testing.expectEqual(@as(u64, 1), fid);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), reg.scaleForFontId(fid, 16.0), 0.001);
+
+    var tree = ui_core.UiTree.init(testing.allocator);
+    defer tree.deinit();
+    tree.setFontRegistry(&reg);
+
+    const FontCapture = struct {
+        last_font_id: u64 = 999,
+        fn measure(ctx: ?*anyopaque, font_id: u64, content: []const u8, scale: f32) f32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.last_font_id = font_id;
+            return @as(f32, @floatFromInt(content.len)) * 10.0 * scale;
+        }
+    };
+    var cap = FontCapture{};
+    tree.measure_text_ctx = &cap;
+    tree.measure_text_with_font_fn = FontCapture.measure;
+
+    const row = try tree.createNode(null, .{ .id = "row", .kind = .panel, .style = .{ .direction = .row, .width = 400, .height = 100 } });
+    const lbl = try tree.createNode(row, .{
+        .id = "lbl",
+        .kind = .label,
+        .text = "Hello",
+        .style = .{ .font_id = fid, .font_size_px = 16.0, .padding = 0 },
+    });
+    tree.layoutTree(400, 300);
+
+    try testing.expectEqual(fid, cap.last_font_id);
+    // 5 chars * 10.0 * (16/32 = 0.5) = 25.0
+    try testing.expectApproxEqAbs(@as(f32, 25.0), tree.nodes.items[lbl].layout.width, 0.01);
+
+    cap.last_font_id = 999;
+    var cmds: std.ArrayList(graphics.DrawCommand) = .empty;
+    defer cmds.deinit(testing.allocator);
+    try tree.paint(testing.allocator, &cmds);
+    try testing.expectEqual(fid, cap.last_font_id);
 }

@@ -22,7 +22,7 @@ pub fn run(allocator: std.mem.Allocator) !void {
         .layer = .overlay,
         .is_portal = true,
     });
-    _ = try ctx.addPanel(null, "modal_dialog", .{
+    const modal_idx = try ctx.addPanel(null, "modal_dialog", .{
         .position = .absolute,
         .left = 250,
         .top = 180,
@@ -32,10 +32,16 @@ pub fn run(allocator: std.mem.Allocator) !void {
     });
 
     ctx.step(1.0 / 60.0);
-    // Hit testing respects layer order: modal/overlay above base.
-    try std.testing.expect(ctx.rt.tree.hitTest(280, 220) != null);
+    // Hit testing respects layer order: modal blocks lower layers while visible.
+    try std.testing.expectEqual(@as(?usize, modal_idx), ctx.rt.tree.hitTest(280, 220));
     _ = try ctx.paint();
     try ctx.assertCommandsNonEmpty();
+
+    // Once modal is hidden, overlay portal hit-testing works outside base_panel's clipped bounds.
+    ctx.rt.tree.setVisibility(modal_idx, false);
+    ctx.step(1.0 / 60.0);
+    const portal_idx = ctx.rt.tree.findById("portal_menu").?;
+    try std.testing.expectEqual(@as(?usize, portal_idx), ctx.rt.tree.hitTest(100, 140));
 }
 
 pub fn main() !void {

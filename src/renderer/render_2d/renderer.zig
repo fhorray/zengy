@@ -51,10 +51,11 @@ const MaterialEntry = struct {
 };
 
 const MaterialGpuEntry = struct {
-    shader: gpu.ShaderModuleHandle,
+    shader: ?gpu.ShaderModuleHandle = null,
     pipeline: ?gpu.RenderPipelineHandle = null,
     pipeline_format: ?gpu.TextureFormat = null,
     blend: MaterialBlendMode,
+    failed: bool = false,
 };
 
 const MaterialUniformSlot = struct {
@@ -167,7 +168,7 @@ pub const Renderer2D = struct {
             if (self.material_gpu.fetchRemove(id)) |old_gpu| {
                 if (self.gpu_state) |gs| {
                     if (old_gpu.value.pipeline) |p| gs.device.destroyRenderPipeline(p);
-                    gs.device.destroyShaderModule(old_gpu.value.shader);
+                    if (old_gpu.value.shader) |s| gs.device.destroyShaderModule(s);
                 }
             }
         }
@@ -294,7 +295,7 @@ pub const Renderer2D = struct {
         var mg_it = self.material_gpu.valueIterator();
         while (mg_it.next()) |entry| {
             if (entry.pipeline) |p| device.destroyRenderPipeline(p);
-            device.destroyShaderModule(entry.shader);
+            if (entry.shader) |s| device.destroyShaderModule(s);
         }
         self.material_gpu.clearRetainingCapacity();
 
@@ -357,35 +358,50 @@ pub const Renderer2D = struct {
         const cpu_mat = self.materials.getPtr(material_id) orelse return null;
         const gop = try self.material_gpu.getOrPut(self.allocator, material_id);
         if (!gop.found_existing) {
-            const shader = try gs.device.createShaderModule(.{
+            const shader = gs.device.createShaderModule(.{
                 .label = "render2d material",
                 .wgsl = cpu_mat.wgsl_owned,
-            });
+            }) catch {
+                gop.value_ptr.* = .{
+                    .shader = null,
+                    .pipeline = null,
+                    .pipeline_format = null,
+                    .blend = cpu_mat.blend,
+                    .failed = true,
+                };
+                return null;
+            };
             gop.value_ptr.* = .{
                 .shader = shader,
                 .pipeline = null,
                 .pipeline_format = null,
                 .blend = cpu_mat.blend,
+                .failed = false,
             };
         }
         const entry = gop.value_ptr;
+        if (entry.failed) return null;
+        const shader = entry.shader orelse return null;
         if (entry.pipeline) |existing| {
             if (entry.pipeline_format == format) return existing;
             gs.device.destroyRenderPipeline(existing);
             entry.pipeline = null;
             entry.pipeline_format = null;
         }
-        const pipeline = try gs.device.createRenderPipeline(.{
+        const pipeline = gs.device.createRenderPipeline(.{
             .label = "render2d material",
             .layout = gs.pipeline_layout,
-            .shader = entry.shader,
+            .shader = shader,
             .vertex_buffers = &.{.{ .stride = vertex_stride, .attributes = &.{
                 .{ .format = .float32x2, .offset = @offsetOf(tess.Vertex2DTextured, "x"), .shader_location = 0 },
                 .{ .format = .float32x2, .offset = @offsetOf(tess.Vertex2DTextured, "u"), .shader_location = 1 },
                 .{ .format = .float32x4, .offset = @offsetOf(tess.Vertex2DTextured, "r"), .shader_location = 2 },
             } }},
             .color_targets = &.{.{ .format = format, .blend = entry.blend.toBlendState() }},
-        });
+        }) catch {
+            entry.failed = true;
+            return null;
+        };
         entry.pipeline = pipeline;
         entry.pipeline_format = format;
         return pipeline;

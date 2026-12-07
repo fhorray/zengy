@@ -271,7 +271,7 @@ test "ui_click_occluded: overlapping top panel blocks click on occluded button" 
     State.under_clicked = false;
     _ = try app.events.subscribe(1, "ui.action", State.onAction, null);
 
-    const tree = app.resources.get(ui_core.UiTree).?;
+    const tree = ui_core.treeOf(&app).?;
     const base_panel = try tree.createNode(null, .{ .id = "base", .kind = .panel });
     _ = try tree.createNode(base_panel, .{
         .id = "btn_under",

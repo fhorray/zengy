@@ -166,17 +166,32 @@ pub const UiRuntime = struct {
         widget_user_data: ?*anyopaque,
     ) !void {
         const target_id = self.tree.idOf(target_idx) orelse return;
-        const rect = self.tree.nodes.items[target_idx].layout;
+        const init_pt = self.tree.screenToUi(ev.pointer_x, ev.pointer_y);
+        const init_rect = self.tree.nodes.items[target_idx].layout;
+        ev.phase = .target;
         ev.target = target_id;
         ev.current_target = target_id;
-        ev.local_x = ev.pointer_x - rect.x;
-        ev.local_y = ev.pointer_y - rect.y;
+        ev.local_x = init_pt.x - init_rect.x;
+        ev.local_y = init_pt.y - init_rect.y;
 
         try self.events.dispatch(&self.tree, target_idx, ev);
-        _ = self.behaviors.dispatchEvent(&self.tree, target_id, ev);
+
+        // Re-resolve in case a listener destroyed or moved the target node, and restore target-phase metadata.
+        const resolved_idx = self.tree.resolveId(target_id) orelse return;
+        const rect = self.tree.nodes.items[resolved_idx].layout;
+        const ui_pt = self.tree.screenToUi(ev.pointer_x, ev.pointer_y);
+        ev.phase = .target;
+        ev.current_target = target_id;
+        ev.local_x = ui_pt.x - rect.x;
+        ev.local_y = ui_pt.y - rect.y;
+
+        if (self.behaviors.dispatchEvent(&self.tree, target_id, ev)) {
+            ev.preventDefault();
+        }
         if (!ev.default_prevented) {
             if (widget_dispatch_fn) |wfn| {
-                _ = wfn(widgets, &self.tree, target_idx, ev, widget_user_data);
+                const w_idx = self.tree.resolveId(target_id) orelse return;
+                _ = wfn(widgets, &self.tree, w_idx, ev, widget_user_data);
             }
         }
     }
@@ -202,117 +217,173 @@ pub const UiRuntime = struct {
             return ui_core.focus.inputConsumed(&self.tree);
         };
 
+        self.tree.frame_dt_s = dt_s;
+
+        const prev_hovered_id = if (self.tree.hovered_node) |idx| self.tree.idOf(idx) else null;
         const hit_opt = self.tree.hitTest(inp.mouse_x, inp.mouse_y);
+        const hit_id = if (hit_opt) |idx| self.tree.idOf(idx) else null;
         const ptr_target_opt = self.tree.pointer_capture_node orelse hit_opt;
+        const ptr_target_id = if (ptr_target_opt) |idx| self.tree.idOf(idx) else null;
 
-        if (ptr_target_opt) |t_idx| {
-            var move_ev = ui_core.event_router.UiEvent{
-                .kind = .pointer_move,
-                .target = .{ .index = 0, .generation = 0 },
-                .current_target = .{ .index = 0, .generation = 0 },
-                .pointer_x = inp.mouse_x,
-                .pointer_y = inp.mouse_y,
-                .modifiers = inp.modifiers,
-                .timestamp_s = inp.timestamp_s,
-            };
-            try self.dispatchToNode(t_idx, &move_ev, widgets, widget_dispatch_fn, widget_user_data);
+        _ = self.tree.updatePointer(inp.mouse_x, inp.mouse_y, inp.left_down, inp.left_clicked, inp.left_released);
+        const new_hovered_id = if (self.tree.hovered_node) |idx| self.tree.idOf(idx) else null;
 
-            if (inp.left_clicked) {
-                var ev = ui_core.event_router.UiEvent{
-                    .kind = .pointer_down,
-                    .target = .{ .index = 0, .generation = 0 },
-                    .current_target = .{ .index = 0, .generation = 0 },
-                    .pointer_x = inp.mouse_x,
-                    .pointer_y = inp.mouse_y,
-                    .button = 0,
-                    .modifiers = inp.modifiers,
-                    .timestamp_s = inp.timestamp_s,
-                };
-                try self.dispatchToNode(t_idx, &ev, widgets, widget_dispatch_fn, widget_user_data);
-            }
-            if (inp.left_released) {
-                var ev = ui_core.event_router.UiEvent{
-                    .kind = .pointer_up,
-                    .target = .{ .index = 0, .generation = 0 },
-                    .current_target = .{ .index = 0, .generation = 0 },
-                    .pointer_x = inp.mouse_x,
-                    .pointer_y = inp.mouse_y,
-                    .button = 0,
-                    .modifiers = inp.modifiers,
-                    .timestamp_s = inp.timestamp_s,
-                };
-                try self.dispatchToNode(t_idx, &ev, widgets, widget_dispatch_fn, widget_user_data);
-
-                if (hit_opt != null and hit_opt.? == t_idx) {
-                    var click_ev = ui_core.event_router.UiEvent{
-                        .kind = .click,
+        if (prev_hovered_id != new_hovered_id) {
+            if (prev_hovered_id) |leave_id| {
+                if (self.tree.resolveId(leave_id)) |leave_idx| {
+                    var leave_ev = ui_core.event_router.UiEvent{
+                        .kind = .pointer_leave,
                         .target = .{ .index = 0, .generation = 0 },
                         .current_target = .{ .index = 0, .generation = 0 },
                         .pointer_x = inp.mouse_x,
                         .pointer_y = inp.mouse_y,
-                        .button = 0,
                         .modifiers = inp.modifiers,
                         .timestamp_s = inp.timestamp_s,
                     };
-                    try self.dispatchToNode(t_idx, &click_ev, widgets, widget_dispatch_fn, widget_user_data);
+                    try self.dispatchToNode(leave_idx, &leave_ev, widgets, widget_dispatch_fn, widget_user_data);
                 }
             }
-            if (inp.right_clicked) {
-                var ev = ui_core.event_router.UiEvent{
-                    .kind = .pointer_down,
-                    .target = .{ .index = 0, .generation = 0 },
-                    .current_target = .{ .index = 0, .generation = 0 },
-                    .pointer_x = inp.mouse_x,
-                    .pointer_y = inp.mouse_y,
-                    .button = 1,
-                    .modifiers = inp.modifiers,
-                    .timestamp_s = inp.timestamp_s,
-                };
-                try self.dispatchToNode(t_idx, &ev, widgets, widget_dispatch_fn, widget_user_data);
+            if (new_hovered_id) |enter_id| {
+                if (self.tree.resolveId(enter_id)) |enter_idx| {
+                    var enter_ev = ui_core.event_router.UiEvent{
+                        .kind = .pointer_enter,
+                        .target = .{ .index = 0, .generation = 0 },
+                        .current_target = .{ .index = 0, .generation = 0 },
+                        .pointer_x = inp.mouse_x,
+                        .pointer_y = inp.mouse_y,
+                        .modifiers = inp.modifiers,
+                        .timestamp_s = inp.timestamp_s,
+                    };
+                    try self.dispatchToNode(enter_idx, &enter_ev, widgets, widget_dispatch_fn, widget_user_data);
+                }
             }
-            if (inp.right_released) {
-                var ev = ui_core.event_router.UiEvent{
-                    .kind = .pointer_up,
+        }
+
+        if (ptr_target_id) |tid| {
+            if (self.tree.resolveId(tid)) |t_idx| {
+                var move_ev = ui_core.event_router.UiEvent{
+                    .kind = .pointer_move,
                     .target = .{ .index = 0, .generation = 0 },
                     .current_target = .{ .index = 0, .generation = 0 },
                     .pointer_x = inp.mouse_x,
                     .pointer_y = inp.mouse_y,
-                    .button = 1,
                     .modifiers = inp.modifiers,
                     .timestamp_s = inp.timestamp_s,
                 };
-                try self.dispatchToNode(t_idx, &ev, widgets, widget_dispatch_fn, widget_user_data);
-            }
-            if (inp.middle_clicked) {
-                var ev = ui_core.event_router.UiEvent{
-                    .kind = .pointer_down,
-                    .target = .{ .index = 0, .generation = 0 },
-                    .current_target = .{ .index = 0, .generation = 0 },
-                    .pointer_x = inp.mouse_x,
-                    .pointer_y = inp.mouse_y,
-                    .button = 2,
-                    .modifiers = inp.modifiers,
-                    .timestamp_s = inp.timestamp_s,
-                };
-                try self.dispatchToNode(t_idx, &ev, widgets, widget_dispatch_fn, widget_user_data);
-            }
-            if (inp.middle_released) {
-                var ev = ui_core.event_router.UiEvent{
-                    .kind = .pointer_up,
-                    .target = .{ .index = 0, .generation = 0 },
-                    .current_target = .{ .index = 0, .generation = 0 },
-                    .pointer_x = inp.mouse_x,
-                    .pointer_y = inp.mouse_y,
-                    .button = 2,
-                    .modifiers = inp.modifiers,
-                    .timestamp_s = inp.timestamp_s,
-                };
-                try self.dispatchToNode(t_idx, &ev, widgets, widget_dispatch_fn, widget_user_data);
+                try self.dispatchToNode(t_idx, &move_ev, widgets, widget_dispatch_fn, widget_user_data);
+
+                if (inp.left_clicked) {
+                    if (self.tree.resolveId(tid)) |cur_idx| {
+                        var ev = ui_core.event_router.UiEvent{
+                            .kind = .pointer_down,
+                            .target = .{ .index = 0, .generation = 0 },
+                            .current_target = .{ .index = 0, .generation = 0 },
+                            .pointer_x = inp.mouse_x,
+                            .pointer_y = inp.mouse_y,
+                            .button = 0,
+                            .modifiers = inp.modifiers,
+                            .timestamp_s = inp.timestamp_s,
+                        };
+                        try self.dispatchToNode(cur_idx, &ev, widgets, widget_dispatch_fn, widget_user_data);
+                    }
+                }
+                if (inp.left_released) {
+                    if (self.tree.resolveId(tid)) |cur_idx| {
+                        var ev = ui_core.event_router.UiEvent{
+                            .kind = .pointer_up,
+                            .target = .{ .index = 0, .generation = 0 },
+                            .current_target = .{ .index = 0, .generation = 0 },
+                            .pointer_x = inp.mouse_x,
+                            .pointer_y = inp.mouse_y,
+                            .button = 0,
+                            .modifiers = inp.modifiers,
+                            .timestamp_s = inp.timestamp_s,
+                        };
+                        try self.dispatchToNode(cur_idx, &ev, widgets, widget_dispatch_fn, widget_user_data);
+
+                        if (hit_id != null and hit_id.? == tid) {
+                            if (self.tree.resolveId(tid)) |click_idx| {
+                                var click_ev = ui_core.event_router.UiEvent{
+                                    .kind = .click,
+                                    .target = .{ .index = 0, .generation = 0 },
+                                    .current_target = .{ .index = 0, .generation = 0 },
+                                    .pointer_x = inp.mouse_x,
+                                    .pointer_y = inp.mouse_y,
+                                    .button = 0,
+                                    .modifiers = inp.modifiers,
+                                    .timestamp_s = inp.timestamp_s,
+                                };
+                                try self.dispatchToNode(click_idx, &click_ev, widgets, widget_dispatch_fn, widget_user_data);
+                            }
+                        }
+                    }
+                }
+                if (inp.right_clicked) {
+                    if (self.tree.resolveId(tid)) |cur_idx| {
+                        var ev = ui_core.event_router.UiEvent{
+                            .kind = .pointer_down,
+                            .target = .{ .index = 0, .generation = 0 },
+                            .current_target = .{ .index = 0, .generation = 0 },
+                            .pointer_x = inp.mouse_x,
+                            .pointer_y = inp.mouse_y,
+                            .button = 1,
+                            .modifiers = inp.modifiers,
+                            .timestamp_s = inp.timestamp_s,
+                        };
+                        try self.dispatchToNode(cur_idx, &ev, widgets, widget_dispatch_fn, widget_user_data);
+                    }
+                }
+                if (inp.right_released) {
+                    if (self.tree.resolveId(tid)) |cur_idx| {
+                        var ev = ui_core.event_router.UiEvent{
+                            .kind = .pointer_up,
+                            .target = .{ .index = 0, .generation = 0 },
+                            .current_target = .{ .index = 0, .generation = 0 },
+                            .pointer_x = inp.mouse_x,
+                            .pointer_y = inp.mouse_y,
+                            .button = 1,
+                            .modifiers = inp.modifiers,
+                            .timestamp_s = inp.timestamp_s,
+                        };
+                        try self.dispatchToNode(cur_idx, &ev, widgets, widget_dispatch_fn, widget_user_data);
+                    }
+                }
+                if (inp.middle_clicked) {
+                    if (self.tree.resolveId(tid)) |cur_idx| {
+                        var ev = ui_core.event_router.UiEvent{
+                            .kind = .pointer_down,
+                            .target = .{ .index = 0, .generation = 0 },
+                            .current_target = .{ .index = 0, .generation = 0 },
+                            .pointer_x = inp.mouse_x,
+                            .pointer_y = inp.mouse_y,
+                            .button = 2,
+                            .modifiers = inp.modifiers,
+                            .timestamp_s = inp.timestamp_s,
+                        };
+                        try self.dispatchToNode(cur_idx, &ev, widgets, widget_dispatch_fn, widget_user_data);
+                    }
+                }
+                if (inp.middle_released) {
+                    if (self.tree.resolveId(tid)) |cur_idx| {
+                        var ev = ui_core.event_router.UiEvent{
+                            .kind = .pointer_up,
+                            .target = .{ .index = 0, .generation = 0 },
+                            .current_target = .{ .index = 0, .generation = 0 },
+                            .pointer_x = inp.mouse_x,
+                            .pointer_y = inp.mouse_y,
+                            .button = 2,
+                            .modifiers = inp.modifiers,
+                            .timestamp_s = inp.timestamp_s,
+                        };
+                        try self.dispatchToNode(cur_idx, &ev, widgets, widget_dispatch_fn, widget_user_data);
+                    }
+                }
             }
         }
 
         if (@abs(inp.wheel_dy) > 0.001 or @abs(inp.wheel_dx) > 0.001) {
-            if (hit_opt orelse ptr_target_opt) |w_idx| {
+            if (hit_id orelse ptr_target_id) |wid| {
+                if (self.tree.resolveId(wid)) |w_idx| {
                 var wheel_ev = ui_core.event_router.UiEvent{
                     .kind = .wheel,
                     .target = .{ .index = 0, .generation = 0 },
@@ -328,10 +399,11 @@ pub const UiRuntime = struct {
                 if (!wheel_ev.default_prevented and @abs(inp.wheel_dy) > 0.001) {
                     _ = self.tree.handleScroll(inp.mouse_x, inp.mouse_y, inp.wheel_dy);
                 }
+                }
             }
         }
 
-        const key_target_opt = self.tree.focused_node;
+        var key_target_opt = self.tree.focused_node;
         if (inp.tab_pressed) {
             var tab_prevented = false;
             if (key_target_opt) |k_idx| {
@@ -349,6 +421,7 @@ pub const UiRuntime = struct {
             if (!tab_prevented) {
                 _ = self.tree.focusNext(inp.shift);
             }
+            key_target_opt = self.tree.focused_node;
         }
 
         if (inp.escape_pressed) {

@@ -211,9 +211,9 @@ fn instantiateTemplateFromHooks(
     id: []const u8,
     attrs: []const u8,
     hooks: MarkupRuntimeHooks,
-) !?usize {
+) !usize {
     if (hooks.on_template) |on_template| {
-        return try on_template(hooks.ctx, rt, parent, template_name, attrs);
+        return (try on_template(hooks.ctx, rt, parent, template_name, attrs)) orelse error.UnknownTemplate;
     }
     if (hooks.component_registry) |reg| {
         for (hooks.templates) |entry| {
@@ -221,11 +221,11 @@ fn instantiateTemplateFromHooks(
                 const inst = try reg.instantiate(&rt.tree, parent, entry.template, .{
                     .stable_key = if (id.len > 0) id else null,
                 });
-                return rt.tree.resolveId(inst.root_id);
+                return rt.tree.resolveId(inst.root_id) orelse error.UnknownTemplate;
             }
         }
     }
-    return null;
+    return error.UnknownTemplate;
 }
 
 /// Parses a minimal HTML-like markup document into a UiTree IR.
@@ -275,9 +275,6 @@ fn parseInternal(
 
         if (tag_body[0] == '/') {
             const close_name = std.mem.trim(u8, tag_body[1..], " \t\r\n");
-            if (std.mem.eql(u8, close_name, "ui-document")) {
-                continue;
-            }
             if (stack.items.len == 0) return error.UnexpectedClosingTag;
             const top = stack.pop().?;
             if (!std.mem.eql(u8, top.tag_name, close_name)) return error.MismatchedClosingTag;
@@ -294,6 +291,9 @@ fn parseInternal(
         const attrs = if (space_idx < clean_body.len) clean_body[space_idx + 1 ..] else "";
 
         if (std.mem.eql(u8, tag_name, "ui-document")) {
+            if (!self_closing) {
+                try stack.append(allocator, .{ .idx = null, .tag_name = tag_name });
+            }
             continue;
         }
 
@@ -332,9 +332,7 @@ fn parseInternal(
         if (template_name.len > 0) {
             if (maybe_rt) |rt| {
                 const inst_idx = try instantiateTemplateFromHooks(rt, parent, template_name, id, attrs, hooks);
-                if (inst_idx) |node_idx| {
-                    try attachRuntimeNodeHooks(rt, node_idx, attrs, hooks);
-                }
+                try attachRuntimeNodeHooks(rt, inst_idx, attrs, hooks);
                 if (!self_closing) {
                     try stack.append(allocator, .{ .idx = inst_idx, .tag_name = tag_name });
                 }
@@ -369,15 +367,15 @@ fn parseInternal(
             var style: ui_core.UiStyle = .{};
             const cr_str = extractAttr(attrs, "corner-radius");
             if (cr_str.len > 0) {
-                if (std.fmt.parseFloat(f32, cr_str)) |cr| {
-                    style.corner_radii = .{ cr, cr, cr, cr };
-                } else |_| {}
+                const cr = std.fmt.parseFloat(f32, cr_str) catch return error.InvalidAttributeValue;
+                if (!std.math.isFinite(cr)) return error.InvalidAttributeValue;
+                style.corner_radii = .{ cr, cr, cr, cr };
             }
             const op_str = extractAttr(attrs, "opacity");
             if (op_str.len > 0) {
-                if (std.fmt.parseFloat(f32, op_str)) |op| {
-                    style.opacity = op;
-                } else |_| {}
+                const op = std.fmt.parseFloat(f32, op_str) catch return error.InvalidAttributeValue;
+                if (!std.math.isFinite(op)) return error.InvalidAttributeValue;
+                style.opacity = op;
             }
             const ta_str = extractAttr(attrs, "text-align");
             if (std.mem.eql(u8, ta_str, "center")) style.text_align = .center else if (std.mem.eql(u8, ta_str, "right")) style.text_align = .right else if (std.mem.eql(u8, ta_str, "left")) style.text_align = .left;
@@ -385,15 +383,11 @@ fn parseInternal(
             if (std.mem.eql(u8, dir_str, "row")) style.direction = .row else if (std.mem.eql(u8, dir_str, "column")) style.direction = .column;
             const font_id_str = extractAttrAny(attrs, &.{ "font_id", "font-id" });
             if (font_id_str.len > 0) {
-                if (std.fmt.parseInt(u64, font_id_str, 10)) |fid| {
-                    style.font_id = fid;
-                } else |_| {}
+                style.font_id = std.fmt.parseInt(u64, font_id_str, 10) catch return error.InvalidAttributeValue;
             }
             const mat_id_str = extractAttrAny(attrs, &.{ "material_id", "material-id" });
             if (mat_id_str.len > 0) {
-                if (std.fmt.parseInt(u64, mat_id_str, 10)) |mid| {
-                    style.material_id = mid;
-                } else |_| {}
+                style.material_id = std.fmt.parseInt(u64, mat_id_str, 10) catch return error.InvalidAttributeValue;
             }
             const portal_str = extractAttrAny(attrs, &.{ "is_portal", "is-portal" });
             if (std.mem.eql(u8, portal_str, "true")) {

@@ -22,7 +22,7 @@ pub const ExampleContext = struct {
 
     /// Initializes the UI runtime, widget manager, and component registry.
     pub fn init(allocator: std.mem.Allocator, viewport_w: f32, viewport_h: f32) ExampleContext {
-        var ctx = ExampleContext{
+        return .{
             .allocator = allocator,
             .frame_arena = std.heap.ArenaAllocator.init(allocator),
             .rt = ui_core.runtime.UiRuntime.init(allocator),
@@ -32,8 +32,6 @@ pub const ExampleContext = struct {
             .viewport_w = viewport_w,
             .viewport_h = viewport_h,
         };
-        ctx.rt.bindTreeHooks();
-        return ctx;
     }
 
     /// Releases all UI subsystems and draw command buffers.

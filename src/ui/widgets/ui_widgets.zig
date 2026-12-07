@@ -166,6 +166,9 @@ pub const WidgetManager = struct {
     event_queue: events.WidgetEventQueue,
     undo_history: text_edit.UndoHistory = .{},
     last_edit_consumed_undo: bool = false,
+    focused_input_handled_frame: bool = false,
+    pending_pointer_down_node: ?ui_core.UiNodeId = null,
+    suppressed_pointer_down_node: ?ui_core.UiNodeId = null,
 
     /// Initializes `WidgetManager`.
     pub fn init(allocator: std.mem.Allocator) WidgetManager {
@@ -193,6 +196,9 @@ pub const WidgetManager = struct {
         self.bindings.clearRetainingCapacity();
         self.node_index.clearRetainingCapacity();
         self.event_queue.clear();
+        self.focused_input_handled_frame = false;
+        self.pending_pointer_down_node = null;
+        self.suppressed_pointer_down_node = null;
     }
 
     /// Registers a headless behavior on `node` with an optional string `tag`.
@@ -250,6 +256,40 @@ pub const WidgetManager = struct {
         if (input.modifiers.shift) mods |= 1;
         if (input.modifiers.ctrl) mods |= 2;
         if (input.modifiers.alt) mods |= 4;
+        var key_down_code: u16 = 0;
+        var key_up_code: u16 = 0;
+        for (input.inputTransitions()) |tr| {
+            switch (tr.control) {
+                .key => |code| {
+                    if (tr.down) {
+                        if (key_down_code == 0 and code != 0 and code != window.KeyCode.tab and code != window.KeyCode.escape) {
+                            key_down_code = code;
+                        }
+                    } else {
+                        if (key_up_code == 0 and code != 0) {
+                            key_up_code = code;
+                        }
+                    }
+                },
+                .mouse => {},
+            }
+        }
+        if (key_down_code == 0) {
+            for (input.keys_pressed, 0..) |pressed, idx| {
+                if (pressed and idx != 0 and idx != window.KeyCode.tab and idx != window.KeyCode.escape) {
+                    key_down_code = @intCast(idx);
+                    break;
+                }
+            }
+        }
+        if (key_up_code == 0) {
+            for (input.keys_released, 0..) |released, idx| {
+                if (released and idx != 0) {
+                    key_up_code = @intCast(idx);
+                    break;
+                }
+            }
+        }
         return .{
             .mouse_x = input.mouse_x,
             .mouse_y = input.mouse_y,
@@ -263,6 +303,8 @@ pub const WidgetManager = struct {
             .middle_clicked = input.wasMouseClicked(.middle),
             .middle_released = input.wasMouseReleased(.middle),
             .wheel_dy = input.scroll_y,
+            .key_down_code = key_down_code,
+            .key_up_code = key_up_code,
             .tab_pressed = input.wasKeyPressed(window.KeyCode.tab),
             .escape_pressed = input.wasKeyPressed(window.KeyCode.escape),
             .shift = input.modifiers.shift,
@@ -288,6 +330,8 @@ pub const WidgetManager = struct {
         switch (ev.kind) {
             .pointer_down => {
                 if (ev.button == 0) {
+                    self.pending_pointer_down_node = null;
+                    self.suppressed_pointer_down_node = null;
                     self.handlePopoverDismiss(tree, target_idx, false) catch {};
                     const prev_focus = tree.focused_node;
                     if (!tree.nodes.items[target_idx].disabled) {
@@ -322,6 +366,11 @@ pub const WidgetManager = struct {
             },
             .pointer_up => {
                 if (ev.button == 0) {
+                    const suppressed = (self.suppressed_pointer_down_node != null and self.suppressed_pointer_down_node.? == target_id) or
+                        (self.pending_pointer_down_node != null and self.pending_pointer_down_node.? == target_id);
+                    self.suppressed_pointer_down_node = null;
+                    self.pending_pointer_down_node = null;
+                    if (suppressed) return false;
                     const hit_opt = tree.hitTest(ev.pointer_x, ev.pointer_y);
                     self.onPointerRelease(tree, target_id, hit_opt == target_idx) catch {};
                     return true;
@@ -329,9 +378,11 @@ pub const WidgetManager = struct {
                 return false;
             },
             .key_down, .text_input => {
+                if (self.focused_input_handled_frame) return false;
                 if (tree.focused_node) |f_idx| {
                     if (f_idx == target_idx) {
                         if (input) |inp| {
+                            self.focused_input_handled_frame = true;
                             self.onFocusedInput(tree, target_id, inp, win_svc) catch {};
                             return true;
                         }
@@ -370,11 +421,20 @@ pub const WidgetManager = struct {
         const dt_s = if (std.math.isFinite(dt_ms)) std.math.clamp(dt_ms / 1000.0, 0.0, 0.25) else 0.0;
         rt.tree.frame_dt_s = dt_s;
         self.last_edit_consumed_undo = false;
+        self.focused_input_handled_frame = false;
 
         const clicked = input.wasMouseClicked(.left);
         const down = input.isMouseDown(.left);
         const released = input.wasMouseReleased(.left);
         const hit_opt = rt.tree.hitTest(input.mouse_x, input.mouse_y);
+
+        if (clicked) {
+            self.suppressed_pointer_down_node = null;
+            const ptr_idx = rt.tree.pointer_capture_node orelse hit_opt;
+            self.pending_pointer_down_node = if (ptr_idx) |idx| rt.tree.idOf(idx) else null;
+        } else {
+            self.pending_pointer_down_node = null;
+        }
 
         if (clicked and hit_opt == null) {
             try self.handlePopoverDismiss(&rt.tree, null, false);
@@ -401,7 +461,12 @@ pub const WidgetManager = struct {
         }.call;
 
         const consumed = try rt.stepWithInput(snap, self, adapter, &dctx, dt_s, vw, vh, dpi);
-        _ = rt.tree.updatePointer(input.mouse_x, input.mouse_y, down, clicked, released);
+        if (self.pending_pointer_down_node) |sup_id| {
+            self.suppressed_pointer_down_node = if (released) null else sup_id;
+            self.pending_pointer_down_node = null;
+        } else if (released) {
+            self.suppressed_pointer_down_node = null;
+        }
 
         const cursor_idx = rt.tree.pointer_capture_node orelse rt.tree.hovered_node;
         if (cursor_idx) |ci| {

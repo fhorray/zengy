@@ -197,10 +197,11 @@ pub fn main() !void {
     const input: *window.InputService = @ptrCast(@alignCast(@constCast(i_entry.api_ptr)));
     const g_entry = try app.services.getService("engine.graphics.device", 1);
     const gfx: *graphics.GraphicsDeviceService = @ptrCast(@alignCast(@constCast(g_entry.api_ptr)));
-    const tree = app.resources.get(ui_core.UiTree).?;
+    const tree = ui_core.treeOf(&app).?;
     const mgr = app.resources.get(ui_widgets.WidgetManager).?;
     const th = app.resources.get(ui_plume.UiTheme).?;
     tree.measure_text_fn = draw_2d.measureTextWidth;
+    tree.measure_text_with_font_fn = draw_2d.measureTextWidthWithFont;
     tree.measure_text_ctx = draw_2d.rendererOf(&app);
 
     var st = GalleryState{

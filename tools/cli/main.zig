@@ -206,7 +206,7 @@ pub fn main(init: std.process.Init) !void {
         try scen_app.registerModule(testing_sdk.module());
         try scen_app.initialize();
 
-        const tree = scen_app.resources.get(ui_core.UiTree).?;
+        const tree = ui_core.treeOf(&scen_app).?;
         const panel = try tree.createNode(null, .{ .id = "root", .kind = .panel });
         _ = try tree.createNode(panel, .{ .id = "btn", .kind = .button, .text = "Play", .action = "game.play" });
         tree.layoutTree(128, 128);

@@ -1102,3 +1102,185 @@ test "Game HUD works using ui_core + UiRuntime without importing ui_plume" {
     try rt.paint(std.testing.allocator, &cmds);
     try std.testing.expect(cmds.items.len > 0);
 }
+
+test "UiRuntime.stepWithInput updates pointer state, dispatches enter/leave, and routes tab+key_down to new focus" {
+    var rt = ui_core.runtime.UiRuntime.init(std.testing.allocator);
+    defer rt.deinit();
+
+    const root = try rt.tree.createNode(null, .{
+        .id = "root",
+        .kind = .panel,
+        .style = .{ .width = 400, .height = 200, .padding = 0, .gap = 10 },
+    });
+    const btn_a = try rt.tree.createNode(root, .{
+        .id = "btn_a",
+        .kind = .button,
+        .focusable = true,
+        .style = .{ .width = 100, .height = 40 },
+    });
+    const btn_b = try rt.tree.createNode(root, .{
+        .id = "btn_b",
+        .kind = .button,
+        .focusable = true,
+        .style = .{ .width = 100, .height = 40 },
+    });
+    rt.step(0.016, 0.016, 400, 200, 1.0);
+
+    const a_id = rt.tree.idOf(btn_a).?;
+    const b_id = rt.tree.idOf(btn_b).?;
+
+    var a_enter: usize = 0;
+    var a_leave: usize = 0;
+    var b_enter: usize = 0;
+    var b_key_down: u16 = 0;
+    try rt.events.on(a_id, .pointer_enter, false, struct {
+        fn call(raw: ?*anyopaque, _: *ui_core.event_router.UiEvent) void {
+            @as(*usize, @ptrCast(@alignCast(raw.?))).* += 1;
+        }
+    }.call, &a_enter);
+    try rt.events.on(a_id, .pointer_leave, false, struct {
+        fn call(raw: ?*anyopaque, _: *ui_core.event_router.UiEvent) void {
+            @as(*usize, @ptrCast(@alignCast(raw.?))).* += 1;
+        }
+    }.call, &a_leave);
+    try rt.events.on(b_id, .pointer_enter, false, struct {
+        fn call(raw: ?*anyopaque, _: *ui_core.event_router.UiEvent) void {
+            @as(*usize, @ptrCast(@alignCast(raw.?))).* += 1;
+        }
+    }.call, &b_enter);
+    try rt.events.on(b_id, .key_down, false, struct {
+        fn call(raw: ?*anyopaque, ev: *ui_core.event_router.UiEvent) void {
+            @as(*u16, @ptrCast(@alignCast(raw.?))).* = ev.key_code;
+        }
+    }.call, &b_key_down);
+
+    const ra = rt.tree.nodes.items[btn_a].layout;
+    const rb = rt.tree.nodes.items[btn_b].layout;
+
+    // Hover btn_a -> pointer_enter on btn_a, hovered_node == btn_a, pressed_node == btn_a.
+    _ = try rt.stepWithInput(.{
+        .mouse_x = ra.x + 10,
+        .mouse_y = ra.y + 10,
+        .left_down = true,
+        .left_clicked = true,
+    }, null, null, null, 0.1, 400, 200, 1.0);
+    try std.testing.expectEqual(@as(?usize, btn_a), rt.tree.hovered_node);
+    try std.testing.expectEqual(@as(?usize, btn_a), rt.tree.pressed_node);
+    try std.testing.expectEqual(@as(usize, 1), a_enter);
+    try std.testing.expectEqual(@as(usize, 0), a_leave);
+
+    // Move to btn_b -> pointer_leave on btn_a, pointer_enter on btn_b.
+    _ = try rt.stepWithInput(.{
+        .mouse_x = rb.x + 10,
+        .mouse_y = rb.y + 10,
+        .left_down = false,
+        .left_released = true,
+    }, null, null, null, 0.1, 400, 200, 1.0);
+    try std.testing.expectEqual(@as(?usize, btn_b), rt.tree.hovered_node);
+    try std.testing.expect(rt.tree.pressed_node == null);
+    try std.testing.expectEqual(@as(usize, 1), a_leave);
+    try std.testing.expectEqual(@as(usize, 1), b_enter);
+
+    // Focus btn_a, then press Tab + Enter in the same frame -> Enter must reach btn_b.
+    rt.tree.setFocus(btn_a, true);
+    _ = try rt.stepWithInput(.{
+        .tab_pressed = true,
+        .key_down_code = 40,
+    }, null, null, null, 0.1, 400, 200, 1.0);
+    try std.testing.expectEqual(@as(?usize, btn_b), rt.tree.focused_node);
+    try std.testing.expectEqual(@as(u16, 40), b_key_down);
+}
+
+test "EventRouter and UiRuntime scale local_x/local_y with ui_scale and restore target metadata before behavior/widget" {
+    var rt = ui_core.runtime.UiRuntime.init(std.testing.allocator);
+    defer rt.deinit();
+
+    const parent = try rt.tree.createNode(null, .{
+        .id = "parent",
+        .kind = .panel,
+        .style = .{ .width = 200, .height = 100, .padding = 20 },
+    });
+    const child = try rt.tree.createNode(parent, .{
+        .id = "child",
+        .kind = .button,
+        .style = .{ .width = 80, .height = 40 },
+    });
+    rt.tree.setScale(2.0);
+    rt.step(0.016, 0.016, 400, 200, 1.0);
+
+    const parent_id = rt.tree.idOf(parent).?;
+    const child_id = rt.tree.idOf(child).?;
+    const cr = rt.tree.nodes.items[child].layout; // x=20, y=20 in logical UI space
+
+    var coords: [2]f32 = .{ -1, -1 };
+    try rt.events.on(child_id, .pointer_down, false, struct {
+        fn call(raw: ?*anyopaque, ev: *ui_core.event_router.UiEvent) void {
+            const out: *[2]f32 = @ptrCast(@alignCast(raw.?));
+            out[0] = ev.local_x;
+            out[1] = ev.local_y;
+        }
+    }.call, &coords);
+    // Bubble listener on parent to ensure EventRouter mutates current_target/phase during bubble.
+    var bubbled = false;
+    try rt.events.on(parent_id, .pointer_down, false, struct {
+        fn call(raw: ?*anyopaque, _: *ui_core.event_router.UiEvent) void {
+            @as(*bool, @ptrCast(@alignCast(raw.?))).* = true;
+        }
+    }.call, &bubbled);
+
+    const BehaviorState = struct {
+        phase: ui_core.event_router.EventPhase = .bubble,
+        current_target: ui_core.UiNodeId = .{ .index = 0, .generation = 0 },
+        local_x: f32 = -1,
+        local_y: f32 = -1,
+        consume: bool = true,
+    };
+    const bstate = try rt.behaviors.attach(BehaviorState, child_id, .{
+        .event = struct {
+            fn onEv(st: *BehaviorState, _: *ui_core.UiTree, _: ui_core.UiNodeId, ev_raw: *const anyopaque) bool {
+                const ev: *const ui_core.event_router.UiEvent = @ptrCast(@alignCast(ev_raw));
+                st.phase = ev.phase;
+                st.current_target = ev.current_target;
+                st.local_x = ev.local_x;
+                st.local_y = ev.local_y;
+                return st.consume;
+            }
+        }.onEv,
+    }, BehaviorState{});
+
+    var widget_called = false;
+    const wfn = struct {
+        fn call(
+            _: ?*anyopaque,
+            _: *ui_core.UiTree,
+            _: usize,
+            ev: *ui_core.event_router.UiEvent,
+            user_data: ?*anyopaque,
+        ) bool {
+            if (ev.kind == .pointer_down) {
+                @as(*bool, @ptrCast(@alignCast(user_data.?))).* = true;
+            }
+            return false;
+        }
+    }.call;
+
+    // Screen coords (cr.x + 10) * 2.0 = (20 + 10) * 2 = 60 -> logical local_x = 10.
+    _ = try rt.stepWithInput(.{
+        .mouse_x = (cr.x + 10) * 2.0,
+        .mouse_y = (cr.y + 5) * 2.0,
+        .left_down = true,
+        .left_clicked = true,
+    }, null, wfn, &widget_called, 0.016, 400, 200, 1.0);
+
+    const target_local_x = coords[0];
+    const target_local_y = coords[1];
+    try std.testing.expect(bubbled);
+    try std.testing.expectApproxEqAbs(@as(f32, 10.0), target_local_x, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), target_local_y, 0.01);
+    try std.testing.expectEqual(ui_core.event_router.EventPhase.target, bstate.phase);
+    try std.testing.expectEqual(child_id, bstate.current_target);
+    try std.testing.expectApproxEqAbs(@as(f32, 10.0), bstate.local_x, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), bstate.local_y, 0.01);
+    // Behavior returned true -> default widget dispatch was suppressed.
+    try std.testing.expect(!widget_called);
+}

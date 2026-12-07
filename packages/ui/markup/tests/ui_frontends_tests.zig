@@ -198,3 +198,62 @@ test "ui_markup parseIntoRuntime supports font_id, material_id, is_portal, behav
     try rt.events.dispatch(&rt.tree, btn_idx, &click_ev);
     try testing.expectEqual(@as(usize, 1), hook_state.click_calls);
 }
+
+test "ui_markup validates ui-document tag matching, unknown templates, and numeric attributes" {
+    // ui-document participates in tag-matching stack
+    {
+        var tree = ui_core.UiTree.init(testing.allocator);
+        defer tree.deinit();
+        try testing.expectError(error.UnclosedTag, ui_markup.parseIntoTree(testing.allocator, "<ui-document><panel id=\"a\" />", &tree));
+    }
+    {
+        var tree = ui_core.UiTree.init(testing.allocator);
+        defer tree.deinit();
+        try testing.expectError(error.UnexpectedClosingTag, ui_markup.parseIntoTree(testing.allocator, "</ui-document>", &tree));
+    }
+    {
+        var tree = ui_core.UiTree.init(testing.allocator);
+        defer tree.deinit();
+        try testing.expectError(error.MismatchedClosingTag, ui_markup.parseIntoTree(testing.allocator, "<ui-document></panel>", &tree));
+    }
+
+    // Unknown template returns error.UnknownTemplate in parseIntoRuntime
+    {
+        var rt = ui_core.runtime.UiRuntime.init(testing.allocator);
+        defer rt.deinit();
+        try testing.expectError(
+            error.UnknownTemplate,
+            ui_markup.parseIntoRuntime(testing.allocator, "<panel template=\"missing_tmpl\" />", &rt, .{}),
+        );
+    }
+    {
+        var rt = ui_core.runtime.UiRuntime.init(testing.allocator);
+        defer rt.deinit();
+        try testing.expectError(
+            error.UnknownTemplate,
+            ui_markup.parseIntoRuntime(testing.allocator, "<template name=\"missing_tmpl\" />", &rt, .{}),
+        );
+    }
+
+    // Malformed numeric attributes return error.InvalidAttributeValue
+    {
+        var tree = ui_core.UiTree.init(testing.allocator);
+        defer tree.deinit();
+        try testing.expectError(error.InvalidAttributeValue, ui_markup.parseIntoTree(testing.allocator, "<panel corner-radius=\"abc\" />", &tree));
+    }
+    {
+        var tree = ui_core.UiTree.init(testing.allocator);
+        defer tree.deinit();
+        try testing.expectError(error.InvalidAttributeValue, ui_markup.parseIntoTree(testing.allocator, "<panel opacity=\"nan\" />", &tree));
+    }
+    {
+        var tree = ui_core.UiTree.init(testing.allocator);
+        defer tree.deinit();
+        try testing.expectError(error.InvalidAttributeValue, ui_markup.parseIntoTree(testing.allocator, "<label font-id=\"nope\">Hi</label>", &tree));
+    }
+    {
+        var tree = ui_core.UiTree.init(testing.allocator);
+        defer tree.deinit();
+        try testing.expectError(error.InvalidAttributeValue, ui_markup.parseIntoTree(testing.allocator, "<label material-id=\"-1\">Hi</label>", &tree));
+    }
+}

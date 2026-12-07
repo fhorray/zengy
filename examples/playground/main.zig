@@ -78,7 +78,7 @@ pub fn main() !void {
     const rt = try gfx.createSurface(@bitCast(wh), 1280, 720);
 
     // 4. Populate UiTree using the HTML-like markup frontend and lay it out.
-    const ui_tree = app.resources.get(ui_core.UiTree).?;
+    const ui_tree = ui_core.treeOf(&app).?;
     try ui_markup.parseIntoTree(allocator,
         \\<ui-document>
         \\  <panel id="playground.hud">

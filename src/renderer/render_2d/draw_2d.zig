@@ -78,6 +78,13 @@ pub fn measureTextWidth(raw_ctx: ?*anyopaque, content: []const u8, scale: f32) f
     return r2d.measureTextWidth(content, scale);
 }
 
+/// `UiTree.measure_text_with_font_fn` implementation. Pass `rendererOf(app)` as the context pointer.
+pub fn measureTextWidthWithFont(raw_ctx: ?*anyopaque, font_id: u64, content: []const u8, scale: f32) f32 {
+    const ctx = raw_ctx orelse return @as(f32, @floatFromInt(content.len)) * 4.4 * (if (scale > 0.0) scale else 1.0);
+    const r2d: *const Renderer2D = @ptrCast(@alignCast(ctx));
+    return r2d.measureTextWidthWithFont(font_id, content, scale);
+}
+
 test {
     _ = batcher;
     _ = tessellate;

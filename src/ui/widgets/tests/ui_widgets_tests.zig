@@ -41,7 +41,7 @@ test "WidgetManager headless button, fast-click checkbox, radio group, and slide
     try app.registerModule(ui_widgets.module());
     try app.initialize();
 
-    const tree = app.resources.get(ui_core.UiTree).?;
+    const tree = ui_core.treeOf(&app).?;
     const mgr = app.resources.get(ui_widgets.WidgetManager).?;
     const input = @as(*window.InputService, @ptrCast(@alignCast(@constCast((try app.services.getService("engine.input", 1)).api_ptr))));
 
@@ -173,7 +173,7 @@ test "NumberInput confirms by Tab with a final event, rejects non-finite text, a
     try app.registerModule(ui_core.module());
     try app.registerModule(ui_widgets.module());
     try app.initialize();
-    const tree = app.resources.get(ui_core.UiTree).?;
+    const tree = ui_core.treeOf(&app).?;
     const mgr = app.resources.get(ui_widgets.WidgetManager).?;
     const input = @as(*window.InputService, @ptrCast(@alignCast(@constCast((try app.services.getService("engine.input", 1)).api_ptr))));
 
@@ -227,7 +227,7 @@ test "clicking empty space or plain chrome blurs the focused text input" {
     try app.registerModule(ui_core.module());
     try app.registerModule(ui_widgets.module());
     try app.initialize();
-    const tree = app.resources.get(ui_core.UiTree).?;
+    const tree = ui_core.treeOf(&app).?;
     const mgr = app.resources.get(ui_widgets.WidgetManager).?;
     const input = @as(*window.InputService, @ptrCast(@alignCast(@constCast((try app.services.getService("engine.input", 1)).api_ptr))));
 
@@ -275,7 +275,7 @@ test "WidgetManager prunes dead bindings and restores focus on popover Escape" {
     try app.registerModule(ui_widgets.module());
     try app.initialize();
 
-    const tree = app.resources.get(ui_core.UiTree).?;
+    const tree = ui_core.treeOf(&app).?;
     const mgr = app.resources.get(ui_widgets.WidgetManager).?;
     const input = @as(*window.InputService, @ptrCast(@alignCast(@constCast((try app.services.getService("engine.input", 1)).api_ptr))));
 
@@ -351,4 +351,84 @@ test "WidgetManager.processFrameWithRuntime routes through EventRouter and respe
     input.injectMouseButton(.left, true);
     _ = try mgr.processFrameWithRuntime(&rt, &input, null, 16.0, 400, 300, 1.0);
     try testing.expectEqual(@as(usize, 0), mgr.event_queue.items.items.len);
+}
+
+test "WidgetManager.processFrameWithRuntime forwards key_down, suppresses pointer_up after pointer_down preventDefault, and avoids double text_input" {
+    var rt = ui_core.runtime.UiRuntime.init(testing.allocator);
+    defer rt.deinit();
+
+    var mgr = ui_widgets.WidgetManager.init(testing.allocator);
+    defer mgr.deinit();
+
+    var input = window.InputService{};
+
+    const root = try rt.tree.createNode(null, .{
+        .id = "root",
+        .kind = .panel,
+        .style = .{ .width = 400, .height = 300, .gap = 8 },
+    });
+    // Default release-activated button (activate_on_press = false).
+    const btn = try rt.tree.createNode(root, .{
+        .id = "rel_btn",
+        .kind = .button,
+        .focusable = true,
+        .style = .{ .width = 120, .height = 36 },
+    });
+    const tb = try rt.tree.createNode(root, .{
+        .id = "tb",
+        .kind = .textbox,
+        .focusable = true,
+        .style = .{ .width = 160, .height = 32 },
+    });
+    const bid = rt.tree.idOf(btn).?;
+    const tid = rt.tree.idOf(tb).?;
+    _ = try mgr.attach(bid, "rel_btn", .{ .button = .{} });
+    _ = try mgr.attach(tid, "tb", .{ .text_input = .{} });
+
+    rt.step(0.016, 0.016, 400, 300, 1.0);
+
+    // 1. key_down forwarding: Enter on focused button activates it.
+    rt.tree.setFocus(btn, true);
+    input.beginFrame();
+    input.injectKey(window.KeyCode.enter, true);
+    _ = try mgr.processFrameWithRuntime(&rt, &input, null, 16.0, 400, 300, 1.0);
+    try testing.expectEqual(@as(usize, 1), mgr.eventsSlice().len);
+    try testing.expect(mgr.eventsSlice()[0].payload == .activate);
+
+    // 2. pointer_down preventDefault suppresses matching pointer_up activation.
+    var block_down = true;
+    try rt.events.on(bid, .pointer_down, false, struct {
+        fn call(raw: ?*anyopaque, ev: *ui_core.event_router.UiEvent) void {
+            const flag: *bool = @ptrCast(@alignCast(raw.?));
+            if (flag.*) ev.preventDefault();
+        }
+    }.call, &block_down);
+
+    const br = rt.tree.nodes.items[btn].layout;
+    input.beginFrame();
+    input.injectMouseMove(br.x + 10, br.y + 10);
+    input.injectMouseButton(.left, true);
+    _ = try mgr.processFrameWithRuntime(&rt, &input, null, 16.0, 400, 300, 1.0);
+    input.beginFrame();
+    input.injectMouseButton(.left, false);
+    _ = try mgr.processFrameWithRuntime(&rt, &input, null, 16.0, 400, 300, 1.0);
+    try testing.expectEqual(@as(usize, 0), mgr.eventsSlice().len);
+
+    // Subsequent normal press + release activates as expected.
+    block_down = false;
+    input.beginFrame();
+    input.injectMouseButton(.left, true);
+    _ = try mgr.processFrameWithRuntime(&rt, &input, null, 16.0, 400, 300, 1.0);
+    input.beginFrame();
+    input.injectMouseButton(.left, false);
+    _ = try mgr.processFrameWithRuntime(&rt, &input, null, 16.0, 400, 300, 1.0);
+    try testing.expectEqual(@as(usize, 1), mgr.eventsSlice().len);
+
+    // 3. Both key_down and text_input on the same frame must not double-insert text.
+    rt.tree.setFocus(tb, true);
+    input.beginFrame();
+    input.injectKey(window.KeyCode.a, true);
+    input.injectText("a");
+    _ = try mgr.processFrameWithRuntime(&rt, &input, null, 16.0, 400, 300, 1.0);
+    try testing.expectEqualStrings("a", rt.tree.nodes.items[tb].text);
 }
