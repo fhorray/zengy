@@ -72,7 +72,7 @@ test "ui_markup parseIntoRuntime supports font_id, material_id, is_portal, behav
     defer rt.deinit();
 
     var reg = ui_core.template.ComponentRegistry.init(testing.allocator);
-    defer reg.deinit();
+    defer reg.deinit(null);
 
     var mount_calls: usize = 0;
     const card_tmpl = ui_core.template.ComponentTemplate{

@@ -177,21 +177,21 @@ pub const EventRouter = struct {
             i -= 1;
             const anc_id = ancestors.items[i];
             const anc_idx = tree.resolveId(anc_id) orelse continue;
-            setCurrentTarget(tree, event, .capture, anc_id, tree.nodes.items[anc_idx].layout);
+            setCurrentTarget(tree, event, .capture, anc_id, anc_idx);
             try self.invokeListeners(&snapshot, anc_id, event, true);
             if (event.stop_propagation) return;
         }
 
         // 2. Target phase
         const resolved_target_idx = tree.resolveId(target_id) orelse return;
-        setCurrentTarget(tree, event, .target, target_id, tree.nodes.items[resolved_target_idx].layout);
+        setCurrentTarget(tree, event, .target, target_id, resolved_target_idx);
         try self.invokeListeners(&snapshot, target_id, event, null);
         if (event.stop_propagation) return;
 
         // 3. Bubble phase: parent -> root
         for (ancestors.items) |anc_id| {
             const anc_idx = tree.resolveId(anc_id) orelse continue;
-            setCurrentTarget(tree, event, .bubble, anc_id, tree.nodes.items[anc_idx].layout);
+            setCurrentTarget(tree, event, .bubble, anc_id, anc_idx);
             try self.invokeListeners(&snapshot, anc_id, event, false);
             if (event.stop_propagation) return;
         }
@@ -202,13 +202,13 @@ pub const EventRouter = struct {
         event: *UiEvent,
         phase: EventPhase,
         node_id: ui_core.UiNodeId,
-        layout: ui_core.Rect,
+        node_idx: usize,
     ) void {
-        const ui_pt = tree.screenToUi(event.pointer_x, event.pointer_y);
+        const local_pt = tree.screenToLocal(node_idx, event.pointer_x, event.pointer_y);
         event.phase = phase;
         event.current_target = node_id;
-        event.local_x = ui_pt.x - layout.x;
-        event.local_y = ui_pt.y - layout.y;
+        event.local_x = local_pt.x;
+        event.local_y = local_pt.y;
     }
 
     fn invokeListeners(

@@ -307,6 +307,15 @@ pub const BehaviorHost = struct {
         comptime desc: BehaviorDescriptor(State),
         init_args: anytype,
     ) !*State {
+        if (self.iteration_depth > 0) {
+            var pending_attaches: usize = 0;
+            for (self.pending_mutations.items) |mut| {
+                if (mut == .attach) pending_attaches += 1;
+            }
+            try self.entries.ensureUnusedCapacity(self.allocator, pending_attaches + 1);
+            try self.pending_mutations.ensureUnusedCapacity(self.allocator, 1);
+        }
+
         const state_ptr = try self.allocator.create(State);
         errdefer self.allocator.destroy(state_ptr);
 
@@ -335,7 +344,7 @@ pub const BehaviorHost = struct {
         };
 
         if (self.iteration_depth > 0) {
-            try self.pending_mutations.append(self.allocator, .{ .attach = new_entry });
+            self.pending_mutations.appendAssumeCapacity(.{ .attach = new_entry });
             return state_ptr;
         }
 

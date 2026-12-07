@@ -37,7 +37,7 @@ pub const ExampleContext = struct {
     /// Releases all UI subsystems and draw command buffers.
     pub fn deinit(self: *ExampleContext) void {
         self.frame_arena.deinit();
-        self.components.deinit();
+        self.components.deinit(&self.rt.tree);
         self.widgets.deinit();
         self.rt.deinit();
     }

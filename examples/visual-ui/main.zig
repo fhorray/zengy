@@ -1091,6 +1091,101 @@ fn onUiAction(user_ctx: ?*anyopaque, ev: engine.EventEnvelope) void {
     }
 }
 
+const VisualUiDispatchCtx = struct {
+    st: *UiShowcaseState,
+    events: *engine.EventBus,
+};
+
+fn visualUiWidgetDispatch(
+    ctx_ptr: ?*anyopaque,
+    tree: *ui_core.UiTree,
+    target_idx: usize,
+    ev: *ui_core.event_router.UiEvent,
+    _: ?*anyopaque,
+) bool {
+    const dctx: *VisualUiDispatchCtx = @ptrCast(@alignCast(ctx_ptr orelse return false));
+    const st = dctx.st;
+
+    switch (ev.kind) {
+        .pointer_down => {
+            if (ev.button == 0) {
+                var started_drag = false;
+                if (st.active_scene == 0) {
+                    for (0..INVENTORY_SLOTS) |bi| {
+                        if (st.slot_nodes[bi] == target_idx and st.inventory_items[bi] != 0) {
+                            st.drag_drop.beginDrag(tree.idOf(target_idx).?, .{
+                                .source_slot = @intCast(bi),
+                                .item_id = st.inventory_items[bi],
+                                .user_data = 0,
+                            }, ev.pointer_x, ev.pointer_y);
+                            started_drag = true;
+                            break;
+                        }
+                    }
+                    if (!started_drag) {
+                        for (0..CONTAINER_SLOTS) |ci| {
+                            if (st.container_nodes[ci] == target_idx and st.container_items[ci] != 0) {
+                                st.drag_drop.beginDrag(tree.idOf(target_idx).?, .{
+                                    .source_slot = @intCast(ci),
+                                    .item_id = st.container_items[ci],
+                                    .user_data = 1,
+                                }, ev.pointer_x, ev.pointer_y);
+                                started_drag = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!started_drag and !tree.nodes.items[target_idx].focusable) {
+                    tree.setFocus(null, false);
+                }
+                return true;
+            }
+        },
+        .click => {
+            if (ev.button == 0 and !st.drag_drop.active) {
+                _ = tree.handlePointerClick(ev.pointer_x, ev.pointer_y, dctx.events);
+                return true;
+            }
+        },
+        .wheel => {
+            if (st.active_scene == 0 and !ui_core.focus.inputConsumed(tree) and @abs(ev.wheel_dy) > 0.001) {
+                st.catalog_scroll_y = std.math.clamp(
+                    st.catalog_scroll_y - ev.wheel_dy * 46.0,
+                    0.0,
+                    46.0 * @as(f32, @floatFromInt(CATALOG_TOTAL_ITEMS - CATALOG_VISIBLE_ROWS)),
+                );
+                st.refreshScene01Texts() catch {};
+                ev.preventDefault();
+                return true;
+            }
+        },
+        .text_input => {
+            if (st.active_scene == 0) {
+                if (tree.findById("search_input")) |si| {
+                    if (tree.focused_node == si and std.mem.eql(u8, tree.nodes.items[si].text, "Type filter...")) {
+                        tree.setText(si, "") catch {};
+                    }
+                }
+            }
+            if ((tree.handleTextInput(ev.text) catch false) and st.active_scene == 0) {
+                st.refreshScene01Texts() catch {};
+            }
+            return true;
+        },
+        .key_down => {
+            if (ev.key_code == 42) { // Backspace
+                if ((tree.handleBackspace() catch false) and st.active_scene == 0) {
+                    st.refreshScene01Texts() catch {};
+                }
+                return true;
+            }
+        },
+        else => {},
+    }
+    return false;
+}
+
 fn uiUpdateSystem(ctx: *engine.SystemContext) !void {
     const st = ctx.resources.get(UiShowcaseState) orelse return;
     const dt: f32 = @floatCast(ctx.dt);
@@ -1109,10 +1204,10 @@ fn uiUpdateSystem(ctx: *engine.SystemContext) !void {
             try st.toggleModal();
         }
     }
+    const shift_down = st.input.isKeyDown(225) or st.input.isKeyDown(229);
     if (!ui_core.focus.inputConsumed(&st.rt_ui.tree)) {
         if (st.input.wasKeyPressed(43)) { // Tab
-            const shift = st.input.isKeyDown(225) or st.input.isKeyDown(229);
-            const next = if (shift) (st.active_scene + scene_loader.SCENE_COUNT - 1) % scene_loader.SCENE_COUNT else (st.active_scene + 1) % scene_loader.SCENE_COUNT;
+            const next = if (shift_down) (st.active_scene + scene_loader.SCENE_COUNT - 1) % scene_loader.SCENE_COUNT else (st.active_scene + 1) % scene_loader.SCENE_COUNT;
             try st.switchScene(next);
         }
         if (st.active_scene == 0) {
@@ -1125,29 +1220,6 @@ fn uiUpdateSystem(ctx: *engine.SystemContext) !void {
                 try st.addSampleItem();
             }
         }
-    }
-
-    if (st.input.last_text_len > 0) {
-        if (st.active_scene == 0) {
-            if (st.rt_ui.tree.findById("search_input")) |si| {
-                if (st.rt_ui.tree.focused_node == si and std.mem.eql(u8, st.rt_ui.tree.nodes.items[si].text, "Type filter...")) {
-                    try st.rt_ui.tree.setText(si, "");
-                }
-            }
-        }
-        if (try st.rt_ui.tree.handleTextInput(st.input.last_text[0..st.input.last_text_len]) and st.active_scene == 0) {
-            try st.refreshScene01Texts();
-        }
-    }
-    if (st.input.wasKeyPressed(42)) { // Backspace
-        if (try st.rt_ui.tree.handleBackspace() and st.active_scene == 0) {
-            try st.refreshScene01Texts();
-        }
-    }
-
-    if (st.active_scene == 0 and !ui_core.focus.inputConsumed(&st.rt_ui.tree) and st.input.scroll_y != 0.0) {
-        st.catalog_scroll_y = std.math.clamp(st.catalog_scroll_y - st.input.scroll_y * 46.0, 0.0, 46.0 * @as(f32, @floatFromInt(CATALOG_TOTAL_ITEMS - CATALOG_VISIBLE_ROWS)));
-        try st.refreshScene01Texts();
     }
 
     const dir_opt: ?ui_core.focus.FocusDirection = if (st.input.wasKeyPressed(79))
@@ -1175,48 +1247,46 @@ fn uiUpdateSystem(ctx: *engine.SystemContext) !void {
     backdrop.style.width_spec = .{ .px = log_w };
     backdrop.style.height_spec = .{ .px = log_h };
 
-    _ = st.rt_ui.tree.updatePointer(
-        st.input.mouse_x,
-        st.input.mouse_y,
-        st.input.isMouseDown(.left),
-        st.input.wasMouseClicked(.left),
-        st.input.wasMouseReleased(.left),
-    );
+    var mods: u8 = 0;
+    const ctrl_down = st.input.isKeyDown(224) or st.input.isKeyDown(228);
+    const alt_down = st.input.isKeyDown(226) or st.input.isKeyDown(230);
+    if (shift_down) mods |= 1;
+    if (ctrl_down) mods |= 2;
+    if (alt_down) mods |= 4;
+
+    const snap: ui_core.runtime.UiRuntime.UiInputSnapshot = .{
+        .mouse_x = st.input.mouse_x,
+        .mouse_y = st.input.mouse_y,
+        .left_down = st.input.isMouseDown(.left),
+        .left_clicked = st.input.wasMouseClicked(.left),
+        .left_released = st.input.wasMouseReleased(.left),
+        .right_down = st.input.isMouseDown(.right),
+        .right_clicked = st.input.wasMouseClicked(.right),
+        .right_released = st.input.wasMouseReleased(.right),
+        .middle_down = st.input.isMouseDown(.middle),
+        .middle_clicked = st.input.wasMouseClicked(.middle),
+        .middle_released = st.input.wasMouseReleased(.middle),
+        .wheel_dy = st.input.scroll_y,
+        .key_down_code = if (st.input.wasKeyPressed(42)) 42 else 0,
+        .shift = shift_down,
+        .ctrl = ctrl_down,
+        .alt = alt_down,
+        .modifiers = mods,
+        .text = if (st.input.last_text_len > 0) st.input.last_text[0..st.input.last_text_len] else "",
+        .timestamp_s = st.elapsed_s,
+    };
+
+    var dctx: VisualUiDispatchCtx = .{ .st = st, .events = ctx.events };
+    _ = try st.rt_ui.stepWithInput(snap, &dctx, visualUiWidgetDispatch, null, dt, log_w, log_h, dpi);
 
     const hit = st.rt_ui.tree.hitTest(st.input.mouse_x, st.input.mouse_y);
     const hovered_id = if (hit) |h_idx| st.rt_ui.tree.idOf(h_idx) else null;
 
-    if (st.input.wasMouseClicked(.left)) {
-        if (hit) |h_idx| {
-            var started_drag = false;
-            if (st.active_scene == 0) {
-                for (0..INVENTORY_SLOTS) |bi| {
-                    if (st.slot_nodes[bi] == h_idx and st.inventory_items[bi] != 0) {
-                        st.drag_drop.beginDrag(st.rt_ui.tree.idOf(h_idx).?, .{ .source_slot = @intCast(bi), .item_id = st.inventory_items[bi], .user_data = 0 }, st.input.mouse_x, st.input.mouse_y);
-                        started_drag = true;
-                        break;
-                    }
-                }
-                if (!started_drag) {
-                    for (0..CONTAINER_SLOTS) |ci| {
-                        if (st.container_nodes[ci] == h_idx and st.container_items[ci] != 0) {
-                            st.drag_drop.beginDrag(st.rt_ui.tree.idOf(h_idx).?, .{ .source_slot = @intCast(ci), .item_id = st.container_items[ci], .user_data = 1 }, st.input.mouse_x, st.input.mouse_y);
-                            started_drag = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (!started_drag) {
-                _ = st.rt_ui.tree.handlePointerClick(st.input.mouse_x, st.input.mouse_y, ctx.events);
-                if (!st.rt_ui.tree.nodes.items[h_idx].focusable) {
-                    st.rt_ui.tree.setFocus(null, false);
-                }
-            }
-        } else {
-            st.rt_ui.tree.setFocus(null, false);
-        }
-    } else if (st.drag_drop.active) {
+    if (st.input.wasMouseClicked(.left) and hit == null) {
+        st.rt_ui.tree.setFocus(null, false);
+    }
+
+    if (st.drag_drop.active) {
         st.drag_drop.updateDrag(st.input.mouse_x, st.input.mouse_y, hovered_id);
         st.drag_drop.validateAlive(&st.rt_ui.tree);
         if (st.input.wasMouseReleased(.left)) {
@@ -1307,7 +1377,7 @@ fn uiUpdateSystem(ctx: *engine.SystemContext) !void {
         st.rt_ui.tree.markPaintDirty();
     }
 
-    st.rt_ui.step(dt, dt, log_w, log_h, dpi);
+    st.rt_ui.tree.layoutIfDirty(log_w, log_h);
 
     const toast_node = &st.rt_ui.tree.nodes.items[st.toast_banner_idx];
     if (st.rt_ui.toasts.items.items.len > 0) {

@@ -46,6 +46,7 @@ pub fn run(allocator: std.mem.Allocator) !void {
 
     ctx.step(1.0 / 60.0);
     const r = ctx.rt.tree.nodes.items[btn].layout;
+    _ = try ctx.stepInput(.{ .mouse_x = r.x + 10, .mouse_y = r.y + 10, .left_down = true, .left_clicked = true }, 1.0 / 60.0);
     _ = try ctx.stepInput(.{ .mouse_x = r.x + 10, .mouse_y = r.y + 10, .left_released = true }, 1.0 / 60.0);
     try std.testing.expectEqualStrings("CTB", trace.buf[0..trace.len]);
 

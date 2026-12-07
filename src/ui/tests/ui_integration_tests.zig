@@ -805,7 +805,7 @@ test "ComponentTemplate scoped IDs prevent collisions and mount/unmount clean up
     rt.bindTreeHooks();
 
     var reg = ui_core.template.ComponentRegistry.init(std.testing.allocator);
-    defer reg.deinit();
+    defer reg.deinit(null);
 
     const Tracker = struct {
         mounts: usize = 0,
@@ -1283,4 +1283,310 @@ test "EventRouter and UiRuntime scale local_x/local_y with ui_scale and restore 
     try std.testing.expectApproxEqAbs(@as(f32, 5.0), bstate.local_y, 0.01);
     // Behavior returned true -> default widget dispatch was suppressed.
     try std.testing.expect(!widget_called);
+}
+
+test "P1-01: stepWithInput lays out dirty tree before hitTest and event dispatch" {
+    var rt = ui_core.runtime.UiRuntime.init(std.testing.allocator);
+    defer rt.deinit();
+
+    // Create button without calling rt.step() first; layout is dirty.
+    const btn = try rt.tree.createNode(null, .{
+        .id = "late_btn",
+        .kind = .button,
+        .style = .{ .width = 100, .height = 40 },
+    });
+    const bid = rt.tree.idOf(btn).?;
+
+    var hits: usize = 0;
+    try rt.events.on(bid, .pointer_down, false, struct {
+        fn call(raw: ?*anyopaque, _: *ui_core.event_router.UiEvent) void {
+            @as(*usize, @ptrCast(@alignCast(raw.?))).* += 1;
+        }
+    }.call, &hits);
+
+    const consumed = try rt.stepWithInput(.{
+        .mouse_x = 25,
+        .mouse_y = 20,
+        .left_down = true,
+        .left_clicked = true,
+    }, null, null, null, 0.016, 400, 300, 1.0);
+    try std.testing.expect(consumed);
+    try std.testing.expectEqual(@as(usize, 1), hits);
+}
+
+test "P1-02: release without prior press on button never emits click" {
+    var rt = ui_core.runtime.UiRuntime.init(std.testing.allocator);
+    defer rt.deinit();
+
+    const btn = try rt.tree.createNode(null, .{
+        .id = "btn",
+        .kind = .button,
+        .style = .{ .width = 100, .height = 40 },
+    });
+    const bid = rt.tree.idOf(btn).?;
+
+    var up_count: usize = 0;
+    var click_count: usize = 0;
+    try rt.events.on(bid, .pointer_up, false, struct {
+        fn call(raw: ?*anyopaque, _: *ui_core.event_router.UiEvent) void {
+            @as(*usize, @ptrCast(@alignCast(raw.?))).* += 1;
+        }
+    }.call, &up_count);
+    try rt.events.on(bid, .click, false, struct {
+        fn call(raw: ?*anyopaque, _: *ui_core.event_router.UiEvent) void {
+            @as(*usize, @ptrCast(@alignCast(raw.?))).* += 1;
+        }
+    }.call, &click_count);
+
+    // 1. Press outside the UI (at 300, 250).
+    _ = try rt.stepWithInput(.{
+        .mouse_x = 300,
+        .mouse_y = 250,
+        .left_down = true,
+        .left_clicked = true,
+    }, null, null, null, 0.016, 400, 300, 1.0);
+    // 2. Release over the button -> pointer_up fires, click must NOT fire.
+    _ = try rt.stepWithInput(.{
+        .mouse_x = 20,
+        .mouse_y = 20,
+        .left_down = false,
+        .left_released = true,
+    }, null, null, null, 0.016, 400, 300, 1.0);
+    try std.testing.expectEqual(@as(usize, 1), up_count);
+    try std.testing.expectEqual(@as(usize, 0), click_count);
+
+    // 3. Valid press + release on the button -> click fires.
+    _ = try rt.stepWithInput(.{
+        .mouse_x = 20,
+        .mouse_y = 20,
+        .left_down = true,
+        .left_clicked = true,
+    }, null, null, null, 0.016, 400, 300, 1.0);
+    _ = try rt.stepWithInput(.{
+        .mouse_x = 20,
+        .mouse_y = 20,
+        .left_down = false,
+        .left_released = true,
+    }, null, null, null, 0.016, 400, 300, 1.0);
+    try std.testing.expectEqual(@as(usize, 2), up_count);
+    try std.testing.expectEqual(@as(usize, 1), click_count);
+}
+
+test "P1-03: preventDefault on pointer_down prevents pointer capture and pressed state" {
+    var rt = ui_core.runtime.UiRuntime.init(std.testing.allocator);
+    defer rt.deinit();
+
+    const btn = try rt.tree.createNode(null, .{
+        .id = "btn",
+        .kind = .button,
+        .style = .{ .width = 100, .height = 40 },
+    });
+    const bid = rt.tree.idOf(btn).?;
+
+    var click_count: usize = 0;
+    try rt.events.on(bid, .pointer_down, false, struct {
+        fn call(_: ?*anyopaque, ev: *ui_core.event_router.UiEvent) void {
+            ev.preventDefault();
+        }
+    }.call, null);
+    try rt.events.on(bid, .click, false, struct {
+        fn call(raw: ?*anyopaque, _: *ui_core.event_router.UiEvent) void {
+            @as(*usize, @ptrCast(@alignCast(raw.?))).* += 1;
+        }
+    }.call, &click_count);
+
+    _ = try rt.stepWithInput(.{
+        .mouse_x = 20,
+        .mouse_y = 20,
+        .left_down = true,
+        .left_clicked = true,
+    }, null, null, null, 0.016, 400, 300, 1.0);
+
+    try std.testing.expectEqual(@as(?usize, btn), rt.tree.hovered_node);
+    try std.testing.expect(rt.tree.pointer_capture_node == null);
+    try std.testing.expect(rt.tree.pressed_node == null);
+    try std.testing.expect(rt.pressed_pointer_target == null);
+
+    // Releasing afterwards should also not emit click.
+    _ = try rt.stepWithInput(.{
+        .mouse_x = 20,
+        .mouse_y = 20,
+        .left_down = false,
+        .left_released = true,
+    }, null, null, null, 0.016, 400, 300, 1.0);
+    try std.testing.expectEqual(@as(usize, 0), click_count);
+}
+
+test "P1-04: EventRouter.setCurrentTarget applies inverse accumulated UiTransform2D" {
+    var rt = ui_core.runtime.UiRuntime.init(std.testing.allocator);
+    defer rt.deinit();
+
+    const parent = try rt.tree.createNode(null, .{
+        .id = "parent",
+        .kind = .panel,
+        .style = .{
+            .width = 200,
+            .height = 100,
+            .padding = 0,
+            .transform = .{ .translate_x = 40, .translate_y = 20, .scale_x = 1.0, .scale_y = 1.0 },
+        },
+    });
+    const child = try rt.tree.createNode(parent, .{
+        .id = "child",
+        .kind = .button,
+        .style = .{
+            .width = 100,
+            .height = 40,
+            .transform = .{ .translate_x = 0, .translate_y = 0, .scale_x = 2.0, .scale_y = 2.0 },
+        },
+    });
+    rt.step(0.016, 0.016, 400, 300, 1.0);
+
+    const parent_id = rt.tree.idOf(parent).?;
+    const child_id = rt.tree.idOf(child).?;
+
+    var child_local: [2]f32 = .{ -1, -1 };
+    var parent_local: [2]f32 = .{ -1, -1 };
+    try rt.events.on(child_id, .pointer_down, false, struct {
+        fn call(raw: ?*anyopaque, ev: *ui_core.event_router.UiEvent) void {
+            const out: *[2]f32 = @ptrCast(@alignCast(raw.?));
+            out[0] = ev.local_x;
+            out[1] = ev.local_y;
+        }
+    }.call, &child_local);
+    try rt.events.on(parent_id, .pointer_down, false, struct {
+        fn call(raw: ?*anyopaque, ev: *ui_core.event_router.UiEvent) void {
+            const out: *[2]f32 = @ptrCast(@alignCast(raw.?));
+            out[0] = ev.local_x;
+            out[1] = ev.local_y;
+        }
+    }.call, &parent_local);
+
+    // Child layout is (0,0,100,40) with center (50,20). Scaled 2x around center + parent translate (40,20):
+    // Rendered top-left of child is (40 + (0 - 50), 20 + (0 - 20)) = (-10, 0)? Wait:
+    // draw_rect.x = 0 + (100 - 200)*0.5 + 40 = -10; draw_rect.y = 0 + (40 - 80)*0.5 + 20 = 0.
+    // Center of child is at (40 + 50, 20 + 20) = (90, 40).
+    // Click at (90, 40) -> child local = (50, 20), parent local = (50, 20).
+    _ = try rt.stepWithInput(.{
+        .mouse_x = 90,
+        .mouse_y = 40,
+        .left_down = true,
+        .left_clicked = true,
+    }, null, null, null, 0.016, 400, 300, 1.0);
+
+    try std.testing.expectApproxEqAbs(@as(f32, 50.0), child_local[0], 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 20.0), child_local[1], 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 50.0), parent_local[0], 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 20.0), parent_local[1], 0.01);
+}
+
+test "P1-05: stepWithInputDetailed reports granular consumption per input device" {
+    var rt = ui_core.runtime.UiRuntime.init(std.testing.allocator);
+    defer rt.deinit();
+
+    const panel = try rt.tree.createNode(null, .{
+        .id = "panel",
+        .kind = .panel,
+        .style = .{ .width = 200, .height = 100 },
+    });
+    const tb = try rt.tree.createNode(panel, .{
+        .id = "tb",
+        .kind = .textbox,
+        .focusable = true,
+        .style = .{ .width = 120, .height = 30 },
+    });
+    rt.step(0.016, 0.016, 400, 300, 1.0);
+
+    // 1. Passive hover over panel -> no device consumed.
+    const hover_c = try rt.stepWithInputDetailed(.{
+        .mouse_x = 150,
+        .mouse_y = 50,
+    }, null, null, null, 0.016, 400, 300, 1.0);
+    try std.testing.expect(!hover_c.pointer);
+    try std.testing.expect(!hover_c.wheel);
+    try std.testing.expect(!hover_c.keyboard);
+    try std.testing.expect(!hover_c.text);
+
+    // 2. Wheel over panel -> only wheel consumed.
+    const wheel_c = try rt.stepWithInputDetailed(.{
+        .mouse_x = 150,
+        .mouse_y = 50,
+        .wheel_dy = -1.0,
+    }, null, null, null, 0.016, 400, 300, 1.0);
+    try std.testing.expect(!wheel_c.pointer);
+    try std.testing.expect(wheel_c.wheel);
+    try std.testing.expect(!wheel_c.keyboard);
+
+    // 3. Click on panel -> pointer consumed.
+    const click_c = try rt.stepWithInputDetailed(.{
+        .mouse_x = 150,
+        .mouse_y = 50,
+        .left_down = true,
+        .left_clicked = true,
+    }, null, null, null, 0.016, 400, 300, 1.0);
+    try std.testing.expect(click_c.pointer);
+    try std.testing.expect(!click_c.keyboard);
+
+    // Release.
+    _ = try rt.stepWithInputDetailed(.{
+        .mouse_x = 150,
+        .mouse_y = 50,
+        .left_down = false,
+        .left_released = true,
+    }, null, null, null, 0.016, 400, 300, 1.0);
+
+    // 4. Focus textbox -> keyboard and text consumed.
+    rt.tree.setFocus(tb, true);
+    const tb_c = try rt.stepWithInputDetailed(.{
+        .text = "a",
+    }, null, null, null, 0.016, 400, 300, 1.0);
+    try std.testing.expect(!tb_c.pointer);
+    try std.testing.expect(tb_c.keyboard);
+    try std.testing.expect(tb_c.text);
+}
+
+test "P1-09: UiRuntime.components unmounts and cleans up on destroySubtree and deinit" {
+    var rt = ui_core.runtime.UiRuntime.init(std.testing.allocator);
+    defer rt.deinit();
+    rt.bindTreeHooks();
+
+    const Tracker = struct {
+        unmounts: usize = 0,
+        fn onUnmount(ctx: ?*anyopaque, _: *ui_core.template.ComponentInstance, _: *ui_core.UiTree) void {
+            @as(*usize, @ptrCast(@alignCast(ctx.?))).* += 1;
+        }
+    };
+    var unmounts: usize = 0;
+
+    const tmpl = ui_core.template.ComponentTemplate{
+        .name = "item",
+        .root = .{
+            .scoped_id = "root",
+            .kind = .panel,
+            .children = &.{
+                .{ .scoped_id = "lbl", .kind = .label, .text = "hi" },
+            },
+        },
+        .on_unmount = Tracker.onUnmount,
+        .hook_ctx = &unmounts,
+    };
+
+    const container = try rt.tree.createNode(null, .{ .id = "container", .kind = .panel });
+    const inst1 = try rt.components.instantiate(&rt.tree, container, &tmpl, .{ .stable_key = "k1" });
+    const scope1 = inst1.scope.scope_id;
+
+    const inst2 = try rt.components.instantiate(&rt.tree, null, &tmpl, .{ .stable_key = "k2" });
+    const scope2 = inst2.scope.scope_id;
+
+    // Destroying container subtree must clean up inst1 via onDestroyHook -> onNodeDestroyed.
+    rt.destroySubtree(container);
+    try std.testing.expectEqual(@as(usize, 1), unmounts);
+    try std.testing.expect(rt.components.getInstance(scope1) == null);
+    try std.testing.expect(rt.components.findByKey("k1") == null);
+    try std.testing.expect(rt.components.getInstance(scope2) != null);
+
+    // Explicitly unmountAll (as deinit does) cleans up remaining inst2.
+    rt.components.unmountAll(&rt.tree);
+    try std.testing.expectEqual(@as(usize, 2), unmounts);
+    try std.testing.expect(rt.components.getInstance(scope2) == null);
 }

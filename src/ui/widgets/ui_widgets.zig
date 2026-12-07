@@ -420,6 +420,8 @@ pub const WidgetManager = struct {
 
         const dt_s = if (std.math.isFinite(dt_ms)) std.math.clamp(dt_ms / 1000.0, 0.0, 0.25) else 0.0;
         rt.tree.frame_dt_s = dt_s;
+        rt.tree.setViewport(vw, vh, dpi);
+        rt.tree.layoutIfDirty(vw, vh);
         self.last_edit_consumed_undo = false;
         self.focused_input_handled_frame = false;
 

@@ -408,3 +408,156 @@ test "FontRegistry.scaleForFontId and font-aware TextMeasureFontFn" {
     try tree.paint(testing.allocator, &cmds);
     try testing.expectEqual(fid, cap.last_font_id);
 }
+
+test "UiTree nested portals under reallocation do not dangle" {
+    var tree = ui_core.UiTree.init(testing.allocator);
+    defer tree.deinit();
+
+    const root = try tree.createNode(null, .{ .id = "root", .kind = .panel, .style = .{ .width = 400, .height = 400 } });
+    // Create enough top-level and nested portals to force ArrayList reallocations during paint.
+    for (0..24) |i| {
+        const p1 = try tree.createNode(root, .{
+            .id = "",
+            .kind = .panel,
+            .style = .{ .is_portal = true, .width = 20, .height = 20, .bg_color = .{ .r = 1, .g = 0, .b = 0, .a = 1 } },
+        });
+        _ = try tree.createNode(p1, .{
+            .id = "",
+            .kind = .panel,
+            .style = .{
+                .is_portal = true,
+                .width = 10,
+                .height = 10,
+                .bg_color = .{ .r = 0, .g = 1, .b = @as(f32, @floatFromInt(i)) / 24.0, .a = 1 },
+            },
+        });
+    }
+    tree.layoutTree(400, 400);
+
+    var cmds: std.ArrayList(graphics.DrawCommand) = .empty;
+    defer cmds.deinit(testing.allocator);
+    try tree.paint(testing.allocator, &cmds);
+
+    // 1 root + 24 outer portals + 24 nested portals = 49 rects
+    try testing.expectEqual(@as(usize, 49), cmds.items.len);
+}
+
+test "UiTree portal below modal ordering in paint and hitTest" {
+    var tree = ui_core.UiTree.init(testing.allocator);
+    defer tree.deinit();
+
+    const base_root = try tree.createNode(null, .{
+        .id = "base_root",
+        .kind = .panel,
+        .style = .{ .layer = .base, .width = 300, .height = 300, .bg_color = .{ .r = 0.1, .g = 0.1, .b = 0.1, .a = 1 } },
+    });
+    _ = try tree.createNode(base_root, .{
+        .id = "overlay_portal",
+        .kind = .button,
+        .style = .{
+            .is_portal = true,
+            .layer = .overlay,
+            .width = 100,
+            .height = 100,
+            .bg_color = .{ .r = 0.2, .g = 0.8, .b = 0.2, .a = 1 },
+        },
+    });
+    const modal_root = try tree.createNode(null, .{
+        .id = "modal_root",
+        .kind = .panel,
+        .style = .{ .layer = .modal, .width = 200, .height = 200, .bg_color = .{ .r = 0.8, .g = 0.2, .b = 0.2, .a = 1 } },
+    });
+    tree.layoutTree(400, 400);
+
+    // hitTest at (50, 50) must hit modal_root, never overlay_portal.
+    try testing.expectEqual(@as(?usize, modal_root), tree.hitTest(50, 50));
+
+    var cmds: std.ArrayList(graphics.DrawCommand) = .empty;
+    defer cmds.deinit(testing.allocator);
+    try tree.paint(testing.allocator, &cmds);
+
+    var portal_cmd: ?usize = null;
+    var modal_cmd: ?usize = null;
+    for (cmds.items, 0..) |cmd, idx| {
+        if (cmd != .rect) continue;
+        if (@abs(cmd.rect.color.g - 0.8) < 1e-4) portal_cmd = idx;
+        if (@abs(cmd.rect.color.r - 0.8) < 1e-4) modal_cmd = idx;
+    }
+    try testing.expect(portal_cmd != null and modal_cmd != null);
+    try testing.expect(portal_cmd.? < modal_cmd.?);
+}
+
+test "UiTree parent-pivot child positioning and screenToLocal" {
+    var tree = ui_core.UiTree.init(testing.allocator);
+    defer tree.deinit();
+
+    const parent = try tree.createNode(null, .{
+        .id = "parent",
+        .kind = .panel,
+        .style = .{
+            .width = 100,
+            .height = 100,
+            .padding = 0,
+            .transform = .{ .scale_x = 2.0, .scale_y = 2.0 },
+            .bg_color = .{ .r = 0.2, .g = 0.2, .b = 0.2, .a = 1 },
+        },
+    });
+    const child = try tree.createNode(parent, .{
+        .id = "child",
+        .kind = .panel,
+        .style = .{
+            .position = .absolute,
+            .left = 10,
+            .top = 10,
+            .width = 20,
+            .height = 30,
+            .padding = 0,
+            .bg_color = .{ .r = 0.9, .g = 0.1, .b = 0.1, .a = 1 },
+        },
+    });
+    tree.layoutTree(400, 400);
+
+    var cmds: std.ArrayList(graphics.DrawCommand) = .empty;
+    defer cmds.deinit(testing.allocator);
+    try tree.paint(testing.allocator, &cmds);
+
+    // Parent (0,0,100,100) scaled 2x around center (50,50) -> (-50,-50,200,200).
+    // Child (10,10,20,30) scaled 2x around parent center (50,50) -> (-30,-30,40,60).
+    try testing.expectApproxEqAbs(@as(f32, -30.0), cmds.items[1].rect.x, 1e-3);
+    try testing.expectApproxEqAbs(@as(f32, -30.0), cmds.items[1].rect.y, 1e-3);
+    try testing.expectApproxEqAbs(@as(f32, 40.0), cmds.items[1].rect.width, 1e-3);
+    try testing.expectApproxEqAbs(@as(f32, 60.0), cmds.items[1].rect.height, 1e-3);
+
+    const local_tl = tree.screenToLocal(child, -30.0, -30.0);
+    try testing.expectApproxEqAbs(@as(f32, 0.0), local_tl.x, 1e-3);
+    try testing.expectApproxEqAbs(@as(f32, 0.0), local_tl.y, 1e-3);
+
+    const local_br = tree.screenToLocal(child, 10.0, 30.0);
+    try testing.expectApproxEqAbs(@as(f32, 20.0), local_br.x, 1e-3);
+    try testing.expectApproxEqAbs(@as(f32, 30.0), local_br.y, 1e-3);
+}
+
+test "UiTree wrapTextForNode uses resolved font_id" {
+    var tree = ui_core.UiTree.init(testing.allocator);
+    defer tree.deinit();
+
+    const Measure = struct {
+        fn call(_: ?*anyopaque, font_id: u64, txt: []const u8, scale: f32) f32 {
+            const per_char: f32 = if (font_id == 42) 20.0 else 5.0;
+            return @as(f32, @floatFromInt(txt.len)) * per_char * scale;
+        }
+    };
+    tree.measure_text_with_font_fn = Measure.call;
+
+    var lines_default: std.ArrayList([]const u8) = .empty;
+    defer lines_default.deinit(testing.allocator);
+    try tree.wrapText(testing.allocator, "hello world", 100.0, 1.0, &lines_default);
+    // 11 chars * 5.0 = 55.0 <= 100.0 -> 1 line
+    try testing.expectEqual(@as(usize, 1), lines_default.items.len);
+
+    var lines_font42: std.ArrayList([]const u8) = .empty;
+    defer lines_font42.deinit(testing.allocator);
+    try tree.wrapTextForNode(.{ .font_id = 42 }, testing.allocator, "hello world", 100.0, 1.0, &lines_font42);
+    // "hello" = 5 * 20 = 100, "hello world" = 220 > 100 -> 2 lines
+    try testing.expectEqual(@as(usize, 2), lines_font42.items.len);
+}
