@@ -12,6 +12,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Repository hygiene
+        run: python3 tools/ci/check_repository_hygiene.py
       - name: Guard self-test
         run: python3 tools/ci/check_architecture.py --self-test
       - name: Check dependency boundaries

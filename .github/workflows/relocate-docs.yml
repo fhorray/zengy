@@ -1,0 +1,129 @@
+name: Finalize documentation relocation and repository hygiene
+
+on:
+  push:
+    branches: [refac/repository-and-ecosystem]
+    paths: ['.github/workflows/relocate-docs.yml']
+
+permissions:
+  contents: write
+
+jobs:
+  clean:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Remove migrated documentation and duplicate assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          import re
+          import shutil
+          import subprocess
+
+          root = Path.cwd()
+          docs = root / "docs"
+          assert docs.is_dir()
+          website = "https://github.com/zengyengine/website/blob/refac/documentation-migration/content/docs/"
+          for p in root.rglob("*.md"):
+              if docs in p.parents or ".git" in p.parts or "third_party" in p.parts:
+                  continue
+              data = p.read_text()
+              def rewrite(match):
+                  target = match.group(2)
+                  if "://" in target or target.startswith("#"):
+                      return match.group(0)
+                  path, sep, fragment = target.partition("#")
+                  absolute = (p.parent / path).resolve()
+                  if absolute == docs or docs in absolute.parents:
+                      rel = absolute.relative_to(docs).as_posix()
+                      if rel == ".":
+                          rel = "README.md"
+                      elif absolute.is_dir():
+                          rel += "/README.md"
+                      return match.group(1) + website + rel + (sep + fragment if sep else "") + ")"
+                  return match.group(0)
+              data = re.sub(r'(\]\()([^()\s]+)\)', rewrite, data)
+              if p == root / "README.md":
+                  data = re.sub(r"This documentation describes the source revision [^\n]+?See \[compatibility\]", "The SDK manifest declares 0.3.0 and minimum Zig 0.17.1; this does not imply a matching public release. See [compatibility]", data)
+              if p == root / "AGENTS.md":
+                  data = data.replace("See `docs/adr/ADR-008-application-package-boundaries.md`.", "See the repository structure guide in the official website.")
+                  data = data.replace("physics-jolt`, `physics-rapier`, `scripting-lua`, `scripting-python", "physics-jolt`, `scripting-python")
+              if p.name == "SKILL.md" and "zengy-build-ci-and-release" in p.parts:
+                  data = "\n".join(line for line in data.split("\n") if "packages/physics/rapier" not in line)
+              if p.is_relative_to(root / "src") and "This is a first-party engine source directory." in data:
+                  # Remove only boilerplate readmes with no technical content.
+                  if len(data.splitlines()) <= 5:
+                      p.unlink()
+                      continue
+              p.write_text(data)
+          shutil.rmtree(docs)
+
+          text_root = root / "src/renderer/text"
+          for filename in ("FiraSans-Regular.ttf", "lucide.ttf"):
+              duplicate = text_root / filename
+              canonical = text_root / "assets/fonts" / filename
+              if not duplicate.exists():
+                  continue
+              assert duplicate.read_bytes() == canonical.read_bytes(), f"Font differs: {filename}"
+              for p in root.rglob("*.zig"):
+                  if ".git" in p.parts or "third_party" in p.parts:
+                      continue
+                  data = p.read_text()
+                  def rewrite_font(m):
+                      value = m.group(1)
+                      if (p.parent / value).resolve() == duplicate:
+                          return '"' + os.path.relpath(canonical, p.parent).replace(os.sep, "/") + '"'
+                      if (root / value).resolve() == duplicate:
+                          return '"' + canonical.relative_to(root).as_posix() + '"'
+                      return m.group(0)
+                  updated = re.sub(r'"([^"\n]*' + re.escape(filename) + r')"', rewrite_font, data)
+                  if updated != data:
+                      p.write_text(updated)
+              duplicate.unlink()
+
+          ignore = root / ".gitignore"
+          additions = ["*.obj", "*.lib", "*.exe", "*.wasm", "*.so.*", "*.log", "*.tmp", "*.bak", ".venv/", ".pytest_cache/", "artifacts/", "coverage/", ".env", ".env.*", "!.env.example", "Thumbs.db"]
+          data = ignore.read_text().rstrip() + "\n\n# Generated files and local configuration\n"
+          data += "\n".join(item for item in additions if item not in data.splitlines()) + "\n"
+          ignore.write_text(data)
+          PY
+          git diff --check
+      - name: Add repository hygiene guard
+        run: |
+          cat > tools/ci/check_repository_hygiene.py <<'PY'
+          #!/usr/bin/env python3
+          """Reject tracked local caches, build artifacts and retired directories."""
+          from pathlib import PurePosixPath
+          import subprocess
+
+          allowed_binaries = {"third_party/sdl3/lib/x64/SDL3.lib"}
+          forbidden_dirs = {"__pycache__", ".zig-cache", "zig-out", "zig-out-fast", "zig-pkg", ".deps", ".zengy", ".venv", ".pytest_cache", "target"}
+          forbidden_suffixes = {".pyc", ".pyo", ".obj", ".o", ".dll", ".so", ".dylib", ".a", ".lib", ".exe", ".pdb", ".log", ".tmp", ".bak"}
+          files = subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0")
+          errors = []
+          for name in files:
+              if not name or name in allowed_binaries:
+                  continue
+              p = PurePosixPath(name)
+              if set(p.parts) & forbidden_dirs or p.suffix.lower() in forbidden_suffixes or ".so." in p.name:
+                  errors.append(name)
+              elif p.parts[0] == "docs":
+                  errors.append(name)
+          if errors:
+              raise SystemExit("Forbidden tracked files:\n" + "\n".join(sorted(errors)))
+          print("Repository hygiene check passed")
+          PY
+          git add -A
+          python3 tools/ci/check_repository_hygiene.py
+          python3 tools/ci/check_architecture.py
+          git diff --cached --check
+      - name: Commit validated repository changes
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "refactor: relocate public docs and enforce repository hygiene"
+          git push origin HEAD:refs/heads/refac/repository-and-ecosystem

@@ -30,6 +30,25 @@ target/
 .zengy/
 .tmp
 __pycache__/
+*.py[cod]
 # Downloaded native SDKs (wgpu-native, etc.)
 .deps/
 bench.txt
+
+# Generated files and local configuration
+*.obj
+*.lib
+*.exe
+*.wasm
+*.so.*
+*.log
+*.tmp
+*.bak
+.venv/
+.pytest_cache/
+artifacts/
+coverage/
+.env
+.env.*
+!.env.example
+Thumbs.db

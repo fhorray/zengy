@@ -6,7 +6,6 @@ const toml_format = @import("toml_format");
 const pkg_manifest = @import("pkg_manifest.zig");
 const OfficialPackageInfo = @import("catalog.zig").OfficialPackageInfo;
 const findOfficialPackage = @import("catalog.zig").findOfficialPackage;
-const packageDir = @import("catalog.zig").packageDir;
 const runShell = @import("process.zig").runShell;
 const hasCommand = @import("process.zig").hasCommand;
 const fileExists = @import("process.zig").fileExists;
@@ -15,125 +14,73 @@ const cwdFileExists = @import("process.zig").cwdFileExists;
 const runArgvIn = @import("process.zig").runArgvIn;
 const writeFileRelative = @import("project.zig").writeFileRelative;
 
-/// Git ref (branch name) whose archive official packages are downloaded from (`--ref=<branch>` or `ZENGY_REF`).
-/// The directory layout of that ref must match this CLI (`packages/<dir>`, `third_party/<name>`).
-pub var g_ref: []const u8 = "main";
-
-/// Copies the directory tree `src_root` into `dst_root` (created on demand), preserving relative paths.
-fn copyTree(allocator: std.mem.Allocator, io: std.Io, src_root: []const u8, dst_root: []const u8) !void {
-    try std.Io.Dir.cwd().createDirPath(io, dst_root);
-    var src = try std.Io.Dir.cwd().openDir(io, src_root, .{ .iterate = true });
-    defer src.close(io);
-    var dst = try std.Io.Dir.cwd().openDir(io, dst_root, .{});
-    defer dst.close(io);
-    var walker = try src.walk(allocator);
-    defer walker.deinit();
-    while (try walker.next(io)) |entry| switch (entry.kind) {
-        .directory => try dst.createDirPath(io, entry.path),
-        .file => {
-            if (std.fs.path.dirname(entry.path)) |d| try dst.createDirPath(io, d);
-            try entry.dir.copyFile(entry.basename, dst, entry.path, io, .{});
-        },
-        else => {},
-    };
-}
-
-fn downloadOfficialPackage(allocator: std.mem.Allocator, io: std.Io, pkg: OfficialPackageInfo, dir: []const u8) !void {
-    const root = try archiveRoot(allocator, g_ref);
-    defer allocator.free(root);
-    // `mkdir -p` does not exist in cmd.exe (it creates a folder literally named "-p"), so the
-    // directory creation is spelled per shell.
-    const mk = if (builtin.os.tag == .windows)
-        "(if not exist packages mkdir packages) && (if not exist third_party mkdir third_party)"
-    else
-        "mkdir -p packages third_party";
-    const shell_cmd = if (pkg.third_party) |tp|
-        try std.fmt.allocPrint(
-            allocator,
-            "{s} && curl -sL https://github.com/fhorray/zengy/archive/{s}.tar.gz | tar -xz --strip-components=1 -C . {s}/packages/{s} {s}/third_party/{s}",
-            .{ mk, g_ref, root, dir, root, tp },
-        )
-    else
-        try std.fmt.allocPrint(
-            allocator,
-            "{s} && curl -sL https://github.com/fhorray/zengy/archive/{s}.tar.gz | tar -xz --strip-components=1 -C . {s}/packages/{s}",
-            .{ mk, g_ref, root, dir },
-        );
-    defer allocator.free(shell_cmd);
-
-    const argv = if (builtin.os.tag == .windows)
-        [_][]const u8{ "cmd.exe", "/C", shell_cmd }
-    else
-        [_][]const u8{ "sh", "-c", shell_cmd };
-
-    const res = try std.process.run(allocator, io, .{ .argv = &argv });
-    defer allocator.free(res.stdout);
-    defer allocator.free(res.stderr);
-
-    switch (res.term) {
+/// Verify that the immutable package archive matches the hash recorded by the official registry.
+fn verifyPackageArchive(allocator: std.mem.Allocator, io: std.Io, pkg: OfficialPackageInfo) !void {
+    const result = try std.process.run(allocator, io, .{ .argv = &.{ "zig", "fetch", pkg.url } });
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    switch (result.term) {
         .exited => |code| if (code != 0) {
-            std.debug.print("Failed to download '{s}' (exit {d}):\n{s}\n", .{ pkg.name, code, res.stderr });
+            std.debug.print("Package archive verification failed: {s}\n", .{result.stderr});
             return error.PackageDownloadFailed;
         },
         else => return error.PackageDownloadFailed,
     }
-}
-
-/// Installs `packages/<dir>` (and `third_party/<name>`) from a local zengy checkout.
-fn installFromCheckout(allocator: std.mem.Allocator, io: std.Io, fork: []const u8, dir: []const u8, third_party: ?[]const u8) !void {
-    const src = try std.fmt.allocPrint(allocator, "{s}/packages/{s}", .{ fork, dir });
-    defer allocator.free(src);
-    const dst = try std.fmt.allocPrint(allocator, "packages/{s}", .{dir});
-    defer allocator.free(dst);
-    try copyTree(allocator, io, src, dst);
-    if (third_party) |tp| {
-        const tp_src = try std.fmt.allocPrint(allocator, "{s}/third_party/{s}", .{ fork, tp });
-        defer allocator.free(tp_src);
-        const tp_dst = try std.fmt.allocPrint(allocator, "third_party/{s}", .{tp});
-        defer allocator.free(tp_dst);
-        try copyTree(allocator, io, tp_src, tp_dst);
+    const hash = std.mem.trim(u8, result.stdout, " \t\r\n");
+    if (!std.mem.eql(u8, hash, pkg.zig_hash)) {
+        std.debug.print("Package hash mismatch for '{s}': expected {s}, got {s}\n", .{ pkg.name, pkg.zig_hash, hash });
+        return error.PackageHashMismatch;
     }
 }
 
-/// Top-level folder GitHub uses inside `archive/<ref>.tar.gz` (`/` becomes `-`; a leading `v` before a digit is dropped).
-fn archiveRoot(allocator: std.mem.Allocator, ref: []const u8) ![]u8 {
-    const trimmed = if (ref.len > 1 and ref[0] == 'v' and std.ascii.isDigit(ref[1])) ref[1..] else ref;
-    const out = try std.fmt.allocPrint(allocator, "zengy-{s}", .{trimmed});
-    std.mem.replaceScalar(u8, out, '/', '-');
-    return out;
-}
-
-/// Installs an official package either from the local checkout (`--fork`) or from the `g_ref` archive.
-pub fn installOfficialPackage(allocator: std.mem.Allocator, io: std.Io, pkg: OfficialPackageInfo) !void {
-    const dir = packageDir(pkg.name);
-    if (g_fork_path) |fork| {
-        installFromCheckout(allocator, io, fork, dir, pkg.third_party) catch |err| {
-            std.debug.print("Failed to install '{s}' from checkout '{s}': {s}\n", .{ pkg.name, fork, @errorName(err) });
-            return error.PackageDownloadFailed;
-        };
+/// Materialize the verified native plugin revision in an isolated, commit-addressed cache.
+fn installNativeOfficial(allocator: std.mem.Allocator, io: std.Io, pkg: OfficialPackageInfo) !void {
+    const cache_dir = try std.fmt.allocPrint(allocator, ".zengy/cache/official/{s}/{s}", .{ pkg.name, pkg.commit });
+    defer allocator.free(cache_dir);
+    try std.Io.Dir.cwd().createDirPath(io, cache_dir);
+    if (!fileExists(allocator, io, cache_dir, ".git")) {
+        try runArgvIn(allocator, io, &.{ "git", "init", "." }, cache_dir);
     } else {
-        try downloadOfficialPackage(allocator, io, pkg, dir);
+        const status = try std.process.run(allocator, io, .{
+            .argv = &.{ "git", "status", "--porcelain", "--untracked-files=all" },
+            .cwd = .{ .path = cache_dir },
+        });
+        defer allocator.free(status.stdout);
+        defer allocator.free(status.stderr);
+        switch (status.term) {
+            .exited => |code| if (code != 0) return error.PackageCacheInvalid,
+            else => return error.PackageCacheInvalid,
+        }
+        if (status.stdout.len != 0) return error.PackageCacheModified;
     }
-    std.debug.print("Installed official package into ./packages/{s}/\n", .{dir});
-    if (pkg.third_party) |tp| {
-        std.debug.print("Installed required dependency into ./third_party/{s}/\n", .{tp});
-        const tp_dir = try std.fmt.allocPrint(allocator, "third_party/{s}", .{tp});
-        defer allocator.free(tp_dir);
-        try provisionPackageDir(allocator, io, tp_dir);
-    }
+    try runArgvIn(allocator, io, &.{ "git", "fetch", "--depth=1", pkg.repository, pkg.commit }, cache_dir);
+    try runArgvIn(allocator, io, &.{ "git", "checkout", "--detach", pkg.commit }, cache_dir);
+    try compileAndInstallPluginDir(allocator, io, cache_dir, pkg.name);
+    try provisionPackageDir(allocator, io, cache_dir);
+}
 
-    const pkg_dir = try std.fmt.allocPrint(allocator, "packages/{s}", .{dir});
-    defer allocator.free(pkg_dir);
-    if (fileExists(allocator, io, pkg_dir, "build.zig") or fileExists(allocator, io, pkg_dir, "Cargo.toml")) {
-        try compileAndInstallPluginDir(allocator, io, pkg_dir, pkg.name);
+pub fn installOfficialPackage(allocator: std.mem.Allocator, io: std.Io, info: OfficialPackageInfo) !void {
+    if (info.bundled) {
+        std.debug.print("[zengy] '{s}' is already composed into this SDK from its official repository.\n", .{info.name});
+        return;
     }
-    try provisionPackageDir(allocator, io, pkg_dir);
-
-    std.debug.print("\nAdd to your build.zig:\n  const pkg_mod = b.addModule(\"{s}\", .{{\n      .root_source_file = b.path(\"packages/{s}/{s}\"),\n      .target = target,\n      .optimize = optimize,\n  }});\n", .{
-        pkg.name,
-        dir,
-        pkg.entry,
-    });
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const pkg = try @import("catalog.zig").fetchRelease(arena.allocator(), io, info);
+    if (pkg.kind != .native_plugin and !cwdFileExists(io, "build.zig.zon")) {
+        std.debug.print("'{s}' is a Zig source module and requires a Zig project; it is not a dynamic runtime plugin.\n", .{pkg.name});
+        return error.ZigProjectRequired;
+    }
+    try verifyPackageArchive(allocator, io, pkg);
+    switch (pkg.kind) {
+        .native_plugin => try installNativeOfficial(allocator, io, pkg),
+        .zig_module, .runtime_provider => {
+            const save_flag = try std.fmt.allocPrint(allocator, "--save={s}", .{pkg.module});
+            defer allocator.free(save_flag);
+            try runArgv(allocator, io, &.{ "zig", "fetch", save_flag, pkg.url });
+            std.debug.print("Added pinned dependency '{s}'. Use b.dependency(\"{s}\", .{{ .target = target, .optimize = optimize }}).module(\"{s}\") in build.zig.\n", .{ pkg.name, pkg.module, pkg.module });
+        },
+    }
 }
 
 /// Runs the install flow declared by `<dir>/zengy.toml` (if any) inside the user's project:

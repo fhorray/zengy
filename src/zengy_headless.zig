@@ -42,6 +42,8 @@ pub const renderer = struct {
 pub const scene = struct {
     /// Scene graph, transforms, and snapshots.
     pub const graph = @import("scene");
+    /// glTF metadata, editable placements, validation, and transform history.
+    pub const authoring = graph.authoring;
     /// Prefab authoring and instantiation.
     pub const prefab = @import("prefab");
 };
@@ -73,8 +75,6 @@ pub const plugins = struct {
 pub const scripting = struct {
     /// Language host contracts.
     pub const host = @import("scripting_host");
-    /// Lua provider.
-    pub const lua = @import("scripting_lua");
     /// Python provider.
     pub const python = @import("scripting_python");
 };

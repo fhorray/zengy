@@ -5,6 +5,11 @@ const std = @import("std");
 
 /// Modules shared by the other build files. Field names match the local names used in `create`.
 pub const Modules = struct {
+    character_dep: *std.Build.Dependency,
+    python_dep: *std.Build.Dependency,
+    markup_dep: *std.Build.Dependency,
+    remote_dep: *std.Build.Dependency,
+    navigation_dep: *std.Build.Dependency,
     engine_mod: *std.Build.Module,
     zengy_mod: *std.Build.Module,
     bootstrap_runtime_mod: *std.Build.Module,
@@ -29,7 +34,6 @@ pub const Modules = struct {
     navigation_mod: *std.Build.Module,
     file_watcher_mod: *std.Build.Module,
     testing_sdk_mod: *std.Build.Module,
-    scripting_lua_mod: *std.Build.Module,
     scripting_python_mod: *std.Build.Module,
     input_mod: *std.Build.Module,
     input_haptics_mod: *std.Build.Module,
@@ -74,6 +78,12 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     const profile_options = b.addOptions();
     profile_options.addOption([]const u8, "compiled_profile", selected_profile_name);
 
+    const character_dep = b.dependency("character_pkg", .{ .@"source-only" = true });
+    const python_dep = b.dependency("python_pkg", .{ .@"source-only" = true });
+    const markup_dep = b.dependency("markup_pkg", .{ .@"source-only" = true });
+    const remote_dep = b.dependency("remote_pkg", .{ .@"source-only" = true });
+    const navigation_dep = b.dependency("navigation_pkg", .{ .@"source-only" = true });
+
     // Legacy headless core SDK module ("engine").
     const engine_mod = b.addModule("engine", .{
         .root_source_file = b.path("src/engine.zig"),
@@ -96,21 +106,21 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     const c_abi_mod = translate_c.createModule();
 
     // Optional packages (Phases 5-13)
-    const window_mod = b.createModule(.{
+    const window_mod = b.addModule("window", .{
         .root_source_file = b.path("src/platform/window/window.zig"),
         .target = target,
         .optimize = optimize,
     });
     window_mod.addImport("engine", engine_mod);
 
-    const graphics_mod = b.createModule(.{
+    const graphics_mod = b.addModule("graphics", .{
         .root_source_file = b.path("src/renderer/gpu/graphics.zig"),
         .target = target,
         .optimize = optimize,
     });
     graphics_mod.addImport("engine", engine_mod);
 
-    const ui_core_mod = b.createModule(.{
+    const ui_core_mod = b.addModule("ui_core", .{
         .root_source_file = b.path("src/ui/ui_core.zig"),
         .target = target,
         .optimize = optimize,
@@ -119,7 +129,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     ui_core_mod.addImport("graphics", graphics_mod);
 
     const ui_markup_mod = b.createModule(.{
-        .root_source_file = b.path("packages/ui/markup/src/ui_markup.zig"),
+        .root_source_file = markup_dep.path("src/ui_markup.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -146,7 +156,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     ui_plume_mod.addImport("ui_core", ui_core_mod);
     ui_plume_mod.addImport("ui_widgets", ui_widgets_mod);
 
-    const scripting_host_mod = b.createModule(.{
+    const scripting_host_mod = b.addModule("scripting_host", .{
         .root_source_file = b.path("src/scripting/scripting_host.zig"),
         .target = target,
         .optimize = optimize,
@@ -160,7 +170,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     });
     assets_mod.addImport("engine", engine_mod);
 
-    const scene_mod = b.createModule(.{
+    const scene_mod = b.addModule("scene", .{
         .root_source_file = b.path("src/scene/scene.zig"),
         .target = target,
         .optimize = optimize,
@@ -194,7 +204,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     animation_mod.addImport("assets", assets_mod);
 
     const character_mod = b.addModule("character", .{
-        .root_source_file = b.path("packages/character/src/root.zig"),
+        .root_source_file = character_dep.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -274,51 +284,18 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     testing_sdk_mod.addImport("ui_core", ui_core_mod);
     testing_sdk_mod.addImport("toml_format", toml_format_mod);
 
-    const lua_c_dep = b.dependency("lua_c", .{});
-    const translate_lua = b.addTranslateC(.{
-        .root_source_file = b.path("packages/scripting/lua/src/lua_bundle.h"),
-        .target = target,
-        .optimize = optimize,
-    });
-    translate_lua.addIncludePath(lua_c_dep.path("."));
-    const lua_c_mod = translate_lua.createModule();
-    lua_c_mod.addIncludePath(lua_c_dep.path("."));
-    lua_c_mod.addCSourceFiles(.{
-        .root = lua_c_dep.path("."),
-        .files = &.{
-            "lapi.c",     "lauxlib.c", "lbaselib.c", "lcode.c",   "lcorolib.c",
-            "lctype.c",   "ldblib.c",  "ldebug.c",   "ldo.c",     "ldump.c",
-            "lfunc.c",    "lgc.c",     "linit.c",    "liolib.c",  "llex.c",
-            "lmathlib.c", "lmem.c",    "loadlib.c",  "lobject.c", "lopcodes.c",
-            "loslib.c",   "lparser.c", "lstate.c",   "lstring.c", "lstrlib.c",
-            "ltable.c",   "ltablib.c", "ltm.c",      "lundump.c", "lutf8lib.c",
-            "lvm.c",      "lzio.c",
-        },
-        .flags = &.{"-std=c99"},
-    });
-
-    const scripting_lua_mod = b.createModule(.{
-        .root_source_file = b.path("packages/scripting/lua/src/scripting_lua.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    scripting_lua_mod.addImport("engine", engine_mod);
-    scripting_lua_mod.addImport("scripting_host", scripting_host_mod);
-    scripting_lua_mod.addImport("lua_c", lua_c_mod);
-
-    // PocketPy v2.2.0 (MIT) vendored inside packages/scripting/python/third_party/pocketpy.
+    // PocketPy v2.2.0 (MIT) vendored in the official scripting-python package.
     const pocketpy_c_mod = blk: {
         const translate_pocketpy = b.addTranslateC(.{
-            .root_source_file = b.path("packages/scripting/python/src/pocketpy_bundle.h"),
+            .root_source_file = python_dep.path("src/pocketpy_bundle.h"),
             .target = target,
             .optimize = optimize,
         });
-        translate_pocketpy.addIncludePath(b.path("packages/scripting/python/third_party/pocketpy"));
+        translate_pocketpy.addIncludePath(python_dep.path("third_party/pocketpy"));
         const mod = translate_pocketpy.createModule();
-        mod.addIncludePath(b.path("packages/scripting/python/third_party/pocketpy"));
+        mod.addIncludePath(python_dep.path("third_party/pocketpy"));
         mod.addCSourceFile(.{
-            .file = b.path("packages/scripting/python/third_party/pocketpy/pocketpy.c"),
+            .file = python_dep.path("third_party/pocketpy/pocketpy.c"),
             .flags = &.{ "-std=c11", "-DPK_ENABLE_OS=0" },
         });
         // PocketPy's `socket` module uses Winsock on Windows.
@@ -327,7 +304,7 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     };
 
     const scripting_python_mod = b.createModule(.{
-        .root_source_file = b.path("packages/scripting/python/src/scripting_python.zig"),
+        .root_source_file = python_dep.path("src/scripting_python.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -426,14 +403,14 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     shapes_mod.addImport("engine", engine_mod);
     shapes_mod.addImport("render_3d", render_3d_mod);
 
-    const dev_tools_mod = b.createModule(.{
+    const dev_tools_mod = b.addModule("dev_tools", .{
         .root_source_file = b.path("src/diagnostics/dev_tools.zig"),
         .target = target,
         .optimize = optimize,
     });
     dev_tools_mod.addImport("engine", engine_mod);
 
-    const picking_mod = b.createModule(.{
+    const picking_mod = b.addModule("picking", .{
         .root_source_file = b.path("src/interaction/picking/picking.zig"),
         .target = target,
         .optimize = optimize,
@@ -444,11 +421,11 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     picking_mod.addImport("render_3d", render_3d_mod);
 
     const remote_mod = b.createModule(.{
-        .root_source_file = b.path("packages/remote/src/remote.zig"),
+        .root_source_file = remote_dep.path("src/remote.zig"),
         .target = target,
         .optimize = optimize,
     });
-    const log_mod = b.createModule(.{
+    const log_mod = b.addModule("log", .{
         .root_source_file = b.path("src/diagnostics/logging/log.zig"),
         .target = target,
         .optimize = optimize,
@@ -696,7 +673,6 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     zengy_mod.addImport("ui_widgets", ui_widgets_mod);
     zengy_mod.addImport("ui_plume", ui_plume_mod);
     zengy_mod.addImport("scripting_host", scripting_host_mod);
-    zengy_mod.addImport("scripting_lua", scripting_lua_mod);
     zengy_mod.addImport("scripting_python", scripting_python_mod);
     zengy_mod.addImport("toml_format", toml_format_mod);
     zengy_mod.addImport("json_format", json_format_mod);
@@ -732,6 +708,11 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     }
 
     return .{
+        .character_dep = character_dep,
+        .python_dep = python_dep,
+        .markup_dep = markup_dep,
+        .remote_dep = remote_dep,
+        .navigation_dep = navigation_dep,
         .engine_mod = engine_mod,
         .zengy_mod = zengy_mod,
         .bootstrap_runtime_mod = bootstrap_runtime_mod,
@@ -756,7 +737,6 @@ pub fn create(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .navigation_mod = navigation_mod,
         .file_watcher_mod = file_watcher_mod,
         .testing_sdk_mod = testing_sdk_mod,
-        .scripting_lua_mod = scripting_lua_mod,
         .scripting_python_mod = scripting_python_mod,
         .input_mod = input_mod,
         .input_haptics_mod = input_haptics_mod,

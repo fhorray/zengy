@@ -80,10 +80,10 @@ pub const extra_codepoints: [extra_count]c_int = blk: {
 const extra_count: usize = (0x180 - 0xA0) + 10 + (0x3CA - 0x391) + (0x460 - 0x400);
 
 /// Embedded Fira Sans Regular TTF bytes (SIL Open Font License 1.1).
-pub const FIRA_SANS_REGULAR: []const u8 = @embedFile("FiraSans-Regular.ttf");
+pub const FIRA_SANS_REGULAR: []const u8 = @embedFile("assets/fonts/FiraSans-Regular.ttf");
 
 /// Embedded official Lucide Icons TTF bytes (ISC License).
-pub const LUCIDE_TTF: []const u8 = @embedFile("lucide.ttf");
+pub const LUCIDE_TTF: []const u8 = @embedFile("assets/fonts/lucide.ttf");
 
 /// Line pitch as a multiple of the text height, shared by measurement and drawing.
 const line_spacing: f32 = 1.25;

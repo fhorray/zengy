@@ -4,7 +4,7 @@ An open-source game engine written in Zig for building games and reusable gamepl
 
 ## Get started
 
-Install the supported Zig toolchain and a matching Zengy CLI/runtime bundle. Follow the [installation guide](docs/getting-started/installation.md) before running the commands below.
+Install the supported Zig toolchain and a matching Zengy CLI/runtime bundle. Follow the [installation guide](https://github.com/zengyengine/website/blob/main/content/docs/getting-started/installation.md) before running the commands below.
 
 ```sh
 zengy new my-game
@@ -18,18 +18,18 @@ The current starter is a small 2D script project. The planned public CLI name is
 
 Zengy exposes an integrated Zig SDK for ECS, scenes, rendering, input, audio, UI, assets and physics contracts. Install a compatible solver package when your game needs physics. Packages can also provide reusable gameplay, tools and integrations; some packages are linked into Zig applications and others are loaded by the runtime.
 
-- [Learn Zengy](docs/learn/README.md)
-- [CLI reference](docs/cli/README.md)
-- [Packages](docs/packages/README.md)
-- [Examples](docs/examples/README.md)
-- [API reference](docs/reference/README.md)
+- [Learn Zengy](https://github.com/zengyengine/website/blob/main/content/docs/learn/README.md)
+- [CLI reference](https://github.com/zengyengine/website/blob/main/content/docs/cli/README.md)
+- [Packages](https://github.com/zengyengine/website/blob/main/content/docs/packages/README.md)
+- [Examples](https://github.com/zengyengine/website/blob/main/content/docs/examples/README.md)
+- [API reference](https://github.com/zengyengine/website/blob/main/content/docs/reference/README.md)
 - [Contributing](CONTRIBUTING.md)
 
 ## Project status
 
-This documentation describes the source revision `1ca549e` (`feat/physics`), whose package manifest declares 0.3.0 and minimum Zig 0.17.1. This is not a claim that a matching public release exists. Older releases may use the former `zigeng` name. See [compatibility](docs/getting-started/installation.md) and the [release page](https://github.com/fhorray/zengy/releases).
+The SDK manifest declares 0.3.0 and minimum Zig 0.17.1; this does not imply a matching public release. See [compatibility](https://github.com/zengyengine/website/blob/main/content/docs/getting-started/installation.md) and the [release page](https://github.com/zengyengine/zengy/releases).
 
-Zig applications have the broadest API access today. Embedded Python and Lua expose smaller APIs. Physics features depend on the installed solver; game export and a general-purpose editor are not yet CLI features.
+Zig applications have the broadest API access today. Embedded Python exposes a smaller API. Physics features depend on the installed solver; game export and a general-purpose editor are not yet CLI features.
 
 ## License
 

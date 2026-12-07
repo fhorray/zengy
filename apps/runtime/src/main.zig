@@ -28,7 +28,6 @@ const ui_core = @import("ui_core");
 const ui_markup = @import("ui_markup");
 const scripting_host = @import("scripting_host");
 const scripting_python = @import("scripting_python");
-const scripting_lua = @import("scripting_lua");
 const toml_format = @import("toml_format");
 
 const RuntimeState = struct {
@@ -68,7 +67,7 @@ fn runtimeFixedUpdateSystem(ctx: *engine.SystemContext) !void {
 fn runtimeUpdateSystem(ctx: *engine.SystemContext) !void {
     const st = ctx.resources.get(RuntimeState) orelse return;
 
-    // Sync Window InputService -> ScriptInputState for Python/Lua scripts.
+    // Sync Window InputService -> ScriptInputState for Python scripts.
     if (st.app.resources.get(scripting_host.ScriptInputState)) |sinp| {
         sinp.mouse_x = st.input.mouse_x;
         sinp.mouse_y = st.input.mouse_y;
@@ -197,11 +196,8 @@ pub fn main(init: std.process.Init) !void {
         .renderer = .{ .ui = ui_path != null },
     });
     if (entry_script) |sp| {
-        if (std.mem.eql(u8, runtime_shared.scriptLanguageForPath(sp), "lua")) {
-            try app.registerModule(scripting_lua.module());
-        } else {
-            try app.registerModule(scripting_python.module());
-        }
+        _ = try runtime_shared.scriptLanguageForPath(sp);
+        try app.registerModule(scripting_python.module());
     }
 
     try app.resources.insert(window_sdl3.WindowConfig, .{
@@ -240,7 +236,7 @@ pub fn main(init: std.process.Init) !void {
         const host = host_opt.?;
         const src = try runtime_shared.readFileCwd(allocator, io, sp);
         defer allocator.free(src);
-        const rt_idx = host.findRuntimeByLanguage(runtime_shared.scriptLanguageForPath(sp)) orelse return error.MissingScriptingRuntime;
+        const rt_idx = host.findRuntimeByLanguage(try runtime_shared.scriptLanguageForPath(sp)) orelse return error.MissingScriptingRuntime;
         loaded_script = try host.loadScript(rt_idx, sp, src);
     }
 

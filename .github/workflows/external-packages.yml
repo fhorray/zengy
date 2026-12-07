@@ -1,0 +1,41 @@
+name: External package composition
+
+on:
+  push:
+    branches: [refac/repository-and-ecosystem]
+    paths: ['.github/workflows/external-packages.yml', 'tools/ci/migrate_external_packages.py']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  migrate:
+    if: github.ref == 'refs/heads/refac/repository-and-ecosystem'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.17.1'
+      - name: Replace local providers with pinned external sources
+        run: python3 tools/ci/migrate_external_packages.py
+      - name: Validate architecture and hygiene
+        run: |
+          git add -A
+          python3 tools/ci/check_repository_hygiene.py
+          python3 tools/ci/check_architecture.py --self-test
+          python3 tools/ci/check_architecture.py
+          git diff --cached --check
+      - name: Test external composition
+        run: |
+          zig build test -Doptimize=ReleaseSafe --summary all
+          zig build run-village -Doptimize=ReleaseSafe
+          zig build docs -Dzengy-profile=headless
+          zig build docs-check -Dzengy-profile=headless
+      - name: Commit validated external composition
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "refactor: consume official packages from immutable external sources"
+          git push origin HEAD:refs/heads/refac/repository-and-ecosystem

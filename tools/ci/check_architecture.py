@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lightweight architecture guard for zengy (see docs/contributing/repository-structure.md).
+"""Lightweight architecture guard for zengy (see the official website repository structure guide).
 
 Checks, without modifying any file:
   * core (`src/core/`, `src/engine.zig`) does not import packages/apps/tools/examples through build wiring or relative paths;
@@ -57,7 +57,7 @@ def layer_of(path):
 
 def module_layer(path):
     """Treat the public facade and bootstrap as the only package-composing SDK layer."""
-    if path == "src/zengy.zig" or path.startswith("src/bootstrap/"):
+    if path in {"src/zengy.zig", "src/zengy_headless.zig"} or path.startswith("src/bootstrap/"):
         return "sdk"
     return layer_of(path)
 
@@ -110,6 +110,10 @@ def parse_build(text):
         r = re.search(r'root_source_file = b\.path\("([^"]+)"\)', m.group(2))
         if r:
             mods[m.group(1)] = r.group(1)
+        else:
+            external = re.search(r'root_source_file = (\w+)_dep\.path\("([^"]+)"\)', m.group(2))
+            if external:
+                mods[m.group(1)] = "packages/" + external.group(1) + "/" + external.group(2)
     edges, unclassified = [], []
     for m in re.finditer(r'(\w+)\.addImport\("(\w+)", (\w+)\);', text):
         src, _, dst = m.groups()
@@ -182,8 +186,6 @@ ALLOWED_PACKAGE_ROOTS = {
     "packages/character",
     "packages/navigation",
     "packages/physics/jolt",
-    "packages/physics/rapier",
-    "packages/scripting/lua",
     "packages/scripting/python",
     "packages/ui/markup",
     "packages/remote",
@@ -225,17 +227,21 @@ def check_paths(root, mods, errors):
     paths = set(re.findall(r'"([^"]+)"', m.group(1)))
     for name, path in sorted(mods.items()):
         top = path.split("/", 1)[0]
+        if top == "packages" and os.path.isfile(os.path.join(root, "build/module-classification.md")):
+            continue
         if top in SHIPPED_LAYERS and top not in paths:
             errors.append(f"build.zig.zon: module '{name}' root '{path}' is in '{top}', which is missing from .paths")
 
 
 CLASSES = {"sdk", "installable", "source", "internal"}
-PLUGIN_ONLY_CATALOG = {"physics-jolt", "physics-rapier"}
+PLUGIN_ONLY_CATALOG = {"physics-jolt"}
 
 
 def check_classification(root, build_text, errors):
     """Every public `b.addModule` module needs a class row in packages/README.md."""
-    rp = os.path.join(root, "packages/README.md")
+    rp = os.path.join(root, "build/module-classification.md")
+    if not os.path.isfile(rp):
+        rp = os.path.join(root, "packages/README.md")
     if not os.path.isfile(rp):
         return
     readme = open(rp, encoding="utf-8").read()
@@ -267,6 +273,15 @@ def check_catalog(root, errors):
     if not os.path.isfile(p):
         return
     text = open(p, encoding="utf-8").read()
+    if "https://github.com/zengyengine/" in text:
+        entries = re.findall(r'\.name = "([\w-]+)", \.module = "([\w]+)",[^\n]*?\.repository = "([^"]+)"', text)
+        expected = {"character", "navigation", "physics-jolt", "scripting-python", "ui-markup", "remote"}
+        if {name for name, _, _ in entries} != expected or len(entries) != len(expected):
+            errors.append("Official registry package identities are missing or duplicated")
+        for name, _, repository in entries:
+            if repository != "https://github.com/zengyengine/" + name:
+                errors.append(f"Invalid official package repository: {name}")
+        return
     dirs = dict(re.findall(r'if \(std\.mem\.eql\(u8, name, "([\w-]+)"\)\) return "([\w/]+)";', text))
     dirs.update(dict(re.findall(r'\.\{ "([\w-]+)", "([\w/]+)" \},', text)))
     for name, entry in re.findall(r'\.name = "([\w-]+)", \.entry = "([^"]+)"', text):
@@ -326,6 +341,8 @@ def check(root):
     check_sources(root, errors)
     check_catalog(root, errors)
     check_package_layout(root, errors)
+    if os.path.isfile(os.path.join(root, "build/module-classification.md")) and os.path.isdir(os.path.join(root, "packages")):
+        errors.append("Official package sources must live in external repositories")
     return errors, notes
 
 
