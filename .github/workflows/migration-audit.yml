@@ -1,0 +1,24 @@
+name: Migration reference audit
+
+on:
+  push:
+    branches: [refac/repository-and-ecosystem]
+    paths: ['.github/workflows/migration-audit.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find references to relocated providers
+        shell: bash
+        run: |
+          git grep -nE 'packages/(character|navigation|physics/jolt|scripting/python|ui/markup|remote)|\.scripting\.python|\.ui\.markup|zengy\.remote|scripting_lua|physics-rapier|\blua\b|\brapier\b' -- '*.zig' '*.zon' '*.toml' '*.sh' '*.bat' '*.py' '*.yml' '*.md' ':!packages/**' ':!docs/**' ':!tests/golden/**' || true
+      - name: Find dependency graph references
+        shell: bash
+        run: |
+          git grep -nE 'character_mod|ui_markup_mod|scripting_python_mod|remote_mod|\.module\("character"\)|\.module\("ui_markup"\)|\.module\("scripting_python"\)|\.module\("remote"\)' -- '*.zig' ':!packages/**' || true
