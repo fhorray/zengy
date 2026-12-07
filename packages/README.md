@@ -1,6 +1,6 @@
 # Zengy packages
 
-See the [public package catalog](../docs/packages/official/README.md) for availability and setup. This directory contains optional integrations maintained alongside the engine; not every directory is a standalone CLI-installable package.
+See the [public package catalog](https://github.com/zengyengine/website/blob/refac/documentation-migration/content/docs/packages/official/README.md) for availability and setup. This directory contains optional integrations maintained alongside the engine; not every directory is a standalone CLI-installable package.
 
 | Public name | Source directory | Role |
 |---|---|---|
