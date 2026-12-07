@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lightweight architecture guard for zengy (see docs/contributing/repository-structure.md).
+"""Lightweight architecture guard for zengy (see the official website repository structure guide).
 
 Checks, without modifying any file:
   * core (`src/core/`, `src/engine.zig`) does not import packages/apps/tools/examples through build wiring or relative paths;
@@ -274,7 +274,14 @@ def check_catalog(root, errors):
         return
     text = open(p, encoding="utf-8").read()
     if "https://github.com/zengyengine/" in text:
-        return  # External catalog validated against the pinned registry in CI.
+        entries = re.findall(r'\.name = "([\w-]+)", \.module = "([\w]+)",[^\n]*?\.repository = "([^"]+)"', text)
+        expected = {"character", "navigation", "physics-jolt", "scripting-python", "ui-markup", "remote"}
+        if {name for name, _, _ in entries} != expected or len(entries) != len(expected):
+            errors.append("Official registry package identities are missing or duplicated")
+        for name, _, repository in entries:
+            if repository != "https://github.com/zengyengine/" + name:
+                errors.append(f"Invalid official package repository: {name}")
+        return
     dirs = dict(re.findall(r'if \(std\.mem\.eql\(u8, name, "([\w-]+)"\)\) return "([\w/]+)";', text))
     dirs.update(dict(re.findall(r'\.\{ "([\w-]+)", "([\w/]+)" \},', text)))
     for name, entry in re.findall(r'\.name = "([\w-]+)", \.entry = "([^"]+)"', text):

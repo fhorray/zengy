@@ -26,7 +26,7 @@ not individually installed through `zengy add`.
 
 ## 2. Native Zig Projects (`build.zig` + `build.zig.zon`)
 
-- Users add the engine via `zig fetch --save git+https://github.com/fhorray/zengy#<tag>`.
+- Users add the engine via `zig fetch --save git+https://github.com/zengyengine/zengy#<tag>`.
 - When running `zengy add <pkg>` in a directory with `build.zig.zon`, `tools/cli/main.zig` runs `provisionPackageDir()`:
   - Reads `<pkg>/zengy.toml` via `tools/cli/pkg_manifest.zig`.
   - Runs `zig fetch --save=<name> <url>` for matching `host_platform` (`<os>-<arch>`).
